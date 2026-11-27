@@ -119,6 +119,7 @@ mod imp {
     static IN_STALL: AtomicBool = AtomicBool::new(false);
 
     #[inline]
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
     pub fn now_us() -> u64 {
         embassy_time::Instant::now().as_micros()
     }
@@ -130,6 +131,7 @@ mod imp {
 
     /// From the step ticker, already in a critical section
     #[inline]
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
     pub fn isr_tick(cs: critical_section::CriticalSection<'_>, start_us: u64, idle: bool) {
         let busy = now_us().saturating_sub(start_us);
         let stalled = idle && MOTION_ACTIVE.load(Ordering::Relaxed);

@@ -212,6 +212,8 @@ fn chaining() -> (u32, u32) {
             dest_world_pos: Default::default(),
             tool_power: hwa::math::ZERO,
             speed_programmed_su_s: hwa::math::ZERO,
+            #[cfg(feature = "with-pressure-advance")]
+            pressure_advance_k: Default::default(),
             constraints: constraints(),
         };
         rb.data[k] = PlanEntry::PlannedMove(seg, Default::default(), Default::default(), false, k as u32);

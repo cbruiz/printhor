@@ -35,7 +35,8 @@ cfg_if::cfg_if! {
 
 cfg_if::cfg_if! {
     if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed",
-        feature = "with-fan-layer", feature = "with-fan-extra-1", feature = "with-laser"))] {
+        feature = "with-fan-layer", feature = "with-fan-extra-1", feature = "with-laser-or-spindle",
+        feature = "with-coolant"))] {
         mod pwm_controller;
         pub use pwm_controller::GenericPwmController;
     }

@@ -34,6 +34,7 @@ mod step_actuator {
         fn step_toggle(&mut self, _channels: CoordSel) {}
         fn step_high(&mut self, _channels: CoordSel) {}
         fn step_low(&mut self, _channels: CoordSel) {}
+        #[cfg(feature = "with-endstops")]
         fn endstop_triggered(&mut self, _channels: CoordSel) -> bool {
             false
         }

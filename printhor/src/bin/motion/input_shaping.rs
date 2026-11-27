@@ -197,6 +197,16 @@ impl Shaper {
     pub fn duration_us(&self) -> u32 {
         self.delayed().last().map_or(0, |(_, t)| *t)
     }
+
+    /// Its time centroid (µs), `Σ Aⱼ·Tⱼ`: how far the shaped motion lags behind the commanded one
+    /// (exactly, along a constant velocity)
+    pub fn centroid_us(&self) -> u32 {
+        let mut centroid = math::ZERO;
+        for (amplitude, delay) in self.delayed() {
+            centroid += *amplitude * Real::from_lit(*delay as i64, 0);
+        }
+        centroid.round().to_i64().unwrap_or(0).clamp(0, MAX_DURATION_US as i64) as u32
+    }
 }
 
 /// A commanded sample: its instant, and per shaped axis the position and the velocities that reach
@@ -400,6 +410,16 @@ impl InputShaper {
         self.at_rest
     }
 
+    /// How far the head lags behind the commanded motion (µs) while shaping: the mean of the time
+    /// centroids of the shapers of X and Y (see [Shaper::centroid_us]). Zero at rest. The tool
+    /// actions (fans, laser) are delayed by it, so that they follow the head (see the step executor)
+    pub fn tool_delay_us(&self) -> u32 {
+        match self.at_rest {
+            true => 0,
+            false => (self.shapers[0].centroid_us() + self.shapers[1].centroid_us()) / 2,
+        }
+    }
+
     /// Starts shaping a segment about to be executed. From rest, the shapers are taken from
     /// `config`: when none shapes, nothing is done (`false`) and the segment is executed as without
     /// input shaping.
@@ -590,6 +610,19 @@ mod tests {
             frequency: real(f),
             damping: real(zeta),
         }
+    }
+
+    /// The lag of the shaped motion (what the tool actions are delayed by): the time centroid of
+    /// the impulses. Undamped: ZV at 50 Hz (½ at 10 ms) lags 5 ms, ZVD at 40 Hz (¼ at 0, ½ at
+    /// 12.5 ms, ¼ at 25 ms) 12.5 ms; damping lowers it (the later impulses weigh less)
+    #[test]
+    fn test_shaper_centroid() {
+        let lag = |kind, f, zeta| Shaper::new(&config(kind, f, zeta)).centroid_us() as i64;
+        assert!((lag(ShaperKind::Zv, 50.0, 0.0) - 5_000).abs() <= 1);
+        assert!((lag(ShaperKind::Zvd, 40.0, 0.0) - 12_500).abs() <= 1);
+        let damped = lag(ShaperKind::Zvd, 40.01, 0.15);
+        assert!(damped > 9_000 && damped < 10_500, "{}", damped);
+        assert_eq!(Shaper::IDENTITY.centroid_us(), 0);
     }
 
     /// The impulses of a shaper, the first one included: (amplitude, delay s)

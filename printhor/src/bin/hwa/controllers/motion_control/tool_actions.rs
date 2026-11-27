@@ -34,6 +34,7 @@ pub enum CutterState {
 /// window whose speed is `speed_ratio` per mille of the programmed one: `power · speed_ratio`,
 /// capped at full power (the ratio exceeds 1 with an M220 speed rate above 100%). Off without a
 /// programmed speed (`None`: rapids, homing, no motion)
+#[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
 pub const fn dynamic_power_permille(power: u8, speed_ratio: Option<u16>) -> u16 {
     match speed_ratio {
         None => 0,
@@ -107,6 +108,7 @@ impl ToolActions {
 
     /// Adds the `newer` changes, requested after these ones at the same point of the queue: per
     /// output, the newest request wins
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
     pub fn merge(&mut self, newer: &ToolActions) {
         if newer.fan_layer.is_some() {
             self.fan_layer = newer.fan_layer;
@@ -135,6 +137,23 @@ impl ToolActions {
     }
 }
 
+/// The coolant state after `actions`, from `state`: bit 0 mist (`M7`), bit 1 flood (`M8`); `M9`
+/// clears both. The coolant output is a single one: on while either is on (any bit set)
+pub const fn coolant_state(state: u8, actions: &ToolActions) -> u8 {
+    const MIST: u8 = 1;
+    const FLOOD: u8 = 2;
+    let state = match actions.coolant_mist {
+        Some(true) => state | MIST,
+        Some(false) => state & !MIST,
+        None => state,
+    };
+    match actions.coolant_flood {
+        Some(true) => state | FLOOD,
+        Some(false) => state & !FLOOD,
+        None => state,
+    }
+}
+
 /// The outputs the step executor drives (see `SoftTimer::setup_tools`). Each one shares the
 /// PWM of its controller: the PWM mutex of a board must be a critical section one
 /// (`SyncCsMutexType`) for any output listed here, as the step executor runs in the ISR.
@@ -143,28 +162,39 @@ pub struct ToolOutputs {
     fan_layer: hwa::types::InnerFanLayerController,
     #[cfg(feature = "with-fan-extra-1")]
     fan_extra1: hwa::types::InnerFanExtra1Controller,
-    #[cfg(feature = "with-laser")]
+    #[cfg(feature = "with-laser-or-spindle")]
     laser: hwa::types::InnerLaserController,
+    #[cfg(feature = "with-coolant")]
+    coolant: hwa::types::InnerCoolantController,
+    /// The coolant requested (see [coolant_state])
+    #[cfg(feature = "with-coolant")]
+    coolant_state: u8,
 }
 
 impl ToolOutputs {
     pub const fn new(
         #[cfg(feature = "with-fan-layer")] fan_layer: hwa::types::InnerFanLayerController,
         #[cfg(feature = "with-fan-extra-1")] fan_extra1: hwa::types::InnerFanExtra1Controller,
-        #[cfg(feature = "with-laser")] laser: hwa::types::InnerLaserController,
+        #[cfg(feature = "with-laser-or-spindle")] laser: hwa::types::InnerLaserController,
+        #[cfg(feature = "with-coolant")] coolant: hwa::types::InnerCoolantController,
     ) -> Self {
         Self {
             #[cfg(feature = "with-fan-layer")]
             fan_layer,
             #[cfg(feature = "with-fan-extra-1")]
             fan_extra1,
-            #[cfg(feature = "with-laser")]
+            #[cfg(feature = "with-laser-or-spindle")]
             laser,
+            #[cfg(feature = "with-coolant")]
+            coolant,
+            #[cfg(feature = "with-coolant")]
+            coolant_state: 0,
         }
     }
 
-    /// Applies the changes to the outputs. Without a coolant output, `M7`/`M8`/`M9` only change
-    /// the tool state (see `SoftTimer::applied_tools`)
+    /// Applies the changes to the outputs. Without a coolant output (`with-coolant`), `M7`/`M8`/`M9`
+    /// only change the tool state (see `SoftTimer::applied_tools`)
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
     pub fn apply(&mut self, _actions: &ToolActions) {
         #[cfg(feature = "with-fan-layer")]
         if let Some(power) = _actions.fan_layer {
@@ -177,7 +207,7 @@ impl ToolOutputs {
                 .store(power, core::sync::atomic::Ordering::Relaxed);
             self.fan_extra1.set_power(power);
         }
-        #[cfg(feature = "with-laser")]
+        #[cfg(feature = "with-laser-or-spindle")]
         if let Some(cutter) = _actions.cutter {
             match cutter {
                 // Dynamic power: off until the motion sets it (see `set_laser_permille`)
@@ -185,13 +215,22 @@ impl ToolOutputs {
                 _ => self.laser.set_power(cutter.power()),
             }
         }
+        #[cfg(feature = "with-coolant")]
+        if _actions.coolant_mist.is_some() || _actions.coolant_flood.is_some() {
+            let state = coolant_state(self.coolant_state, _actions);
+            if state != self.coolant_state {
+                self.coolant_state = state;
+                self.coolant.set_power(if state != 0 { 100 } else { 0 });
+            }
+        }
     }
 
     /// The laser power (per mille) along the motion (`M3` rapids off, `M4` dynamic power), set by
     /// the step executor at the start of every step window
     #[allow(unused)]
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
     pub fn set_laser_permille(&mut self, _permille: u16) {
-        #[cfg(feature = "with-laser")]
+        #[cfg(feature = "with-laser-or-spindle")]
         self.laser.set_power_permille(_permille);
     }
 }
@@ -278,6 +317,22 @@ mod tests {
         assert_eq!(a.coolant_flood, Some(true));
         a.merge(&ToolActions { cutter: Some(CutterState::Off), ..ToolActions::NONE });
         assert_eq!(a.cutter, Some(CutterState::Off));
+    }
+
+    /// One coolant output: on while mist or flood is on, off with M9
+    #[test]
+    fn the_coolant_is_on_while_mist_or_flood_is_on() {
+        let mist = |on| ToolActions { coolant_mist: Some(on), ..ToolActions::NONE };
+        let flood = |on| ToolActions { coolant_flood: Some(on), ..ToolActions::NONE };
+        let m9 = ToolActions { coolant_mist: Some(false), coolant_flood: Some(false), ..ToolActions::NONE };
+        let s = coolant_state(0, &mist(true));
+        assert_ne!(s, 0, "M7: on");
+        let s = coolant_state(s, &flood(true));
+        let s = coolant_state(s, &mist(false));
+        assert_ne!(s, 0, "flood still on");
+        assert_eq!(coolant_state(s, &ToolActions::NONE), s, "no change");
+        assert_eq!(coolant_state(s, &m9), 0, "M9: off");
+        assert_eq!(coolant_state(coolant_state(0, &flood(true)), &ToolActions::CUTTER_AND_COOLANT_OFF), 0);
     }
 
     #[test]

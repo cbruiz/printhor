@@ -1,0 +1,183 @@
+# Printhor Studio: curated parameter metadata, overriding the name heuristics of `studio-extract`
+# (group, label, unit, advanced) and adding guidance (help) and valid ranges (min, max: every axis of
+# a vector). The board-specific reasoning stays in the doc comment of each definition, which the
+# catalog carries too.
+#
+# Groups: motion_timing, geometry, dynamics, homing, thermal, drivers, communication, system, units
+
+# Motion timing (sampling)
+
+[params.STEP_PLANNER_CLOCK_FREQUENCY]
+label = "Step clock"
+unit = "Hz"
+group = "motion_timing"
+min = 1000
+max = 500000
+help = "Frequency of the step ticker. Each motor takes one step (pin toggle) per tick at most, so the top speed of a motor is this frequency divided by its steps per mm (SKR Mini E3: 40 kHz / 80 steps/mm = 500 mm/s). Every tick costs CPU time, linearly: ~5.4 µs on the SKR Mini E3 (40 kHz takes 22 % of the CPU), ~2.2 µs on the SKR Pico; the MKS Robin Nano runs 200 kHz. See the *_perf.md notes of each board."
+
+[params.MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY]
+label = "Sampling frequency (micro-segments)"
+unit = "Hz"
+group = "motion_timing"
+min = 10
+max = 2000
+help = "Rate at which the motion profile is sampled into step windows: the step rate ramps linearly inside each window, so the motor acceleration is a staircase at this rate. Too low and the steps lag the start of the S-curves and the staircase falls in the frame resonances (an Ender-3 resonates at 25-100 Hz); too high and each window (~0.3-0.6 ms of CPU) starves the planner. Measured optimum: 125 Hz on the SKR Mini E3, 200 Hz on the SKR Pico, 500 Hz on the MKS Robin Nano. The minimum (rest) speed is 2 × this frequency / steps per mm."
+
+[params.SEGMENT_QUEUE_SIZE]
+label = "Motion queue size"
+group = "motion_timing"
+min = 2
+max = 255
+help = "Moves (G-code segments) planned ahead: the look-ahead of the chaining (corners at speed). Each entry takes RAM."
+footprint = true
+
+[params.U_SEGMENT_QUEUE_SIZE]
+label = "Step window queue size"
+group = "motion_timing"
+min = 2
+max = 255
+help = "Step windows queued ahead of the step ticker: they cover the time the planner holds the CPU (look-ahead chaining). Covered time = size / sampling frequency (SKR Mini E3: 16 / 125 Hz = 128 ms against up to ~115 ms of chaining). The ticker stalls when it runs out. Each entry takes RAM."
+footprint = true
+
+[params.MOTION_BROADCAST_CHANNEL_SIZE]
+advanced = true
+footprint = true
+
+# Dynamics and geometry
+
+[params.DEFAULT_UNITS_PER_WU]
+label = "Full steps per mm"
+min = 0
+
+[params.DEFAULT_MICRO_STEPS_PER_AXIS]
+label = "Micro-steps"
+help = "Micro-steps per full step. Steps per mm = full steps per mm × micro-steps."
+min = 1
+max = 256
+
+[params.DEFAULT_MAX_SPEED_PS]
+min = 0
+
+[params.DEFAULT_MAX_ACCEL_PS]
+min = 0
+
+[params.DEFAULT_MAX_JERK_PS]
+min = 0
+
+[params.DEFAULT_WORLD_HOMING_POINT_WU]
+label = "Homing point (travel minimum)"
+help = "The world coordinates of the minimum of each axis travel (Marlin's X/Y/Z_MIN_POS): where the end-stop of an axis homed towards its minimum is. An axis homed towards its maximum has its end-stop at this point plus the world size."
+
+[params.X_HOME_TO_MAX]
+label = "X end-stop at the maximum"
+group = "homing"
+help = "The X end-stop sits at the maximum of the travel and X homes towards it (Marlin's X_HOME_DIR 1). Off: at the minimum (the homing point)."
+
+[params.X_ENDSTOP_INVERTED]
+label = "X end-stop signal"
+group = "homing"
+help = "Inverted: the X end-stop reads as triggered on a low level (a normally closed switch, the safer wiring: a broken wire stops the axis). Normal: on a high level (a normally open switch, most optical and Hall sensors). Check it with M119, or in Verify and calibrate: an end-stop TRIGGERED while nothing presses it is inverted."
+
+[params.Y_ENDSTOP_INVERTED]
+label = "Y end-stop signal"
+group = "homing"
+help = "Inverted: the Y end-stop reads as triggered on a low level (a normally closed switch, the safer wiring: a broken wire stops the axis). Normal: on a high level (a normally open switch, most optical and Hall sensors). Check it with M119, or in Verify and calibrate: an end-stop TRIGGERED while nothing presses it is inverted."
+
+[params.Z_ENDSTOP_INVERTED]
+label = "Z end-stop signal"
+group = "homing"
+help = "Inverted: the Z end-stop reads as triggered on a low level (a normally closed switch, the safer wiring: a broken wire stops the axis). Normal: on a high level (a normally open switch, most optical and Hall sensors). Check it with M119, or in Verify and calibrate: an end-stop TRIGGERED while nothing presses it is inverted."
+
+[params.Y_HOME_TO_MAX]
+label = "Y end-stop at the maximum"
+group = "homing"
+help = "The Y end-stop sits at the maximum of the travel and Y homes towards it (Marlin's Y_HOME_DIR 1, e.g. a Voron). Off: at the minimum (the homing point). Z always homes downwards."
+
+[params.HOMING_FEED_RATE_PS]
+help = "Homing speed of each axis (Marlin's HOMING_FEEDRATE_MM_M divided by 60): the fast approach to the end-stop; the slow approach is this speed divided by 2 (X, Y) or 4 (Z). Without a value, the axis homes at fixed step rates. The homing moves have no acceleration ramp: keep it within what the motor starts at once."
+
+[params.DEFAULT_CORNER_SPEED_CHANGE_PS]
+help = "Largest instant change of velocity at the junction of two moves (Marlin's M205 X, Klipper's square corner velocity): higher is faster through corners, lower is gentler on the frame. 0: only the projection limit. Also settable at runtime with M205 X."
+
+[params.CLAMP_MAX_FEED_RATE]
+help = "Limits every move to the top speed the step clock can deliver to each motor (the step clock divided by its steps per mm). Turn it off only for kinematics that limit it themselves (robots)."
+
+[params.DEFAULT_PROBE_OFFSET_WU]
+label = "Tool to probe offset"
+help = "Where the probe is relative to the tool tip (the nozzle, laser or spindle), as Marlin's NOZZLE_TO_PROBE_OFFSET. A negative Z is a probe that triggers below the tool tip. Also settable at runtime with M851 and stored with M500."
+
+[params.DEFAULT_Z_PROBE_POINT_WU]
+label = "Z probe point"
+unit = "mm"
+group = "geometry"
+help = "The X, Y of the bed where the probe touches to home Z, and where G28 leaves the head (Marlin's Z_SAFE_HOMING_X_POINT / Y_POINT): the head goes to this point minus the tool to probe offset, within the travel. In G-code coordinates. Empty: the center of the travel (the value shown)."
+
+# Drivers
+
+[params.TMC_INTERPOLATE_ALL_AXES]
+label = "TMC interpolation on every axis"
+help = "The Trinamic drivers interpolate each micro-step to 256 (MicroPlyer, CHOPCONF.intpol): quieter motors at low step rates, at the cost of a lag of up to ~1 micro-step. On: every axis, the extruder included. Off: none."
+
+# Low-level
+
+# The parameters marked `footprint = true` size a static buffer or queue: `studio-footprint`
+# measures their RAM cost per unit, and the studio estimates the RAM of a configuration with it.
+
+[params.SERIAL_PORT1_RX_BUFFER_SIZE]
+footprint = true
+
+[params.SERIAL_PORT2_RX_BUFFER_SIZE]
+footprint = true
+
+[params.SD_CARD_MAX_FILES]
+footprint = true
+
+[params.SD_CARD_MAX_DIRS]
+footprint = true
+
+[params.DEFER_CHANNEL_SIZE]
+footprint = true
+
+[params.EVENT_BUS_NUM_SUBSCRIBERS]
+footprint = true
+
+[params.MAX_HEAP_SIZE_BYTES]
+advanced = true
+footprint = true
+help = "The heap (static RAM reserved for dynamic allocations)."
+
+[params.MAX_EXPECTED_STATIC_ALLOC_BYTES]
+advanced = true
+
+[params.WATCHDOG_TIMEOUT_US]
+label = "Watchdog timeout"
+advanced = true
+
+[params.DISPLAY_CHANNEL]
+label = "Display messages (M117)"
+group = "communication"
+help = "The port the M117 messages go to: the display (a BTT TFT on the TFT port takes them as status notifications with marlin-compat). Only the ports compiled in can be chosen; internal sends them to the log only."
+
+[params.HOST_CHANNEL]
+label = "Host messages (M118)"
+group = "communication"
+help = "The port the M118 messages go to: the host (OctoPrint, a terminal). Only the ports compiled in can be chosen; internal sends them to the log only."
+
+[params.SDIO_FREQUENCY]
+label = "SD card clock (SDIO)"
+unit = "Hz"
+group = "communication"
+advanced = true
+min = 400000
+max = 12000000
+help = "The SDIO clock of the SD card once initialized (MKS Robin Nano V1.2), on 4 data lines. The FIFO is filled and drained by polling (the F103 SDIO has no working flow control): 2.4 MHz (~1.2 MB/s) leaves the CPU room for the interrupts. Raise it only if the reads hold up the print."
+
+[params.SERIAL_USB_PACKET_SIZE]
+advanced = true
+footprint = true
+max = 64
+help = "USB full speed packets carry at most 64 bytes."
+
+[params.PROCESSOR_SYS_CK_MHZ]
+label = "System clock"
+advanced = true

@@ -26,6 +26,8 @@ libs/*/target
 /printhor/design/*.jar
 /printhor/design/*.drawio
 /run*.sh
+# The coverage runs, also run by the CI (.github/workflows/rust.yml)
+!/run_all_tests.sh
 /*.info
 /printhor/test-data
 /s_plot.csv
@@ -39,3 +41,6 @@ libs/*/target
 /printhor/*-with-input-shaping.*
 /*.md
 !/README.md
+/*plot*.csv
+/*plot*.pdf
+/*.gcode

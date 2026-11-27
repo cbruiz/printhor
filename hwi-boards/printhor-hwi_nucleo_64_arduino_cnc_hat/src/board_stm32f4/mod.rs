@@ -15,8 +15,28 @@ pub(crate) mod io;
 #[global_allocator]
 static HEAP: embedded_alloc::LlffHeap = embedded_alloc::LlffHeap::empty();
 
+/// The channel of the M117 messages (the display): `serial-usb`, `serial-port-1`, `serial-port-2` or
+/// `internal` (no port). Overridable at build time with the `DISPLAY_CHANNEL` environment variable
+#[const_env::env_item("DISPLAY_CHANNEL")]
+const DISPLAY_CHANNEL: &str = "internal";
+
+/// The channel of the M118 messages (the host): `serial-usb`, `serial-port-1`, `serial-port-2` or
+/// `internal` (no port). Overridable at build time with the `HOST_CHANNEL` environment variable
+#[cfg(feature = "with-serial-port-1")]
+#[const_env::env_item("HOST_CHANNEL")]
+const HOST_CHANNEL: &str = "serial-port-1";
+/// The channel of the M118 messages (the host): `serial-usb`, `serial-port-1`, `serial-port-2` or
+/// `internal` (no port). Overridable at build time with the `HOST_CHANNEL` environment variable
+#[cfg(not(feature = "with-serial-port-1"))]
+#[const_env::env_item("HOST_CHANNEL")]
+const HOST_CHANNEL: &str = "internal";
+
 pub struct Contract;
 impl HwiContract for Contract {
+    /// The target [hwa::CommChannel] for M117 (display): the `DISPLAY_CHANNEL` build parameter
+    const DISPLAY_CHANNEL: hwa::CommChannel = hwa::CommChannel::from_name(DISPLAY_CHANNEL);
+    /// The target [hwa::CommChannel] for M118 (host): the `HOST_CHANNEL` build parameter
+    const HOST_CHANNEL: hwa::CommChannel = hwa::CommChannel::from_name(HOST_CHANNEL);
 
     //#region "Board specific constants"
 
@@ -29,12 +49,6 @@ impl HwiContract for Contract {
     const MACHINE_PROCESSOR: &'static str = "STM32F410RB";
 
     const PROCESSOR_SYS_CK_MHZ: u32 = 100_000_000;
-
-    /// The target [hwa::CommChannel] for M117 (display)
-    const DISPLAY_CHANNEL: hwa::CommChannel = hwa::CommChannel::Internal;
-
-    /// The target [hwa::CommChannel] for M118 (host)
-    const HOST_CHANNEL: hwa::CommChannel = hwa::CommChannel::SerialPort1;
 
     //#endregion
 
@@ -72,36 +86,43 @@ impl HwiContract for Contract {
                 }
                 else { // Implicitly Assume with-motion-cartessian-kinematic
                     const DEFAULT_WORLD_SIZE_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=200.0, y=200.0, z=200.0)
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_SIZE_WU", x=200.0, y=200.0, z=200.0)
                     };
 
                     const DEFAULT_WORLD_CENTER_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=100.0, y=100.0, z=100.0)
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_CENTER_WU", x=100.0, y=100.0, z=100.0)
+                    };
+
+                    /// The homing feed rates of the fixed step rates the homing takes without them
+                    /// (2000 steps/s on X/Y and 1000 steps/s on Z, the slow approaches a quarter):
+                    /// 100 steps/mm on X/Y and 20 steps/mm on Z
+                    const HOMING_FEED_RATE_PS: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "HOMING_FEED_RATE_PS", x=20.0, y=20.0, z=50.0)
                     };
 
                     const DEFAULT_MAX_SPEED_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=600.0, y=600.0, z=100.0, e=300.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=600.0, y=600.0, z=100.0, e=300.0)
                     };
 
                     const DEFAULT_MAX_ACCEL_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=9800.0, y=9800.0, z=4800.0, e=9800.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_ACCEL_PS", x=9800.0, y=9800.0, z=4800.0, e=9800.0)
                     };
 
                     const DEFAULT_MAX_JERK_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=19600.0, y=19600.0, z=9600.0, e=19600.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_JERK_PS", x=19600.0, y=19600.0, z=9600.0, e=19600.0)
                     };
 
                     const DEFAULT_TRAVEL_SPEED_PS: hwa::math::Real = const {
-                        hwa::make_real!(600.0)
+                        hwa::make_real!(env = "DEFAULT_TRAVEL_SPEED_PS", 600.0)
                     };
 
                     const DEFAULT_UNITS_PER_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=50.0, y=50.0, z=10.0, e=50.0)
+                        hwa::make_vector_real!(env = "DEFAULT_UNITS_PER_WU", x=50.0, y=50.0, z=10.0, e=50.0)
                     };
 
 
                     const DEFAULT_MICRO_STEPS_PER_AXIS: hwa::math::TVector<u16> = const {
-                        hwa::make_vector!(x=2, y=2, z=2, e=2)
+                        hwa::make_vector!(env = "DEFAULT_MICRO_STEPS_PER_AXIS", x=2, y=2, z=2, e=2)
                     };
 
                     #[const_env::env_item("MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY")]
@@ -121,42 +142,45 @@ impl HwiContract for Contract {
 
     //#region Constant settings for with-hot-end feature [...]
 
+    // The thermistors as on the L476RG: 100 kΩ NTC (β 3950) with a 4.7 kΩ pull-up (overridable at
+    // build time)
+
     cfg_if::cfg_if! {
         if #[cfg(feature="with-hot-end")] {
 
             #[const_env::env_item("HOT_END_ADC_V_REF_DEFAULT_MV")]
-            const HOT_END_ADC_V_REF_DEFAULT_MV: u16 = todo!("not implemented");
+            const HOT_END_ADC_V_REF_DEFAULT_MV: u16 = 4096;
 
             #[const_env::env_item("HOT_END_ADC_V_REF_DEFAULT_SAMPLE")]
-            const HOT_END_ADC_V_REF_DEFAULT_SAMPLE: u16 = todo!("not implemented");
+            const HOT_END_ADC_V_REF_DEFAULT_SAMPLE: u16 = 4096;
+
+            #[const_env::env_item("HOT_END_THERM_BETA")]
+            const HOT_END_THERM_BETA: f32 = 3950.0;
 
             #[const_env::env_item("HOT_END_THERM_NOMINAL_RESISTANCE")]
-            const HOT_END_THERM_BETA: f32 = todo!("not implemented");
-
-            #[const_env::env_item("HOT_END_THERM_NOMINAL_RESISTANCE")]
-            const HOT_END_THERM_NOMINAL_RESISTANCE: f32 = todo!("not implemented");
+            const HOT_END_THERM_NOMINAL_RESISTANCE: f32 = 100000.0;
 
             #[const_env::env_item("HOT_END_THERM_PULL_UP_RESISTANCE")]
-            const HOT_END_THERM_PULL_UP_RESISTANCE: f32 = todo!("not implemented");
+            const HOT_END_THERM_PULL_UP_RESISTANCE: f32 = 4685.0;
         }
     }
     cfg_if::cfg_if! {
         if #[cfg(feature="with-hot-bed")] {
 
             #[const_env::env_item("HOT_BED_ADC_V_REF_DEFAULT_MV")]
-            const HOT_BED_ADC_V_REF_DEFAULT_MV: u16 = todo!("not implemented");
+            const HOT_BED_ADC_V_REF_DEFAULT_MV: u16 = 4096;
 
             #[const_env::env_item("HOT_BED_ADC_V_REF_DEFAULT_SAMPLE")]
-            const HOT_BED_ADC_V_REF_DEFAULT_SAMPLE: u16 = todo!("not implemented");
+            const HOT_BED_ADC_V_REF_DEFAULT_SAMPLE: u16 = 4096;
 
             #[const_env::env_item("HOT_BED_THERM_BETA")]
-            const HOT_BED_THERM_BETA: f32 = todo!("not implemented");
+            const HOT_BED_THERM_BETA: f32 = 3950.0;
 
             #[const_env::env_item("HOT_BED_THERM_NOMINAL_RESISTANCE")]
-            const HOT_BED_THERM_NOMINAL_RESISTANCE: f32 = todo!("not implemented");
+            const HOT_BED_THERM_NOMINAL_RESISTANCE: f32 = 100000.0;
 
             #[const_env::env_item("HOT_BED_THERM_PULL_UP_RESISTANCE")]
-            const HOT_BED_THERM_PULL_UP_RESISTANCE: f32 = todo!("not implemented");
+            const HOT_BED_THERM_PULL_UP_RESISTANCE: f32 = 4685.0;
         }
     }
 
@@ -289,9 +313,16 @@ impl HwiContract for Contract {
     }
 
     cfg_if::cfg_if! {
-        if #[cfg(feature = "with-laser")] {
+        if #[cfg(feature = "with-laser-or-spindle")] {
             type LaserPwm = types::LaserPwmMutexStrategy;
             type LaserPwmChannel = hwa::HwiResource<device::PwmLaserChannel>;
+        }
+    }
+
+    cfg_if::cfg_if! {
+        if #[cfg(feature = "with-coolant")] {
+            type CoolantPwm = types::CoolantPwmMutexStrategy;
+            type CoolantPwmChannel = hwa::HwiResource<device::CoolantPwmChannel>;
         }
     }
 
@@ -304,7 +335,9 @@ impl HwiContract for Contract {
 
     cfg_if::cfg_if! {
         if #[cfg(feature = "with-sd-card")] {
+            #[const_env::env_item("SD_CARD_MAX_FILES")]
             const SD_CARD_MAX_FILES: usize = 4;
+            #[const_env::env_item("SD_CARD_MAX_DIRS")]
             const SD_CARD_MAX_DIRS: usize = 4;
             type SDCardBlockDevice = types::SDCardBlockDevice;
         }
@@ -318,6 +351,7 @@ impl HwiContract for Contract {
 
     cfg_if::cfg_if! {
         if #[cfg(feature = "with-trinamic")] {
+            #[const_env::env_item("TRINAMIC_UART_BAUD_RATE")]
             const TRINAMIC_UART_BAUD_RATE: u32 = 4096;
         }
     }
@@ -471,8 +505,11 @@ impl HwiContract for Contract {
                 hwa::info!("with-motion...");
                 let motion_pins = device::StepActuator {
                     all_enable_pin: embassy_stm32::gpio::Output::new(p.PA9, embassy_stm32::gpio::Level::Low, embassy_stm32::gpio::Speed::VeryHigh),
+                    #[cfg(feature = "with-endstops")]
                     x_endstop_pin: embassy_stm32::gpio::Input::new(p.PC7, embassy_stm32::gpio::Pull::Down),
+                    #[cfg(feature = "with-endstops")]
                     y_endstop_pin: embassy_stm32::gpio::Input::new(p.PB6, embassy_stm32::gpio::Pull::Down),
+                    #[cfg(feature = "with-endstops")]
                     z_endstop_pin: embassy_stm32::gpio::Input::new(p.PA7, embassy_stm32::gpio::Pull::Down),
                     x_step_pin: embassy_stm32::gpio::Output::new(p.PA10, embassy_stm32::gpio::Level::Low, embassy_stm32::gpio::Speed::VeryHigh),
                     y_step_pin: embassy_stm32::gpio::Output::new(p.PB3, embassy_stm32::gpio::Level::Low, embassy_stm32::gpio::Speed::VeryHigh),
@@ -525,18 +562,9 @@ impl HwiContract for Contract {
 
         cfg_if::cfg_if!{
             if #[cfg(feature = "with-fan-layer")] {
-                let fan_layer_pwm = device::PwmFanLayer::new(
-                    p.TIM2,
-                    Some(embassy_stm32::timer::simple_pwm::PwmPin::new(
-                        p.PA15,
-                        embassy_stm32::gpio::OutputType::PushPull,
-                    )),
-                    None,
-                    None,
-                    None,
-                    embassy_stm32::time::hz(5_000),
-                    embassy_stm32::timer::low_level::CountingMode::CenterAlignedBothInterrupts,
-                );
+                // The STM32F410RB has no TIM2 (only TIM1, TIM5, TIM6, TIM9 and TIM11, the time driver
+                // and the motion taking some of them): no layer fan PWM on this board yet
+                compile_error!("with-fan-layer is not available on the Nucleo-64 F410RB (no TIM2 for the fan PWM)");
             }
         }
 
@@ -552,24 +580,25 @@ impl HwiContract for Contract {
                 let probe_pwm = hwa::make_static_sync_controller!(
                     "ProbeController",
                     types::ProbePwmMutexStrategy,
+                    // PC12 (TIM11_CH1): TIM11 has one channel
                     device::PwmProbe::new(
-                        p.TIM3,
-                        None,
-                        None,
+                        p.TIM11,
                         Some(embassy_stm32::timer::simple_pwm::PwmPin::new(
-                            p.PC8,
+                            p.PC12,
                             embassy_stm32::gpio::OutputType::PushPull,
                         )),
                         None,
+                        None,
+                        None,
                         embassy_stm32::time::hz(50),
-                        embassy_stm32::timer::low_level::CountingMode::CenterAlignedBothInterrupts,
+                        embassy_stm32::timer::low_level::CountingMode::EdgeAlignedUp,
                     ),
                 );
-                let probe_pwm_channel = hwa::HwiResource::new(embassy_stm32::timer::Channel::Ch3);
+                let probe_pwm_channel = hwa::HwiResource::new(embassy_stm32::timer::Channel::Ch1);
             }
         }
         cfg_if::cfg_if! {
-            if #[cfg(feature = "with-laser")] {
+            if #[cfg(feature = "with-laser-or-spindle")] {
                 let laser_pwm_device = device::PwmLaser::new(
                     p.TIM1,
                     None,
@@ -589,6 +618,20 @@ impl HwiContract for Contract {
                 let laser_pwm_channel = hwa::HwiResource::new(embassy_stm32::timer::Channel::Ch4);
             }
         }
+
+        // The coolant enable of the CNC shield (A3: PB0, GRBL's): on with M7/M8, off with M9
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "with-coolant")] {
+                let coolant_pwm = hwa::make_static_sync_controller!(
+                    "PwmCoolant",
+                    types::CoolantPwmMutexStrategy,
+                    device::PwmCoolant::new(embassy_stm32::gpio::Output::new(
+                        p.PB0, embassy_stm32::gpio::Level::Low, embassy_stm32::gpio::Speed::Low
+                    ))
+                );
+                let coolant_pwm_channel = hwa::HwiResource::new(());
+            }
+        }
         cfg_if::cfg_if! {
             if #[cfg(feature = "with-fan-extra-1")] {
                 compile_error!("Not implemented");
@@ -601,22 +644,23 @@ impl HwiContract for Contract {
                 let hotend_hotbed_adc = hwa::make_static_async_controller!(
                     "AdcHotendHotbedController",
                     types::HotEndHotBedAdcMutexStrategy,
-                    device::HotEndHotBedAdc::new(p.ADC1, p.DMA1_CH1)
+                    device::HotEndHotBedAdc::new(p.ADC1)
                 );
                 let hotend_hotbed_pwm = hwa::make_static_sync_controller!(
                     "PwmHotendHotbedController",
                     types::HotEndHotBedPwmMutexStrategy,
+                    // Hot-end PC10 (CH2), bed PC11 (CH3)
                     device::HotEndHotBedPwm::new(
-                        p.TIM15,
-                        Some(embassy_stm32::timer::simple_pwm::PwmPin::new(
-                            p.PB14,
-                            embassy_stm32::gpio::OutputType::PushPull,
-                        )),
-                        Some(embassy_stm32::timer::simple_pwm::PwmPin::new(
-                            p.PB15,
-                            embassy_stm32::gpio::OutputType::PushPull,
-                        )),
+                        p.TIM5,
                         None,
+                        Some(embassy_stm32::timer::simple_pwm::PwmPin::new(
+                            p.PC10,
+                            embassy_stm32::gpio::OutputType::PushPull,
+                        )),
+                        Some(embassy_stm32::timer::simple_pwm::PwmPin::new(
+                            p.PC11,
+                            embassy_stm32::gpio::OutputType::PushPull,
+                        )),
                         None,
                         embassy_stm32::time::hz(5_000),
                         embassy_stm32::timer::low_level::CountingMode::CenterAlignedBothInterrupts,
@@ -632,7 +676,7 @@ impl HwiContract for Contract {
                     p.PC2.degrade_adc()
                 );
                 let hot_end_pwm= hotend_hotbed_pwm.clone();
-                let hot_end_pwm_channel = hwa::HwiResource::new(embassy_stm32::timer::Channel::Ch1);
+                let hot_end_pwm_channel = hwa::HwiResource::new(embassy_stm32::timer::Channel::Ch2);
             }
         }
 
@@ -643,7 +687,7 @@ impl HwiContract for Contract {
                     p.PC3.degrade_adc()
                 );
                 let hot_bed_pwm= hotend_hotbed_pwm.clone();
-                let hot_bed_pwm_channel = hwa::HwiResource::new(embassy_stm32::timer::Channel::Ch2);
+                let hot_bed_pwm_channel = hwa::HwiResource::new(embassy_stm32::timer::Channel::Ch3);
             }
         }
 
@@ -683,10 +727,14 @@ impl HwiContract for Contract {
             probe_pwm,
             #[cfg(feature = "with-probe")]
             probe_pwm_channel,
-            #[cfg(feature = "with-laser")]
+            #[cfg(feature = "with-laser-or-spindle")]
             laser_pwm,
-            #[cfg(feature = "with-laser")]
+            #[cfg(feature = "with-laser-or-spindle")]
             laser_pwm_channel,
+            #[cfg(feature = "with-coolant")]
+            coolant_pwm,
+            #[cfg(feature = "with-coolant")]
+            coolant_pwm_channel,
             #[cfg(feature = "with-fan-layer")]
             fan_layer_pwm,
             #[cfg(feature = "with-fan-layer")]

@@ -24,7 +24,7 @@ HOT_BED_THERM_BETA = "3950.0"
 
 DEFMT_LOG = "info"
 RUST_LOG = "warn"
-EMBASSY_USB_MAX_INTERFACE_COUNT = "2"
+EMBASSY_USB_MAX_INTERFACE_COUNT = "3"
 
 ###########################
 ## Configuration -  END  ##

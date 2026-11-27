@@ -1,0 +1,17 @@
+# Build: `trunk build --release` (output in dist/). Development: `trunk serve --open`.
+[build]
+target = "index.html"
+dist = "dist"
+# Relative URLs: the PWA works from any sub-path (GitHub Pages serves it under /<repo>/)
+public_url = "./"
+filehash = true
+
+# The service worker gets the list of files to precache and a build version (see pwa-precache.sh)
+[[hooks]]
+stage = "post_build"
+command = "sh"
+command_arguments = ["pwa-precache.sh"]
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8080

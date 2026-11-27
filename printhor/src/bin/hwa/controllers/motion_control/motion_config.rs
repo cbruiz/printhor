@@ -24,8 +24,8 @@ use hwa::math::{CoordSel, Real, TVector};
 /// * `micro_steps_per_axis` - A `TVector` representing the micro-stepping scale for each axis.
 /// * `world_center_wu` - A `TVector` representing the machine's world center.
 /// * `world_size_wu` - A `TVector` representing the machine's world size.
-/// * `nozzle_offset_wu` - The machine's nozzle offset in world units respect to homing end-stops or logical 0
-/// * `probe_offset_wu` - The machine's nozzle offset in world units respect to homing end-stops or logical 0
+/// * `tool_offset_wu` - The tool tip (nozzle, laser, spindle) offset in world units respect to homing end-stops or logical 0
+/// * `probe_offset_wu` - The tool to probe offset in world units: the probe position relative to the tool tip (M851)
 /// * `flow_rate` - The flow rate for the motion, represented as a percentage.
 /// * `speed_rate` - The speed rate for the motion, represented as a percentage.
 /// # Example
@@ -155,17 +155,17 @@ impl MotionConfig {
         );
     }
 
-    pub fn set_nozzle_offset(&self, mut offset: TVector<Real>) {
+    pub fn set_tool_offset(&self, mut offset: TVector<Real>) {
         offset.set_coord(CoordSel::motion_relevant_axis().complement(), None);
-        self.cfg.apply_mut(|m| m.nozzle_offset_wu = offset);
+        self.cfg.apply_mut(|m| m.tool_offset_wu = offset);
         hwa::info!(
-            "[MotionConfig:MachineConf] Nozzle offset updated to world: [{:?}] {}",
+            "[MotionConfig:MachineConf] Tool offset updated to world: [{:?}] {}",
             offset,
             Contract::WORLD_UNIT_MAGNITUDE,
         );
     }
 
-    /// The probe position relative to the nozzle (world units)
+    /// The tool to probe offset (M851): the probe position relative to the tool tip (world units)
     pub fn get_probe_offset(&self) -> TVector<Real> {
         self.cfg.apply(|m| m.probe_offset_wu)
     }
@@ -184,7 +184,7 @@ impl MotionConfig {
         offset.set_coord(CoordSel::motion_relevant_axis().complement(), None);
         self.cfg.apply_mut(|m| m.probe_offset_wu = offset);
         hwa::info!(
-            "[MotionConfig:MachineConf] Probe offset updated to world: [{:?}] {}",
+            "[MotionConfig:MachineConf] Tool to probe offset updated to world: [{:?}] {}",
             offset,
             Contract::WORLD_UNIT_MAGNITUDE,
         );
@@ -214,9 +214,28 @@ impl MotionConfig {
         point
     }
 
+    /// The native (machine) position of the end-stops of X and Y (the other axes as the homing
+    /// point): where the homing of an axis alone leaves it. The homing point (the minimum of the
+    /// travel) for the axes homed towards their minimum, and the homing point plus the machine
+    /// bounds for the ones homed towards their maximum ([HwiContract::HOMING_TO_MAX])
+    pub fn get_native_endstop_position(&self) -> TVector<Real> {
+        #[allow(unused_mut)]
+        let mut point = Contract::DEFAULT_WORLD_HOMING_POINT_WU;
+        #[allow(unused)]
+        let bounds = self.get_machine_bounds();
+        #[cfg(any(feature = "with-x-axis", feature = "with-y-axis"))]
+        for coord in hwa::controllers::HomingPlan::homed_to_max().iter() {
+            if let (Some(home), Some(size)) = (point.get_coord(coord), bounds.get_coord(coord)) {
+                point.set_coord(coord, Some(home + size));
+            }
+        }
+        point
+    }
+
     /// The native (machine) position right after the homing (`G28`), as Marlin with
-    /// `Z_SAFE_HOMING`: X and Y at the safe homing point (the bed center, minus the probe XY
-    /// offset so that the probe is over it, within the machine bounds), and Z
+    /// `Z_SAFE_HOMING`: X and Y at the safe homing point (the Z probe point
+    /// [Contract::DEFAULT_Z_PROBE_POINT_WU], by default the center of the travel, minus the probe
+    /// XY offset so that the probe is over it, within the machine bounds), and Z
     /// [homing_z_clearance](hwa::drivers::motion_driver::homing_z_clearance) above the plane where
     /// the Z end-stop (or the probe) triggered. With the probe the nozzle is `-probe_offset.z`
     /// above the bed there (Marlin's convention: a negative offset is a probe below the nozzle),
@@ -245,7 +264,16 @@ impl MotionConfig {
         ))]
         for coord in [CoordSel::X, CoordSel::Y] {
             if let (Some(home), Some(size)) = (point.get_coord(coord), bounds.get_coord(coord)) {
-                let safe = (size * hwa::math::HALF - probe_offset(coord))
+                // Where the probe goes, from the start of the travel: the Z probe point, or the
+                // center of the travel
+                #[cfg(feature = "with-probe")]
+                let target = Contract::DEFAULT_Z_PROBE_POINT_WU
+                    .get_coord(coord)
+                    .map(|p| p - home)
+                    .unwrap_or(size * hwa::math::HALF);
+                #[cfg(not(feature = "with-probe"))]
+                let target = size * hwa::math::HALF;
+                let safe = (target - probe_offset(coord))
                     .max(hwa::math::ZERO)
                     .min(size);
                 point.set_coord(coord, Some(home + safe));
@@ -303,7 +331,12 @@ impl MotionConfig {
     /// The logical Z the nozzle is at when the probe (or the Z end-stop) triggers on the bed plane
     /// of the homing: `-probe_offset.z` above it
     pub fn get_logical_trigger_z(&self) -> Real {
+        // Without a Z axis there is no bed plane: zero
+        #[cfg(not(feature = "with-z-axis"))]
+        return hwa::math::ZERO;
+        #[cfg(feature = "with-z-axis")]
         let z = self.get_logical_homing_point().z.unwrap_or(hwa::math::ZERO);
+        #[cfg(feature = "with-z-axis")]
         if cfg!(feature = "with-probe") {
             z - self.get_probe_offset().z.unwrap_or(hwa::math::ZERO)
         } else {
@@ -385,6 +418,33 @@ impl MotionConfig {
 
     pub fn get_travel_accel(&self) -> Option<Real> {
         self.cfg.apply(|m| m.travel_accel_su)
+    }
+
+    /// The run current (mA RMS) of the Trinamic driver of each axis (`M907`); an axis without one
+    /// keeps the current set by the `VREF` pin of its driver. Defaults:
+    /// [Contract::TRINAMIC_RUN_CURRENT_MA]
+    #[cfg(feature = "with-trinamic")]
+    pub fn get_motor_current_ma(&self) -> TVector<u16> {
+        self.cfg.apply(|m| m.motor_current_ma)
+    }
+
+    /// Sets the run current (mA RMS) of the axes given (see [Self::get_motor_current_ma]). Applied
+    /// to the drivers by the caller (`M907`), or at their next configuration
+    #[cfg(feature = "with-trinamic")]
+    pub fn update_motor_current_ma(&self, currents: &TVector<u16>) {
+        self.cfg.apply_mut(|m| {
+            m.motor_current_ma.assign_if_set(CoordSel::all_axis(), currents);
+        });
+    }
+
+    /// Sets the acceleration limit (space units/s²) of the extruder-only moves: retractions and
+    /// recoveries, `G10`/`G11` included (M204 R, Marlin's retract acceleration)
+    pub fn set_retract_accel(&self, accel: Option<Real>) {
+        self.cfg.apply_mut(|m| m.retract_accel_su = accel);
+    }
+
+    pub fn get_retract_accel(&self) -> Option<Real> {
+        self.cfg.apply(|m| m.retract_accel_su)
     }
 
     /// Firmware retraction settings (M207/M208)
@@ -507,7 +567,7 @@ impl MotionConfig {
         self.set_micro_steps_per_axis(Contract::DEFAULT_MICRO_STEPS_PER_AXIS);
         self.set_world_center(Contract::DEFAULT_WORLD_CENTER_WU);
         self.set_world_size(Contract::DEFAULT_WORLD_SIZE_WU);
-        self.set_nozzle_offset(TVector::new_with_const_value(hwa::math::ZERO));
+        self.set_tool_offset(TVector::new_with_const_value(hwa::math::ZERO));
         self.set_probe_offset(Contract::DEFAULT_PROBE_OFFSET_WU);
         self.cfg.apply_mut(|m| {
             m.home_offset_wu = TVector::new_with_coord(CoordSel::motion_relevant_axis(), Some(hwa::math::ZERO))
@@ -516,6 +576,9 @@ impl MotionConfig {
         self.set_speed_rate(100);
         self.set_print_accel(None);
         self.set_travel_accel(None);
+        self.set_retract_accel(None);
+        #[cfg(feature = "with-trinamic")]
+        self.cfg.apply_mut(|m| m.motor_current_ma = Contract::TRINAMIC_RUN_CURRENT_MA);
         self.set_retraction(RetractionConfig::defaults());
         #[cfg(feature = "with-e-axis")]
         self.set_volumetric(VolumetricConfig::defaults());
@@ -645,8 +708,8 @@ impl Clone for MotionConfig {
 /// * `micro_steps_per_axis` - A `TVector` representing the micro-stepping scale for each axis.
 /// * `world_center_wu` - A `TVector` representing the machine's world center.
 /// * `world_size_wu` - A `TVector` representing the machine's world size.
-/// * `nozzle_offset_wu` - The machine's nozzle offset in world units respect to homing end-stops or logical 0
-/// * `probe_offset_wu` - The machine's nozzle offset in world units respect to homing end-stops or logical 0
+/// * `tool_offset_wu` - The tool tip (nozzle, laser, spindle) offset in world units respect to homing end-stops or logical 0
+/// * `probe_offset_wu` - The tool to probe offset in world units: the probe position relative to the tool tip (M851)
 /// * `flow_rate` - The flow rate for the motion, represented as a percentage.
 /// * `speed_rate` - The speed rate for the motion, represented as a percentage.
 pub struct MotionConfigContent {
@@ -680,9 +743,9 @@ pub struct MotionConfigContent {
     /// the machine's world size
     world_size_wu: TVector<Real>,
 
-    /// The machine's nozzle offset respect to homing end-stops or logical 0
-    nozzle_offset_wu: TVector<Real>,
-    /// The machine's probe offset respect to homing end-stops or logical 0
+    /// The tool tip (nozzle, laser, spindle) offset respect to homing end-stops or logical 0
+    tool_offset_wu: TVector<Real>,
+    /// The tool to probe offset (M851): the probe position relative to the tool tip
     probe_offset_wu: TVector<Real>,
     /// The home offsets (M206): logical position = native position + offset
     home_offset_wu: TVector<Real>,
@@ -696,6 +759,12 @@ pub struct MotionConfigContent {
     print_accel_su: Option<Real>,
     /// Acceleration limit along the path for travel moves (M204 T)
     travel_accel_su: Option<Real>,
+    /// Acceleration limit of the extruder-only moves (M204 R)
+    retract_accel_su: Option<Real>,
+
+    /// Run current (mA RMS) of the Trinamic drivers (M907)
+    #[cfg(feature = "with-trinamic")]
+    motor_current_ma: TVector<u16>,
 
     /// Firmware retraction settings
     retraction: RetractionConfig,
@@ -755,10 +824,13 @@ impl RetractionConfig {
 #[const_env::env_item("DEFAULT_FILAMENT_DIAMETER_MM")]
 const DEFAULT_FILAMENT_DIAMETER_MM: f32 = 1.75;
 
-/// The default pressure advance factor `K` (seconds, `M900 K`, restored by `M502`): off
+/// The default pressure advance factor `K` (seconds, `M900 K`, restored by `M502`): 0.5 s, the
+/// middle of the usual Bowden range (0.3-1 s; direct drives need 0.02-0.1 s: build with
+/// `DEFAULT_PRESSURE_ADVANCE_K`, or set it with `M900`/`M572` and store it with `M500`). Higher
+/// values make the extruder retract at every braking (see `motion::pressure_advance`)
 #[cfg(feature = "with-pressure-advance")]
 #[const_env::env_item("DEFAULT_PRESSURE_ADVANCE_K")]
-const DEFAULT_PRESSURE_ADVANCE_K: f32 = 0.0;
+const DEFAULT_PRESSURE_ADVANCE_K: f32 = 0.5;
 
 /// The default input shapers (`M593`, restored by `M502`): the one `s_plot` tunes on `pen-test.gcode`
 /// with the motion of the SKR Mini E3 V3 (`skr_mini_e3_v3_fdm`), on its frame model (Ender-3 like:
@@ -875,7 +947,7 @@ impl MotionConfigContent {
             world_center_wu: TVector::new_with_const_value(hwa::math::ZERO),
             world_size_wu: TVector::new_with_const_value(hwa::math::ONE),
 
-            nozzle_offset_wu: TVector::new_with_const_value(hwa::math::ZERO),
+            tool_offset_wu: TVector::new_with_const_value(hwa::math::ZERO),
             probe_offset_wu: TVector::new_with_const_value(hwa::math::ZERO),
             home_offset_wu: TVector::new_with_coord(CoordSel::motion_relevant_axis(), Some(hwa::math::ZERO)),
 
@@ -884,6 +956,9 @@ impl MotionConfigContent {
 
             print_accel_su: None,
             travel_accel_su: None,
+            retract_accel_su: None,
+            #[cfg(feature = "with-trinamic")]
+            motor_current_ma: Contract::TRINAMIC_RUN_CURRENT_MA,
 
             retraction: RetractionConfig::new(),
 

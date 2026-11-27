@@ -120,7 +120,7 @@ cfg_if::cfg_if! {
 }
 
 cfg_if::cfg_if! {
-    if #[cfg(feature = "with-laser")] {
+    if #[cfg(feature = "with-laser-or-spindle")] {
         pub type LaserMutexType = hwa::SyncCsMutexType;
         pub type LaserPwmMutexStrategy = hwa::SyncStandardStrategy<LaserMutexType, crate::board::device::PwmLaser>;
     }
@@ -164,6 +164,13 @@ cfg_if::cfg_if! {
 cfg_if::cfg_if! {
     if #[cfg(feature = "with-fan-extra-1")] {
         pub type FanExtra1PwmMutexStrategy = Tim3PwmMutexStrategy;
+    }
+}
+
+cfg_if::cfg_if! {
+    if #[cfg(feature = "with-coolant")] {
+        /// A critical section mutex: the step executor (ISR) switches it along the motion
+        pub type CoolantPwmMutexStrategy = hwa::SyncStandardStrategy<hwa::SyncCsMutexType, crate::board::device::PwmCoolant>;
     }
 }
 

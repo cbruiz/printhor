@@ -28,6 +28,9 @@ pub mod motion_metrics;
 /// The tool actions (fans, laser/spindle, coolant) queued with the motion.
 mod tool_actions;
 
+/// The plane of the arcs (G17/G18/G19) and the geometry of an arc (G2/G3).
+mod arc;
+
 use crate::hwa;
 pub use motion_config::*;
 pub use motion_planner::*;
@@ -37,6 +40,7 @@ pub use motion_step_actuator::*;
 pub use motion_step_plan::*;
 pub use motion_step_plan_executor::*;
 pub use tool_actions::*;
+pub use arc::*;
 
 pub(in crate::hwa) use motion_ring_buffer::RingBuffer;
 
@@ -84,6 +88,26 @@ impl HomingPlan {
         axes
     }
 
+    /// The axes homed towards their maximum ([hwa::HwiContract::HOMING_TO_MAX]): only X and Y
+    /// (Z is always homed downwards), and none on a joint space machine (its joints are homed to
+    /// the home pose)
+    pub const fn homed_to_max() -> hwa::CoordSel {
+        #[allow(unused_mut)]
+        let mut xy = hwa::CoordSel::empty();
+        #[cfg(feature = "with-x-axis")]
+        {
+            xy = xy.union(hwa::CoordSel::X);
+        }
+        #[cfg(feature = "with-y-axis")]
+        {
+            xy = xy.union(hwa::CoordSel::Y);
+        }
+        if cfg!(feature = "with-motion-anthropomorphic-kinematics") {
+            return hwa::CoordSel::empty();
+        }
+        <hwa::Contract as hwa::HwiContract>::HOMING_TO_MAX.intersection(xy)
+    }
+
     /// Whether the whole position is known afterwards (the moves are allowed)
     pub fn position_known(&self) -> bool {
         self.full || self.homed.contains(Self::homing_axes())
@@ -94,7 +118,12 @@ impl HomingPlan {
 pub enum ScheduledMove {
     /// A movement segment.
     Move(Segment, u32),
+    /// A movement segment built ahead (`with-motion-core`: by the main core, see
+    /// `MotionPlanner::build_move`): queued as a [ScheduledMove::Move], but the last planned
+    /// position was already advanced to its end when it was built.
+    BuiltMove(Segment, u32),
     /// A homing action.
+    #[cfg(feature = "with-homing")]
     Homing(u32, HomingPlan),
     /// A dwell action.
     Dwell(Option<u32>, u32),
@@ -108,6 +137,7 @@ pub enum MovType {
     /// A normal move with deferred action and communication channel.
     Move(hwa::DeferAction, hwa::CommChannel),
     /// A homing move with a communication channel.
+    #[cfg(feature = "with-homing")]
     Homing(hwa::CommChannel),
     /// A dwell action with a communication channel.
     Dwell(hwa::CommChannel),
@@ -141,6 +171,7 @@ pub enum PlanEntry {
     /// *_2: bool* - Indicates if motion is deferred or not.
     ///
     /// *_4: HomingPlan* - What the homing does.
+    #[cfg(feature = "with-homing")]
     Homing(hwa::CommChannel, bool, u32, HomingPlan),
     /// A Dwell action request.
     ///

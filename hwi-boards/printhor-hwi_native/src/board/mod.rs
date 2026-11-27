@@ -105,7 +105,7 @@ impl hwa::HwiContract for Contract {
                     };
 
                     const DEFAULT_WORLD_HOMING_POINT_WU: hwa::math::TVector<hwa::math::Real> = const {
-                       hwa::math::TVector::new_with_coord(hwa::math::CoordSel::all_axis(), hwa::make_optional_real!(0.0))
+                       hwa::make_vector_real!(env = "DEFAULT_WORLD_HOMING_POINT_WU", all = 0.0)
                     };
 
                     fn project_to_space(&self, world_pos: &hwa::math::TVector<hwa::math::Real>) -> Result<hwa::math::TVector<hwa::math::Real>, ()> {
@@ -134,29 +134,30 @@ impl hwa::HwiContract for Contract {
                     }
                     
                     /// Apply calculated max feed rate boundaries
+                    #[const_env::env_item("CLAMP_MAX_FEED_RATE")]
                     const CLAMP_MAX_FEED_RATE: bool = false;
 
                     /// Default max speed in Physical Units / second
                     /// Reference: MG90S Analog Servo: 0.1s/60º @4.8Volt => 600.240096 º/seg
                     const DEFAULT_MAX_SPEED_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::math::TVector::new_with_coord(hwa::math::CoordSel::all_axis(), hwa::make_optional_real!(600.0))
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", all = 600.0)
                     };
                     /// Default max speed in physical units by second
                     const DEFAULT_MAX_ACCEL_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::math::TVector::new_with_coord(hwa::math::CoordSel::all_axis(), hwa::make_optional_real!(1200.0))
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_ACCEL_PS", all = 1200.0)
                     };
                     /// Default max speed in physical units by second
                     const DEFAULT_MAX_JERK_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::math::TVector::new_with_coord(hwa::math::CoordSel::all_axis(), hwa::make_optional_real!(2400.0))
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_JERK_PS", all = 2400.0)
                     };
                     /// Default max speed in physical units by second
                     const DEFAULT_TRAVEL_SPEED_PS: hwa::math::Real = const {
-                        hwa::make_real!(600.0)
+                        hwa::make_real!(env = "DEFAULT_TRAVEL_SPEED_PS", 600.0)
                     };
 
                     /// Default units per workspace unit
                     const DEFAULT_UNITS_PER_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::math::TVector::new_with_coord(hwa::math::CoordSel::all_axis(), hwa::make_optional_real!(1.0))
+                        hwa::make_vector_real!(env = "DEFAULT_UNITS_PER_WU", all = 1.0)
                     };
 
                     /// Default micro-steps per axis
@@ -166,7 +167,7 @@ impl hwa::HwiContract for Contract {
                     /// With PCA9685, which has 12 bits counter, it's 0.005000 period secs per count. Much higher than dead-band width.
                     /// pwm count by angle is 1.1375, which is higher than unit, so we are just the finest we can
                     const DEFAULT_MICRO_STEPS_PER_AXIS: hwa::math::TVector<u16> = const {
-                        hwa::math::TVector::new_with_coord(hwa::math::CoordSel::all_axis(), Some(10))
+                        hwa::make_vector!(env = "DEFAULT_MICRO_STEPS_PER_AXIS", all = 10)
                     };
 
                     #[const_env::env_item("MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY")]
@@ -185,6 +186,7 @@ impl hwa::HwiContract for Contract {
                     /// (jointDir = false in FNQR/src/FNQRBasic.cpp). The calibration of each servo
                     /// goes in SERVO_OFFSET (degrees, default 0)
                     const SERVO_DIRECTION: hwa::math::TVector<hwa::math::Real> = hwa::make_vector_real!(
+                        env = "SERVO_DIRECTION",
                         x=1.0, y=1.0, z=1.0, a=1.0, b=-1.0, c=-1.0,
                         i=1.0, j=-1.0, k=-1.0, u=1.0, v=1.0, w=1.0
                     );
@@ -199,38 +201,38 @@ impl hwa::HwiContract for Contract {
                 else { // Implicitly Assume with-motion-cartessian-kinematic
 
                     const DEFAULT_WORLD_SIZE_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=220.0, y=220.0, z=220.0)
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_SIZE_WU", x=220.0, y=220.0, z=220.0)
                     };
 
                     const DEFAULT_WORLD_CENTER_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=110.0, y=110.0, z=110.0)
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_CENTER_WU", x=110.0, y=110.0, z=110.0)
                     };
 
                     /// Z and E: 250, the most the step planner clock allows them (100 kHz, one step per
                     /// tick, at 400 steps/mm). Above it they were executed slower than planned
                     const DEFAULT_MAX_SPEED_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=600.0, y=600.0, z=250.0, e=250.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=600.0, y=600.0, z=250.0, e=250.0)
                     };
 
                     const DEFAULT_MAX_ACCEL_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=3600.0, y=3600.0, z=3600.0, e=3600.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_ACCEL_PS", x=3600.0, y=3600.0, z=3600.0, e=3600.0)
                     };
 
                     const DEFAULT_MAX_JERK_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=7200.0, y=7200.0, z=7200.0, e=7200.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_JERK_PS", x=7200.0, y=7200.0, z=7200.0, e=7200.0)
                     };
                     /// Default max speed in physical units by second
                     const DEFAULT_TRAVEL_SPEED_PS: hwa::math::Real = const {
-                        hwa::make_real!(600.0)
+                        hwa::make_real!(env = "DEFAULT_TRAVEL_SPEED_PS", 600.0)
                     };
 
                     const DEFAULT_UNITS_PER_WU: hwa::math::TVector<hwa::math::Real> = const {
-                       hwa::make_vector_real!(x=10.0, y=10.0, z=50.0, e=50.0)
+                       hwa::make_vector_real!(env = "DEFAULT_UNITS_PER_WU", x=10.0, y=10.0, z=50.0, e=50.0)
                     };
 
                     /// Default micro-steps per axis
                     const DEFAULT_MICRO_STEPS_PER_AXIS: hwa::math::TVector<u16> = const {
-                        hwa::math::TVector::new_with_coord(hwa::math::CoordSel::all_axis(), Some(8))
+                        hwa::make_vector!(env = "DEFAULT_MICRO_STEPS_PER_AXIS", all = 8)
                     };
 
                     #[const_env::env_item("MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY")]
@@ -429,7 +431,7 @@ impl hwa::HwiContract for Contract {
     }
 
     cfg_if::cfg_if! {
-        if #[cfg(feature = "with-laser")] {
+        if #[cfg(feature = "with-laser-or-spindle")] {
             type LaserPwm = types::LaserPwmMutexStrategy;
             type LaserPwmChannel = hwa::HwiResource<device::LaserPwmChannel>;
         }
@@ -443,8 +445,17 @@ impl hwa::HwiContract for Contract {
     }
 
     cfg_if::cfg_if! {
+        if #[cfg(feature = "with-coolant")] {
+            type CoolantPwm = types::CoolantPwmMutexStrategy;
+            type CoolantPwmChannel = hwa::HwiResource<device::CoolantPwmChannel>;
+        }
+    }
+
+    cfg_if::cfg_if! {
         if #[cfg(feature = "with-sd-card")] {
+            #[const_env::env_item("SD_CARD_MAX_FILES")]
             const SD_CARD_MAX_FILES: usize = 8;
+            #[const_env::env_item("SD_CARD_MAX_DIRS")]
             const SD_CARD_MAX_DIRS: usize = 8;
             type SDCardBlockDevice = types::SDCardBlockDevice;
         }
@@ -464,6 +475,7 @@ impl hwa::HwiContract for Contract {
 
     cfg_if::cfg_if! {
         if #[cfg(feature = "with-trinamic")] {
+            #[const_env::env_item("TRINAMIC_UART_BAUD_RATE")]
             const TRINAMIC_UART_BAUD_RATE: u32 = 128;
             type TrinamicUartDevice = device::TrinamicUart;
         }
@@ -570,9 +582,13 @@ impl hwa::HwiContract for Contract {
                     y_enable_pin: mocked_peripherals::MockedIOPin::new(5, _pin_state),
                     z_enable_pin: mocked_peripherals::MockedIOPin::new(6, _pin_state),
                     e_enable_pin: mocked_peripherals::MockedIOPin::new(7, _pin_state),
+                    #[cfg(feature = "with-endstops")]
                     x_endstop_pin: mocked_peripherals::MockedIOPin::new(8, _pin_state),
+                    #[cfg(feature = "with-endstops")]
                     y_endstop_pin: mocked_peripherals::MockedIOPin::new(9, _pin_state),
+                    #[cfg(feature = "with-endstops")]
                     z_endstop_pin: mocked_peripherals::MockedIOPin::new(10, _pin_state),
+                    #[cfg(feature = "with-endstops")]
                     e_endstop_pin: mocked_peripherals::MockedIOPin::new(11, _pin_state),
                     x_step_pin: mocked_peripherals::MockedIOPin::new(12, _pin_state),
                     y_step_pin: mocked_peripherals::MockedIOPin::new(13, _pin_state),
@@ -599,7 +615,8 @@ impl hwa::HwiContract for Contract {
             feature = "with-hot-bed",
             feature = "with-fan-layer",
             feature = "with-fan-extra-1",
-            feature = "with-laser"
+            feature = "with-laser-or-spindle",
+            feature = "with-coolant"
         ))]
         let pwm1 = hwa::make_static_sync_controller!(
             "Pwm1Controller",
@@ -662,7 +679,7 @@ impl hwa::HwiContract for Contract {
         }
 
         cfg_if::cfg_if! {
-            if #[cfg(feature = "with-laser")] {
+            if #[cfg(feature = "with-laser-or-spindle")] {
                 let laser_pwm = pwm1.clone();
                 let laser_pwm_channel = hwa::HwiResource::new(4u8);
             }
@@ -672,6 +689,13 @@ impl hwa::HwiContract for Contract {
             if #[cfg(feature = "with-fan-extra-1")] {
                 let fan_extra1_pwm = pwm1.clone();
                 let fan_extra1_pwm_channel = hwa::HwiResource::new(5u8);
+            }
+        }
+
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "with-coolant")] {
+                let coolant_pwm = pwm1.clone();
+                let coolant_pwm_channel = hwa::HwiResource::new(6u8);
             }
         }
 
@@ -713,10 +737,14 @@ impl hwa::HwiContract for Contract {
             probe_pwm,
             #[cfg(feature = "with-probe")]
             probe_pwm_channel,
-            #[cfg(feature = "with-laser")]
+            #[cfg(feature = "with-laser-or-spindle")]
             laser_pwm,
-            #[cfg(feature = "with-laser")]
+            #[cfg(feature = "with-laser-or-spindle")]
             laser_pwm_channel,
+            #[cfg(feature = "with-coolant")]
+            coolant_pwm,
+            #[cfg(feature = "with-coolant")]
+            coolant_pwm_channel,
             #[cfg(feature = "with-fan-extra-1")]
             fan_extra1_pwm,
             #[cfg(feature = "with-fan-extra-1")]
@@ -935,6 +963,7 @@ cfg_if::cfg_if! {
         }
 
         const ANTHROPOMORFIC_WORLD_CENTER_WU: hwa::math::TVector<hwa::math::Real> = hwa::make_vector_real!(
+            env = "DEFAULT_WORLD_CENTER_WU",
             x=55.8614311, y=55.8614311, z=0.0,
             a=55.8614311, b=55.8614311, c=0.0,
             i=55.8614311, j=55.8614311, k=0.0,
@@ -942,6 +971,7 @@ cfg_if::cfg_if! {
         );
 
         const ANTHROPOMORFIC_WORLD_SIZE_WU: hwa::math::TVector<hwa::math::Real> = hwa::make_vector_real!(
+            env = "DEFAULT_WORLD_SIZE_WU",
             x=250.0, y=250.0, z=140.0,
             a=250.0, b=250.0, c=140.0,
             i=250.0, j=250.0, k=140.0,

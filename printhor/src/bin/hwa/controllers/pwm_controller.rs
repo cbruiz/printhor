@@ -56,12 +56,14 @@ where
     }
 
     // Sets the applied power in scale between 0 and 100
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
     pub fn set_power(&mut self, power: u8) {
         self.set_power_permille(u16::from(power) * 10);
     }
 
     /// Sets the applied power in scale between 0 and 1000 (per mille): a finer resolution, for
     /// the laser dynamic power (`M4`), updated by the step executor along the motion
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
     pub fn set_power_permille(&mut self, permille: u16) {
         let permille = permille.min(1000);
         self.pwm.apply_mut(|pwm| {

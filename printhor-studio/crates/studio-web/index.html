@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Printhor Studio</title>
+    <meta name="description" content="Configure, build and flash the printhor firmware for your board." />
+    <meta name="theme-color" content="#0e131c" />
+    <meta name="color-scheme" content="dark" />
+    <link rel="manifest" href="manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="icons/icon.svg" />
+    <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
+
+    <!-- No integrity: Chrome ignores it on the wasm preload (as="fetch") and warns; the files are
+         content-hashed by name -->
+    <link data-trunk rel="rust" data-wasm-opt="z" data-integrity="none" />
+    <link data-trunk rel="css" href="style.css" />
+    <link data-trunk rel="copy-file" href="manifest.webmanifest" />
+    <link data-trunk rel="copy-file" href="sw.js" />
+    <link data-trunk rel="copy-dir" href="icons" />
+    <link data-trunk rel="copy-file" href="../../catalog/catalog.json" />
+    <link data-trunk rel="copy-file" href="../../catalog/footprint.json" />
+    <script>
+      // A build that cannot start (its WebAssembly does not instantiate, e.g. a stale file served by
+      // the service worker of an older version): the waiting new version takes over (the page
+      // reloads then), else the caches of the app are dropped and the page reloads once from the
+      // network. Only online, and only while the app is not mounted.
+      (function () {
+        var started = false;
+        function recover() {
+          if (started || document.querySelector(".app") || !navigator.onLine || !("serviceWorker" in navigator)) {
+            return;
+          }
+          started = true;
+          navigator.serviceWorker.getRegistration().then(function (registration) {
+            if (registration && registration.waiting) {
+              navigator.serviceWorker.addEventListener("controllerchange", function () {
+                location.reload();
+              });
+              registration.waiting.postMessage("SKIP_WAITING");
+              return;
+            }
+            var key = "printhor-studio.recovered";
+            try {
+              if (sessionStorage.getItem(key)) {
+                return;
+              }
+              sessionStorage.setItem(key, "1");
+            } catch (e) {}
+            var drop = caches.keys().then(function (keys) {
+              return Promise.all(
+                keys.filter(function (k) { return k.indexOf("printhor-studio-") === 0; }).map(function (k) { return caches.delete(k); })
+              );
+            });
+            Promise.all([registration ? registration.unregister() : null, drop]).then(function () {
+              location.reload();
+            });
+          });
+        }
+        // A module that does not link (an import missing from a stale snippet) is a SyntaxError of
+        // the loader script; a WebAssembly module that does not instantiate, a rejected promise
+        window.addEventListener("unhandledrejection", recover);
+        window.addEventListener("error", function (event) {
+          var e = event.error;
+          if (e instanceof SyntaxError || e instanceof TypeError || e instanceof WebAssembly.LinkError || e instanceof WebAssembly.CompileError) {
+            recover();
+          }
+        });
+        // Whatever the failure: the app mounts within moments of the page loading
+        window.addEventListener("load", function () {
+          setTimeout(recover, 8000);
+        });
+      })();
+    </script>
+  </head>
+  <body>
+    <noscript>Printhor Studio needs JavaScript and WebAssembly.</noscript>
+  </body>
+</html>

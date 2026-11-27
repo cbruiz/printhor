@@ -9,13 +9,33 @@ use printhor_hwa_common::SerialTxWrapper;
 mod device;
 mod types;
 
+#[cfg(feature = "with-motion-core")]
+compile_error!("with-motion-core is not implemented on the Raspberry Pi Pico board (its core 1 runs the motion broadcast)");
+
 pub(crate) mod io;
+
+#[cfg(feature = "with-coolant")]
+compile_error!("with-coolant is not mapped on the Raspberry Pi Pico board (see the SKR Pico)");
 
 #[global_allocator]
 static HEAP: embedded_alloc::LlffHeap = embedded_alloc::LlffHeap::empty();
 
+/// The channel of the M117 messages (the display): `serial-usb`, `serial-port-1`, `serial-port-2` or
+/// `internal` (no port). Overridable at build time with the `DISPLAY_CHANNEL` environment variable
+#[const_env::env_item("DISPLAY_CHANNEL")]
+const DISPLAY_CHANNEL: &str = "internal";
+
+/// The channel of the M118 messages (the host): `serial-usb`, `serial-port-1`, `serial-port-2` or
+/// `internal` (no port). Overridable at build time with the `HOST_CHANNEL` environment variable
+#[const_env::env_item("HOST_CHANNEL")]
+const HOST_CHANNEL: &str = "internal";
+
 pub struct Contract;
 impl HwiContract for Contract {
+    /// The target [hwa::CommChannel] for M117 (display): the `DISPLAY_CHANNEL` build parameter
+    const DISPLAY_CHANNEL: hwa::CommChannel = hwa::CommChannel::from_name(DISPLAY_CHANNEL);
+    /// The target [hwa::CommChannel] for M118 (host): the `HOST_CHANNEL` build parameter
+    const HOST_CHANNEL: hwa::CommChannel = hwa::CommChannel::from_name(HOST_CHANNEL);
 
     //#region "Board specific constants"
 
@@ -27,13 +47,9 @@ impl HwiContract for Contract {
     /// ARM Cortex M0+ @133MHZ, 264kB SRAM, 2048kB Program
     const MACHINE_PROCESSOR: &'static str = "RP2040";
 
+    /// 133 MHz: the highest system clock at the nominal core voltage. The PLL is set to it at
+    /// start-up (embassy-rp would run at 125 MHz otherwise)
     const PROCESSOR_SYS_CK_MHZ: u32 = 133_000_000;
-
-    /// The target [hwa::CommChannel] for M117 (display)
-    const DISPLAY_CHANNEL: hwa::CommChannel = hwa::CommChannel::Internal;
-
-    /// The target [hwa::CommChannel] for M118 (host)
-    const HOST_CHANNEL: hwa::CommChannel = hwa::CommChannel::Internal;
 
     //#endregion
 
@@ -75,36 +91,43 @@ impl HwiContract for Contract {
                 else {
                     // Assuming #[cfg(feature = "with-motion-cartessian-kinematics")]
                     const DEFAULT_WORLD_SIZE_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=200.0, y=200.0, z=200.0)
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_SIZE_WU", x=200.0, y=200.0, z=200.0)
                     };
 
                     const DEFAULT_WORLD_CENTER_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=100.0, y=100.0, z=100.0)
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_CENTER_WU", x=100.0, y=100.0, z=100.0)
+                    };
+
+                    /// The homing feed rates of the fixed step rates the homing takes without them
+                    /// (2000 steps/s on X/Y and 1000 steps/s on Z, the slow approaches a quarter):
+                    /// 100 steps/mm on X/Y and 20 steps/mm on Z
+                    const HOMING_FEED_RATE_PS: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "HOMING_FEED_RATE_PS", x=20.0, y=20.0, z=50.0)
                     };
 
                     const DEFAULT_MAX_SPEED_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=600.0, y=600.0, z=100.0, e=300.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=600.0, y=600.0, z=100.0, e=300.0)
                     };
 
                     const DEFAULT_MAX_ACCEL_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=9800.0, y=9800.0, z=4800.0, e=9800.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_ACCEL_PS", x=9800.0, y=9800.0, z=4800.0, e=9800.0)
                     };
 
                     const DEFAULT_MAX_JERK_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=19600.0, y=19600.0, z=9600.0, e=19600.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_JERK_PS", x=19600.0, y=19600.0, z=9600.0, e=19600.0)
                     };
 
                     const DEFAULT_TRAVEL_SPEED_PS: hwa::math::Real = const {
-                        hwa::make_real!(600.0)
+                        hwa::make_real!(env = "DEFAULT_TRAVEL_SPEED_PS", 600.0)
                     };
 
                     const DEFAULT_UNITS_PER_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=50.0, y=50.0, z=10.0, e=50.0)
+                        hwa::make_vector_real!(env = "DEFAULT_UNITS_PER_WU", x=50.0, y=50.0, z=10.0, e=50.0)
                     };
 
 
                     const DEFAULT_MICRO_STEPS_PER_AXIS: hwa::math::TVector<u16> = const {
-                        hwa::make_vector!(x=2, y=2, z=2, e=2)
+                        hwa::make_vector!(env = "DEFAULT_MICRO_STEPS_PER_AXIS", x=2, y=2, z=2, e=2)
                     };
 
                     #[const_env::env_item("MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY")]
@@ -133,7 +156,7 @@ impl HwiContract for Contract {
             #[const_env::env_item("HOT_END_ADC_V_REF_DEFAULT_SAMPLE")]
             const HOT_END_ADC_V_REF_DEFAULT_SAMPLE: u16 = todo!("fill me");
 
-            #[const_env::env_item("HOT_END_THERM_NOMINAL_RESISTANCE")]
+            #[const_env::env_item("HOT_END_THERM_BETA")]
             const HOT_END_THERM_BETA: f32 = todo!("fill me");
 
             #[const_env::env_item("HOT_END_THERM_NOMINAL_RESISTANCE")]
@@ -297,7 +320,7 @@ impl HwiContract for Contract {
     }
 
     cfg_if::cfg_if! {
-        if #[cfg(feature = "with-laser")] {
+        if #[cfg(feature = "with-laser-or-spindle")] {
             type LaserPwm = types::LaserPwmMutexStrategy;
             type LaserPwmChannel = hwa::HwiResource<device::PwmLaserChannel>;
         }
@@ -312,7 +335,9 @@ impl HwiContract for Contract {
 
     cfg_if::cfg_if! {
         if #[cfg(feature = "with-sd-card")] {
+            #[const_env::env_item("SD_CARD_MAX_FILES")]
             const SD_CARD_MAX_FILES: usize = 4;
+            #[const_env::env_item("SD_CARD_MAX_DIRS")]
             const SD_CARD_MAX_DIRS: usize = 4;
             type SDCardBlockDevice = types::SDCardBlockDevice;
         }
@@ -326,6 +351,7 @@ impl HwiContract for Contract {
 
     cfg_if::cfg_if! {
         if #[cfg(feature = "with-trinamic")] {
+            #[const_env::env_item("TRINAMIC_UART_BAUD_RATE")]
             const TRINAMIC_UART_BAUD_RATE: u32 = 4096;
         }
     }
@@ -355,12 +381,11 @@ impl HwiContract for Contract {
 
         //#region "RCC setup"
 
-        let config = {
-            let config = embassy_rp::config::Config::default();
-            config
-        };
-
-        let p = embassy_rp::init(config);
+        let p = embassy_rp::init(embassy_rp::config::Config::new(
+            embassy_rp::clocks::ClockConfig::system_freq(Self::PROCESSOR_SYS_CK_MHZ)
+                .expect("A valid system clock"),
+        ));
+        hwa::info!("System clock: {} Hz", embassy_rp::clocks::clk_sys_freq());
 
         // embassy-rp >= 0.9 requires binding the DMA channel interrupts too. All RP2040 DMA
         // channels share DMA_IRQ_0, which can only be bound once, so every binding lives here.
@@ -379,6 +404,8 @@ impl HwiContract for Contract {
                 embassy_rp::dma::InterruptHandler<embassy_rp::peripherals::DMA_CH2>,
                 #[cfg(feature = "with-serial-port-2")]
                 embassy_rp::dma::InterruptHandler<embassy_rp::peripherals::DMA_CH3>;
+            #[cfg(feature = "with-i2c")]
+            I2C0_IRQ => embassy_rp::i2c::InterruptHandler<embassy_rp::peripherals::I2C0>;
         });
 
         let watchdog = device::Watchdog::new(p.WATCHDOG);
@@ -448,13 +475,13 @@ impl HwiContract for Contract {
 
         //#endregion
 
-        //#region "with-serial-port-1"
+        //#region "with-serial-port-2"
 
         cfg_if::cfg_if! {
             if #[cfg(all(feature = "with-serial-port-2"))] {
 
                 let mut cfg = embassy_rp::uart::Config::default();
-                cfg.baudrate = Self::SERIAL_PORT1_BAUD_RATE;
+                cfg.baudrate = Self::SERIAL_PORT2_BAUD_RATE;
                 cfg.data_bits = embassy_rp::uart::DataBits::DataBits8;
                 cfg.stop_bits = embassy_rp::uart::StopBits::STOP1;
                 cfg.parity = embassy_rp::uart::Parity::ParityNone;
@@ -475,6 +502,58 @@ impl HwiContract for Contract {
                     SerialTxWrapper::new(io::serial_port_2::SerialPort2TxAdapter::new(serial_port_2_tx_device), Self::SERIAL_PORT2_BAUD_RATE),
                 );
                 let serial_port_2_rx_stream = io::serial_port_2::SerialPort2RxInputStream::new(serial_port2_rx_device);
+            }
+        }
+
+        //#endregion
+
+        //#region "with-i2c"
+
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "with-i2c")] {
+                let i2c = {
+                    /// The driver of I2C0 (SCL GPIO17, SDA GPIO16). Creating it resets the
+                    /// controller
+                    fn new_i2c(
+                        i2c0: embassy_rp::Peri<'static, embassy_rp::peripherals::I2C0>,
+                        scl: embassy_rp::Peri<'static, embassy_rp::peripherals::PIN_17>,
+                        sda: embassy_rp::Peri<'static, embassy_rp::peripherals::PIN_16>,
+                    ) -> io::motion_i2c::I2cBus {
+                        let mut cfg = embassy_rp::i2c::Config::default();
+                        cfg.frequency = <Contract as HwiContract>::I2C_FREQUENCY;
+                        embassy_rp::i2c::I2c::new_async(i2c0, scl, sda, BoardIrqs, cfg)
+                    }
+
+                    /// After a transfer timeout: frees the bus and creates the driver again
+                    fn reinit_i2c() -> io::motion_i2c::I2cBus {
+                        // Safety: only called by the BoundedI2c that owns I2C0 and its pins, which
+                        // replaces its driver (a stateless handle, without Drop) by this one
+                        unsafe {
+                            io::motion_i2c::recover_bus(
+                                embassy_rp::peripherals::PIN_17::steal().into(),
+                                embassy_rp::peripherals::PIN_16::steal().into(),
+                                <Contract as HwiContract>::I2C_FREQUENCY,
+                            );
+                            new_i2c(
+                                embassy_rp::peripherals::I2C0::steal(),
+                                embassy_rp::peripherals::PIN_17::steal(),
+                                embassy_rp::peripherals::PIN_16::steal(),
+                            )
+                        }
+                    }
+
+                    hwa::make_static_async_controller!(
+                        "I2C0",
+                        types::I2cMutexStrategyType,
+                        io::motion_i2c::MotionI2c::new(io::motion_i2c::BoundedI2c::new(
+                            new_i2c(p.I2C0, p.PIN_17, p.PIN_16),
+                            Self::I2C_FREQUENCY,
+                            reinit_i2c,
+                        )).await
+                    )
+                };
+                #[cfg(feature = "with-motion-broadcast")]
+                let motion_sender = i2c.clone();
             }
         }
 
@@ -520,13 +599,13 @@ impl HwiContract for Contract {
                 let motion_pins = device::StepActuator {
                     #[cfg(any(feature = "with-x-axis", feature = "with-y-axis", feature = "with-z-axis", feature = "with-e-axis"))]
                     all_enable_pin: embassy_rp::gpio::Output::new(p.PIN_2, embassy_rp::gpio::Level::High),
-                    #[cfg(feature = "with-x-axis")]
+                    #[cfg(all(feature = "with-endstops", feature = "with-x-axis"))]
                     x_endstop_pin: embassy_rp::gpio::Input::new(p.PIN_3, embassy_rp::gpio::Pull::Down),
-                    #[cfg(feature = "with-y-axis")]
+                    #[cfg(all(feature = "with-endstops", feature = "with-y-axis"))]
                     y_endstop_pin: embassy_rp::gpio::Input::new(p.PIN_6, embassy_rp::gpio::Pull::Down),
-                    #[cfg(feature = "with-z-axis")]
+                    #[cfg(all(feature = "with-endstops", feature = "with-z-axis"))]
                     z_endstop_pin: embassy_rp::gpio::Input::new(p.PIN_7, embassy_rp::gpio::Pull::Down),
-                    #[cfg(feature = "with-e-axis")]
+                    #[cfg(all(feature = "with-endstops", feature = "with-e-axis"))]
                     e_endstop_pin: compile_error!("Provide me"),
                     #[cfg(feature = "with-x-axis")]
                     x_step_pin: embassy_rp::gpio::Output::new(p.PIN_8, embassy_rp::gpio::Level::Low),
@@ -592,9 +671,9 @@ impl HwiContract for Contract {
             probe_pwm,
             #[cfg(feature = "with-probe")]
             probe_pwm_channel,
-            #[cfg(feature = "with-laser")]
+            #[cfg(feature = "with-laser-or-spindle")]
             laser_pwm,
-            #[cfg(feature = "with-laser")]
+            #[cfg(feature = "with-laser-or-spindle")]
             laser_pwm_channel,
             #[cfg(feature = "with-fan-layer")]
             fan_layer_pwm,
@@ -621,7 +700,7 @@ impl HwiContract for Contract {
             #[cfg(feature = "with-hot-bed")]
             hot_bed_pwm_channel,
             #[cfg(feature = "with-motion-broadcast")]
-            high_priority_core: hwa::NoDevice,
+            high_priority_core: p.CORE1,
         }
     }
 
@@ -650,7 +729,8 @@ impl HwiContract for Contract {
                     let mut p = cortex_m::Peripherals::steal();
                     let mut syst = p.SYST;
                     syst.set_clock_source(cortex_m::peripheral::syst::SystClkSource::Core);
-                    let reload: u32 = ((Contract::PROCESSOR_SYS_CK_MHZ / Contract::STEP_PLANNER_CLOCK_FREQUENCY) - 1).max(1);
+                    // From the actual system clock (the SysTick counts its cycles)
+                    let reload: u32 = ((embassy_rp::clocks::clk_sys_freq() / Contract::STEP_PLANNER_CLOCK_FREQUENCY) - 1).max(1);
                     hwa::info!(
                         "SYST reload set to {} ({} Hz)",
                         reload,
@@ -689,38 +769,38 @@ impl HwiContract for Contract {
     cfg_if::cfg_if! {
         if #[cfg(feature = "with-motion-broadcast")] {
 
-            type HighPriorityCore = hwa::NoDevice;
+            /// The broadcast task runs alone on core 1, with its own executor: core 0 keeps the
+            /// step ticker (its SysTick), the planner and the I/O
+            type HighPriorityCore = embassy_rp::Peri<'static, embassy_rp::peripherals::CORE1>;
 
-            fn launch_high_priotity<S: 'static + Sized + Send>(_core: Self::HighPriorityCore, _token: embassy_executor::SpawnToken<S>) -> Result<(),()>
+            fn launch_high_priotity<S: 'static + Sized + Send>(core: Self::HighPriorityCore, token: embassy_executor::SpawnToken<S>) -> Result<(),()>
             {
-                use embassy_executor::Executor;
-                use embassy_rp::multicore::{spawn_core1, Stack};
-                use printhor_hwa_common::TrackedStaticCell;
-                
-                #[unsafe(link_section = ".bss")]
-                static CORE1_STACK: TrackedStaticCell<Stack<4096>> = TrackedStaticCell::new();
-                #[unsafe(link_section = ".bss")]
-                static EXECUTOR_HIGH: TrackedStaticCell<Executor> = TrackedStaticCell::new();
-                
-                struct TokenHolder<S> {
-                    token: embassy_executor::SpawnToken<S>,
-                }
-                
-                unsafe impl<S> Sync for TokenHolder<S> {}
+                /// The stack of core 1: the executor and the poll of the task (the task state is
+                /// static)
+                const CORE1_STACK_SIZE: usize = 4096;
+
+                /// The spawn token goes to core 1, where it is spawned. It is not `Send` (it is
+                /// meant for the spawner of its own executor), but it is only used there
+                struct TokenHolder<S>(embassy_executor::SpawnToken<S>);
                 unsafe impl<S> Send for TokenHolder<S> {}
-                
-                
-                // TODO: There must be a better way to tackle this
-                let r = Box::new(TokenHolder { token });
-                let stack = CORE1_STACK.init::<{ crate::MAX_STATIC_MEMORY }>("executor1::stack", Stack::new());
-            
-                spawn_core1(core, stack, || {
-                    let executor1 =
-                        EXECUTOR_HIGH.init::<{ crate::MAX_STATIC_MEMORY }>("executor1", Executor::new());
-                    executor1.run(|spawner| spawner.spawn(r.token))
+
+                let holder = TokenHolder(token);
+                let stack = hwa::make_static_ref!(
+                    "Core1Stack",
+                    embassy_rp::multicore::Stack<CORE1_STACK_SIZE>,
+                    embassy_rp::multicore::Stack::new()
+                );
+                embassy_rp::multicore::spawn_core1(core, stack, move || {
+                    // The whole holder is moved (not its non-Send field)
+                    let holder = holder;
+                    let executor = hwa::make_static_ref!(
+                        "Core1Executor",
+                        embassy_executor::Executor,
+                        embassy_executor::Executor::new()
+                    );
+                    executor.run(move |spawner| spawner.spawn(holder.0))
                 });
                 Ok(())
-                
             }
         }
     }
@@ -734,6 +814,7 @@ cfg_if::cfg_if! {
 
         use cortex_m_rt::exception;
         #[exception]
+        #[unsafe(link_section = ".data.ram_func")]
         fn SysTick() {
             #[cfg(feature = "with-motion")]
             unsafe {

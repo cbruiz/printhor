@@ -1,0 +1,913 @@
+// Drives headless Chrome over the DevTools Protocol to exercise Printhor Studio end to end:
+// - the wizard in order (SKR Mini E3 V3 → FDM → Core-XY → an extra feature → parameters → review →
+//   flash with a real ELF), with the steps locked until their earlier decision is made;
+// - the hash routes (deep links, links to where we already are, the back button);
+// - the 3D schematic (it follows the overrides, its parts link to their inputs);
+// - the fixed header and the sticky page/panel heads while scrolling;
+// - the dark theme, the service worker, the manifest and installability, an offline reload and the
+//   phone width;
+// - with HELPER_URL and HELPER_TOKEN, the local helper: a wrong token, connecting, a real build with
+//   its live log, the ELF on the Flash step, a stale build and a cancelled one, and reconnecting
+//   after a reload. The helper must allow this page (`--allow-origin <origin of url>`);
+// - with PRINTHOR_SIM (the native simulator built with `native,cartessian-fdm`), the board console
+//   against a real printhor: a fake navigator.serial in the page is bridged to the simulator's
+//   socket (/tmp/printhor.sock) through a DevTools binding. Identify (M115), apply and save the
+//   settings (M500) and check them (M503), the free console, a setting changed on the board. A fake
+//   navigator.usb records the BOOTSEL reset request of an RP2040 board.
+// Prints what it finds (`FAIL` lines for broken expectations) and saves screenshots.
+//
+// Usage (Node >= 22, Chrome installed; CHROME overrides its path), on a release build (`trunk build
+// --release`: the service worker cannot precache the wasm of a debug build):
+//   (cd ../dist && python3 -m http.server 8090 --bind 127.0.0.1) &
+//   node pwa-check.mjs http://127.0.0.1:8090/ /tmp/shots [path/to/printhor.elf]
+// With the helper (in printhor-studio/; the first build of a board takes a minute or two):
+//   cargo run --release -p studio-helper -- --port 7879 --allow-origin http://127.0.0.1:8090 &
+//   HELPER_URL=http://127.0.0.1:7879 HELPER_TOKEN=$(cat ~/.printhor-studio/helper-token) node pwa-check.mjs ...
+// PICOTOOL_FLASH=1 (with the helper) also builds skr_pico_v1_fdm and flashes the SKR Pico plugged in
+// over USB with the helper's picotool (it replaces the firmware on the board).
+// With the simulator (from the printhor/ directory of the checkout):
+//   cargo build --bin printhor --no-default-features --features native,cartessian-fdm --target-dir ../target/studio/native-sim
+//   PRINTHOR_SIM=../target/studio/native-sim/debug/printhor node .../pwa-check.mjs ...
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const [url, outDir, elfPath] = process.argv.slice(2);
+const helperUrl = process.env.HELPER_URL;
+const helperToken = process.env.HELPER_TOKEN;
+const withHelper = !!(helperUrl && helperToken);
+const simPath = process.env.PRINTHOR_SIM;
+const SIM_SOCKET = "/tmp/printhor.sock";
+
+// A fake Web Serial port bridged to the simulator (see `bridge`), and a fake WebUSB device with
+// the Pico SDK reset interface that records what it is sent
+const FAKE_DEVICES = `(() => {
+  let controller = null;
+  window.__serialPush = (text) => { try { controller?.enqueue(new TextEncoder().encode(text)); } catch (_) {} };
+  const port = {
+    readable: null, writable: null,
+    getInfo: () => ({ usbVendorId: 0xc0de, usbProductId: 0xcafe }),
+    async open(options) {
+      window.__serialBridge(JSON.stringify({ op: "open", baud: options.baudRate }));
+      this.readable = new ReadableStream({ start: (c) => { controller = c; }, cancel: () => { controller = null; } });
+      this.writable = new WritableStream({ write: (chunk) => window.__serialBridge(JSON.stringify({ op: "write", text: new TextDecoder().decode(chunk) })) });
+    },
+    async setSignals() {},
+    async close() { window.__serialBridge(JSON.stringify({ op: "close" })); this.readable = null; this.writable = null; },
+  };
+  const serial = { requested: [], async requestPort(options) { serial.requested.push(options || {}); return port; }, async getPorts() { return [port]; }, addEventListener() {}, removeEventListener() {} };
+  Object.defineProperty(navigator, "serial", { value: serial, configurable: true });
+  const usbLog = [];
+  window.__usbLog = usbLog;
+  const device = {
+    vendorId: 0xc0de, productId: 0xcafe,
+    configuration: { interfaces: [
+      { interfaceNumber: 0, alternates: [{ interfaceClass: 2, interfaceSubclass: 2, interfaceProtocol: 0 }] },
+      { interfaceNumber: 1, alternates: [{ interfaceClass: 10, interfaceSubclass: 0, interfaceProtocol: 0 }] },
+      { interfaceNumber: 2, alternates: [{ interfaceClass: 0xff, interfaceSubclass: 0, interfaceProtocol: 1 }] },
+    ] },
+    async open() { usbLog.push("open"); }, async selectConfiguration() {},
+    async claimInterface(n) { usbLog.push("claim " + n); },
+    async controlTransferOut(setup) { usbLog.push(setup); return { status: "ok", bytesWritten: 0 }; },
+    async close() { usbLog.push("close"); },
+  };
+  Object.defineProperty(navigator, "usb", { value: { async getDevices() { return []; }, async requestDevice(o) { usbLog.push({ filters: o.filters }); return device; } }, configurable: true });
+})();`;
+// A fake folder picker (an SD card with an unflashed firmware.bin, the last FIRMWARE.CUR and a stray
+// image): records what is written
+const FAKE_FOLDER = `(() => {
+  const files = ["firmware.bin", "FIRMWARE.CUR", "Robin_nano_v3.bin", "config.txt"];
+  window.__written = {};
+  window.showDirectoryPicker = async () => ({
+    name: "SDCARD",
+    async *entries() { for (const name of files) yield [name, { kind: "file", name }]; },
+    async getFileHandle(name) {
+      return { async createWritable() { let size = 0; return { async write(b) { size += b.byteLength ?? b.length; }, async close() { window.__written[name] = size; } }; } };
+    },
+  });
+})();`;
+let sim = null;
+let simSocket = null;
+const simLines = [];
+// The page's fake port: open connects to the simulator, writes go to it, its output comes back
+function bridge(op) {
+  if (op.op === "open") {
+    simSocket = createConnection(SIM_SOCKET);
+    simSocket.setEncoding("utf8");
+    simSocket.on("data", (text) => {
+      simLines.push(text);
+      send("Runtime.evaluate", { expression: `window.__serialPush(${JSON.stringify(text)})` });
+    });
+    simSocket.on("error", (e) => console.log(`! simulator socket: ${e.message}`));
+  } else if (op.op === "write") {
+    simSocket?.write(op.text);
+  } else if (op.op === "close") {
+    simSocket?.end();
+    simSocket = null;
+  }
+}
+const chromeBin = process.env.CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const profile = mkdtempSync(join(tmpdir(), "pwa-check-"));
+const chrome = spawn(chromeBin, [
+  "--headless=new", "--remote-debugging-port=9333", `--user-data-dir=${profile}`,
+  "--no-first-run", "--hide-scrollbars", "--disable-gpu", "--no-default-browser-check", "--window-size=1440,900",
+  // The checks read the English texts: the browser's language decides the app's
+  "--lang=en-US", "--accept-lang=en-US,en", "about:blank",
+], { stdio: "ignore" });
+
+setTimeout(() => { console.log("! global timeout"); chrome.kill(); process.exit(2); }, Number(process.env.CHECK_TIMEOUT || (withHelper ? 1200000 : 180000)));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let ws, nextId = 1, failures = 0;
+const pending = new Map();
+const consoleLines = [];
+
+async function connect() {
+  for (let i = 0; i < 50; i++) {
+    try {
+      const targets = await (await fetch("http://127.0.0.1:9333/json")).json();
+      const page = targets.find((t) => t.type === "page");
+      if (page) {
+        ws = new WebSocket(page.webSocketDebuggerUrl);
+        await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
+        ws.onmessage = (ev) => {
+          const msg = JSON.parse(ev.data);
+          if (msg.id && pending.has(msg.id)) {
+            pending.get(msg.id)(msg);
+            pending.delete(msg.id);
+          } else if (msg.method === "Runtime.consoleAPICalled") {
+            consoleLines.push(`${msg.params.type}: ${msg.params.args.map((a) => a.value ?? a.description).join(" ")}`);
+          } else if (msg.method === "Runtime.bindingCalled" && msg.params.name === "__serialBridge") {
+            bridge(JSON.parse(msg.params.payload));
+          } else if (msg.method === "Runtime.exceptionThrown") {
+            consoleLines.push(`exception: ${msg.params.exceptionDetails.exception?.description ?? msg.params.exceptionDetails.text}`);
+          }
+        };
+        return;
+      }
+    } catch {}
+    await sleep(200);
+  }
+  throw new Error("chrome did not start");
+}
+
+function send(method, params = {}) {
+  const id = nextId++;
+  ws.send(JSON.stringify({ id, method, params }));
+  return new Promise((res) => pending.set(id, (msg) => {
+    if (msg.error) console.log(`! ${method}: ${msg.error.message}`);
+    res(msg.result);
+  }));
+}
+
+async function evaluate(expression) {
+  const r = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+  if (r?.exceptionDetails) return `EXCEPTION ${r.exceptionDetails.exception?.description}`;
+  return r?.result?.value;
+}
+
+async function waitFor(expression, timeout = 15000) {
+  const start = Date.now();
+  while (Date.now() - start < timeout) {
+    if (await evaluate(expression)) return true;
+    await sleep(120);
+  }
+  console.log(`! timeout waiting for: ${expression}`);
+  return false;
+}
+
+function expect(label, value, ok) {
+  if (!ok) failures++;
+  console.log(`${ok ? "ok  " : "FAIL"} ${label}: ${typeof value === "string" ? value : JSON.stringify(value)}`);
+}
+
+async function shot(name) {
+  const r = await Promise.race([send("Page.captureScreenshot", { format: "png" }), sleep(15000).then(() => null)]);
+  if (!r) { console.log(`! screenshot ${name} timed out`); return; }
+  writeFileSync(join(outDir, `${name}.png`), Buffer.from(r.data, "base64"));
+  console.log(`     screenshot ${name}.png`);
+}
+
+const click = (selectorJs) => evaluate(`(() => { const el = ${selectorJs}; if (!el) return false; el.click(); return true; })()`);
+const byText = (sel, text) => `[...document.querySelectorAll(${JSON.stringify(sel)})].find(e => e.textContent.includes(${JSON.stringify(text)}))`;
+const hash = () => evaluate("location.hash");
+// A real mouse click (press + release) at the center of an element: SVG elements have no click()
+async function mouseClick(selectorJs) {
+  const at = await evaluate(`(() => { const el = ${selectorJs}; if (!el) return null; const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 } })()`);
+  if (!at) return false;
+  const hit = await evaluate(`(() => { return document.elementsFromPoint(${at.x}, ${at.y}).slice(0, 4).map(e => e.tagName + '.' + (e.getAttribute('class') || '') + '<' + (e.closest('g')?.getAttribute('class') || '-') + '>').join(' | ') })()`);
+  console.log(`     click at ${Math.round(at.x)},${Math.round(at.y)} hits ${hit}`);
+  for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
+    await send("Input.dispatchMouseEvent", { type, x: at.x, y: at.y, button: "left", buttons: type === "mouseReleased" ? 0 : 1, clickCount: 1 });
+  }
+  return true;
+}
+const goStep = (label) => click(byText(".stepper .step", label));
+// Where an element sits relative to the top of the scroller
+const topInScroller = (id) => evaluate(`(() => { const e = document.getElementById(${JSON.stringify(id)}); const s = document.getElementById('scroller');
+  return e && s ? Math.round(e.getBoundingClientRect().top - s.getBoundingClientRect().top) : null })()`);
+
+async function setValue(selectorJs, value) {
+  return evaluate(`(() => { const el = ${selectorJs}; if (!el) return false;
+    el.value = ${JSON.stringify(value)}; el.dispatchEvent(new Event('input', {bubbles:true}));
+    el.dispatchEvent(new Event('change', {bubbles:true})); return true; })()`);
+}
+
+try {
+  await connect();
+  console.log("connected");
+  await send("Runtime.enable");
+  await send("Page.enable");
+  await send("Network.enable");
+  if (simPath) {
+    sim = spawn(simPath, [], { stdio: ["pipe", "ignore", "ignore"], env: { ...process.env, RUST_LOG: "warn" } });
+    await sleep(300);
+    for (let i = 0; i < 50 && !existsSync(SIM_SOCKET); i++) await sleep(100);
+    await send("Runtime.addBinding", { name: "__serialBridge" });
+    await send("Page.addScriptToEvaluateOnNewDocument", { source: FAKE_DEVICES });
+  }
+  await send("Page.addScriptToEvaluateOnNewDocument", { source: FAKE_FOLDER });
+  await send("Page.navigate", { url });
+  await waitFor("document.querySelectorAll('.card.board').length > 0");
+
+  // Dark theme and the reserved schematic space
+  expect("dark background", await evaluate("getComputedStyle(document.body).backgroundColor"), (await evaluate("getComputedStyle(document.body).backgroundColor")) === "rgb(11, 15, 22)");
+  expect("color-scheme", await evaluate("getComputedStyle(document.documentElement).colorScheme"), (await evaluate("getComputedStyle(document.documentElement).colorScheme")) === "dark");
+  expect("schematic placeholder before a purpose", await evaluate("!!document.querySelector('.topbar .schematic-empty')"), await evaluate("!!document.querySelector('.topbar .schematic-empty')"));
+  expect("steps locked before a board", await evaluate("[...document.querySelectorAll('.stepper .step.disabled')].length"), (await evaluate("[...document.querySelectorAll('.stepper .step.disabled')].length")) === 7);
+  console.log("     boards:", await evaluate("[...document.querySelectorAll('.board-name')].map(e => e.textContent).join(' | ')"));
+  await shot("01-board");
+
+  // A deep link to a step that needs earlier decisions
+  await evaluate("location.hash = '#/parameters'");
+  await waitFor("document.querySelector('.blocked') !== null");
+  expect("blocked step explains", await evaluate("document.querySelector('.blocked')?.textContent"), (await evaluate("document.querySelector('.blocked')?.textContent || ''")).includes("after choosing a board"));
+
+  // 1. Board
+  await click("document.querySelector('.blocked a')");
+  await waitFor("location.hash === '#/board' && document.querySelectorAll('.card.board').length > 0");
+  await click(`[...document.querySelectorAll('.card.board')].find(b => b.textContent.includes('SKR Mini E3'))`);
+  await sleep(200);
+  expect("board selected", await evaluate("document.querySelector('.card.board.selected .board-name')?.textContent"), (await evaluate("document.querySelector('.card.board.selected .board-name')?.textContent || ''")).includes("SKR Mini E3"));
+  expect("kinematics still locked (no purpose)", await evaluate("document.querySelectorAll('.stepper .step')[2].classList.contains('disabled')"), await evaluate("document.querySelectorAll('.stepper .step')[2].classList.contains('disabled')"));
+
+  // 2. Purpose
+  await click("document.querySelector('.page-head .btn-primary')");
+  await waitFor("location.hash === '#/purpose' && document.querySelectorAll('.choice-card').length === 5");
+  console.log("     purposes:", await evaluate("[...document.querySelectorAll('.choice-card')].map(c => c.querySelector('.choice-title').textContent + (c.getAttribute('aria-disabled') === 'true' ? ' [disabled]' : '')).join(' | ')"));
+  await click(byText(".choice-card", "FDM 3D printer"));
+  await waitFor("document.querySelector('.topbar .schematic-svg') !== null");
+  const items = await evaluate("document.querySelectorAll('.schematic-svg .sx-item').length");
+  expect("schematic drawn after the purpose", items, items > 10);
+  expect("summary chips", await evaluate("[...document.querySelectorAll('.summary .chip')].map(c => c.textContent).join(' | ')"), (await evaluate("document.querySelector('.summary')?.textContent || ''")).includes("FDM 3D printer"));
+  expect("footprint chip", await evaluate("document.querySelector('.chip-footprint')?.textContent"), (await evaluate("document.querySelector('.chip-footprint')?.textContent || ''")).includes("Flash"));
+  expect("purpose cards show their size", await evaluate("[...document.querySelectorAll('.choice-card')].filter(c => c.textContent.includes('Size')).length"), (await evaluate("[...document.querySelectorAll('.choice-card')].filter(c => c.textContent.includes('Size')).length")) >= 3);
+  await shot("02-purpose");
+
+  // Zoom on the tool: the wheel closes in on the nozzle, which ends up in the middle, and the
+  // per-axis probe offsets show up
+  const svgBox = await evaluate("(() => { const r = document.querySelector('.schematic-svg').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height } })()");
+  const offsetLabels0 = await evaluate("document.querySelectorAll('.sx-offset text').length");
+  for (let i = 0; i < 4; i++) {
+    await send("Input.dispatchMouseEvent", { type: "mouseWheel", x: svgBox.x, y: svgBox.y, deltaX: 0, deltaY: -400 });
+    await sleep(120);
+  }
+  await sleep(300);
+  const zoomed = await evaluate(`(() => { const n = document.querySelector('.sx-nozzle').getBoundingClientRect(); const s = document.querySelector('.schematic-svg').getBoundingClientRect();
+    return { dx: Math.round(n.left + n.width / 2 - (s.left + s.width / 2)), dy: Math.round(n.top + n.height / 2 - (s.top + s.height / 2)), size: Math.round(n.height),
+      caption: document.querySelector('.schematic-caption').textContent, labels: document.querySelectorAll('.sx-offset text').length } })()`);
+  expect("wheel zooms on the nozzle", zoomed, zoomed.caption.includes("\u00d7") && Math.abs(zoomed.dx) < svgBox.w * 0.12 && Math.abs(zoomed.dy) < svgBox.h * 0.2 && zoomed.size > 12);
+  // The probe only when the profile has one (its preset decides: with-probe can be switched off)
+  const hasProbe = await evaluate("!!document.querySelector('.schematic-svg .sx-probe')");
+  if (hasProbe) {
+    expect("probe offsets readable when zoomed", `${offsetLabels0} → ${zoomed.labels}`, offsetLabels0 === 0 && zoomed.labels > 0);
+  } else {
+    console.log("     (no probe in this preset: probe checks skipped)");
+  }
+  expect("page did not scroll on wheel", await evaluate("document.getElementById('scroller').scrollTop"), (await evaluate("document.getElementById('scroller').scrollTop")) === 0);
+  await shot("02b-zoom");
+  await evaluate("document.querySelector('.schematic-zoom .btn:last-child').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))");
+  await sleep(200);
+
+  // 3. Kinematics
+  await goStep("Kinematics");
+  await waitFor("location.hash === '#/kinematics' && document.querySelectorAll('.choice-card').length === 4");
+  console.log("     kinematics:", await evaluate("[...document.querySelectorAll('.choice-card')].map(c => c.querySelector('.choice-title').textContent + (c.getAttribute('aria-disabled') === 'true' ? ' [disabled]' : '')).join(' | ')"));
+  await click(byText(".choice-card", "Core-XY"));
+  await sleep(250);
+  expect("Core-XY chosen", await evaluate("document.querySelector('.choice-card.selected .choice-title')?.textContent"), (await evaluate("document.querySelector('.choice-card.selected .choice-title')?.textContent || ''")).includes("Core-XY"));
+  await shot("03-kinematics");
+
+  // 4. Tools & features
+  await goStep("Tools");
+  await waitFor("document.querySelectorAll('.feature').length > 0");
+  console.log("     feature groups:", await evaluate("[...document.querySelectorAll('.sections .panel-head h2')].map(h => h.textContent).join(' | ')"));
+  expect("purpose features locked", await evaluate("document.querySelector('#feature-with-hot-end input')?.disabled"), await evaluate("document.querySelector('#feature-with-hot-end input')?.disabled === true"));
+  await click("document.querySelector('#feature-with-input-shaping input')");
+  await sleep(250);
+  expect("input shaping on", await evaluate("document.querySelector('#feature-with-input-shaping input')?.checked"), await evaluate("document.querySelector('#feature-with-input-shaping input')?.checked === true"));
+  expect("feature cost badges", await evaluate("document.querySelectorAll('.feature .cost').length"), (await evaluate("document.querySelectorAll('.feature .cost').length")) > 10);
+  console.log("     costs:", await evaluate("['with-laser-or-spindle', 'with-pressure-advance', 'with-motion-core', 'with-mesh-leveling'].map(f => f + ' ' + (document.querySelector('#feature-' + f + ' .cost')?.textContent || '-')).join(' | ')"));
+  // The precision of the profile (f32) can be raised
+  await click(byText(".choice-card.precision", "64-bit float"));
+  await sleep(250);
+  expect("precision raised to f64", await evaluate("document.querySelector('.choice-card.precision.selected .choice-title')?.textContent"), (await evaluate("document.querySelector('.choice-card.precision.selected .choice-title')?.textContent || ''")).includes("64-bit"));
+  await shot("04-features");
+
+  // 5. Parameters
+  await goStep("Parameters");
+  await waitFor("document.querySelectorAll('.sections .panel').length > 3");
+  console.log("     panels:", await evaluate("[...document.querySelectorAll('.sections .panel-head h2')].map(h => h.textContent).join(' | ')"));
+  const columns = await evaluate("[...document.querySelectorAll('#section-geometry .mx-header .mx-col')].map(c => c.textContent).join(' ')");
+  expect("geometry columns in order", columns, columns.startsWith("X Y Z"));
+  const dimBefore = await evaluate("[...document.querySelectorAll('.sx-dimension text')].map(t => t.textContent).join(' / ')");
+  // The geometry editor: printable area, margins and G-code origin; the world size, homing point and
+  // center derive from them (read-only)
+  expect("ENU convention explained", await evaluate("document.querySelector('#section-geometry .geometry-enu')?.textContent || ''"), (await evaluate("document.querySelector('#section-geometry .geometry-enu')?.textContent || ''")).includes("ENU"));
+  expect("derived parameters read-only", await evaluate("document.querySelector('#param-DEFAULT_WORLD_SIZE_WU-x input') === null && document.getElementById('param-DEFAULT_WORLD_SIZE_WU-x') !== null"), await evaluate("document.querySelector('#param-DEFAULT_WORLD_SIZE_WU-x input') === null && document.getElementById('param-DEFAULT_WORLD_SIZE_WU-x') !== null"));
+  await setValue("document.getElementById('param-GEOMETRY_PRINTABLE_AREA-x')", "280");
+  await setValue("document.getElementById('param-GEOMETRY_MARGIN_MAX-x')", "20");
+  await sleep(300);
+  expect("world size = printable + margins", await evaluate("document.getElementById('param-DEFAULT_WORLD_SIZE_WU-x')?.textContent"), (await evaluate("document.getElementById('param-DEFAULT_WORLD_SIZE_WU-x')?.textContent")) === "300");
+  expect("margin arrow drawn", await evaluate("[...document.querySelectorAll('.sx-margin text')].map(t => t.textContent).join(' / ')"), (await evaluate("[...document.querySelectorAll('.sx-margin text')].map(t => t.textContent).join(' / ')")).includes("20"));
+  await setValue("document.getElementById('param-GEOMETRY_MARGIN_MIN-y')", "-5");
+  await sleep(200);
+  expect("negative margin rejected", await evaluate("document.querySelector('#section-geometry .p-error')?.textContent || ''"), (await evaluate("document.querySelector('#section-geometry .p-error')?.textContent || ''")).length > 0);
+  await setValue("document.getElementById('param-GEOMETRY_PRINTABLE_AREA-x')", "300");
+  await setValue("document.getElementById('param-GEOMETRY_MARGIN_MAX-x')", "0");
+  await setValue("document.getElementById('param-GEOMETRY_MARGIN_MIN-y')", "0");
+  await click("document.querySelector('#param-X_HOME_TO_MAX button:nth-child(2)')");
+  await setValue("document.getElementById('param-STEP_PLANNER_CLOCK_FREQUENCY-input')", "30000");
+  await setValue("document.getElementById('param-U_SEGMENT_QUEUE_SIZE-input')", "64");
+  await sleep(400);
+  expect("RAM per unit shown", await evaluate("document.querySelector('#param-U_SEGMENT_QUEUE_SIZE .cost')?.textContent"), (await evaluate("document.querySelector('#param-U_SEGMENT_QUEUE_SIZE .cost')?.textContent || ''")).includes("B RAM per unit"));
+  expect("queue RAM note in its panel", await evaluate("[...document.querySelectorAll('#section-timing .issue')].map(i => i.textContent).join(' / ')"), (await evaluate("[...document.querySelectorAll('#section-timing .issue')].map(i => i.textContent).join(' / ')")).includes("U_SEGMENT_QUEUE_SIZE") || (await evaluate("[...document.querySelectorAll('#section-timing .issue')].map(i => i.textContent).join(' / ')")).includes("RAM"));
+  const dimAfter = await evaluate("[...document.querySelectorAll('.sx-dimension text')].map(t => t.textContent).join(' / ')");
+  expect("schematic follows the printable area", `${dimBefore} → ${dimAfter}`, dimAfter.includes("X 300 mm"));
+  expect("schematic follows the end-stop", await evaluate("[...document.querySelectorAll('.sx-endstop text')].map(t => t.textContent).join(' / ')"), (await evaluate("[...document.querySelectorAll('.sx-endstop text')].map(t => t.textContent).join(' / ')")).includes("X max"));
+  expect("changed rows", await evaluate("document.querySelectorAll('.mx-row.changed, .srow.changed').length"), (await evaluate("document.querySelectorAll('.mx-row.changed, .srow.changed').length")) >= 4);
+  console.log("     issues:", await evaluate("[...document.querySelectorAll('.issue')].map(i => i.textContent).slice(0, 4).join('\\n       ')"));
+  await shot("05-parameters");
+
+  // Sticky: the header stays, the page head sticks to the top of the scroller, the panel head under it
+  // Into the middle of a tall panel: its head sticks under the page head
+  await evaluate(`(() => { const s = document.getElementById('scroller');
+    const panel = [...document.querySelectorAll('.sections .panel')].find(p => p.getBoundingClientRect().height > 500);
+    s.scrollTo({ top: s.scrollTop + panel.getBoundingClientRect().top - s.getBoundingClientRect().top + 200, behavior: 'instant' }); })()`);
+  await sleep(300);
+  const sticky = await evaluate(`(() => { const s = document.getElementById('scroller').getBoundingClientRect().top;
+    const head = document.querySelector('.page-head').getBoundingClientRect();
+    const stuck = [...document.querySelectorAll('.panel-head')].map(h => h.getBoundingClientRect()).find(r => Math.abs(r.top - head.bottom) < 2);
+    return { topbar: document.querySelector('.topbar').getBoundingClientRect().top, pageHead: Math.round(head.top - s), panelHeadStuck: !!stuck } })()`);
+  expect("fixed header and sticky heads", sticky, sticky.topbar === 0 && sticky.pageHead === 0 && sticky.panelHeadStuck);
+  console.log("     section at the top:", await evaluate("document.querySelector('.section-index a.current')?.textContent"));
+  await shot("06-sticky");
+
+  // The schematic links. The probe: to the input of its build-time offset when the build compiles
+  // one (every board has the default of the contract, overridable by the board), else to the
+  // offsets panel. Then the X end-stop and the X dimension, to their inputs
+  if (hasProbe) {
+    const probeParam = await evaluate("!!document.getElementById('param-DEFAULT_PROBE_OFFSET_WU')");
+    const probeHash = probeParam ? "#/parameters/offsets/DEFAULT_PROBE_OFFSET_WU" : "#/parameters/offsets";
+    const probeTarget = probeParam ? "param-DEFAULT_PROBE_OFFSET_WU" : "section-offsets";
+    await mouseClick("document.querySelector('.schematic-svg .sx-probe polygon')");
+    await waitFor(`location.hash === '${probeHash}'`);
+    // The smooth scroll ends when the target stops moving (slower under load)
+    await waitFor(`(() => { const e = document.getElementById('${probeTarget}'); if (!e) return false;
+      const t = Math.round(e.getBoundingClientRect().top); const same = window.__lastTop === t; window.__lastTop = t; return same; })()`, 4000);
+    expect(probeParam ? "probe → its offset input" : "probe → the offsets panel", await hash(), (await hash()) === probeHash);
+    const probeTop = await topInScroller(probeTarget);
+    const scrollState = await evaluate("(() => { const s = document.getElementById('scroller'); return s.scrollTop + '/' + (s.scrollHeight - s.clientHeight) })()");
+    // A panel lands under the page head, a row under the page and panel heads
+    const [lo, hi] = probeParam ? [90, 220] : [40, 90];
+    expect(probeParam ? "probe offset row under the heads" : "offsets panel under the page head", `${probeTop} (scroll ${scrollState})`, probeTop !== null && probeTop > lo && probeTop < hi);
+  }
+  await mouseClick("[...document.querySelectorAll('.schematic-svg .sx-endstop text')].find(t => t.textContent.startsWith('X '))");
+  await waitFor("location.hash.includes('X_HOME_TO_MAX')");
+  await sleep(700);
+  expect("X end-stop → its switch", await hash(), (await hash()) === "#/parameters/homing/X_HOME_TO_MAX/x");
+  const stopTop = await topInScroller("param-X_HOME_TO_MAX");
+  expect("end-stop row under the heads", stopTop, stopTop !== null && stopTop > 90 && stopTop < 220);
+  expect("end-stop switch focused", await evaluate("document.activeElement?.closest('[id]')?.id"), (await evaluate("document.activeElement?.closest('[id]')?.id")) === "param-X_HOME_TO_MAX");
+  await mouseClick("[...document.querySelectorAll('.schematic-svg .sx-dimension text')].find(t => t.textContent.startsWith('X '))");
+  await waitFor("location.hash.endsWith('GEOMETRY_PRINTABLE_AREA/x')");
+  await sleep(700);
+  expect("X dimension → the X input", await evaluate("document.activeElement?.id"), (await evaluate("document.activeElement?.id")) === "param-GEOMETRY_PRINTABLE_AREA-x");
+  await shot("07-schematic-link");
+
+  // The back button returns to the end-stop route
+  await evaluate("history.back()");
+  await waitFor("location.hash.includes('X_HOME_TO_MAX')");
+  expect("back button", await hash(), (await hash()).includes("X_HOME_TO_MAX"));
+
+  // A deep link opened from scratch (reload): straight to the panel
+  await evaluate("location.hash = '#/parameters/homing/X_HOME_TO_MAX'");
+  await send("Page.reload", {});
+  await waitFor("document.getElementById('param-X_HOME_TO_MAX') !== null");
+  await sleep(900);
+  const homingTop = await topInScroller("param-X_HOME_TO_MAX");
+  expect("deep link after a reload lands on the input", homingTop, homingTop !== null && homingTop > 40 && homingTop < 200);
+  expect("restored overrides", await evaluate("Object.keys(JSON.parse(localStorage.getItem('printhor-studio.current')||'{}').overrides||{}).join(',')"), (await evaluate("Object.keys(JSON.parse(localStorage.getItem('printhor-studio.current')||'{}').overrides||{}).length")) === 5);
+  expect("restored geometry layout", await evaluate("JSON.stringify(JSON.parse(localStorage.getItem('printhor-studio.current')||'{}').geometry?.printable)"), (await evaluate("JSON.parse(localStorage.getItem('printhor-studio.current')||'{}').geometry?.printable?.[0]")) === 300);
+
+  // 6. Review
+  await goStep("Review");
+  await waitFor("document.querySelectorAll('.code-block').length > 0");
+  // The build command (the review shows the toolchain setup of the host above it)
+  const command = await evaluate("[...document.querySelectorAll('.code-block')].find(b => b.querySelector('.code-head span')?.textContent === 'Command line')?.querySelector('pre')?.textContent || ''");
+  expect("command line", command, command.includes("DEFAULT_WORLD_SIZE_WU_X=300") && command.includes("X_HOME_TO_MAX=true") && command.includes("with-motion-core-xy-kinematics") && command.includes("float-point-f64-impl"));
+  expect("footprint breakdown", await evaluate("[...document.querySelectorAll('#section-footprint tbody tr')].map(r => r.textContent).join(' / ')"), (await evaluate("document.querySelectorAll('#section-footprint tbody tr').length")) >= 2);
+  await shot("08-review");
+
+  // 6b. The local helper
+  if (withHelper) {
+    const text = (id) => evaluate(`document.getElementById(${JSON.stringify(id)})?.textContent ?? null`);
+    await evaluate("location.hash = '#/review/build'");
+    await waitFor("document.getElementById('helper-connect')");
+    await sleep(900); // the smooth scroll to the section
+    await setValue("document.getElementById('helper-address')", helperUrl);
+    await setValue("document.getElementById('helper-token')", "0000000000000000wrong");
+    await click("document.getElementById('helper-connect')");
+    await waitFor("document.querySelector('.helper-message.field-error')");
+    const refused = await evaluate("document.querySelector('.helper-message.field-error')?.textContent");
+    expect("a wrong token is refused", refused, /token/i.test(refused || ""));
+    await setValue("document.getElementById('helper-token')", helperToken);
+    const cardTop = await topInScroller("helper-card");
+    await click("document.getElementById('helper-connect')");
+    const connected = await waitFor("document.getElementById('helper-build')", 20000);
+    const facts = await evaluate("document.querySelector('#helper-card .facts')?.textContent");
+    expect("connected to the helper", facts, connected && /rustc/.test(facts) && /installed/.test(facts));
+    await waitFor("(document.querySelector('#helper-card .helper-message')?.textContent || '').includes('checkout')", 10000);
+    await sleep(300);
+    const cardTopAfter = await topInScroller("helper-card");
+    expect("the card stays in place while connecting (catalog swapped)", { before: cardTop, after: cardTopAfter }, cardTop === cardTopAfter);
+    expect("catalog of the helper's checkout", await evaluate("document.querySelector('#helper-card .helper-message')?.textContent"),
+      await evaluate("(document.querySelector('#helper-card .helper-message')?.textContent || '').includes(\"helper's checkout\")"));
+    await shot("08b-helper-connected");
+
+    // The sandbox of the helper: its tools, its disk space part by part, emptying asks twice
+    if (await evaluate("!!document.getElementById('sandbox-panel')")) {
+      expect("the C compiler is found", facts, /C compiler/.test(facts) && !(await evaluate("!!document.getElementById('c-compiler-missing')")));
+      await evaluate("document.querySelector('#sandbox-panel summary').click()");
+      const measured = await waitFor("document.getElementById('sandbox-total')", 60000);
+      const parts = await evaluate("[...document.querySelectorAll('.sandbox-part')].map(p => p.id + ' ' + p.querySelector('.sandbox-size').textContent).join(' | ')");
+      expect("sandbox usage by part", `${await text("sandbox-total")}: ${parts}`,
+        measured && ["toolchains", "builds", "sources"].every(id => parts.includes(`sandbox-${id}`)));
+      const button = "document.getElementById('sandbox-clean-sources')";
+      if (!(await evaluate(`${button}.disabled`))) {
+        await click(button);
+        expect("emptying asks for a second click", await evaluate(`${button}.textContent`), (await evaluate(`${button}.textContent`)).includes("again"));
+        await click("document.getElementById('sandbox-measure')");
+        await waitFor(`!${button}.textContent.includes('again')`, 60000);
+      }
+      await shot("08b2-sandbox");
+    }
+
+    // A real build: the live log, the header chip, the firmware fetched for flashing
+    await click("document.getElementById('helper-build')");
+    await waitFor("document.querySelectorAll('#build-log div').length > 2", 30000);
+    expect("the log streams", await evaluate("document.querySelectorAll('#build-log div').length + ' lines'"), true);
+    const building = await evaluate("[...document.querySelectorAll('.summary .chip')].some(c => c.textContent.includes('Building'))");
+    const stateNow = await text("build-state");
+    expect("header chip while building", stateNow, building || stateNow !== "Building");
+    await shot("08c-building");
+    const t0 = Date.now();
+    await waitFor("document.getElementById('build-state')?.textContent !== 'Building'", 900000);
+    const lastLine = await evaluate("[...document.querySelectorAll('#build-log div')].pop()?.textContent");
+    expect(`helper build (${Math.round((Date.now() - t0) / 1000)} s)`, `${await text("build-state")}: ${lastLine}`, (await text("build-state")) === "Built");
+    await waitFor("(document.querySelector('.build-result')?.textContent || '').includes('loaded for flashing')", 60000);
+    expect("firmware fetched", await evaluate("document.querySelector('.build-result p')?.textContent"),
+      await evaluate("(document.querySelector('.build-result')?.textContent || '').includes('loaded for flashing')"));
+    expect("header chip: firmware ready", await evaluate("[...document.querySelectorAll('.summary .chip')].map(c => c.textContent).join(' | ')"),
+      await evaluate("[...document.querySelectorAll('.summary .chip')].some(c => c.textContent.includes('Firmware ready'))"));
+    const followed = await evaluate("(() => { const l = document.getElementById('build-log'); return l.scrollHeight - l.scrollTop - l.clientHeight })()");
+    expect("the log follows its end", followed, followed < 10);
+    await shot("08d-built");
+
+    await click("document.getElementById('build-to-flash')");
+    await waitFor("document.querySelectorAll('.facts').length > 0", 10000);
+    const flashFacts = await evaluate("[...document.querySelectorAll('.panel-head h2')].map(h => h.textContent).join(' | ')");
+    expect("the built ELF on the flash step", flashFacts, flashFacts.includes(".elf") && !!(await evaluate("document.querySelector('.ok.small')")));
+    await shot("08e-flash-built");
+
+    // A stale build (the configuration changed), then a build cancelled half-way
+    await evaluate("location.hash = '#/review/build'");
+    await waitFor("document.getElementById('build-run')");
+    const select = "document.querySelector('.build-options select')";
+    await evaluate(`(() => { const s = ${select}; s.value = 'release-speed'; s.dispatchEvent(new Event('change', {bubbles:true})); })()`);
+    await waitFor("document.querySelector('.build-stale')", 5000);
+    expect("stale build noted", await evaluate("document.querySelector('.build-stale')?.textContent"), !!(await evaluate("document.querySelector('.build-stale')")));
+    await click("document.getElementById('helper-build')");
+    await waitFor("document.getElementById('build-state')?.textContent === 'Building' && document.querySelectorAll('#build-log div').length > 3", 30000);
+    await click("document.getElementById('build-cancel')");
+    const t1 = Date.now();
+    await waitFor("document.getElementById('build-state')?.textContent === 'Cancelled'", 20000);
+    expect(`cancel (${((Date.now() - t1) / 1000).toFixed(1)} s)`, await text("build-state"), (await text("build-state")) === "Cancelled");
+    await evaluate(`(() => { const s = ${select}; s.value = 'release-opt'; s.dispatchEvent(new Event('change', {bubbles:true})); })()`);
+
+    // A reload reconnects by itself (the token is remembered)
+    await send("Page.reload", {});
+    const again = await waitFor("document.getElementById('helper-build')", 20000);
+    expect("reconnects after a reload", again, again);
+  }
+
+  // 7. Flash: loading a firmware by hand is in the advanced view (the header switch, every page)
+  await goStep("Flash");
+  if (!(await evaluate("document.getElementById('advanced-toggle')?.checked")) && (await evaluate("!!document.getElementById('no-firmware')"))) {
+    expect("no firmware yet: a way to the build step", await evaluate("document.querySelector('#no-firmware a')?.getAttribute('href')"),
+      (await evaluate("document.querySelector('#no-firmware a')?.getAttribute('href')")) === "#/review/build");
+  }
+  expect("no hand loading outside the advanced view", await evaluate("!!document.querySelector('input[type=file]')"),
+    !(await evaluate("document.getElementById('advanced-toggle')?.checked")) ? !(await evaluate("!!document.querySelector('input[type=file]')")) : true);
+  if (!(await evaluate("document.getElementById('advanced-toggle').checked"))) {
+    await click("document.getElementById('advanced-toggle')");
+  }
+  await waitFor("document.querySelector('input[type=file]')");
+  if (elfPath) {
+    const { root } = await send("DOM.getDocument", {});
+    const { nodeId } = await send("DOM.querySelector", { nodeId: root.nodeId, selector: "input[type=file]" });
+    await send("DOM.setFileInputFiles", { nodeId, files: [elfPath] });
+    await waitFor("document.querySelectorAll('.panel').length > 2");
+    await sleep(300);
+    console.log("     flash facts:", await evaluate("[...document.querySelectorAll('.facts')].map(f => f.textContent).join(' / ')"));
+    console.log("     flash methods:", await evaluate("[...document.querySelectorAll('.panel-head h2')].map(h => h.textContent).join(' | ')"));
+    expect("size check", await evaluate("document.querySelector('.ok.small, .field-error')?.textContent"), !!(await evaluate("document.querySelector('.ok.small')")));
+    // Writing to the SD card: the image, and what the card holds
+    const binSize = await evaluate("Number((document.querySelector('#section-method-0').textContent.match(/\\((\\d+) bytes\\)/) || [])[1])");
+    await click("document.querySelector('#section-method-0 .btn-primary')");
+    await waitFor("document.querySelector('#section-method-0 .write-notes')", 5000);
+    const written = await evaluate("JSON.stringify(window.__written)");
+    const notes = await evaluate("[...document.querySelectorAll('#section-method-0 .write-notes li')].map(l => l.textContent).join(' / ')");
+    expect("written to the card", written, await evaluate(`window.__written['firmware.bin'] === ${binSize}`) && binSize > 100000);
+    expect("notes about the card", notes, /had not flashed it/.test(notes) && /FIRMWARE.CUR/.test(notes) && /Robin_nano_v3.bin/.test(notes) && !/config.txt/.test(notes));
+  }
+  await shot("09-flash");
+
+  // 7b. The board console against the native simulator
+  if (simPath) {
+    const consoleText = () => evaluate("[...document.querySelectorAll('#console-log div')].map(d => d.textContent).join('\\n')");
+    await evaluate("location.hash = '#/flash/console'");
+    await waitFor("document.getElementById('console-connect')");
+    await sleep(900);
+    const ports = await evaluate("document.querySelector('#section-console .panel-body')?.textContent");
+    expect("console ports of the build", ports, /USB/.test(ports) && /Serial port 2/.test(ports));
+    await click("document.getElementById('console-connect')");
+    const identified = await waitFor("document.getElementById('console-firmware')", 15000);
+    const firmware = await evaluate("document.getElementById('console-firmware')?.textContent");
+    expect("identified (M115)", firmware, identified && firmware.includes("PrinThor 0.0.5") && firmware.includes("PC"));
+    expect("the picker asked for printhor's USB device", await evaluate("JSON.stringify(navigator.serial.requested)"),
+      await evaluate("navigator.serial.requested[0]?.filters?.[0]?.usbVendorId === 0xc0de"));
+    const fitText = await evaluate("document.querySelector('.console-fit')?.textContent");
+    expect("another board than configured", fitText, /PC/.test(fitText || "") && /SKR_MINI_E3_V3/.test(fitText || ""));
+    expect("no update banner during a session", await evaluate("!!document.querySelector('.banner')"), !(await evaluate("!!document.querySelector('.banner')")));
+    await shot("09b-console-connected");
+
+    await click("document.getElementById('console-apply')");
+    await waitFor("document.getElementById('console-checks') && !document.getElementById('console-task')", 60000);
+    const summary = await evaluate("document.querySelector('#console-checks p')?.textContent");
+    const same = await evaluate("document.querySelectorAll('#console-checks tr.check-same').length");
+    const different = await evaluate("document.querySelectorAll('#console-checks tr.check-different').length");
+    expect(`settings applied and checked (${same} as configured)`, summary, same >= 8 && different === 0);
+    const log = await consoleText();
+    // Saved when the build has an EEPROM (the script ends with M500), else it says so
+    if (/(^|\n)> ?M500/.test(log) || /M500/.test(log.split("\n").filter((l) => l.startsWith(">")).join("\n"))) {
+      expect("saved (M500)", (log.match(/Settings Stored[^\n]*/) || ["(none)"])[0], /Settings Stored/.test(log));
+    } else {
+      console.log("     no EEPROM in this build: the settings are not saved (no M500)");
+    }
+    expect("no failed setting", await evaluate("document.querySelector('.console-failures')?.textContent ?? '(none)'"), !(await evaluate("!!document.querySelector('.console-failures')")));
+    await shot("09c-console-applied");
+
+    // The free console: a command, an error, a setting changed on the board and the check
+    await setValue("document.getElementById('console-command')", "M114");
+    await click("document.getElementById('console-send')");
+    await waitFor("[...document.querySelectorAll('#console-log div')].some(d => d.textContent.includes('Count:'))", 10000);
+    expect("free console (M114)", "position reported", await evaluate("[...document.querySelectorAll('#console-log div')].some(d => d.textContent.includes('Count:'))"));
+    await setValue("document.getElementById('console-command')", "M42 P1");
+    await click("document.getElementById('console-send')");
+    await waitFor("document.querySelector('#console-log .log-error')", 10000);
+    expect("an error is marked", await evaluate("document.querySelector('#console-log .log-error')?.textContent"), !!(await evaluate("document.querySelector('#console-log .log-error')")));
+    await setValue("document.getElementById('console-command')", "M203 X123");
+    await click("document.getElementById('console-send')");
+    await sleep(500);
+    await click("document.getElementById('console-verify')");
+    await waitFor("document.querySelectorAll('#console-checks tr.check-different').length > 0 && !document.getElementById('console-task')", 15000);
+    expect("a setting changed on the board", await evaluate("[...document.querySelectorAll('#console-checks tr.check-different')].map(r => r.textContent).join(' | ')"),
+      await evaluate("[...document.querySelectorAll('#console-checks tr.check-different')].some(r => r.textContent.includes('M203 X') && r.textContent.includes('123'))"));
+    await click("document.getElementById('console-disconnect')");
+    const closed = await waitFor("document.getElementById('console-connect')", 5000);
+    expect("disconnect", closed, closed);
+    expect("no BOOTSEL button for the SKR Mini (no reset interface)", await evaluate("!!document.getElementById('usb-bootsel')"), !(await evaluate("!!document.getElementById('usb-bootsel')")));
+
+    // 7c. Verify and calibrate against the simulator: end-stops, the direction test from the middle,
+    // homing, the thermistors (M802), then STOP in the middle of the speed test and resume
+    await evaluate("location.hash = '#/verify'");
+    await waitFor("document.getElementById('verify-connect')");
+    expect("the wizard ends with: Finally 7 Flash 8 Verify", await evaluate("document.querySelector('.stepper-finally')?.textContent"),
+      /Finally:.*7.*Flash.*8.*Verify and calibrate/.test(await evaluate("document.querySelector('.stepper-finally')?.textContent || ''")));
+    expect("STOP disabled without a connection", await evaluate("document.getElementById('verify-stop').disabled"), await evaluate("document.getElementById('verify-stop').disabled"));
+    await click("document.getElementById('verify-connect')");
+    await waitFor("!document.getElementById('verify-stop').disabled", 15000);
+    const idle = "!document.querySelector('.verify-running') && document.querySelector('.verify-status')?.textContent.includes('Ready')";
+    await waitFor(idle, 15000);
+    // End-stops: watched live, then at rest
+    await click("document.getElementById('verify-watch')");
+    await waitFor("document.querySelectorAll('.chip.endstop').length >= 3 && [...document.querySelectorAll('.chip.endstop')].every(c => !c.textContent.includes('?'))", 10000);
+    expect("end-stops watched (M119)", await evaluate("[...document.querySelectorAll('.chip.endstop')].map(c => c.textContent).join(' | ')"),
+      await evaluate("[...document.querySelectorAll('.chip.endstop')].every(c => /open|TRIGGERED/.test(c.textContent))"));
+    await click("document.getElementById('verify-watch')");
+    await sleep(600);
+    await click("document.getElementById('verify-rest')");
+    await waitFor("document.querySelector('#section-endstops .ok, #section-endstops .verify-finding')", 10000);
+    expect("end-stops open at rest", await evaluate("[...document.querySelectorAll('#section-endstops .ok')].map(e => e.textContent).join(' | ')"),
+      (await evaluate("document.querySelectorAll('#section-endstops .ok').length")) >= 3);
+    // Directions: no move before the position is known; then the middle and X +10
+    expect("no move before the position is known", await evaluate("document.getElementById('verify-move-X').disabled"), await evaluate("document.getElementById('verify-move-X').disabled"));
+    await click("document.getElementById('verify-middle-ready')");
+    await click("document.getElementById('verify-set-middle')");
+    await waitFor("document.querySelector('.verify-status')?.textContent.includes('set by hand')", 10000);
+    await click("document.getElementById('verify-move-X')");
+    await waitFor(idle, 20000);
+    const afterMiddle = (await consoleText()).split("G92").pop();
+    expect("X moved +10 mm from the middle (powered on first)", afterMiddle.split("\n").slice(-8).join(" / "), /G1 X10 F600/.test(afterMiddle) && !/error|Error|ERR/.test(afterMiddle));
+    // Homing, then the thermistors
+    await click("document.getElementById('verify-home')");
+    const homed = await waitFor("document.querySelector('.verify-status')?.textContent.includes('Homed')", 60000);
+    expect("homed (G28)", homed ? "homed" : `${await evaluate("document.querySelector('#section-positioning .verify-note')?.textContent")} / ${(await consoleText()).split("\n").slice(-8).join(" / ")}`, homed);
+    await waitFor(idle, 10000);
+    await click("document.getElementById('verify-thermistors')");
+    await waitFor("document.querySelector('.verify-table tbody tr')", 10000);
+    expect("thermistors read (M802)", await evaluate("document.querySelector('.verify-table tbody')?.textContent"),
+      /\d+ \u03a9/.test(await evaluate("document.querySelector('.verify-table tbody')?.textContent || ''")));
+    await shot("09d-verify");
+    // STOP while the speed test runs: everything halts at once, then resume and the queue is in step
+    await waitFor(idle, 10000);
+    await click("document.getElementById('verify-speed-50')");
+    await waitFor("!!document.querySelector('.verify-running')", 5000);
+    await sleep(700);
+    await click("document.getElementById('verify-stop')");
+    await waitFor("document.getElementById('verify-resume')", 5000);
+    await sleep(1500);
+    const halted = await consoleText();
+    expect("STOP halts the machine (M112)", halted.split("\n").slice(-12).join(" / "), /M112/.test(halted) && /kill\(\) called|Printer halted/.test(halted));
+    expect("no move allowed after STOP", await evaluate("document.getElementById('verify-move-X').disabled && document.getElementById('verify-speed-50').disabled"),
+      await evaluate("document.getElementById('verify-move-X').disabled && document.getElementById('verify-speed-50').disabled"));
+    await shot("09e-verify-stopped");
+    await click("document.getElementById('verify-resume')");
+    await waitFor(idle, 10000);
+    // In step again: the thermistors read anew get their own reply
+    const m802 = async () => ((await consoleText()).match(/echo:M802 T/g) || []).length;
+    const before = await m802();
+    await click("document.getElementById('verify-thermistors')");
+    await waitFor(idle, 10000);
+    await sleep(300);
+    expect("after resume the replies are in step", `${before} -> ${await m802()}`, (await m802()) > before && !(await evaluate("!!document.querySelector('#section-heaters .field-error.verify-note')")));
+    await click("document.getElementById('console-disconnect')");
+    await waitFor("document.getElementById('verify-stop').disabled", 5000);
+  }
+
+  // Nothing moves under the pointer: toggles and edits that add content above the touched element (a
+  // warning at the top, a note in its panel) keep it in place on screen, and the header keeps its
+  // height. Checked without the browser's scroll anchoring (as Safari), the stricter case
+  // An FDM configuration as the purpose step leaves it (the board feature alone has no motion)
+  const fdm = { board: "skr_mini_e3_v3", profile: "skr_mini_e3_v3", purpose: "fdm",
+    extra_features: ["with-motion", "with-motion-stepper", "with-x-axis", "with-y-axis", "with-z-axis", "with-e-axis",
+      "with-hot-end", "with-hot-bed", "with-fan-layer", "with-motion-cartessian-kinematics"] };
+  const place = (sel) => evaluate(`(() => { const el = ${sel}; return el ? { top: Math.round(el.getBoundingClientRect().top),
+    head: Math.round(document.querySelector('.topbar').getBoundingClientRect().height) } : null })()`);
+  const stays = async (label, hash, sel, targetSel, act) => {
+    await evaluate(`localStorage.setItem('printhor-studio.current', ${JSON.stringify(JSON.stringify(fdm))}); location.hash = '${hash}'`);
+    await send("Page.reload", {});
+    await waitFor(`${targetSel} !== null`);
+    await sleep(600);
+    await evaluate(`(() => { const s = document.getElementById('scroller'); s.style.overflowAnchor = 'none';
+      s.scrollTop += ${targetSel}.getBoundingClientRect().top - s.getBoundingClientRect().top - 300; })()`);
+    await sleep(300);
+    const before = await place(targetSel);
+    await act(sel);
+    await sleep(800);
+    const after = await place(targetSel);
+    expect(`stays in place: ${label}`, { before, after }, before && after && Math.abs(after.top - before.top) <= 2 && after.head === before.head);
+  };
+  const typeInto = async (sel, text) => {
+    await mouseClick(sel);
+    await evaluate(`${sel}.select()`);
+    await send("Input.insertText", { text });
+    await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    await evaluate(`${sel}.dispatchEvent(new Event('change', { bubbles: true }))`);
+  };
+  await stays("a tool feature", "#/features", "document.querySelector('#feature-with-coolant input')", "document.getElementById('feature-with-coolant')", mouseClick);
+  await stays("the precision", "#/features/precision", "document.querySelector('#precision-float-point-f64-impl .choice-title')", "document.getElementById('precision-float-point-f64-impl')", mouseClick);
+  await stays("a queue size that adds a RAM note above", "#/parameters", "document.getElementById('param-U_SEGMENT_QUEUE_SIZE-input')", "document.getElementById('param-U_SEGMENT_QUEUE_SIZE')", (sel) => typeInto(sel, "200"));
+  await stays("a value that adds a warning in its panel", "#/parameters", "document.getElementById('param-DEFAULT_MAX_SPEED_PS-x')", "document.getElementById('param-DEFAULT_MAX_SPEED_PS')", (sel) => typeInto(sel, "900"));
+
+  // PWA: service worker control, manifest, then offline reload. A debug build (tens of MB of wasm)
+  // cannot be precached by the headless browser: the worker never installs, and the offline checks
+  // and the ones after them fail. Say why
+  const wasmBytes = await evaluate("(async () => { const src = await (await fetch('./sw.js')).text(); const m = src.match(/\\.\\/[^\"]+_bg\\.wasm/); if (!m) return 0; const r = await fetch(m[0], { method: 'HEAD' }); return Number(r.headers.get('content-length') || 0); })()");
+  if (wasmBytes > 20e6) {
+    console.log(`! the wasm is ${(wasmBytes / 1e6).toFixed(1)} MB: a debug build. Build with \`trunk build --release\` for the service worker checks`);
+  }
+  await waitFor("navigator.serviceWorker && navigator.serviceWorker.controller !== null", 10000);
+  expect("service worker in control", await evaluate("!!navigator.serviceWorker.controller"), await evaluate("!!navigator.serviceWorker.controller"));
+  console.log("     caches:", await evaluate("(async () => { const k = await caches.keys(); const c = await caches.open(k[0]); return k.join(',') + ' entries=' + (await c.keys()).length })()"));
+  const manifest = await send("Page.getAppManifest", {});
+  expect("manifest errors", manifest?.errors ?? [], (manifest?.errors ?? []).length === 0);
+  const installability = await send("Page.getInstallabilityErrors", {});
+  expect("installability errors", installability?.installabilityErrors ?? [], (installability?.installabilityErrors ?? []).length === 0);
+
+  await send("Network.emulateNetworkConditions", { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+  await evaluate("location.hash = '#/kinematics'");
+  await send("Page.reload", {});
+  const offlineOk = await waitFor("document.querySelectorAll('.choice-card').length === 4", 10000);
+  expect("offline reload renders the route", offlineOk, offlineOk);
+  expect("offline badge", await evaluate("document.body.textContent.includes('Offline')"), await evaluate("document.body.textContent.includes('Offline')"));
+  await send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+
+  // Phone width
+  await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+  await evaluate("location.hash = '#/parameters/geometry'");
+  await sleep(900);
+  expect("no horizontal overflow at 390px", await evaluate("document.documentElement.scrollWidth"), (await evaluate("document.documentElement.scrollWidth")) <= 390);
+  await shot("10-phone-parameters");
+  await shot("11-phone-3d");
+  await evaluate("location.hash = '#/review/build'");
+  await sleep(900);
+  expect("review & build: no horizontal overflow at 390px", await evaluate("document.documentElement.scrollWidth"), (await evaluate("document.documentElement.scrollWidth")) <= 390);
+  if (withHelper) {
+    const back = await waitFor("document.getElementById('helper-build')", 10000);
+    expect("the helper reconnects once back online", back, back);
+  }
+  await shot("12-phone-build");
+
+  // Fine-grained features: the build names the board alone and the explicit kinematics
+  await evaluate("location.hash = '#/review/build'");
+  await waitFor("[...document.querySelectorAll('.code-block')].some(b => b.textContent.includes('--features'))", 10000);
+  const buildCommand = await evaluate("[...document.querySelectorAll('.code-block pre')].map(p => p.textContent).find(t => t.includes('--features')) || ''");
+  expect("fine-grained features in the build command", buildCommand.split('\n').pop(),
+    buildCommand.includes("--features skr_mini_e3_v3,") && /with-motion-[a-z-]+-kinematics/.test(buildCommand) && !/skr_mini_e3_v3_(fdm|base)|cartessian-fdm/.test(buildCommand));
+  // SD card: SPI and the SD over SPI come with it, read-only
+  await evaluate("location.hash = '#/features'");
+  await waitFor("document.getElementById('feature-with-sd-card')", 10000);
+  if (!(await evaluate("document.querySelector('#feature-with-sd-card input').checked"))) await click("document.querySelector('#feature-with-sd-card input')");
+  await sleep(300);
+  expect("SD card: SPI required, read-only",
+    await evaluate("[...['with-spi','sd-card-uses-spi']].map(f => f + ':' + document.querySelector('#feature-' + f + ' input')?.checked + '/' + document.querySelector('#feature-' + f + ' input')?.disabled).join(' ')"),
+    await evaluate("['with-spi','sd-card-uses-spi'].every(f => { const i = document.querySelector('#feature-' + f + ' input'); return i && i.checked && i.disabled; })"));
+  // The text of a card can be selected without picking the card
+  await evaluate("location.hash = '#/board'");
+  await waitFor("document.querySelectorAll('.card.board').length > 1");
+  const picked = await evaluate(`(() => {
+    const card = [...document.querySelectorAll('.card.board')].find(c => !c.classList.contains('selected'));
+    const name = card.querySelector('.board-name');
+    const range = document.createRange(); range.selectNodeContents(name);
+    const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(range);
+    card.click();
+    const selectedText = sel.toString();
+    const pickedIt = card.classList.contains('selected');
+    sel.removeAllRanges();
+    return JSON.stringify({ selectedText, pickedIt, userSelect: getComputedStyle(card).userSelect });
+  })()`);
+  expect("card text is selectable (a selection does not pick the card)", picked, /"pickedIt":false/.test(picked) && !/"userSelect":"none"/.test(picked));
+
+  // The advanced view, the language, the precision warning, the links of the checks
+  await send("Emulation.clearDeviceMetricsOverride");
+  const setAdvanced = async (on) => {
+    if ((await evaluate("document.getElementById('advanced-toggle').checked")) !== on) await click("document.getElementById('advanced-toggle')");
+    await sleep(250);
+  };
+  await setAdvanced(false);
+  await evaluate("location.hash = '#/features'");
+  await waitFor("document.getElementById('feature-with-arcs')");
+  const hiddenNow = await evaluate("['with-coolant','with-a-axis','with-motion-core','with-motion-broadcast','step-isr-in-ram','with-defmt','bypass-hotend'].filter(f => document.getElementById('feature-' + f))");
+  expect("FDM on the SKR Mini: low-level features left for the advanced view", JSON.stringify(hiddenNow), hiddenNow.length === 0);
+  expect("the E axis stays (an FDM axis)", await evaluate("!!document.getElementById('feature-with-e-axis')"), await evaluate("!!document.getElementById('feature-with-e-axis')"));
+  await setAdvanced(true);
+  expect("the advanced view shows them", await evaluate("!!document.getElementById('feature-with-coolant')"), await evaluate("!!document.getElementById('feature-with-coolant') && !!document.getElementById('feature-with-motion-broadcast')"));
+  const nativeOrMulticore = await evaluate("['step-isr-in-ram','with-motion-core','with-log','std','native','integration-test','s-plot-bin','wip-tests'].filter(f => document.getElementById('feature-' + f))");
+  expect("never on the SKR Mini, not even advanced: multicore-only and native-only features", JSON.stringify(nativeOrMulticore), nativeOrMulticore.length === 0);
+  await evaluate("location.hash = '#/features/glossary'");
+  await waitFor("document.getElementById('glossary-use-with-probe')");
+  expect("glossary: with-probe takes PA1 and TIM2", await evaluate("document.getElementById('glossary-use-with-probe')?.textContent"),
+    await evaluate("(t => t.includes('PA1') && t.includes('TIM2'))(document.getElementById('glossary-use-with-probe')?.textContent || '')"));
+  await evaluate("location.hash = '#/features'");
+  await waitFor("document.querySelector('#feature-with-probe .glossary-link')");
+  await click("document.querySelector('#feature-with-probe .glossary-link')");
+  await sleep(500);
+  expect("a feature links to its pins in the glossary", await evaluate("location.hash"), (await evaluate("location.hash")).includes("glossary"));
+  // A feature the board does not build says so once (not again with its measured size), and one it
+  // builds has no failure: the MKS Robin Nano V3.1, its I2C (not implemented) and its probe
+  const mks = { board: "mks_robin_nano_v3_1", profile: "mks_robin_nano", purpose: "fdm" };
+  await evaluate(`localStorage.setItem('printhor-studio.current', ${JSON.stringify(JSON.stringify(mks))}); location.hash = '#/features'`);
+  await send("Page.reload", {});
+  await waitFor("document.getElementById('feature-with-i2c') && document.getElementById('feature-with-probe')");
+  const i2cNotices = await evaluate("document.querySelectorAll('#feature-with-i2c .badge-error, #feature-with-i2c .cost-fail').length");
+  expect("MKS V3.1: with-i2c does not build, said once", i2cNotices, i2cNotices === 1);
+  const probeFails = await evaluate("document.querySelectorAll('#feature-with-probe .badge-error, #feature-with-probe .cost-fail').length");
+  expect("MKS V3.1: with-probe builds", probeFails, probeFails === 0);
+  await evaluate(`localStorage.setItem('printhor-studio.current', ${JSON.stringify(JSON.stringify(fdm))}); location.hash = '#/features'`);
+  await send("Page.reload", {});
+  await waitFor("document.getElementById('feature-with-arcs')");
+  await setAdvanced(false);
+  // The warning only with a demanding precision chosen; the badges of the cards always
+  await evaluate("location.hash = '#/features/precision'");
+  await waitFor("document.getElementById('precision-float-point-f32-impl')");
+  await click("document.getElementById('precision-float-point-f32-impl')");
+  await sleep(300);
+  expect("precision: no warning with 32-bit float", await evaluate("document.getElementById('precision-warning')?.textContent ?? null"),
+    !(await evaluate("!!document.getElementById('precision-warning')")) && (await evaluate("document.querySelectorAll('.choice-card.demanding .badge-warn').length")) === 2);
+  await click("document.getElementById('precision-float-point-f64-impl')");
+  await sleep(300);
+  expect("precision: high-performance boards only", await evaluate("document.getElementById('precision-warning')?.textContent"),
+    await evaluate("!!document.getElementById('precision-warning')"));
+  await evaluate("location.hash = '#/review/checks'");
+  await waitFor("document.querySelector('#section-checks .issue')", 10000);
+  const fixes = await evaluate("[...document.querySelectorAll('#section-checks .issue-warn, #section-checks .issue-error')].map(i => !!i.querySelector('.issue-fix'))");
+  expect("every check error and warning links to its fix", JSON.stringify(fixes), fixes.length > 0 && fixes.every(Boolean));
+  await click("document.querySelector('#section-checks .issue-warn .issue-fix, #section-checks .issue-error .issue-fix')");
+  await sleep(500);
+  expect("the fix link leads to the setting", await evaluate("location.hash"), (await evaluate("location.hash")) !== "#/review/checks");
+  // Spanish, then back to English (the browser's language is the default)
+  await setValue("document.getElementById('lang-picker')", "es");
+  await sleep(500);
+  const spanish = await evaluate("[...document.querySelectorAll('.step-label')].map(s => s.textContent).join(' | ')");
+  expect("the app in Spanish", spanish, spanish.includes("Placa") && spanish.includes("Revisar y compilar") && (await evaluate("document.documentElement.lang")) === "es");
+  await shot("12b-spanish");
+  await setValue("document.getElementById('lang-picker')", "en");
+  await sleep(500);
+  expect("back in English", await evaluate("document.querySelector('.step-label').textContent"), (await evaluate("document.querySelector('.step-label').textContent")) === "Board");
+
+  // RP2040 (last: it changes the configuration): the running printhor reboots into BOOTSEL over
+  // WebUSB, through its reset interface (the fake device records the request)
+  if (simPath) {
+    await send("Emulation.clearDeviceMetricsOverride");
+    await evaluate("location.hash = '#/board'");
+    await waitFor("document.querySelectorAll('.card.board').length > 0");
+    await click(`[...document.querySelectorAll('.card.board')].find(b => b.textContent.includes('SKR Pico'))`);
+    await sleep(300);
+    await evaluate("location.hash = '#/purpose'");
+    await waitFor("document.querySelectorAll('.choice-card').length === 5");
+    await click(byText(".choice-card", "FDM 3D printer"));
+    await sleep(300);
+    await evaluate("location.hash = '#/flash/console'");
+    const button = await waitFor("document.getElementById('usb-bootsel')", 10000);
+    await click("document.getElementById('usb-bootsel')");
+    await waitFor("window.__usbLog.some((e) => e && e.request === 1)", 5000);
+    const request = await evaluate("(() => { const s = window.__usbLog.find((e) => e && e.request === 1); return !!s && s.requestType === 'class' && s.recipient === 'interface' && s.index === 2 && s.value === 0 && window.__usbLog.includes('claim 2') })()");
+    expect("RP2040: reboot into BOOTSEL over WebUSB", await evaluate("JSON.stringify(window.__usbLog)"), button && request);
+    await shot("13-rp2040-bootsel");
+  }
+
+  // A real RP2040 flashed by the helper's picotool (opt-in: it replaces the firmware of the SKR
+  // Pico plugged in): build skr_pico_v1_fdm, then "Flash over USB with the helper"
+  if (withHelper && process.env.PICOTOOL_FLASH) {
+    await send("Emulation.clearDeviceMetricsOverride");
+    await evaluate("location.hash = '#/board'");
+    await waitFor("document.querySelectorAll('.card.board').length > 0");
+    await click(`[...document.querySelectorAll('.card.board')].find(b => b.textContent.includes('SKR Pico'))`);
+    await sleep(300);
+    await evaluate("location.hash = '#/purpose'");
+    await waitFor("document.querySelectorAll('.choice-card').length === 5");
+    await click(byText(".choice-card", "FDM 3D printer"));
+    await sleep(300);
+    await evaluate("location.hash = '#/review/build'");
+    await waitFor("document.getElementById('helper-build') && !document.getElementById('helper-build').disabled", 20000);
+    await click("document.getElementById('helper-build')");
+    await waitFor("document.getElementById('build-state')?.textContent === 'Building'", 30000);
+    await waitFor("document.getElementById('build-state')?.textContent !== 'Building'", 900000);
+    await waitFor("(document.querySelector('.build-result')?.textContent || '').includes('loaded for flashing')", 60000);
+    await evaluate("location.hash = '#/flash'");
+    const flashButton = await waitFor("document.getElementById('picotool-load')", 10000);
+    await click("document.getElementById('picotool-load')");
+    await waitFor("document.querySelector('.picotool-result')", 180000);
+    const result = await evaluate("document.querySelector('.picotool-result')?.textContent");
+    expect("RP2040 flashed by the helper's picotool", result, flashButton && !!(await evaluate("document.querySelector('.picotool-result.ok')")));
+    await evaluate("document.getElementById('picotool-flash').scrollIntoView()");
+    await evaluate("document.querySelector('.picotool-log')?.setAttribute('open', '')");
+    await sleep(300);
+    await shot("14-rp2040-picotool");
+  }
+
+  // Start over: a second click forgets the configuration, back to the board step
+  await send("Emulation.clearDeviceMetricsOverride");
+  await waitFor("document.getElementById('start-over')", 10000);
+  await click("document.getElementById('start-over')");
+  const asks = await evaluate("document.getElementById('start-over').textContent");
+  await click("document.getElementById('start-over')");
+  await sleep(500);
+  expect("start over (asks, then forgets the configuration)", `${asks} -> ${await evaluate("location.hash")}`,
+    /again/.test(asks) && (await evaluate("location.hash")) === "#/board" && !(await evaluate("!!document.querySelector('.card.board.selected')"))
+      && (await evaluate("document.querySelectorAll('.stepper .step.disabled').length")) === 7);
+
+  const errors = consoleLines.filter((l) => !l.startsWith("debug") && !l.startsWith("log"));
+  expect("console", errors.slice(0, 10).join("\n  ") || "(nothing)", errors.length === 0);
+  console.log(failures === 0 ? "ALL CHECKS PASSED" : `${failures} CHECK(S) FAILED`);
+} finally {
+  simSocket?.destroy();
+  sim?.kill();
+  ws?.close();
+  chrome.kill();
+  process.exit(failures === 0 ? 0 : 1);
+}

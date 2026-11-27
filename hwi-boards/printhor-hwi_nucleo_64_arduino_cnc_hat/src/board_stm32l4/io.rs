@@ -279,3 +279,68 @@ impl MotionI2c {
     pub async fn reset(&mut self) {
     }
 }
+
+cfg_if::cfg_if! {
+    if #[cfg(feature = "with-coolant")] {
+        /// On/off output with the PWM interface: the coolant enable of the CNC shield (A3: PB0, a
+        /// digital input of the shield). Any duty greater than zero turns the output on
+        pub struct OnOffPwm {
+            pin: embassy_stm32::gpio::Output<'static>,
+            duty: u32,
+            enabled: bool,
+        }
+
+        impl OnOffPwm {
+            pub fn new(pin: embassy_stm32::gpio::Output<'static>) -> Self {
+                Self { pin, duty: 0, enabled: false }
+            }
+
+            fn apply(&mut self) {
+                if self.enabled && self.duty > 0 {
+                    self.pin.set_high();
+                } else {
+                    self.pin.set_low();
+                }
+            }
+        }
+
+        impl printhor_hwa_common::traits::Pwm for OnOffPwm {
+            type Channel = ();
+            type Time = u32;
+            type Duty = u32;
+
+            fn disable(&mut self, _channel: Self::Channel) {
+                self.enabled = false;
+                self.apply();
+            }
+
+            fn enable(&mut self, _channel: Self::Channel) {
+                self.enabled = true;
+                self.apply();
+            }
+
+            fn get_period(&self) -> Self::Time {
+                0
+            }
+
+            fn get_duty(&self, _channel: Self::Channel) -> Self::Duty {
+                self.duty
+            }
+
+            fn get_max_duty(&self) -> Self::Duty {
+                100
+            }
+
+            fn set_duty(&mut self, _channel: Self::Channel, duty: Self::Duty) {
+                self.duty = duty.min(100);
+                self.apply();
+            }
+
+            fn set_period<P>(&mut self, _period: P)
+            where
+                P: Into<Self::Time>,
+            {
+            }
+        }
+    }
+}

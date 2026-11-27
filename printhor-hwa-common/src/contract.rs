@@ -4,6 +4,103 @@ use core::future;
 #[allow(unused)]
 use hwa::traits;
 
+/// Whether X is homed towards its maximum (see [HwiContract::HOMING_TO_MAX])
+#[cfg(feature = "with-x-axis")]
+#[const_env::env_item("X_HOME_TO_MAX")]
+const X_HOME_TO_MAX: bool = false;
+
+/// Whether Y is homed towards its maximum (see [HwiContract::HOMING_TO_MAX])
+#[cfg(feature = "with-y-axis")]
+#[const_env::env_item("Y_HOME_TO_MAX")]
+const Y_HOME_TO_MAX: bool = false;
+
+/// The default of [HwiContract::HOMING_TO_MAX], from `X_HOME_TO_MAX` and `Y_HOME_TO_MAX`
+#[allow(dead_code)]
+const HOMING_TO_MAX_FROM_ENV: hwa::CoordSel = const {
+    #[allow(unused_mut)]
+    let mut axes = hwa::CoordSel::empty();
+    #[cfg(feature = "with-x-axis")]
+    if X_HOME_TO_MAX {
+        axes = axes.union(hwa::CoordSel::X);
+    }
+    #[cfg(feature = "with-y-axis")]
+    if Y_HOME_TO_MAX {
+        axes = axes.union(hwa::CoordSel::Y);
+    }
+    axes
+};
+
+/// Whether the DIR signal of each motor is inverted (see [HwiContract::STEPPER_DIR_INVERTED])
+#[cfg(feature = "with-x-axis")]
+#[const_env::env_item("INVERT_X_DIR")]
+const INVERT_X_DIR: bool = false;
+#[cfg(feature = "with-y-axis")]
+#[const_env::env_item("INVERT_Y_DIR")]
+const INVERT_Y_DIR: bool = false;
+#[cfg(feature = "with-z-axis")]
+#[const_env::env_item("INVERT_Z_DIR")]
+const INVERT_Z_DIR: bool = false;
+#[cfg(feature = "with-e-axis")]
+#[const_env::env_item("INVERT_E_DIR")]
+const INVERT_E_DIR: bool = false;
+
+/// The default of [HwiContract::STEPPER_DIR_INVERTED], from `INVERT_X_DIR`, `INVERT_Y_DIR`,
+/// `INVERT_Z_DIR` and `INVERT_E_DIR`
+#[allow(dead_code)]
+const STEPPER_DIR_INVERTED_FROM_ENV: hwa::CoordSel = const {
+    #[allow(unused_mut)]
+    let mut motors = hwa::CoordSel::empty();
+    #[cfg(feature = "with-x-axis")]
+    if INVERT_X_DIR {
+        motors = motors.union(hwa::CoordSel::X);
+    }
+    #[cfg(feature = "with-y-axis")]
+    if INVERT_Y_DIR {
+        motors = motors.union(hwa::CoordSel::Y);
+    }
+    #[cfg(feature = "with-z-axis")]
+    if INVERT_Z_DIR {
+        motors = motors.union(hwa::CoordSel::Z);
+    }
+    #[cfg(feature = "with-e-axis")]
+    if INVERT_E_DIR {
+        motors = motors.union(hwa::CoordSel::E);
+    }
+    motors
+};
+
+/// Whether the signal of each end-stop is inverted (see [HwiContract::ENDSTOP_INVERTED])
+#[cfg(all(feature = "with-endstops", feature = "with-x-axis"))]
+#[const_env::env_item("X_ENDSTOP_INVERTED")]
+const X_ENDSTOP_INVERTED: bool = false;
+#[cfg(all(feature = "with-endstops", feature = "with-y-axis"))]
+#[const_env::env_item("Y_ENDSTOP_INVERTED")]
+const Y_ENDSTOP_INVERTED: bool = false;
+#[cfg(all(feature = "with-endstops", feature = "with-z-axis"))]
+#[const_env::env_item("Z_ENDSTOP_INVERTED")]
+const Z_ENDSTOP_INVERTED: bool = false;
+
+/// The default of [HwiContract::ENDSTOP_INVERTED], from `X_ENDSTOP_INVERTED`, `Y_ENDSTOP_INVERTED`
+/// and `Z_ENDSTOP_INVERTED`
+#[allow(dead_code)]
+const ENDSTOP_INVERTED_FROM_ENV: hwa::CoordSel = const {
+    #[allow(unused_mut)]
+    let mut axes = hwa::CoordSel::empty();
+    #[cfg(all(feature = "with-endstops", feature = "with-x-axis"))]
+    if X_ENDSTOP_INVERTED {
+        axes = axes.union(hwa::CoordSel::X);
+    }
+    #[cfg(all(feature = "with-endstops", feature = "with-y-axis"))]
+    if Y_ENDSTOP_INVERTED {
+        axes = axes.union(hwa::CoordSel::Y);
+    }
+    #[cfg(all(feature = "with-endstops", feature = "with-z-axis"))]
+    if Z_ENDSTOP_INVERTED {
+        axes = axes.union(hwa::CoordSel::Z);
+    }
+    axes
+};
+
 /// All boards must export a struct Called `Contract` at crate level implementing this trait
 pub trait HwiContract: Sized {
     //#region "Global common constants"
@@ -114,16 +211,65 @@ pub trait HwiContract: Sized {
 
             /// Homing offset in World Units ([hwa::HwiContract::WORLD_UNIT_MAGNITUDE])
             ///
-            /// Represent the world point reached when Homing performs
+            /// The world point of the end-stops (the minimum of the travel of each axis): where
+            /// the homing finds them. For an axis homed towards its maximum (see
+            /// [hwa::HwiContract::HOMING_TO_MAX]) it is still the minimum of its travel, and its
+            /// end-stop is at this point plus the world size ([hwa::HwiContract::DEFAULT_WORLD_SIZE_WU]).
+            ///
+            /// By default, 0 on every motion axis (all but E), overridable at build time with
+            /// `DEFAULT_WORLD_HOMING_POINT_WU_<AXIS>` on every board.
             const DEFAULT_WORLD_HOMING_POINT_WU: hwa::math::TVector<hwa::math::Real> = const {
-                hwa::math::TVector::new_with_coord(hwa::CoordSel::motion_relevant_axis(), hwa::make_optional_real!(0.0))
+                hwa::make_vector_real!(env = "DEFAULT_WORLD_HOMING_POINT_WU", x=0.0, y=0.0, z=0.0, a=0.0, b=0.0, c=0.0, i=0.0, j=0.0, k=0.0, u=0.0, v=0.0, w=0.0)
             };
 
-            /// Default probe offset (`M851`) in World Units: the probe position relative to the
-            /// nozzle, as Marlin's `NOZZLE_TO_PROBE_OFFSET` (a negative Z is a probe that triggers
-            /// below the nozzle). Applied at boot and by `M502`; `M500` persists a changed one.
+            /// The world axes whose end-stop is at the maximum of their travel, homed towards it
+            /// (Marlin's `X_HOME_DIR 1`, `Y_HOME_DIR 1`). Only X and Y: Z is always homed
+            /// downwards (its end-stop, or the probe). By default, from the build time
+            /// environment variables `X_HOME_TO_MAX` and `Y_HOME_TO_MAX` (`false` by default).
+            ///
+            /// The end-stops are always world (head) axes, also on Core-XY: the X end-stop is
+            /// triggered by the X of the head, whatever motors move it.
+            const HOMING_TO_MAX: hwa::CoordSel = HOMING_TO_MAX_FROM_ENV;
+
+            /// The motors whose DIR signal is inverted (as Marlin's `INVERT_X_DIR`...), on top of
+            /// what the board does: forward is the DIR level the board applies unless inverted
+            /// here. It depends on how each motor is wired. By default, from the build time
+            /// environment variables `INVERT_X_DIR`, `INVERT_Y_DIR`, `INVERT_Z_DIR` and
+            /// `INVERT_E_DIR` (`false` by default). A board that inverts the signals by itself
+            /// (from the same variables) overrides it with none.
+            ///
+            /// These are motors, not world axes: on Core-XY, X is the motor A (`X + Y`) and Y the
+            /// motor B (`X - Y`). See [hwa::kinematics::core_xy] for how to check the wiring.
+            const STEPPER_DIR_INVERTED: hwa::CoordSel = STEPPER_DIR_INVERTED_FROM_ENV;
+
+            /// The end-stops whose signal is inverted, as Marlin's `X_MIN_ENDSTOP_INVERTING`...: the
+            /// board reads a triggered end-stop as a high level (a normally open switch to the
+            /// signal, an optical or Hall sensor that pulls up), and an inverted one as a low level
+            /// (a normally closed switch, the safer wiring: a broken wire stops the axis). It
+            /// depends on the switch and its wiring. By default, from the build time environment
+            /// variables `X_ENDSTOP_INVERTED`, `Y_ENDSTOP_INVERTED` and `Z_ENDSTOP_INVERTED`
+            /// (`false` by default). `M119` reports the result: an end-stop TRIGGERED while nothing
+            /// presses it is inverted.
+            const ENDSTOP_INVERTED: hwa::CoordSel = ENDSTOP_INVERTED_FROM_ENV;
+
+            /// Default tool to probe offset (`M851`) in World Units: the probe position relative to
+            /// the tool tip (the nozzle, laser or spindle), as Marlin's `NOZZLE_TO_PROBE_OFFSET` (a
+            /// negative Z is a probe that triggers below the tool tip). Applied at boot and by
+            /// `M502`; `M500` persists a changed one. By default, 0 on every motion axis (all but E),
+            /// overridable at build time with `DEFAULT_PROBE_OFFSET_WU_<AXIS>` on every board.
             const DEFAULT_PROBE_OFFSET_WU: hwa::math::TVector<hwa::math::Real> = const {
-                hwa::math::TVector::new_with_coord(hwa::CoordSel::motion_relevant_axis(), hwa::make_optional_real!(0.0))
+                hwa::make_vector_real!(env = "DEFAULT_PROBE_OFFSET_WU", x=0.0, y=0.0, z=0.0, a=0.0, b=0.0, c=0.0, i=0.0, j=0.0, k=0.0, u=0.0, v=0.0, w=0.0)
+            };
+
+            /// The Z probe point in World Units: the X, Y where the probe touches the bed to home Z
+            /// (and where `G28` leaves the head), as Marlin's `Z_SAFE_HOMING_X_POINT` /
+            /// `Z_SAFE_HOMING_Y_POINT`: the head goes to this point minus the probe offset
+            /// ([hwa::HwiContract::DEFAULT_PROBE_OFFSET_WU]), within the travel. An axis without a
+            /// value: the center of its travel (none by default). Overridable at build time with
+            /// `DEFAULT_Z_PROBE_POINT_WU_X` / `_Y` on every board.
+            #[cfg(feature = "with-probe")]
+            const DEFAULT_Z_PROBE_POINT_WU: hwa::math::TVector<hwa::math::Real> = const {
+                hwa::make_vector_real!(env = "DEFAULT_Z_PROBE_POINT_WU")
             };
 
             /// Homing feed rate of each axis (World Units / second), as Marlin's
@@ -136,8 +282,11 @@ pub trait HwiContract: Sized {
             /// approach of X and Y; 1000 steps/s the descent of Z and 250 steps/s its slow one.
             ///
             /// The homing moves have no acceleration ramp: the motors start (and stop) at once
-            /// at this rate, so it must be within their start-stop range.
-            const HOMING_FEED_RATE_PS: hwa::math::TVector<hwa::math::Real> = hwa::math::TVector::new();
+            /// at this rate, so it must be within their start-stop range. Settable at build time
+            /// per axis with `HOMING_FEED_RATE_PS_<AXIS>` on every board.
+            const HOMING_FEED_RATE_PS: hwa::math::TVector<hwa::math::Real> = const {
+                hwa::make_vector_real!(env = "HOMING_FEED_RATE_PS")
+            };
 
             /// Speed-up of the step clock of the homing moves (1: the step frequencies of the homing
             /// sequence as they are).
@@ -202,7 +351,8 @@ pub trait HwiContract: Sized {
 
             /// Apply calculated min speed boundaries
             const CLAMP_MIN_SPEED: bool = true;
-            /// Apply calculated max feed rate boundaries
+            /// Apply calculated max feed rate boundaries (overridable at build time)
+            #[const_env::env_item("CLAMP_MAX_FEED_RATE")]
             const CLAMP_MAX_FEED_RATE: bool = true;
 
             /// Default max speed in Physical Units / second
@@ -220,7 +370,7 @@ pub trait HwiContract: Sized {
             /// changes at once at a junction, so the motors take that jump without any ramp: a
             /// jolt that excites the frame. Collinear junctions are not limited. `0`: only the
             /// projection limit (`v·cos θ`). Settable with `M205 X`.
-            const DEFAULT_CORNER_SPEED_CHANGE_PS: hwa::math::Real = hwa::make_real!(5.0);
+            const DEFAULT_CORNER_SPEED_CHANGE_PS: hwa::math::Real = hwa::make_real!(env = "DEFAULT_CORNER_SPEED_CHANGE_PS", 5.0);
 
             /// Servo outputs (`with-motion-broadcast`): the direction of each axis, `1` or `-1` for
             /// a servo mounted mirrored (e.g. the femur and tibia servos of two of the legs of a
@@ -264,9 +414,11 @@ pub trait HwiContract: Sized {
             /// Should be not very high, so capped to u8
             const SEGMENT_QUEUE_SIZE: u8;
 
-            /// The queue size of Step Planner RingBuffer
-            /// Should be not very high, so capped to u8
-            const U_SEGMENT_QUEUE_SIZE: u8 = 2;
+            /// The queue size of the step executor: micro-segment windows (step plans) computed
+            /// ahead of the step ticker. It must cover the longest time the stepper task can be
+            /// kept from computing the next window (planner runs, other tasks): `size / sampling
+            /// frequency` (4 windows: 40 ms at 100 Hz, 16 ms at 250 Hz). Capped to u8
+            const U_SEGMENT_QUEUE_SIZE: u8 = 4;
         }
     }
 
@@ -326,7 +478,7 @@ pub trait HwiContract: Sized {
 
             /// Default PID proportional constant (Marlin units: output in [0, 255] per ºC).
             ///
-            /// Defaults are the ones of a stock Creality Ender-3. Tune them with `M303`.
+            /// Defaults: usual values for a 24 V hot-end. Tune them with `M303`.
             const HOT_END_PID_KP: f32 = 21.73;
 
             /// Default PID integral constant (Marlin units: per second)
@@ -543,7 +695,7 @@ pub trait HwiContract: Sized {
     }
 
     cfg_if::cfg_if! {
-        if #[cfg(feature = "with-laser")] {
+        if #[cfg(feature = "with-laser-or-spindle")] {
             type LaserPwm: hwa::SyncMutexStrategy;
             type LaserPwmChannel: hwa::RawHwiResource + Copy;
         }
@@ -553,6 +705,15 @@ pub trait HwiContract: Sized {
         if #[cfg(feature = "with-fan-extra-1")] {
             type FanExtra1Pwm: hwa::SyncMutexStrategy;
             type FanExtra1PwmChannel: hwa::RawHwiResource;
+        }
+    }
+
+    cfg_if::cfg_if! {
+        if #[cfg(feature = "with-coolant")] {
+            /// The coolant output (M7/M8 on, M9 off). Switched by the step executor (ISR): a
+            /// critical section mutex
+            type CoolantPwm: hwa::SyncMutexStrategy;
+            type CoolantPwmChannel: hwa::RawHwiResource;
         }
     }
 
@@ -627,6 +788,22 @@ pub trait HwiContract: Sized {
         _core: Self::HighPriorityCore,
         token: embassy_executor::SpawnToken<S>,
     ) -> Result<(), ()>;
+
+    /// The core dedicated to the motion (`with-motion-core`), see [Self::launch_motion_core]
+    #[cfg(feature = "with-motion-core")]
+    type MotionCore;
+
+    /// Starts the motion core with its own executor and calls `init` there, with the spawner of
+    /// that executor: the motion planning and the stepping tasks are spawned on it, while the rest
+    /// (I/O, G-code parsing, heaters, drivers...) keep running on the main core. The step ticker
+    /// interrupt must be delivered to the motion core, whatever core starts or stops it.
+    ///
+    /// Everything `init` captures crosses to the other core: the controllers shared by both cores
+    /// must be built on multicore-safe (critical section) mutexes, which `Send` enforces.
+    #[cfg(feature = "with-motion-core")]
+    fn launch_motion_core<F>(core: Self::MotionCore, init: F)
+    where
+        F: FnOnce(embassy_executor::Spawner) + Send + 'static;
 }
 
 pub struct HwiContext<C>
@@ -708,10 +885,10 @@ where
     #[cfg(feature = "with-sd-card")]
     pub sd_card_block_device: C::SDCardBlockDevice,
 
-    #[cfg(feature = "with-laser")]
+    #[cfg(feature = "with-laser-or-spindle")]
     pub laser_pwm: hwa::StaticSyncController<C::LaserPwm>,
 
-    #[cfg(feature = "with-laser")]
+    #[cfg(feature = "with-laser-or-spindle")]
     pub laser_pwm_channel: C::LaserPwmChannel,
 
     #[cfg(feature = "with-fan-extra-1")]
@@ -720,9 +897,18 @@ where
     #[cfg(feature = "with-fan-extra-1")]
     pub fan_extra1_pwm_channel: C::FanExtra1PwmChannel,
 
+    #[cfg(feature = "with-coolant")]
+    pub coolant_pwm: hwa::StaticSyncController<C::CoolantPwm>,
+
+    #[cfg(feature = "with-coolant")]
+    pub coolant_pwm_channel: C::CoolantPwmChannel,
+
     #[cfg(feature = "with-eeprom")]
     pub eeprom: hwa::StaticAsyncController<C::EepromMutexStrategy>,
 
     #[cfg(feature = "with-motion-broadcast")]
     pub high_priority_core: C::HighPriorityCore,
+
+    #[cfg(feature = "with-motion-core")]
+    pub motion_core: C::MotionCore,
 }

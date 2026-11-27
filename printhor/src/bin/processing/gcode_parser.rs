@@ -18,13 +18,19 @@ use crate::processing::S;
 #[cfg(feature = "with-motion")]
 use crate::processing::SJ;
 #[allow(unused)]
-use crate::processing::{DSLT, ESC, PID, SBR, SFZ, SP, SPT, SR, ST};
+use crate::processing::{DSLT, ESC, PID, SBR, SFZ, SP, SPRT, SR, ST};
 #[cfg(feature = "with-arcs")]
 use crate::processing::ARC;
+// The I and J words of G2/G3 are the arc center (offsets from the start point), while with an I or
+// J axis they are coordinates of that axis in every other move: one G-code word with two meanings
+#[cfg(all(feature = "with-arcs", any(feature = "with-i-axis", feature = "with-j-axis")))]
+compile_error!(
+    "with-arcs is incompatible with the I/J axes (with-i-axis, with-j-axis): the I and J words of G2/G3 are the arc center"
+);
 #[cfg(feature = "with-beziers")]
 use crate::processing::BEZIER;
 #[cfg(feature = "with-pressure-advance")]
-use crate::processing::KT;
+use crate::processing::{DS, KT};
 #[cfg(feature = "with-input-shaping")]
 use crate::processing::DFTXY;
 use hwa::CommChannel;
@@ -249,6 +255,10 @@ where
                                         }
                                     }
                                 }
+                                // `StatusCommand` without `grbl-compat`, and the variants of the
+                                // optional async-gcode features (comments, parameters). With
+                                // `grbl-compat` and none of those, every variant is matched above
+                                #[allow(unreachable_patterns)]
                                 _ => {
                                     return Err(GCodeLineParserError::GCodeNotImplemented(
                                         self.current_line,
@@ -406,6 +416,10 @@ fn init_current(ch: char, frx: Option<(i32, u8)>) -> Option<GCodeValue> {
         #[cfg(feature = "with-motion")]
         ('g', Some((17, 0))) => Some(GCodeValue::G17),
         #[cfg(feature = "with-motion")]
+        ('g', Some((18, 0))) => Some(GCodeValue::G18),
+        #[cfg(feature = "with-motion")]
+        ('g', Some((19, 0))) => Some(GCodeValue::G19),
+        #[cfg(feature = "with-motion")]
         ('g', Some((21, 0))) => Some(GCodeValue::G21),
         #[cfg(feature = "with-motion")]
         ('g', Some((28, 0))) => Some(GCodeValue::G28(EXYZ::new())),
@@ -513,7 +527,7 @@ fn init_current(ch: char, frx: Option<(i32, u8)>) -> Option<GCodeValue> {
         #[cfg(feature = "with-motion")]
         ('m', Some((203, 0))) => Some(GCodeValue::M203(EXYZ::new())),
         #[cfg(feature = "with-motion")]
-        ('m', Some((204, 0))) => Some(GCodeValue::M204(SPT::new())),
+        ('m', Some((204, 0))) => Some(GCodeValue::M204(SPRT::new())),
         ('m', Some((205, 0))) => Some(GCodeValue::M205(EXYZ::new())),
         #[cfg(feature = "with-motion")]
         ('m', Some((206, 0))) => Some(GCodeValue::M206(EXYZ::new())),
@@ -548,18 +562,26 @@ fn init_current(ch: char, frx: Option<(i32, u8)>) -> Option<GCodeValue> {
         ('m', Some((800, 0))) => Some(GCodeValue::M800(SJ::new())),
         #[cfg(feature = "with-motion")]
         ('m', Some((801, 0))) => Some(GCodeValue::M801),
+        #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+        ('m', Some((802, 0))) => Some(GCodeValue::M802),
         #[cfg(feature = "with-motion")]
         ('m', Some((8621, 1))) => Some(GCodeValue::M862_1),
         #[cfg(feature = "with-motion")]
         ('m', Some((8623, 1))) => Some(GCodeValue::M862_3),
+        #[cfg(all(feature = "with-motion", not(feature = "with-pressure-advance")))]
+        ('m', Some((572, 0))) => Some(GCodeValue::M572),
+        #[cfg(all(feature = "with-motion", feature = "with-pressure-advance"))]
+        ('m', Some((572, 0))) => Some(GCodeValue::M572(DS::new())),
         #[cfg(all(feature = "with-motion", not(feature = "with-pressure-advance")))]
         ('m', Some((900, 0))) => Some(GCodeValue::M900),
         #[cfg(all(feature = "with-motion", feature = "with-pressure-advance"))]
         ('m', Some((900, 0))) => Some(GCodeValue::M900(KT::new())),
         #[cfg(all(feature = "with-motion", feature = "with-input-shaping"))]
         ('m', Some((593, 0))) => Some(GCodeValue::M593(DFTXY::new())),
-        #[cfg(feature = "with-motion")]
+        #[cfg(all(feature = "with-motion", not(feature = "with-trinamic")))]
         ('m', Some((907, 0))) => Some(GCodeValue::M907),
+        #[cfg(all(feature = "with-motion", feature = "with-trinamic"))]
+        ('m', Some((907, 0))) => Some(GCodeValue::M907(EXYZ::new())),
         ('m', Some((999, 0))) => Some(GCodeValue::M999),
         _ => None,
     }
@@ -658,6 +680,7 @@ fn update_current(
         GCodeValue::G2(arc) | GCodeValue::G3(arc) => match ch {
             'i' => set_word(&mut arc.i, 'i', ch, frx),
             'j' => set_word(&mut arc.j, 'j', ch, frx),
+            'k' => set_word(&mut arc.k, 'k', ch, frx),
             'r' => set_word(&mut arc.r, 'r', ch, frx),
             _ => update_efsxyz(&mut arc.coords, ch, frx),
         },
@@ -688,10 +711,13 @@ fn update_current(
         | GCodeValue::M851(coord) => {
             update_exyz(coord, ch, frx)
         }
+        #[cfg(all(feature = "with-motion", feature = "with-trinamic"))]
+        GCodeValue::M907(coord) => update_exyz(coord, ch, frx),
         #[cfg(feature = "with-motion")]
         GCodeValue::M204(p) => {
             set_word(&mut p.s, 's', ch, frx);
             set_word(&mut p.p, 'p', ch, frx);
+            set_word(&mut p.r, 'r', ch, frx);
             set_word(&mut p.t, 't', ch, frx);
         }
         #[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
@@ -705,6 +731,11 @@ fn update_current(
         GCodeValue::M900(p) => {
             set_word(&mut p.k, 'k', ch, frx);
             set_word(&mut p.t, 't', ch, frx);
+        }
+        #[cfg(all(feature = "with-motion", feature = "with-pressure-advance"))]
+        GCodeValue::M572(p) => {
+            set_word(&mut p.d, 'd', ch, frx);
+            set_word(&mut p.s, 's', ch, frx);
         }
         #[cfg(all(feature = "with-motion", feature = "with-input-shaping"))]
         GCodeValue::M593(p) => {
@@ -1001,7 +1032,8 @@ fn update_current(
             ('j', Some(val)) => {
                 param.j.replace(helpers::to_fixed(val));
             }
-            _ => {}
+            // The per-axis jerk (`J` is always the jerk of every motion axis, above)
+            _ => update_exyz(&mut param.axes, ch, frx),
         },
         _ => {}
     }
@@ -1603,6 +1635,26 @@ mod tests {
         );
     }
 
+    /// The plane selection (G17/G18/G19) and the K offset of the arcs (G18/G19)
+    #[cfg(all(feature = "with-arcs", feature = "with-z-axis"))]
+    #[futures_test::test]
+    async fn test_planes_and_k_offsets() {
+        let stream = BufferStream::new("G18\nG2 X10 Z5 I5 K-2.5 F300\nG19\nG17\n".as_bytes().to_vec().into());
+        let mut parser = GCodeLineParser::new(stream);
+        let mut next = async || parser.next_gcode(CommChannel::Internal).await.expect("parsed").value;
+        assert!(matches!(next().await, GCodeValue::G18));
+        match next().await {
+            GCodeValue::G2(arc) => {
+                let r = |v: f32| Some(hwa::math::Real::from_f32(v));
+                assert_eq!((arc.i, arc.j, arc.k, arc.r), (r(5.0), None, r(-2.5), None));
+                assert_eq!((arc.coords.x, arc.coords.z), (r(10.0), r(5.0)));
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+        assert!(matches!(next().await, GCodeValue::G19));
+        assert!(matches!(next().await, GCodeValue::G17));
+    }
+
     #[cfg(feature = "with-beziers")]
     #[futures_test::test]
     async fn test_g5() {
@@ -1617,6 +1669,29 @@ mod tests {
                 assert_eq!(bz.coords.f, r(600.0));
             }
             other => panic!("unexpected {:?}", other),
+        }
+    }
+
+    /// GRBL system commands (`grbl-compat`): `$I` (and `$`, `$$`) is the build info request, and
+    /// the next line is parsed as usual
+    #[cfg(feature = "grbl-compat")]
+    #[futures_test::test]
+    async fn test_grbl_system_commands() {
+        for line in ["$I\n", "$\n", "$$\n"] {
+            let stream = BufferStream::new(alloc::format!("{}M105\n", line).as_bytes().to_vec().into());
+            let mut parser = GCodeLineParser::new(stream);
+            assert_eq!(
+                parser.next_gcode(CommChannel::Internal).await.map(|g| g.value),
+                Ok(GCodeValue::GRBLCmd),
+                "{:?}",
+                line
+            );
+            assert_eq!(
+                parser.next_gcode(CommChannel::Internal).await.map(|g| g.value),
+                Ok(GCodeValue::M105),
+                "after {:?}",
+                line
+            );
         }
     }
 
@@ -1684,6 +1759,20 @@ mod tests {
         let mut expected = SJ::new();
         expected.s = Some(hwa::math::ZERO);
         expected.j = Some(hwa::math::Real::from_lit(50000, 0));
+        assert_eq!(
+            parser.next_gcode(CommChannel::Internal).await,
+            Ok(GCodeCmd::new(0, None, GCodeValue::M800(expected)))
+        )
+    }
+
+    #[cfg(all(feature = "with-motion", feature = "with-x-axis", feature = "with-z-axis"))]
+    #[futures_test::test]
+    async fn test_m800_jerk_per_axis() {
+        let stream = BufferStream::new("M800 X40000 Z2000\n".as_bytes().to_vec().into());
+        let mut parser = GCodeLineParser::new(stream);
+        let mut expected = SJ::new();
+        expected.axes.x = Some(hwa::math::Real::from_lit(40000, 0));
+        expected.axes.z = Some(hwa::math::Real::from_lit(2000, 0));
         assert_eq!(
             parser.next_gcode(CommChannel::Internal).await,
             Ok(GCodeCmd::new(0, None, GCodeValue::M800(expected)))
@@ -1942,6 +2031,14 @@ mod tests {
                 GCodeValue::M900(p) => assert!(p.k.is_none() && p.t.is_none()),
                 other => panic!("{:?}", other),
             }
+            match parse("M572 D0 S0.045\n").await {
+                GCodeValue::M572(p) => assert!(p.s == Some(hwa::math::Real::new(45, 3)) && p.d == zero),
+                other => panic!("{:?}", other),
+            }
+            match parse("M572\n").await {
+                GCodeValue::M572(p) => assert!(p.s.is_none() && p.d.is_none()),
+                other => panic!("{:?}", other),
+            }
         }
         #[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
         match parse("M200 D2.85 S1 L5 T0\n").await {
@@ -2105,6 +2202,14 @@ mod tests {
             .next_gcode(CommChannel::Internal)
             .await
             .expect("M900 OK");
+
+        let stream = BufferStream::new("M572\n".as_bytes().to_vec().into());
+        let mut parser = GCodeLineParser::new(stream);
+        let _ = parser.gcode_line();
+        parser
+            .next_gcode(CommChannel::Internal)
+            .await
+            .expect("M572 OK");
 
         let stream = BufferStream::new("M907\n".as_bytes().to_vec().into());
         let mut parser = GCodeLineParser::new(stream);
@@ -2401,6 +2506,112 @@ mod tests {
         let mut parser = GCodeLineParser::new(stream);
         let range = parser.next_raw_line(&mut buf).await.expect("valid checksum");
         assert_eq!(&buf[range], b"M105");
+    }
+
+    /// Parses a single line
+    async fn parse_one(line: &[u8]) -> Result<GCodeValue, GCodeLineParserError> {
+        let stream = BufferStream::new(line.to_vec().into());
+        let mut parser = GCodeLineParser::new(stream);
+        parser.next_gcode(CommChannel::Internal).await.map(|cmd| cmd.value)
+    }
+
+    /// The codes without words, and the words a code does not take (ignored, as Marlin)
+    #[futures_test::test]
+    async fn codes_without_words_and_ignored_words() {
+        assert!(matches!(parse_one(b"M79\n").await, Ok(GCodeValue::M79)));
+        assert!(matches!(parse_one(b"M119\n").await, Ok(GCodeValue::M119)));
+        #[cfg(feature = "with-motion")]
+        {
+            // M18 is M84
+            assert!(matches!(parse_one(b"M18\n").await, Ok(GCodeValue::M84)));
+            assert!(matches!(parse_one(b"M801\n").await, Ok(GCodeValue::M801)));
+            #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+            assert!(matches!(parse_one(b"M802\n").await, Ok(GCodeValue::M802)));
+        }
+        #[cfg(feature = "with-probe")]
+        {
+            match parse_one(b"M280 P0 S90\n").await {
+                Ok(GCodeValue::M280(sp)) => {
+                    assert_eq!((sp.p, sp.s), (Some(hwa::math::ZERO), Some(hwa::math::Real::from_f32(90.0))))
+                }
+                other => panic!("unexpected {:?}", other),
+            }
+            assert!(matches!(parse_one(b"M401\n").await, Ok(GCodeValue::M401)));
+            assert!(matches!(parse_one(b"M402\n").await, Ok(GCodeValue::M402)));
+        }
+        // A path that is not a text: none
+        #[cfg(feature = "with-sd-card")]
+        assert!(matches!(parse_one(b"M20 F5\n").await, Ok(GCodeValue::M20(None, false))));
+        let mut ignored: alloc::vec::Vec<&[u8]> =
+            alloc::vec![b"M37 Q1\n", b"M211 Q1\n", b"M220 Q1\n", b"M221 Q1\n", b"M110 Q1\n", b"G4 Q1\n"];
+        #[cfg(feature = "with-hot-end")]
+        ignored.push(b"M104 Q1\n");
+        #[cfg(feature = "with-hot-bed")]
+        ignored.extend_from_slice(&[b"M140 Q1\n", b"M503 Q1\n"]);
+        #[cfg(feature = "with-motion")]
+        ignored.push(b"M800 Q1\n");
+        #[cfg(all(feature = "with-motion", feature = "with-probe", feature = "with-z-axis"))]
+        ignored.push(b"G30 Q1\n");
+        for line in ignored {
+            assert!(parse_one(line).await.is_ok(), "{:?}", core::str::from_utf8(line));
+        }
+    }
+
+    /// The words of the axes beyond X/Y/Z/E (a legged robot has nine more joints): homing flags
+    /// and per axis settings
+    #[cfg(all(
+        feature = "with-motion",
+        feature = "with-a-axis", feature = "with-b-axis", feature = "with-c-axis",
+        feature = "with-i-axis", feature = "with-j-axis", feature = "with-k-axis",
+        feature = "with-u-axis", feature = "with-v-axis", feature = "with-w-axis"
+    ))]
+    #[futures_test::test]
+    async fn the_words_of_the_extra_axes() {
+        let real = |v: f32| Some(hwa::math::Real::from_f32(v));
+        match parse_one(b"G28 A B C I J K U V W\n").await {
+            Ok(GCodeValue::G28(c)) => {
+                assert_eq!([c.a, c.b, c.c, c.i, c.j, c.k, c.u, c.v, c.w], [Some(hwa::math::ZERO); 9])
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+        match parse_one(b"M203 A1 B2 C3 I4 J5 K6 U7 V8 W9\n").await {
+            Ok(GCodeValue::M203(c)) => assert_eq!(
+                [c.a, c.b, c.c, c.i, c.j, c.k, c.u, c.v, c.w],
+                [real(1.0), real(2.0), real(3.0), real(4.0), real(5.0), real(6.0), real(7.0), real(8.0), real(9.0)]
+            ),
+            other => panic!("unexpected {:?}", other),
+        }
+    }
+
+    /// The failures of the lines that can not be read: a text that is not UTF-8, or too long
+    #[futures_test::test]
+    async fn texts_that_can_not_be_read() {
+        assert_eq!(
+            parse_one(b"M117 \xff\xfe\n").await,
+            Err(GCodeLineParserError::ParseError(0, ParseFailure::InvalidUtf8))
+        );
+        let long = alloc::format!("M117 {}\n", "x".repeat(300));
+        assert_eq!(
+            parse_one(long.as_bytes()).await,
+            Err(GCodeLineParserError::ParseError(0, ParseFailure::TooLong))
+        );
+    }
+
+    /// The lines stored without being executed (M28): trimmed, empty, longer than the buffer, and
+    /// the end of the stream
+    #[futures_test::test]
+    async fn raw_lines_trimmed_too_long_and_eof() {
+        let mut buf = [0u8; 16];
+        for (line, expected) in [
+            ("G1 X1   \n", Ok(0..5)),
+            ("  \n", Ok(2..2)),
+            ("G1 X1 Y2 Z3 E4 F5 S6\n", Err(GCodeLineParserError::ParseError(0, ParseFailure::TooLong))),
+            ("", Err(GCodeLineParserError::EOF)),
+        ] {
+            let stream = BufferStream::new(line.as_bytes().to_vec().into());
+            let mut parser = GCodeLineParser::new(stream);
+            assert_eq!(parser.next_raw_line(&mut buf).await, expected, "{:?}", line);
+        }
     }
 
     #[test]

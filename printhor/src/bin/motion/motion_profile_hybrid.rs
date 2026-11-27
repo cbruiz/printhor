@@ -94,7 +94,11 @@ const PEAK_VELOCITY_MAX_ITER: u32 = 24;
 /// Relative tolerance of the peak velocity solver (distance, and the step of its variable). For a
 /// 0.5 mm segment it is 0.5 nm. The solution is then lowered by twice as much, so that the
 /// undershoot (absorbed in the cruise phase, the end position stays exact) is never an overshoot.
-const PEAK_VELOCITY_REL_TOL: Real = Real::from_f32(1.0e-6);
+/// A function, not a `const`: the 128-bit fixed point backend has no `const` constructor
+#[inline]
+fn peak_velocity_rel_tol() -> Real {
+    Real::from_f32(1.0e-6)
+}
 
 #[cfg(test)]
 std::thread_local! {
@@ -463,7 +467,7 @@ impl RampK {
         }
         let x_lo = q / (p * self.inv_j * math::HALF + x_up * x_up);
         let mut x = (x_up + x_lo) * math::HALF;
-        let tol_s = s * PEAK_VELOCITY_REL_TOL;
+        let tol_s = s * peak_velocity_rel_tol();
         for _ in 0..PEAK_VELOCITY_MAX_ITER {
             #[cfg(test)]
             PEAK_SOLVER_ITERATIONS.with(|c| c.set(c.get() + 1));

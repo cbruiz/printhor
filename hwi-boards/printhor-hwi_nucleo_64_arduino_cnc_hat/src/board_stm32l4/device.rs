@@ -35,8 +35,11 @@ cfg_if::cfg_if! {
         pub struct StepActuator {
             pub all_enable_pin: embassy_stm32::gpio::Output<'static>, // D8
 
+            #[cfg(feature = "with-endstops")]
             pub x_endstop_pin: embassy_stm32::gpio::Input<'static>, // D9
+            #[cfg(feature = "with-endstops")]
             pub y_endstop_pin: embassy_stm32::gpio::Input<'static>, // D10
+            #[cfg(feature = "with-endstops")]
             pub z_endstop_pin: embassy_stm32::gpio::Input<'static>, // D11
 
             pub x_step_pin: embassy_stm32::gpio::Output<'static>, // D2
@@ -144,6 +147,7 @@ cfg_if::cfg_if! {
                     // The CNC Hat has no E driver: nothing to do (never panics)
                 }
             }
+            #[cfg(feature = "with-endstops")]
             fn endstop_triggered(&mut self, _channels: hwa::CoordSel) -> bool {
                 #[allow(unused_mut)]
                 let mut triggered = false;
@@ -183,13 +187,14 @@ cfg_if::cfg_if! {
 
 cfg_if::cfg_if!{
     if #[cfg(feature = "with-fan-layer")] {
+        /// The layer fan PWM: TIM2 CH1 on PA15
         pub type PwmFanLayer = embassy_stm32::timer::simple_pwm::SimplePwm<'static, embassy_stm32::peripherals::TIM2>;
-        pub type PwmFanChannel = embassy_stm32::timer::Channel;
+        pub type FanLayerPwmChannel = embassy_stm32::timer::Channel;
     }
 }
 
 cfg_if::cfg_if!{
-    if #[cfg(feature = "with-laser")] {
+    if #[cfg(feature = "with-laser-or-spindle")] {
         pub type PwmLaser = embassy_stm32::timer::simple_pwm::SimplePwm<'static, embassy_stm32::peripherals::TIM8>;
         pub type PwmLaserChannel = embassy_stm32::timer::Channel;
     }
@@ -225,5 +230,13 @@ cfg_if::cfg_if!{
         //pub type HotBedPwm = HotEndHotBedPwm;
         pub type HotBedAdcPin = HotEndHotBedAdcPin; //embassy_stm32::peripherals::PC3;
         pub type HotBedPwmChannel = embassy_stm32::timer::Channel;
+    }
+}
+
+cfg_if::cfg_if! {
+    if #[cfg(feature = "with-coolant")] {
+        /// The coolant enable of the CNC shield (A3: PB0), on/off
+        pub type PwmCoolant = super::io::OnOffPwm;
+        pub type CoolantPwmChannel = ();
     }
 }

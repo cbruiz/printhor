@@ -1,0 +1,34 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/studio-core",
+    "crates/studio-extract",
+    "crates/studio-helper",
+    "crates/studio-web",
+]
+# The web front-end only builds for wasm32-unknown-unknown (with Trunk): `cargo test` at the root
+# skips it
+default-members = [
+    "crates/studio-core",
+    "crates/studio-extract",
+    "crates/studio-helper",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/cbruiz/printhor"
+rust-version = "1.88"
+
+[workspace.dependencies]
+studio-core = { path = "crates/studio-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+object = { version = "0.41", default-features = false, features = ["read_core", "elf"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1

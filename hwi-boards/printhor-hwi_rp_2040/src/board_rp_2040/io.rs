@@ -1,144 +1,6 @@
 #[cfg(feature = "with-serial-usb")]
-pub mod serial_usb {
-    use printhor_hwa_common as hwa;
-    use hwa::HwiContract;
-    use super::super::device::SerialUsbDriver;
+pub(crate) use crate::serial_usb;
 
-    pub type SerialUsbSender = embassy_usb::class::cdc_acm::Sender<'static, SerialUsbDriver>;
-    pub type SerialUsbReceiver = embassy_usb::class::cdc_acm::Receiver<'static, SerialUsbDriver>;
-
-    pub struct SerialUsbDevice {
-        pub builder: Option<embassy_usb::Builder<'static, SerialUsbDriver>>,
-        pub sender: SerialUsbSender,
-        pub receiver: SerialUsbReceiver,
-    }
-
-    #[embassy_executor::task(pool_size = 1)]
-    pub async fn serial_usb_task(mut usb: embassy_usb::UsbDevice<'static, SerialUsbDriver>) -> ! {
-        hwa::debug!("Running serial usb task...");
-        usb.run().await;
-    }
-
-    impl SerialUsbDevice {
-        pub fn new(driver: SerialUsbDriver) -> Self {
-            let mut config = embassy_usb::Config::new(0xc0de, 0xcafe);
-            config.manufacturer = Some("Printhor");
-            config.product = Some("Printhor USBSerial");
-            config.serial_number = Some("printhor0");
-
-            config.device_class = 0xEF;
-            config.device_sub_class = 0x02;
-            config.device_protocol = 0x01;
-            config.composite_with_iads = true;
-            type UsbConfigDescriptorType = [u8; 256];
-            let config_descriptor =
-                hwa::make_static_ref!("UsbConfigDescriptor", UsbConfigDescriptorType, [0; 256]);
-            type UsbBOSDescriptorType = [u8; 256];
-            let bos_descriptor =
-                hwa::make_static_ref!("UsbBOSDescriptor", UsbBOSDescriptorType, [0; 256]);
-            type UsbMSOSDescriptorType = [u8; 256];
-            let m_sos_descriptor =
-                hwa::make_static_ref!("UsbMSOSDescriptor", UsbMSOSDescriptorType, [0; 256]);
-            type UsbControlBuffType = [u8; 64];
-            let control_buf =
-                hwa::make_static_ref!("UsbMSOSDescriptor", UsbControlBuffType, [0; 64]);
-
-            let state = hwa::make_static_ref!(
-                "UsbCDCACMState",
-                embassy_usb::class::cdc_acm::State,
-                embassy_usb::class::cdc_acm::State::new(),
-            );
-
-            let mut builder = embassy_usb::Builder::new(
-                driver,
-                config,
-                config_descriptor,
-                bos_descriptor,
-                m_sos_descriptor,
-                control_buf,
-            );
-
-            // Create classes on the builder.
-            let class = embassy_usb::class::cdc_acm::CdcAcmClass::new(&mut builder, state, 64);
-
-            let (sender, receiver) = class.split();
-
-            Self {
-                builder: Some(builder),
-                sender,
-                receiver,
-            }
-        }
-
-        pub fn spawn(&mut self, spawner: embassy_executor::Spawner) {
-            self.builder
-                .take()
-                .map(|builder| match serial_usb_task(builder.build()) {
-                    Ok(token) => spawner.spawn(token),
-                    Err(_) => {
-                        panic!("Unable to spawn USB task")
-                    }
-                });
-        }
-
-        pub fn split(self) -> (SerialUsbReceiver, SerialUsbSender) {
-            (self.receiver, self.sender)
-        }
-    }
-
-    pub struct SerialUsbInputStream {
-        receiver: embassy_usb::class::cdc_acm::Receiver<'static, SerialUsbDriver>,
-        buffer: [u8; <crate::Contract as HwiContract>::SERIAL_USB_PACKET_SIZE],
-        bytes_read: u8,
-        current_byte_index: u8,
-    }
-
-    impl SerialUsbInputStream {
-        pub fn new(receiver: SerialUsbReceiver) -> Self {
-            Self {
-                receiver,
-                buffer: [0; <crate::Contract as HwiContract>::SERIAL_USB_PACKET_SIZE],
-                bytes_read: 0,
-                current_byte_index: 0,
-            }
-        }
-    }
-
-    impl async_gcode::ByteStream for SerialUsbInputStream {
-        type Item = Result<u8, async_gcode::Error>;
-
-        async fn next(&mut self) -> Option<Self::Item> {
-            if self.current_byte_index < self.bytes_read {
-                let byte = self.buffer[self.current_byte_index as usize];
-                self.current_byte_index += 1;
-                Some(Ok(byte))
-            } else {
-                self.current_byte_index = 0;
-                self.bytes_read = 0;
-                self.receiver.wait_connection().await;
-
-                let r = self.receiver.read_packet(&mut self.buffer).await;
-                match r {
-                    Ok(n) => {
-                        self.bytes_read = n as u8;
-                        if n > 0 {
-                            let byte = self.buffer[self.current_byte_index as usize];
-                            self.current_byte_index += 1;
-                            Some(Ok(byte))
-                        } else {
-                            None
-                        }
-                    }
-                    Err(_e) => None,
-                }
-            }
-        }
-
-        async fn recovery_check(&mut self) {
-
-        }
-    }
-}
 #[cfg(feature = "with-serial-port-1")]
 pub mod serial_port_1 {
     use embedded_io_async::ErrorType;
@@ -278,5 +140,237 @@ pub mod serial_port_2 {
         async fn recovery_check(&mut self) {
             // Optional. Needed when io is susceptible to need reestablished or reset
         }
+    }
+}
+#[cfg(feature = "with-i2c")]
+pub mod motion_i2c {
+    use printhor_hwa_common as hwa;
+    use hwa::HwiContract;
+    use embassy_time::{Duration, Instant, with_timeout};
+    use embedded_hal_async::i2c::{ErrorKind, ErrorType, Operation, SevenBitAddress};
+
+    pub type I2cBus = embassy_rp::i2c::I2c<'static, embassy_rp::peripherals::I2C0, embassy_rp::i2c::Async>;
+
+    /// The longest transfer: the 16 channels of a PCA9685 (register address + 64 bytes)
+    const MAX_TRANSFER_BYTES: u64 = 70;
+
+    /// After a timeout, the transfers fail at once during this time (the bus is down): the
+    /// callers do not wait the timeout again and again
+    const BUS_DOWN_BACKOFF: Duration = Duration::from_secs(1);
+
+    /// The errors of [BoundedI2c]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[cfg_attr(feature = "with-defmt", derive(defmt::Format))]
+    pub enum BoundedI2cError {
+        /// The transfer ended with an error (e.g. no acknowledge: no device)
+        Bus(embassy_rp::i2c::Error),
+        /// The transfer did not end in time (e.g. SCL held low): the controller was reset
+        Timeout,
+        /// Not attempted: the bus timed out less than [BUS_DOWN_BACKOFF] ago
+        BusDown,
+    }
+
+    impl embedded_hal_async::i2c::Error for BoundedI2cError {
+        fn kind(&self) -> ErrorKind {
+            match self {
+                BoundedI2cError::Bus(e) => embedded_hal_async::i2c::Error::kind(e),
+                BoundedI2cError::Timeout | BoundedI2cError::BusDown => ErrorKind::Other,
+            }
+        }
+    }
+
+    /// The I2C bus with every transfer bounded in time. The embassy-rp driver has no timeout: a
+    /// bus held low (a device stuck in a transfer, a missing pull-up) would block its user forever.
+    /// On a timeout, the bus is recovered (see [recover_bus]) and the controller is reset and
+    /// configured again (`reinit`), and the transfers fail at once for [BUS_DOWN_BACKOFF]
+    pub struct BoundedI2c {
+        bus: I2cBus,
+        reinit: fn() -> I2cBus,
+        timeout: Duration,
+        down_until: Option<Instant>,
+    }
+
+    impl BoundedI2c {
+        /// `bus` at `frequency_hz`. `reinit` recovers the bus and creates the driver again
+        pub fn new(bus: I2cBus, frequency_hz: u32, reinit: fn() -> I2cBus) -> Self {
+            // Twice the longest transfer (9 clocks per byte), plus 2 ms
+            let transfer_us = MAX_TRANSFER_BYTES * 9 * 1_000_000 / frequency_hz.max(1) as u64;
+            Self {
+                bus,
+                reinit,
+                timeout: Duration::from_micros(2 * transfer_us + 2_000),
+                down_until: None,
+            }
+        }
+
+        fn check_up(&mut self) -> Result<(), BoundedI2cError> {
+            match self.down_until {
+                Some(until) if Instant::now() < until => Err(BoundedI2cError::BusDown),
+                _ => {
+                    self.down_until = None;
+                    Ok(())
+                }
+            }
+        }
+
+        /// The outcome of a bounded transfer (`None`: timed out)
+        fn finish(
+            &mut self,
+            outcome: Option<Result<(), embassy_rp::i2c::Error>>,
+        ) -> Result<(), BoundedI2cError> {
+            match outcome {
+                Some(result) => result.map_err(BoundedI2cError::Bus),
+                None => {
+                    hwa::warn!("[BoundedI2c] Transfer timeout: resetting the bus");
+                    // The transfer was cut in the middle: the controller state is unknown
+                    self.bus = (self.reinit)();
+                    self.down_until = Some(Instant::now() + BUS_DOWN_BACKOFF);
+                    Err(BoundedI2cError::Timeout)
+                }
+            }
+        }
+    }
+
+    impl ErrorType for BoundedI2c {
+        type Error = BoundedI2cError;
+    }
+
+    impl embedded_hal_async::i2c::I2c<SevenBitAddress> for BoundedI2c {
+        async fn read(&mut self, address: u8, read: &mut [u8]) -> Result<(), Self::Error> {
+            self.check_up()?;
+            let outcome = with_timeout(self.timeout, embedded_hal_async::i2c::I2c::read(&mut self.bus, address, read)).await.ok();
+            self.finish(outcome)
+        }
+
+        async fn write(&mut self, address: u8, write: &[u8]) -> Result<(), Self::Error> {
+            self.check_up()?;
+            let outcome = with_timeout(self.timeout, embedded_hal_async::i2c::I2c::write(&mut self.bus, address, write)).await.ok();
+            self.finish(outcome)
+        }
+
+        async fn write_read(&mut self, address: u8, write: &[u8], read: &mut [u8]) -> Result<(), Self::Error> {
+            self.check_up()?;
+            let outcome = with_timeout(self.timeout, embedded_hal_async::i2c::I2c::write_read(&mut self.bus, address, write, read)).await.ok();
+            self.finish(outcome)
+        }
+
+        async fn transaction(&mut self, address: u8, operations: &mut [Operation<'_>]) -> Result<(), Self::Error> {
+            self.check_up()?;
+            let outcome = with_timeout(self.timeout, embedded_hal_async::i2c::I2c::transaction(&mut self.bus, address, operations)).await.ok();
+            self.finish(outcome)
+        }
+    }
+
+    /// Frees a bus held by a device (I2C-bus specification, 3.1.16): a device cut in the middle of
+    /// a transfer keeps SDA low until it gets the clocks of the rest of its byte (9 at most), then
+    /// a STOP condition resets every device. The pins are driven as open drain GPIOs meanwhile
+    /// (~0.2 ms, blocking). A bus whose SCL is held low can not be recovered
+    pub fn recover_bus(
+        scl: embassy_rp::Peri<'static, embassy_rp::gpio::AnyPin>,
+        sda: embassy_rp::Peri<'static, embassy_rp::gpio::AnyPin>,
+        frequency_hz: u32,
+    ) {
+        use embassy_rp::gpio::{Level, OutputOpenDrain};
+        let half_period = Duration::from_micros((500_000 / frequency_hz.max(1) as u64).max(5));
+        let mut scl = OutputOpenDrain::new(scl, Level::High);
+        let mut sda = OutputOpenDrain::new(sda, Level::High);
+        scl.set_pullup(true);
+        sda.set_pullup(true);
+        embassy_time::block_for(half_period);
+        for _ in 0..9 {
+            if sda.is_high() {
+                break;
+            }
+            scl.set_low();
+            embassy_time::block_for(half_period);
+            scl.set_high();
+            embassy_time::block_for(half_period);
+        }
+        // STOP: SDA rises while SCL is high
+        scl.set_low();
+        sda.set_low();
+        embassy_time::block_for(half_period);
+        scl.set_high();
+        embassy_time::block_for(half_period);
+        sda.set_high();
+        embassy_time::block_for(half_period);
+        if scl.is_low() || sda.is_low() {
+            hwa::warn!("[BoundedI2c] The bus is still held low");
+        }
+    }
+
+    /// A PCA9685 (16 servo channels at 50 Hz) on I2C0: the motion broadcast sender. Each axis
+    /// drives the channel of its index, as on the Nucleo-64 boards
+    pub struct MotionI2c {
+        pwm: pwm_pca9685::Pca9685<BoundedI2c>,
+        state: [pwm_pca9685::ChannelOnOffControl; 16],
+    }
+
+    impl MotionI2c {
+        /// Sets every servo to the homing point and starts the PWM. Every transfer is bounded
+        /// ([BoundedI2c]): a missing PCA9685 or a broken bus does not hold the start-up
+        pub async fn new(i2c: BoundedI2c) -> Self {
+            let address = pwm_pca9685::Address::from((false, false, false, false, false, false));
+            let pwm = pwm_pca9685::Pca9685::new(i2c, address).unwrap();
+
+            // 25 MHz / (4096 * (126 + 1)) ~= 48 Hz: the period of the analog servos
+            const PRESCALE: u8 = 126;
+
+            let mut instance = Self {
+                pwm,
+                state: [pwm_pca9685::ChannelOnOffControl {
+                    on: 0,
+                    off: 0,
+                    full_on: false,
+                    full_off: false,
+                }; 16],
+            };
+
+            if let Ok(space_center) = crate::Contract.project_to_space(&crate::Contract::DEFAULT_WORLD_HOMING_POINT_WU) {
+                space_center.foreach_values(|coord, angle| {
+                    instance.set_angle(coord, angle);
+                });
+            }
+
+            let started = match instance.pwm.disable().await {
+                Ok(()) => match instance.pwm.set_prescale(PRESCALE).await {
+                    Ok(()) => instance.pwm.enable().await,
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            };
+            match started {
+                Ok(()) => instance.apply().await,
+                Err(_) => hwa::warn!("[MotionI2c] Unable to start the PCA9685"),
+            }
+            instance
+        }
+
+        /// Sets the angle (degrees, 0: centre) of the servo of `axis`. Whether it changed
+        pub fn set_angle(&mut self, axis: hwa::CoordSel, angle: &hwa::math::Real) -> bool {
+            // Counts (of 4096 per period) of the centre and per degree. In theory 1-2 ms is
+            // -90..+90º (204-409 counts), but (100..300..500) suits better the usual analog servos
+            // (TowerPro SG90, MG90S)
+            const PULSE_CENTER: hwa::math::Real = hwa::make_real!(309.0);
+            const CNT_BY_ANGLE: hwa::math::Real = hwa::make_real!(2.1944444444);
+            // Saturating: an out of range or NaN angle never panics (NaN is 0, then clamped)
+            let pwm = ((*angle * CNT_BY_ANGLE) + PULSE_CENTER).round().int().clamp(110, 500) as u16;
+            let index = axis.index();
+            if index < 16 && self.state[index].off != pwm {
+                self.state[index].off = pwm;
+                true
+            } else {
+                false
+            }
+        }
+
+        /// Sends the channels (bounded in time, see [BoundedI2c])
+        pub async fn apply(&mut self) {
+            if self.pwm.set_all_channels(&self.state).await.is_err() {
+                hwa::debug!("[MotionI2c] Unable to send the channels");
+            }
+        }
+
+        pub async fn reset(&mut self) {}
     }
 }

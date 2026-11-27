@@ -1,0 +1,256 @@
+# Printhor Studio: curated board metadata (what the sources do not say in a machine-readable way).
+#
+# One [[board]] per MCU/board, deserialized into `studio_core::catalog::Board`:
+# - `board_features`: the firmware features of the board alone (its hardware: board crate, MCU
+#   variant, runtime). Printhor Studio builds with them plus an explicit list of fine-grained
+#   features, so every feature but these can be switched on or off
+# - `profiles`: presets: the firmware features of a usual configuration (`<board>_base`, a
+#   `_fdm` one...). Printhor Studio expands them into their fine-grained features (switched on by
+#   default, each one can be switched off)
+# - `board_source`: the board code taking its resources (pins, timers, DMA, peripherals): the
+#   glossary of the studio is read from it
+# - `resource_labels`: what a resource does where the board code does not tell it apart (pins sharing
+#   one timer binding)
+# - `conflicts`: pairs of features that exclude each other on the board (they share a pin or a timer)
+# - `skip_defaults`: defaults of some purposes the board goes without (they do not fit its flash)
+# - `sd_card_bus`: the bus of its SD card, `spi` (default: `with-spi` + `sd-card-uses-spi`) or `sdio`
+#   (`sd-card-uses-sdio`): what `with-sd-card` requires
+# - `broken_features`: features the board crate declares but that do not build on this board yet,
+#   with the reason (the studio says so instead of letting a build fail)
+# - `memory`: `flash_base` + `app_offset` is where the image is linked (behind a bootloader, if
+#   any); `flash_size - app_offset` is the room for it
+# - `flash`: the flashing methods, the preferred one first (`sd_card`, `mass_storage`, `probe`,
+#   `esptool`)
+# - `cfg_board`: the `--cfg board="..."` that selects the runner of `.cargo/config.toml`
+# - `usb`: the USB device of the running printhor (VID/PID of `embassy_usb::Config::new` in the
+#   board crate; `reset_interface` when it has the Pico SDK reset interface, RP2040). None: no USB
+#   of its own (the Nucleo console is the ST-Link virtual COM port, serial port 1)
+# - `machine_board`: `MACHINE_BOARD` of the board's `HwiContract`, as `M115` reports it
+#
+# Sources: the board READMEs, the memory.x files (embassy-stm32 `memory-x` for the Nucleo boards)
+# and the runners of `.cargo/config.toml`. `studio-extract` checks the profiles and crates against
+# the sources and reports any drift.
+
+[[board]]
+id = "skr_mini_e3_v3"
+label = "BIGTREETECH SKR Mini E3 V3.0"
+vendor = "BIGTREETECH"
+mcu = "STM32G0B1RET6"
+core = "Cortex-M0+ @ 64 MHz, no FPU"
+target = "thumbv6m-none-eabi"
+status = "functional"
+crate_name = "printhor-hwi_skr_mini_e3"
+board_features = ["skr_mini_e3_v3"]
+board_source = "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs"
+resource_labels = { PC6 = "Layer fan, FAN0 (TIM3 CH1)", PC7 = "Extra fan, FAN1 (TIM3 CH2)", PC8 = "Hot end heater, HE0 (TIM3 CH3)", PC9 = "Hot bed heater, BED (TIM3 CH4)", TIM3 = "PWM of the fans and heaters (FAN0, FAN1, HE0, BED)" }
+broken_features = { "with-motion-delta-kinematics" = "The delta kinematics is not implemented yet", "with-motion-anthropomorphic-kinematics" = "The anthropomorphic kinematics (robot) is not implemented on the SKR Mini E3" }
+cfg_board = "skr_mini_e3_v3"
+usb = { vendor_id = 0xc0de, product_id = 0xcafe }
+machine_board = "SKR_MINI_E3_V3"
+profiles = [
+    { id = "skr_mini_e3_v3", features = ["skr_mini_e3_v3_base"], label = "Base", description = "Motion (X, Y, Z, E), SD card and print jobs, TMC2209 drivers, BLTouch probe, PS-ON and EEPROM settings. No heaters." },
+]
+memory = { flash_base = 0x08000000, flash_size = 0x80000, app_offset = 0x2000, ram_size = 0x20000 }
+flash = [
+    { kind = "sd_card", file_name = "firmware.bin", renamed_to = "FIRMWARE.CUR" },
+    { kind = "probe", chip = "STM32G0B1RETx", command = "probe-rs download --chip STM32G0B1RETx printhor" },
+]
+notes = [
+    "The BTT bootloader takes the first 8 KB: the firmware is linked at 0x08002000. The `without-bootloader` feature links it at 0x08000000 instead (it overwrites the bootloader).",
+    "Unverified: the bootloader renaming `firmware.bin` to `FIRMWARE.CUR` once flashed is the BTT convention; the repository README does not mention it.",
+]
+
+[[board]]
+id = "skr_pico_v1"
+label = "BIGTREETECH SKR Pico V1.0"
+vendor = "BIGTREETECH"
+mcu = "RP2040"
+core = "Dual Cortex-M0+ @ 133 MHz, no FPU"
+target = "thumbv6m-none-eabi"
+status = "incubation"
+crate_name = "printhor-hwi_rp_2040"
+board_features = ["skr_pico_v1"]
+board_source = "hwi-boards/printhor-hwi_rp_2040/src/board_skr_pico/mod.rs"
+resource_labels = { PIN_17 = "Layer fan, FAN1 (slice 0 B)", PIN_18 = "Extra fan, FAN2 (slice 1 A)", PIN_20 = "Coolant, FAN3 (slice 2 A)", PIN_21 = "Hot bed heater, HB (slice 2 B)", PIN_23 = "Hot end heater, HE (slice 3 B)", PWM_SLICE2 = "PWM of the hot bed (B) and the coolant (A)", PIN_22 = "Z end-stop on the probe port", PIN_25 = "Z end-stop" }
+broken_features = { "with-motion-anthropomorphic-kinematics" = "The SKR Pico supports the cartesian and Core-XY kinematics only", "with-sd-card" = "The SKR Pico has no SD card slot", "with-print-job" = "The print jobs need an SD card: the SKR Pico has no slot", "with-motion-delta-kinematics" = "The delta kinematics is not implemented yet" }
+conflicts = [{ features = ["with-ps-on", "with-laser-or-spindle"], reason = "PS-ON and the laser share the RGB header (GPIO24)" }]
+cfg_board = "skr_pico_v1"
+usb = { vendor_id = 0xc0de, product_id = 0xcafe, reset_interface = true }
+machine_board = "SKR_PICO_V1"
+profiles = [
+    { id = "skr_pico_v1", features = ["skr_pico_v1_base"], label = "Base", description = "Motion (X, Y, Z, E) on its own core, arcs and Bézier curves, TMC2209 drivers, BLTouch probe, EEPROM settings, USB and serial port 1." },
+    { id = "skr_pico_v1_fdm", features = ["skr_pico_v1_fdm"], label = "FDM printer", description = "The base profile plus the hot-end, the hot-bed, the layer and extra fans and the Marlin host protocol." },
+]
+# The last 4 KB sector of the flash holds the EEPROM settings (skr-pico/memory.x)
+memory = { flash_base = 0x10000000, flash_size = 0x1FF000, app_offset = 0, ram_size = 0x42000 }
+flash = [
+    { kind = "mass_storage", volume = "RPI-RP2", format = { uf2 = { family_id = 0xe48bff56 } } },
+    { kind = "probe", chip = "RP2040", command = "probe-rs download --chip RP2040 printhor" },
+]
+notes = [
+    "The very first time, put the board in BOOTSEL mode by hand: hold BOOT, press and release RESET, wait a second, release BOOT (a `RPI-RP2` drive appears).",
+    "From then on no button is needed: the running printhor reboots in BOOTSEL mode through its USB reset interface (VID 0xc0de, PID 0xcafe: `picotool reboot -u -f --vid 0xc0de --pid 0xcafe`).",
+    "No debug probe: the profiles are built without `with-defmt`; the firmware reports through the G-code channels (M115, M503, M119...).",
+    "Avoid `picotool erase -r` (picotool 2.2): the ROM stopped answering until a RESET. `flash_size` excludes the last 4 KB sector (EEPROM settings).",
+]
+
+[[board]]
+id = "mks_robin_nano_v3_1"
+label = "MKS Robin Nano V3.1"
+vendor = "Makerbase"
+mcu = "STM32F407VET6"
+core = "Cortex-M4F @ 168 MHz, FPU"
+target = "thumbv7em-none-eabihf"
+status = "testing"
+crate_name = "printhor-hwi_mks_robin_nano"
+board_features = ["mks_robin_nano_v3_1"]
+board_source = "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs"
+resource_labels = { PB0 = "Coolant, HE1 (TIM3 CH3)", PB1 = "Layer fan, FAN2 (TIM3 CH4)", TIM3 = "PWM of the layer fan (CH4) and the coolant (CH3)" }
+broken_features = { "with-motion-anthropomorphic-kinematics" = "The anthropomorphic kinematics (robot) is not implemented on the MKS Robin Nano", "with-i2c" = "I2C is not implemented on the MKS Robin Nano yet", "with-motion-delta-kinematics" = "The delta kinematics is not implemented yet" }
+conflicts = [{ features = ["with-probe", "with-laser-or-spindle"], reason = "The probe (BLTouch) and the laser share the BLTouch / servo header (PA8, TIM1)" }]
+cfg_board = "mks_robin_nano"
+usb = { vendor_id = 0xc0de, product_id = 0xcafe }
+machine_board = "MKS_ROBIN_NANO_V3.1"
+profiles = [
+    { id = "mks_robin_nano", features = ["mks_robin_nano_base"], label = "Base", description = "Motion (X, Y), arcs and Bézier curves, TMC2209 drivers, USB and two serial ports, SD card and print jobs." },
+    { id = "mks_robin_nano_fdm", features = ["mks_robin_nano_fdm"], label = "FDM printer", description = "The base profile plus the hot-end, the hot-bed, the layer fan (FAN2) and the extra fan (FAN1)." },
+]
+memory = { flash_base = 0x08000000, flash_size = 0x80000, app_offset = 0xC000, ram_size = 0x20000 }
+flash = [
+    { kind = "sd_card", file_name = "Robin_nano35.bin", renamed_to = "Robin_nano35.CUR", variants = [
+        { file_name = "Robin_nano35.bin", renamed_to = "Robin_nano35.CUR", label = "3.5\" display (TFT35)" },
+        { file_name = "Robin_nano43.bin", renamed_to = "Robin_nano43.CUR", label = "4.3\" display (TFT43)" },
+    ] },
+    { kind = "probe", chip = "STM32F407VETx", command = "probe-rs download --chip STM32F407VETx printhor" },
+]
+notes = [
+    "Linked behind the MKS bootloader, at 0x0800C000: the bootloader flashes `Robin_nano35.bin` or `Robin_nano43.bin` (by the display of the board: pick it on the Flash step) from the SD card and renames it to `.CUR`.",
+    "If the bootloader was overwritten, restore it with a probe: `probe-rs download --chip STM32F407VETx --chip-erase --binary-format bin --base-address 0x08000000 --verify nano_v3_bootloader.bin` (hwi-boards/printhor-hwi_mks_robin_nano).",
+    "The board boots without an SD card: the card is mounted on demand (`M21`).",
+]
+
+[[board]]
+id = "mks_robin_nano_v1_2"
+label = "MKS Robin Nano V1.2"
+vendor = "Makerbase"
+mcu = "STM32F103VET6"
+core = "Cortex-M3 @ 72 MHz, no FPU"
+target = "thumbv7m-none-eabi"
+status = "incubation"
+crate_name = "printhor-hwi_mks_robin_nano"
+board_features = ["mks_robin_nano_v1_2"]
+sd_card_bus = "sdio"
+board_source = "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs"
+resource_labels = { PC3 = "Hot end heater, HEATER1 (software PWM: PC3 has no timer)", PB0 = "Extra fan or coolant, HEATER2 (TIM3 CH3, Marlin's FAN1)", PB1 = "Layer fan, FAN (TIM3 CH4, Marlin's FAN0)", TIM3 = "PWM of the layer fan (CH4) and the extra fan or the coolant (CH3)", PB10 = "Serial port 1 TX: the CH340 of the USB port", PB11 = "Serial port 1 RX: the CH340 of the USB port", USART3 = "Serial port 1: the CH340 of the USB port", PA9 = "Serial port 2 TX: the WiFi module header", PA10 = "Serial port 2 RX: the WiFi module header", USART1 = "Serial port 2: the WiFi module header", PA6 = "UART of the X TMC2209 (a wire to its PDN_UART: E1 socket, STEP)", PA1 = "UART of the Y TMC2209 (a wire to its PDN_UART: E1 socket, DIR)", PA3 = "UART of the Z TMC2209 (a wire to its PDN_UART: E1 socket, EN)", PE6 = "UART of the E0 TMC2209 (a wire to its PDN_UART: MT_DET2 header)" }
+broken_features = { "with-serial-usb" = "No native USB: its USB port is a CH340 on serial port 1", "with-spi" = "SPI is not implemented on the MKS Robin Nano V1.2 yet", "with-eeprom" = "The EEPROM is not implemented on the MKS Robin Nano V1.2 yet", "with-i2c" = "I2C is not implemented on the MKS Robin Nano V1.2 yet", "with-motion-anthropomorphic-kinematics" = "The anthropomorphic kinematics (robot) is not implemented on the MKS Robin Nano", "with-motion-delta-kinematics" = "The delta kinematics is not implemented yet" }
+conflicts = [{ features = ["with-probe", "with-laser-or-spindle"], reason = "The probe (BLTouch) and the laser share the BLTouch / servo header (PA8, TIM1)" }, { features = ["with-fan-extra-1", "with-coolant"], reason = "The extra fan and the coolant share the HEATER2 output (PB0, Marlin's FAN1)" }]
+cfg_board = "mks_robin_nano_v1_2"
+machine_board = "MKS_ROBIN_NANO_V1.2"
+profiles = [
+    { id = "mks_robin_nano_v1_2", features = ["mks_robin_nano_v1_2_base"], label = "Base", description = "Motion (X, Y) and arcs, the console on the USB port of the board (CH340, serial port 1), SD card (SDIO) and print jobs." },
+    { id = "mks_robin_nano_v1_2_fdm", features = ["mks_robin_nano_v1_2_fdm"], label = "FDM printer", description = "The base profile plus the hot-end, the hot-bed and the layer fan." },
+]
+memory = { flash_base = 0x08000000, flash_size = 0x80000, app_offset = 0x7000, ram_size = 0x10000 }
+flash = [
+    { kind = "sd_card", file_name = "Robin_nano35.bin", encryption = "mks", variants = [
+        { file_name = "Robin_nano35.bin", label = "3.5\" display (TFT35)" },
+        { file_name = "Robin_nano43.bin", label = "4.3\" display (TFT43)" },
+    ] },
+    { kind = "probe", chip = "STM32F103VE", command = "probe-rs download --chip STM32F103VE --base-address 0x08007000 --binary-format bin firmware.bin" },
+]
+notes = [
+    "Linked behind the MKS bootloader, at 0x08007000: the bootloader flashes `Robin_nano35.bin` or `Robin_nano43.bin` (by the display of the board: pick it on the Flash step) from the SD card. It takes the image encrypted as Marlin does (the studio writes it so).",
+    "The USB port of the board is a CH340 (USB to serial) on serial port 1: the console runs at its baud rate (115200 by default).",
+    "The touch screen is a parallel (FSMC) display: printhor does not drive it. The SD card is on SDIO (4 lines, 2.4 MHz by default: `SDIO_FREQUENCY`): print jobs from it.",
+    "The hot-end heater (HEATER1, PC3) has no timer: a software PWM at 10 Hz drives it.",
+    "TMC2209 in UART mode (`with-trinamic`): the sockets have no UART line, so the PDN_UART pin of each driver is wired to a free pin: X PA6, Y PA1, Z PA3 (the E1 socket) and E0 PE6 (MT_DET2): pins Marlin gives to a second extruder only.",
+    "Check the end-stops with `M119` before the first homing: they read high when triggered (as on the V3.1).",
+    "The pins are Marlin's (pins_MKS_ROBIN_NANO_common.h, a single hot-end): FAN0 PB1 the layer fan, FAN1 PB0 the extra fan (or the coolant), MT_DET1 PA4 left to the filament runout sensor.",
+]
+
+[[board]]
+id = "nucleo64_l476rg"
+label = "ST Nucleo-64 L476RG + Arduino CNC Shield V3"
+vendor = "STMicroelectronics"
+mcu = "STM32L476RG"
+core = "Cortex-M4F @ 80 MHz, FPU"
+target = "thumbv7em-none-eabihf"
+status = "functional"
+crate_name = "printhor-hwi_nucleo_64_arduino_cnc_hat"
+board_features = ["nucleo64-l476rg"]
+board_source = "hwi-boards/printhor-hwi_nucleo_64_arduino_cnc_hat/src/board_stm32l4/mod.rs"
+broken_features = { "with-sd-card" = "The SD card is not implemented on the Nucleo-64 boards yet", "with-print-job" = "The print jobs need the SD card, not implemented on the Nucleo-64 boards yet", "with-motion-delta-kinematics" = "The delta kinematics is not implemented yet" }
+resource_labels = { PB14 = "Hot end heater (TIM15 CH1)", PB15 = "Hot bed heater (TIM15 CH2)", TIM15 = "PWM of the heaters (hot end CH1, hot bed CH2)" }
+cfg_board = "nucleo64-l476rg"
+machine_board = "NUCLEO64-L476RG+Arduino_CNC_Hat_v3.x"
+profiles = [
+    { id = "nucleo64-l476rg", features = ["nucleo64-l476rg_base"], label = "CNC shield", description = "The Arduino CNC Shield V3 on a Nucleo-64 L476RG: motion (X, Y, Z, E), serial port 1, PS-ON and defmt logs." },
+]
+memory = { flash_base = 0x08000000, flash_size = 0x100000, app_offset = 0, ram_size = 0x18000 }
+flash = [
+    { kind = "probe", chip = "STM32L476RGTx", command = "probe-rs download --chip STM32L476RGTx printhor" },
+    { kind = "mass_storage", volume = "NODE_L476RG", format = "bin" },
+]
+notes = [
+    "The built-in ST-LINK is the probe: upgrade its firmware to at least V2J43M28.",
+    "RAM: the linker maps SRAM1 only (96 KB, embassy-stm32 memory.x); SRAM2 (32 KB) is not used.",
+    "Unverified: copying the .bin to the ST-LINK mass storage drive (`NODE_L476RG`) is the usual Nucleo flow, not documented in the repository README.",
+]
+
+[[board]]
+id = "nucleo64_f410rb"
+label = "ST Nucleo-64 F410RB + Arduino CNC Shield V3"
+vendor = "STMicroelectronics"
+mcu = "STM32F410RB"
+core = "Cortex-M4F @ 100 MHz, FPU"
+target = "thumbv7em-none-eabihf"
+status = "functional"
+crate_name = "printhor-hwi_nucleo_64_arduino_cnc_hat"
+board_features = ["nucleo64-f410rb"]
+board_source = "hwi-boards/printhor-hwi_nucleo_64_arduino_cnc_hat/src/board_stm32f4/mod.rs"
+resource_labels = { PC10 = "Hot end heater (TIM5 CH2)", PC11 = "Hot bed heater (TIM5 CH3)", TIM5 = "PWM of the heaters (hot end CH2, hot bed CH3)", PC12 = "Probe servo (TIM11 CH1)" }
+broken_features = { "with-fan-layer" = "The STM32F410RB has no TIM2 for the layer fan PWM: not implemented on this board", "with-motion-anthropomorphic-kinematics" = "The anthropomorphic kinematics (robot) is not implemented on the STM32F410RB", "with-sd-card" = "The SD card is not implemented on the Nucleo-64 boards yet", "with-print-job" = "The print jobs need the SD card, not implemented on the Nucleo-64 boards yet", "with-motion-delta-kinematics" = "The delta kinematics is not implemented yet" }
+skip_defaults = [{ feature = "with-motion-chaining", purposes = ["fdm"], reason = "An FDM printer with the motion chaining does not fit the 128 KB of flash of the STM32F410RB" }]
+cfg_board = "nucleo64-f410rb"
+machine_board = "NUCLEO64_Arduino_CNC_Hat_v3.x"
+profiles = [
+    { id = "nucleo64-f410rb", features = ["nucleo64-f410rb_base"], label = "CNC shield", description = "The Arduino CNC Shield V3 on a Nucleo-64 F410RB: motion, serial port 1. Only fits the `release-opt` profile (128 KB of flash)." },
+]
+memory = { flash_base = 0x08000000, flash_size = 0x20000, app_offset = 0, ram_size = 0x8000 }
+flash = [
+    { kind = "probe", chip = "STM32F410RBTx", command = "probe-rs download --chip STM32F410RBTx printhor" },
+    { kind = "mass_storage", volume = "NODE_F410RB", format = "bin" },
+]
+notes = [
+    "Very limited (32 KB of SRAM, 128 KB of flash): build with the `release-opt` profile.",
+    "The built-in ST-LINK is the probe: upgrade its firmware to at least V2J43M28.",
+    "Unverified: copying the .bin to the ST-LINK mass storage drive (`NODE_F410RB`) is the usual Nucleo flow, not documented in the repository README.",
+]
+
+[[board]]
+id = "rpi_pico"
+label = "Raspberry Pi Pico"
+vendor = "Raspberry Pi"
+mcu = "RP2040"
+core = "Dual Cortex-M0+ @ 133 MHz, no FPU"
+target = "thumbv6m-none-eabi"
+status = "draft"
+crate_name = "printhor-hwi_rp_2040"
+board_features = ["rp-2040"]
+board_source = "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs"
+broken_features = { "with-laser-or-spindle" = "The tool output (laser or spindle PWM) is not implemented on the Raspberry Pi Pico yet", "with-motion-delta-kinematics" = "The delta kinematics is not implemented yet", "with-motion-core-xy-kinematics" = "The Core-XY kinematics is not implemented on the Raspberry Pi Pico", "with-motion-anthropomorphic-kinematics" = "The anthropomorphic kinematics (robot) is not implemented on the Raspberry Pi Pico" }
+cfg_board = "rp-2040"
+usb = { vendor_id = 0xc0de, product_id = 0xcafe, reset_interface = true }
+machine_board = "TBD"
+profiles = [
+    { id = "rp-2040", features = ["rp-2040_base"], label = "CNC (draft)", description = "Motion (X, Y, Z), USB and two serial ports, PS-ON, defmt logs." },
+]
+memory = { flash_base = 0x10000000, flash_size = 0x200000, app_offset = 0, ram_size = 0x42000 }
+flash = [
+    { kind = "mass_storage", volume = "RPI-RP2", format = { uf2 = { family_id = 0xe48bff56 } } },
+    { kind = "probe", chip = "RP2040", command = "probe-rs download --chip RP2040 printhor" },
+]
+notes = [
+    "The image starts at 0x10000000 with the second stage bootloader (boot2, 256 bytes); the firmware follows at 0x10000100.",
+    "BOOTSEL mode: hold BOOTSEL while plugging the USB cable (or BOOT + RESET); the `RPI-RP2` drive appears.",
+]

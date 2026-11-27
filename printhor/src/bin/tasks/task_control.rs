@@ -876,16 +876,30 @@ async fn report(
             }
         }
         Err(_e) => {
-            hwa::warn!("Control sending ERR for {} ({:?})", gc, _e);
-            // Heap-free: the command may carry a text of up to MAX_TEXT_LENGTH (128) bytes,
-            // already in the heap. The report is truncated when too long
-            use core::fmt::Write;
-            let mut s = processing::LineBuf::<192>::new();
-            let _ = write!(s, "{} {} ({:?})", ERR_PREFIX, gc, _e);
-            processor.write(channel, s.as_str()).await;
-            processor.write(channel, "\n").await;
+            write_error(processor, channel, gc, &_e).await;
             // Every command gets an `ok`, so that hosts (OctoPrint, Pronterface...) do not stall
             processor.write_ok(channel).await;
         }
     }
+}
+
+/// Reports the failure of a command (without its `ok`), as a single write: the line is never
+/// interleaved with the writes of another task (with `with-motion-core`, a pipelined move fails on
+/// the motion core, after its `ok`, see `tasks::task_motion_core`)
+pub(crate) async fn write_error(
+    processor: &mut processing::GCodeProcessor,
+    channel: hwa::CommChannel,
+    gc: &processing::GCodeCmd,
+    _e: &processing::CodeExecutionFailure,
+) {
+    hwa::warn!("Control sending ERR for {} ({:?})", gc, _e);
+    // Heap-free: the command may carry a text of up to MAX_TEXT_LENGTH (128) bytes, already in the
+    // heap. The report is truncated when too long (but always ends the line)
+    use core::fmt::Write;
+    let mut s = processing::LineBuf::<192>::new();
+    let _ = write!(s, "{} {} ({:?})", ERR_PREFIX, gc, _e);
+    let mut line = processing::LineBuf::<193>::new();
+    line.push_str(s.as_str());
+    line.push_str("\n");
+    processor.write(channel, line.as_str()).await;
 }

@@ -6,48 +6,68 @@
 
 <h5><p align="center"><i>If you are using this product or like the project, please <a href="https://github.com/cbruiz/printhor/stargazers">★</a> this repository to show your support! 🤩</i></p></h5>
 
-# System architecture low level detail
+# Documentation
 
-[System architecture](system_architecture.md)
+Printhor is a research and experimentation firmware for FDM printers, CNC machines, laser
+engravers and robots, written in Rust on top of Embassy. These documents explain how to run it on a
+machine, how it works inside, and the mathematics behind its motion. The list of supported G-codes
+and the status of each feature are in the [root README](../README.md).
 
-# For users
+## Using printhor
 
-[User guide](user_guide.md)
+* [User guide](user_guide.md): building and flashing a board, the build-time and the stored
+  settings, calibration (steps, thermistors, PID, probe, input shaping, pressure advance, laser,
+  CNC planes and coolant) and troubleshooting.
+* The board guides: wiring, pinout, profiles and flashing of each board.
 
-# For makers
+  | Board | Guide | Performance |
+  |---|---|---|
+  | BTT SKR Mini E3 V3.0 | [README](../hwi-boards/printhor-hwi_skr_mini_e3/README.md) | [SKR_perf.md](../hwi-boards/printhor-hwi_skr_mini_e3/SKR_perf.md) |
+  | MKS Robin Nano V3.1 | [README](../hwi-boards/printhor-hwi_mks_robin_nano/README.md) | [MKS_perf.md](../hwi-boards/printhor-hwi_mks_robin_nano/MKS_perf.md) |
+  | BTT SKR Pico V1.0 and Raspberry Pi Pico (RP2040) | [README](../hwi-boards/printhor-hwi_rp_2040/README.md) | [SKR_PICO_perf.md](../hwi-boards/printhor-hwi_rp_2040/SKR_PICO_perf.md) |
+  | Nucleo-64 F410RB / L476RG + Arduino CNC Shield | [README](../hwi-boards/printhor-hwi_nucleo_64_arduino_cnc_hat/README.md) | |
+  | ESP32-S3 (skeleton) | [README](../hwi-boards/printhor-hwi_esp32/README.md) | |
+  | Native simulator | [README](../hwi-boards/printhor-hwi_native/README.md) | |
 
-TBD
+* [Thermal sensors](thermal_sensors.md): the thermistor circuit, its parameters and the heater
+  protections.
 
-# For developers
+## How it works
 
-[Developers guide](developers_guide.md)
+* [System architecture](system_architecture.md): the crates, the boot, the async tasks, the shared
+  controllers, the event bus, the deferred answers, the state machines and the motion pipeline,
+  from a G-code line to the step pulses (with the diagram of its components).
+* [Developers guide](developers_guide.md): the workspace, the cargo features and profiles, the
+  native simulator, the tests, the plotting tools (`s_plot`, `laser_plot`, `milling_plot`) and how
+  to add a board.
 
-# The features core
+## The motion and the heaters
 
-* [Hybrid motion profile](MOTION_PROFILE.md): the double S-curve and the polynomial blend every move
-  is executed along, and how they chain.
+* [Hybrid motion profile](MOTION_PROFILE.md): the jerk-limited double S-curve and the polynomial
+  blend every move is executed along, and how the look-ahead chains them.
 * [Input shaping](INPUT_SHAPING.md): `M593`, feature `with-input-shaping`.
-* [Pressure advance](PRESSURE_ADVANCE.md): `M900`, feature `with-pressure-advance`.
+* [Pressure advance](PRESSURE_ADVANCE.md): `M900` (and `M572`), feature `with-pressure-advance`.
 * [PID autotune](PID_AUTOTUNE.md): `M303`, the relay experiment and the Ziegler–Nichols rules.
 
-## Physics and mathematics
+### The motion in a nutshell
 
-There are two major steps in the kinematics:
-1. Motion plan computation. A Double S-Shape motion profile with 7 segments is calculated constraining to expected constraints (mean velocity, acceleration and jerk) and queued for execution. The queue size is configurable at compile time.
-2. Motion plan execution. A dedicated high priority task dequeues each planned move and interpolates the plan at a fixed frequency (the higher the frequency, the finer the motion).
-The interpolation algorithm tolerates short unexpected delays.
+A move goes through three stages, each one at its own rate (see
+[The motion pipeline](system_architecture.md#the-motion-pipeline)):
 
-In order to ease the understanding and to separate the responsibilities as well, each movement is decomposed as:
-* Unit direction vector
-* Distance (magnitude)
+1. **Planning**, when the command arrives. The move is decomposed as a **unit direction vector**
+   and a **distance**: the motion profile only deals with the distance along the path, and each
+   axis advances by the unit vector times the distance travelled. The planner applies the
+   kinematics and the limits of every axis (speed, acceleration, jerk) and queues the move; with the
+   look-ahead (`with-motion-chaining`) the queued moves are re-planned so that they keep their
+   speed and acceleration through the corners.
+2. **Sampling**, in the stepper task. The profile of the head move (the hybrid S-curve) is
+   evaluated at a fixed sampling frequency, and each interval between two samples becomes a **step
+   window**: how many steps every motor gives in it, with a step rate that varies linearly from the
+   speed at its start to the speed at its end (a second-order DDA). The pressure advance and the
+   input shaping act here.
+3. **Stepping**, in a timer interrupt. A tick at a higher, fixed frequency emits the step pulses
+   that are due, and applies the tool actions (fans, laser or spindle, coolant) exactly where the
+   motion reaches them.
 
-So the plan computation only deals with the distance, which is interpolated as micro-segments, and the advance of each axis is
-computed by multiplying the unit direction vector by Delta(t).
-
-# The thermal sensor
-
-[Thermal sensors](thermal_sensors.md)
-
-# Movement queue
-
-TBD
+The queues between the stages absorb the delays of the tasks: a late sample does not change the
+pulses, as long as the queue of windows does not run empty.

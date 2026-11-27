@@ -44,9 +44,25 @@ cfg_if::cfg_if! {
     }
 }
 
-#[cfg(feature = "with-laser")]
+#[cfg(any(feature = "with-sdio", feature = "sd-card-uses-sdio"))]
+compile_error!("MKS Robin Nano V3.1: its SD card is on SPI (`sd-card-uses-spi`): no SDIO");
+
+/// The laser PWM (TTL): the signal of the BLTouch / servo header, PA8 (TIM1_CH1), at 5 kHz
+#[cfg(feature = "with-laser-or-spindle")]
 pub type PwmLaser =
-    embassy_stm32::timer::simple_pwm::SimplePwm<'static, embassy_stm32::peripherals::TIM16>;
+    embassy_stm32::timer::simple_pwm::SimplePwm<'static, embassy_stm32::peripherals::TIM1>;
+#[cfg(feature = "with-laser-or-spindle")]
+pub type PwmLaserChannel = embassy_stm32::timer::Channel;
+
+/// The probe (BLTouch) servo: the signal of the BLTouch / servo header, PA8 (TIM1_CH1), at 50 Hz.
+/// Its trigger goes to the Z- end-stop (PC8). The same header as the laser: one or the other
+#[cfg(feature = "with-probe")]
+pub type PwmProbe =
+    embassy_stm32::timer::simple_pwm::SimplePwm<'static, embassy_stm32::peripherals::TIM1>;
+#[cfg(feature = "with-probe")]
+pub type PwmProbeChannel = embassy_stm32::timer::Channel;
+#[cfg(all(feature = "with-probe", feature = "with-laser-or-spindle"))]
+compile_error!("MKS Robin Nano: the probe (BLTouch) and the laser share the BLTouch / servo header (PA8, TIM1): enable one of `with-probe` or `with-laser-or-spindle`");
 
 // Heaters, fans and thermistors (MKS Robin Nano V3.1 pinout):
 //  TH1 (hot-end) PC1 ADC1 | TB (hot-bed) PC0 ADC1
@@ -72,9 +88,19 @@ cfg_if::cfg_if! {
     }
 }
 cfg_if::cfg_if! {
+    if #[cfg(any(feature = "with-fan-layer", feature = "with-coolant"))] {
+        /// TIM3 drives FAN2 (PB1, CH4: the layer fan) and HE1 (PB0, CH3: the coolant)
+        pub type PwmTim3 = embassy_stm32::timer::simple_pwm::SimplePwm<'static, embassy_stm32::peripherals::TIM3>;
+    }
+}
+cfg_if::cfg_if! {
     if #[cfg(feature = "with-fan-layer")] {
-        pub type PwmFanLayer = embassy_stm32::timer::simple_pwm::SimplePwm<'static, embassy_stm32::peripherals::TIM3>;
         pub type FanLayerPwmChannel = embassy_stm32::timer::Channel;
+    }
+}
+cfg_if::cfg_if! {
+    if #[cfg(feature = "with-coolant")] {
+        pub type CoolantPwmChannel = embassy_stm32::timer::Channel;
     }
 }
 cfg_if::cfg_if! {
@@ -114,13 +140,13 @@ cfg_if::cfg_if! {
             #[cfg(feature = "with-e-axis")]
             pub e_enable_pin: embassy_stm32::gpio::Output<'static>,
 
-            #[cfg(feature = "with-x-axis")]
+            #[cfg(all(feature = "with-endstops", feature = "with-x-axis"))]
             pub x_endstop_pin: embassy_stm32::gpio::Input<'static>,
-            #[cfg(feature = "with-y-axis")]
+            #[cfg(all(feature = "with-endstops", feature = "with-y-axis"))]
             pub y_endstop_pin: embassy_stm32::gpio::Input<'static>,
-            #[cfg(feature = "with-z-axis")]
+            #[cfg(all(feature = "with-endstops", feature = "with-z-axis"))]
             pub z_endstop_pin: embassy_stm32::gpio::Input<'static>,
-            #[cfg(feature = "with-e-axis")]
+            #[cfg(all(feature = "with-endstops", feature = "with-e-axis"))]
             pub e_endstop_pin: embassy_stm32::gpio::Input<'static>,
 
             #[cfg(feature = "with-x-axis")]
@@ -278,6 +304,7 @@ cfg_if::cfg_if! {
                 }
             }
 
+            #[cfg(feature = "with-endstops")]
             fn endstop_triggered(&mut self, _channels: hwa::CoordSel) -> bool {
                 #[allow(unused_mut)]
                 let mut triggered = false;

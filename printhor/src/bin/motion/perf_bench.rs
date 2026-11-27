@@ -235,6 +235,8 @@ async fn perf_bench_chaining() {
                 dest_world_pos: Default::default(),
                 tool_power: Default::default(),
                 speed_programmed_su_s: Default::default(),
+                #[cfg(feature = "with-pressure-advance")]
+                pressure_advance_k: Default::default(),
                 constraints: constraints(),
                 speed_target_su_s: Real::from_f32(200.0),
             };

@@ -328,13 +328,18 @@ pub fn no_log(_input: TokenStream) -> TokenStream {
 
 //#region "The TVector macro(s)"
 
+/// The axes of a `TVector`, in the order of `TVector::from_coords`
+const VALID_AXES: [&str; 13] = [
+    "e", "x", "y", "z", "a", "b", "c", "i", "j", "k", "u", "v", "w",
+];
+
 struct KeyValue {
     key: syn::Ident,
     _eq_token: Token![=],
     value: Expr,
 }
 
-/// Implementa el parseo de clave-valor
+/// Parses a `key = value` pair
 impl Parse for KeyValue {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         Ok(KeyValue {
@@ -360,197 +365,351 @@ impl Parse for KeyValueList {
     }
 }
 
-/// Syntactic sugar for creating const vectors
+/// The numeric kind of the coordinates of a constant
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NumberKind {
+    /// A `Real` (`make_real!`): a float literal
+    Real,
+    /// An integer literal (`make_vector!`: u16 micro-steps, currents...)
+    Integer,
+}
+
+/// The variable overriding the `axis` coordinate of the vector constant overridden by `prefix`:
+/// `<PREFIX>_<AXIS>` (e.g. `DEFAULT_MAX_SPEED_PS_X`)
+fn axis_env_var(prefix: &str, axis: &str) -> String {
+    format!("{}_{}", prefix, axis.to_uppercase())
+}
+
+/// Validates the value of a build-time override and normalizes it to the text of a Rust literal.
+///
+/// Only plain decimal numbers are accepted (no exponent, no suffix): `[+-]digits[.digits]`, with
+/// `_` separators (dropped). A [NumberKind::Real] without a decimal point gets `.0` (so `600` is
+/// `600.0`); otherwise the digits are kept exactly as written: no round trip through a binary float,
+/// which matters for the 128-bit fixed point backend (`dec!`).
+fn normalize_override(var: &str, raw: &str, kind: NumberKind) -> Result<String, String> {
+    let invalid = || {
+        format!(
+            "invalid value `{}` for the build-time override {}: expected {}",
+            raw,
+            var,
+            match kind {
+                NumberKind::Real => "a decimal number (e.g. 600, -17.3)",
+                NumberKind::Integer => "an integer number (e.g. 16)",
+            }
+        )
+    };
+    let text: String = raw.trim().chars().filter(|c| *c != '_').collect();
+    let (negative, unsigned) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(&text)),
+    };
+    let (int_part, frac_part) = match unsigned.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (unsigned, None),
+    };
+    let all_digits = |s: &str| s.chars().all(|c| c.is_ascii_digit());
+    if !all_digits(int_part) || !frac_part.is_none_or(all_digits) {
+        return Err(invalid());
+    }
+    if int_part.is_empty() && frac_part.is_none_or(|f| f.is_empty()) {
+        return Err(invalid());
+    }
+    let sign = if negative { "-" } else { "" };
+    match kind {
+        NumberKind::Integer => {
+            if frac_part.is_some() || int_part.is_empty() {
+                return Err(invalid());
+            }
+            Ok(format!("{}{}", sign, int_part))
+        }
+        NumberKind::Real => {
+            let int_part = if int_part.is_empty() { "0" } else { int_part };
+            let frac_part = match frac_part {
+                Some(f) if !f.is_empty() => f,
+                _ => "0",
+            };
+            Ok(format!("{}{}.{}", sign, int_part, frac_part))
+        }
+    }
+}
+
+/// The normalized override of `var` (see [normalize_override]), if `read_env` gives one
+fn read_override(
+    var: &str,
+    kind: NumberKind,
+    read_env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<String>, String> {
+    match read_env(var) {
+        Some(raw) => normalize_override(var, &raw, kind).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The build-time environment of the crate being compiled (the variables set by cargo, `[env]`
+/// of `.cargo/config.toml` included)
+fn process_env(var: &str) -> Option<String> {
+    std::env::var(var).ok()
+}
+
+/// Splits the optional leading `env = "NAME"` argument from the `axis = value` pairs
+fn split_env_arg(pairs: Vec<KeyValue>) -> syn::Result<(Option<LitStr>, Vec<KeyValue>)> {
+    let mut env = None;
+    let mut rest = Vec::with_capacity(pairs.len());
+    for (idx, pair) in pairs.into_iter().enumerate() {
+        if pair.key == "env" {
+            if idx != 0 {
+                return Err(syn::Error::new(
+                    pair.key.span(),
+                    "`env = \"NAME\"` must be the first argument",
+                ));
+            }
+            match pair.value {
+                Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(name),
+                    ..
+                }) => env = Some(name),
+                other => {
+                    return Err(syn::Error::new_spanned(
+                        other,
+                        "`env` expects the name of the variable as a string literal",
+                    ));
+                }
+            }
+        } else {
+            rest.push(pair);
+        }
+    }
+    Ok((env, rest))
+}
+
+/// `let _ = option_env!("VAR");` for each variable: rustc records them as environment dependencies
+/// of the crate (dep-info), so cargo rebuilds it when one of them changes (as `const_env` does)
+fn env_tracking(vars: &[String]) -> proc_macro2::TokenStream {
+    quote! {
+        #( let _ = option_env!(#vars); )*
+    }
+}
+
+/// The shared expansion of [make_vector] and [make_vector_real].
+///
+/// The arguments are `axis = value` pairs, optionally preceded by `env = "NAME"` and with an
+/// `all = value` key (the value of every axis not listed). With `env = "NAME"`, the variable
+/// `NAME_<AXIS>` overrides (or adds) the value of that axis at build time
+fn expand_vector(
+    input: TokenStream,
+    kind: NumberKind,
+    vector_type: proc_macro2::TokenStream,
+) -> TokenStream {
+    let KeyValueList(pairs) = match syn::parse::<KeyValueList>(input) {
+        Ok(parsed) => parsed,
+        Err(err) => return err.to_compile_error().into(),
+    };
+    let (env, pairs) = match split_env_arg(pairs) {
+        Ok(split) => split,
+        Err(err) => return err.to_compile_error().into(),
+    };
+
+    let mut all_value: Option<Expr> = None;
+    let mut values: std::collections::HashMap<String, Expr> = std::collections::HashMap::new();
+    for pair in pairs {
+        let axis_name = pair.key.to_string();
+        if axis_name == "all" {
+            all_value = Some(pair.value);
+            continue;
+        }
+        if !VALID_AXES.contains(&axis_name.as_str()) {
+            return syn::Error::new(
+                pair.key.span(),
+                format!(
+                    "Unexpected key `{}`, expected `env`, `all` or one of: {}",
+                    axis_name,
+                    VALID_AXES.join(", ")
+                ),
+            )
+            .to_compile_error()
+            .into();
+        }
+        values.insert(axis_name, pair.value);
+    }
+
+    let mut tracked_vars = Vec::new();
+    let mut coords = Vec::with_capacity(VALID_AXES.len());
+    for axis in VALID_AXES {
+        let mut value = values.remove(axis).or_else(|| all_value.clone());
+        if let Some(prefix) = &env {
+            let var = axis_env_var(&prefix.value(), axis);
+            match read_override(&var, kind, &process_env) {
+                Ok(Some(text)) => match syn::parse_str::<Expr>(&text) {
+                    Ok(expr) => value = Some(expr),
+                    Err(err) => {
+                        return syn::Error::new(prefix.span(), format!("{}: {}", var, err))
+                            .to_compile_error()
+                            .into();
+                    }
+                },
+                Ok(None) => {}
+                Err(msg) => {
+                    return syn::Error::new(prefix.span(), msg)
+                        .to_compile_error()
+                        .into();
+                }
+            }
+            tracked_vars.push(var);
+        }
+        coords.push(match (value, kind) {
+            (None, _) => quote! { None },
+            (Some(v), NumberKind::Real) => quote! { Some(hwa::make_real!( #v)) },
+            (Some(v), NumberKind::Integer) => quote! { Some(#v) },
+        });
+    }
+
+    let [e, x, y, z, a, b, c, i, j, k, u, v, w] =
+        <[proc_macro2::TokenStream; 13]>::try_from(coords)
+            .unwrap_or_else(|_| unreachable!("one coordinate per axis"));
+
+    let vector = quote! {
+        #vector_type::from_coords(
+            #[cfg(feature="with-e-axis")] #e,
+            //
+            #[cfg(feature="with-x-axis")] #x,
+            #[cfg(feature="with-y-axis")] #y,
+            #[cfg(feature="with-z-axis")] #z,
+            //
+            #[cfg(feature="with-a-axis")] #a,
+            #[cfg(feature="with-b-axis")] #b,
+            #[cfg(feature="with-c-axis")] #c,
+            //
+            #[cfg(feature="with-i-axis")] #i,
+            #[cfg(feature="with-j-axis")] #j,
+            #[cfg(feature="with-k-axis")] #k,
+            //
+            #[cfg(feature="with-u-axis")] #u,
+            #[cfg(feature="with-v-axis")] #v,
+            #[cfg(feature="with-w-axis")] #w,
+        )
+    };
+
+    if env.is_some() {
+        let tracking = env_tracking(&tracked_vars);
+        quote! {
+            {
+                #tracking
+                #vector
+            }
+        }
+        .into()
+    } else {
+        vector.into()
+    }
+}
+
+/// Syntactic sugar for creating const vectors (integer coordinates, e.g. `TVector<u16>`):
+/// `make_vector!(x=8, y=8, z=8, e=8)`.
+///
+/// - `all = value` sets every axis not listed: `make_vector!(all=10)`.
+/// - A leading `env = "NAME"` makes each axis overridable at build time by the environment
+///   variable `NAME_<AXIS>` (`NAME_X`, `NAME_E`...), also an axis not listed (the override adds
+///   it). The value is an integer literal. Cargo rebuilds the crate when one of the variables
+///   changes. See hwi-boards/README.md, "Build-time overrides"
 #[proc_macro]
 pub fn make_vector(input: TokenStream) -> TokenStream {
-    let KeyValueList(pairs) = match syn::parse::<KeyValueList>(input) {
-        Ok(parsed) => parsed,
-        Err(err) => return err.to_compile_error().into(),
-    };
-
-    // HashMap para almacenar las expresiones
-    let mut expr_map = std::collections::HashMap::new();
-
-    // Lista de ejes válidos
-    let valid_axes = [
-        "e", "x", "y", "z", "a", "b", "c", "i", "j", "k", "u", "v", "w",
-    ];
-
-    for &axis in &valid_axes {
-        expr_map.insert(axis.to_string(), quote! { None });
-    }
-
-    for pair in pairs {
-        let axis = &pair.key;
-        let axis_name = axis.to_string();
-        let value = &pair.value;
-
-        if !valid_axes.contains(&axis_name.as_str()) {
-            return syn::Error::new(
-                axis.span(),
-                format!(
-                    "Unexpected key `{}`, expected one of: {}",
-                    axis_name,
-                    valid_axes.join(", ")
-                ),
-            )
-            .to_compile_error()
-            .into();
-        }
-        expr_map.insert(axis_name.clone(), quote! { Some(#value) });
-    }
-
-    let e_expr = expr_map.remove("e").unwrap();
-    //
-    let x_expr = expr_map.remove("x").unwrap();
-    let y_expr = expr_map.remove("y").unwrap();
-    let z_expr = expr_map.remove("z").unwrap();
-    //
-    let a_expr = expr_map.remove("a").unwrap();
-    let b_expr = expr_map.remove("b").unwrap();
-    let c_expr = expr_map.remove("c").unwrap();
-    //
-    let i_expr = expr_map.remove("i").unwrap();
-    let j_expr = expr_map.remove("j").unwrap();
-    let k_expr = expr_map.remove("k").unwrap();
-    //
-    let u_expr = expr_map.remove("u").unwrap();
-    let v_expr = expr_map.remove("v").unwrap();
-    let w_expr = expr_map.remove("w").unwrap();
-
-    // Generar el código de salida
-    let output = quote! {
-        printhor_hwa_common::math::TVector::from_coords(
-            #[cfg(feature="with-e-axis")] #e_expr,
-            //
-            #[cfg(feature="with-x-axis")] #x_expr,
-            #[cfg(feature="with-y-axis")] #y_expr,
-            #[cfg(feature="with-z-axis")] #z_expr,
-            //
-            #[cfg(feature="with-a-axis")] #a_expr,
-            #[cfg(feature="with-b-axis")] #b_expr,
-            #[cfg(feature="with-c-axis")] #c_expr,
-            //
-            #[cfg(feature="with-i-axis")] #i_expr,
-            #[cfg(feature="with-j-axis")] #j_expr,
-            #[cfg(feature="with-k-axis")] #k_expr,
-            //
-            #[cfg(feature="with-u-axis")] #u_expr,
-            #[cfg(feature="with-v-axis")] #v_expr,
-            #[cfg(feature="with-w-axis")] #w_expr,
-        )
-
-    };
-
-    output.into()
+    expand_vector(
+        input,
+        NumberKind::Integer,
+        quote! { printhor_hwa_common::math::TVector },
+    )
 }
 
-/// Syntactic sugar for creating const vectors
+/// Syntactic sugar for creating const real vectors: `make_vector_real!(x=600.0, y=600.0)`.
+///
+/// - `all = value` sets every axis not listed: `make_vector_real!(all=1.0)`.
+/// - A leading `env = "NAME"` makes each axis overridable at build time by the environment
+///   variable `NAME_<AXIS>` (`NAME_X`, `NAME_E`...), also an axis not listed (the override adds
+///   it). The value is a decimal number (`600`, `-17.3`). Cargo rebuilds the crate when one of the
+///   variables changes. See hwi-boards/README.md, "Build-time overrides"
 #[proc_macro]
 pub fn make_vector_real(input: TokenStream) -> TokenStream {
-    let KeyValueList(pairs) = match syn::parse::<KeyValueList>(input) {
-        Ok(parsed) => parsed,
-        Err(err) => return err.to_compile_error().into(),
-    };
-
-    // HashMap para almacenar las expresiones
-    let mut expr_map = std::collections::HashMap::new();
-
-    // Lista de ejes válidos
-    let valid_axes = [
-        "e", "x", "y", "z", "a", "b", "c", "i", "j", "k", "u", "v", "w",
-    ];
-
-    for &axis in &valid_axes {
-        expr_map.insert(axis.to_string(), quote! { None });
-    }
-
-    for pair in pairs {
-        let axis = &pair.key;
-        let axis_name = axis.to_string();
-        let value = &pair.value;
-
-        if !valid_axes.contains(&axis_name.as_str()) {
-            return syn::Error::new(
-                axis.span(),
-                format!(
-                    "Unexpected key `{}`, expected one of: {}",
-                    axis_name,
-                    valid_axes.join(", ")
-                ),
-            )
-            .to_compile_error()
-            .into();
-        }
-        expr_map.insert(axis_name.clone(), quote! { Some(hwa::make_real!( #value)) });
-    }
-
-    let e_expr = expr_map.remove("e").unwrap();
-    //
-    let x_expr = expr_map.remove("x").unwrap();
-    let y_expr = expr_map.remove("y").unwrap();
-    let z_expr = expr_map.remove("z").unwrap();
-    //
-    let a_expr = expr_map.remove("a").unwrap();
-    let b_expr = expr_map.remove("b").unwrap();
-    let c_expr = expr_map.remove("c").unwrap();
-    //
-    let i_expr = expr_map.remove("i").unwrap();
-    let j_expr = expr_map.remove("j").unwrap();
-    let k_expr = expr_map.remove("k").unwrap();
-    //
-    let u_expr = expr_map.remove("u").unwrap();
-    let v_expr = expr_map.remove("v").unwrap();
-    let w_expr = expr_map.remove("w").unwrap();
-
-    // Generar el código de salida
-    let output = quote! {
-        hwa::math::TVector::from_coords(
-            #[cfg(feature="with-e-axis")] #e_expr,
-            //
-            #[cfg(feature="with-x-axis")] #x_expr,
-            #[cfg(feature="with-y-axis")] #y_expr,
-            #[cfg(feature="with-z-axis")] #z_expr,
-            //
-            #[cfg(feature="with-a-axis")] #a_expr,
-            #[cfg(feature="with-b-axis")] #b_expr,
-            #[cfg(feature="with-c-axis")] #c_expr,
-            //
-            #[cfg(feature="with-i-axis")] #i_expr,
-            #[cfg(feature="with-j-axis")] #j_expr,
-            #[cfg(feature="with-k-axis")] #k_expr,
-            //
-            #[cfg(feature="with-u-axis")] #u_expr,
-            #[cfg(feature="with-v-axis")] #v_expr,
-            #[cfg(feature="with-w-axis")] #w_expr,
-        )
-
-    };
-
-    output.into()
+    expand_vector(input, NumberKind::Real, quote! { hwa::math::TVector })
 }
 
-fn do_make_real(input: TokenStream) -> TokenStream {
-    let number: syn::LitFloat = syn::parse(input).unwrap();
+/// The arguments of [make_real]: `[env = "NAME",] <float literal>`
+struct RealArgs {
+    env: Option<LitStr>,
+    number: syn::LitFloat,
+}
+
+impl Parse for RealArgs {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let mut env = None;
+        if input.peek(syn::Ident) && input.peek2(Token![=]) {
+            let key: syn::Ident = input.parse()?;
+            if key != "env" {
+                return Err(syn::Error::new(
+                    key.span(),
+                    "expected `env = \"NAME\",` or a float literal",
+                ));
+            }
+            input.parse::<Token![=]>()?;
+            env = Some(input.parse::<LitStr>()?);
+            input.parse::<Token![,]>()?;
+        }
+        let number = input.parse()?;
+        let _ = input.parse::<Option<Token![,]>>()?;
+        Ok(RealArgs { env, number })
+    }
+}
+
+fn real_from_literal(number: &syn::LitFloat) -> proc_macro2::TokenStream {
     cfg_if::cfg_if! {
         if #[cfg(feature="fixed-point-128-impl")] {
-            let expanded = quote! {
+            quote! {
                 hwa::math::Real::from_fixed(rust_decimal_macros::dec!(#number))
-            };
-            expanded.into()
+            }
         }
         else if #[cfg(feature="float-point-f64-impl")] {
-            let expanded = quote! {
+            quote! {
                 hwa::math::Real::from_f64(#number)
-            };
-            expanded.into()
+            }
         }
         else {
             // assuming #[cfg(feature="float-point-f32-impl")]
-            let expanded = quote! {
+            quote! {
                 hwa::math::Real::from_f32(#number)
+            }
+        }
+    }
+}
+
+fn do_make_real(input: TokenStream) -> TokenStream {
+    let RealArgs { env, number } = match syn::parse::<RealArgs>(input) {
+        Ok(args) => args,
+        Err(err) => return err.to_compile_error().into(),
+    };
+    match env {
+        None => real_from_literal(&number).into(),
+        Some(name) => {
+            let var = name.value();
+            let number = match read_override(&var, NumberKind::Real, &process_env) {
+                Ok(Some(text)) => match syn::parse_str::<syn::LitFloat>(&text) {
+                    Ok(lit) => lit,
+                    Err(err) => {
+                        return syn::Error::new(name.span(), format!("{}: {}", var, err))
+                            .to_compile_error()
+                            .into();
+                    }
+                },
+                Ok(None) => number,
+                Err(msg) => return syn::Error::new(name.span(), msg).to_compile_error().into(),
             };
-            expanded.into()
+            let tracking = env_tracking(&[var]);
+            let real = real_from_literal(&number);
+            quote! {
+                {
+                    #tracking
+                    #real
+                }
+            }
+            .into()
         }
     }
 }
@@ -569,9 +728,98 @@ pub fn make_optional_real(input: TokenStream) -> TokenStream {
 }
 
 #[proc_macro]
-/// Syntactic sugar for creating const real literals
+/// Syntactic sugar for creating const real literals: `make_real!(300.0)`.
+///
+/// A leading `env = "NAME"` makes it overridable at build time by the environment variable `NAME`
+/// (a decimal number): `make_real!(env = "DEFAULT_TRAVEL_SPEED_PS", 300.0)`. Cargo rebuilds the
+/// crate when the variable changes. See hwi-boards/README.md, "Build-time overrides"
 pub fn make_real(input: TokenStream) -> TokenStream {
-    do_make_real(input).into()
+    do_make_real(input)
 }
 
 //#endregion
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn axis_variable_names() {
+        assert_eq!(
+            axis_env_var("DEFAULT_MAX_SPEED_PS", "x"),
+            "DEFAULT_MAX_SPEED_PS_X"
+        );
+        assert_eq!(
+            axis_env_var("TRINAMIC_RUN_CURRENT_MA", "e"),
+            "TRINAMIC_RUN_CURRENT_MA_E"
+        );
+    }
+
+    #[test]
+    fn real_overrides_are_normalized_to_float_literals() {
+        let real = |raw| normalize_override("V", raw, NumberKind::Real);
+        assert_eq!(real("600").unwrap(), "600.0");
+        assert_eq!(real("600.").unwrap(), "600.0");
+        assert_eq!(real(" -17.3 ").unwrap(), "-17.3");
+        assert_eq!(real("+4.8").unwrap(), "4.8");
+        assert_eq!(real(".5").unwrap(), "0.5");
+        assert_eq!(real("-0").unwrap(), "-0.0");
+        assert_eq!(real("100_000").unwrap(), "100000.0");
+        // The digits are kept as written (no binary float round trip): exact with `dec!`
+        assert_eq!(
+            real("5.8125000000000000001").unwrap(),
+            "5.8125000000000000001"
+        );
+    }
+
+    #[test]
+    fn integer_overrides_are_kept_as_written() {
+        let int = |raw| normalize_override("V", raw, NumberKind::Integer);
+        assert_eq!(int("16").unwrap(), "16");
+        assert_eq!(int(" 800 ").unwrap(), "800");
+        assert_eq!(int("-3").unwrap(), "-3");
+        assert!(int("16.0").is_err());
+        assert!(int("").is_err());
+    }
+
+    #[test]
+    fn invalid_overrides_name_the_variable_and_the_value() {
+        for raw in [
+            "", "-", ".", "abc", "1e3", "12f32", "1.2.3", "0x10", "--1", "1 2",
+        ] {
+            let err =
+                normalize_override("DEFAULT_MAX_SPEED_PS_X", raw, NumberKind::Real).expect_err(raw);
+            assert!(err.contains("DEFAULT_MAX_SPEED_PS_X"), "{}", err);
+            assert!(err.contains(&format!("`{}`", raw)), "{}", err);
+        }
+    }
+
+    #[test]
+    fn overrides_are_read_from_the_given_environment() {
+        let env = |var: &str| match var {
+            "SPEED_X" => Some("250".to_string()),
+            "SPEED_Y" => Some("fast".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            read_override("SPEED_X", NumberKind::Real, &env).unwrap(),
+            Some("250.0".to_string())
+        );
+        assert_eq!(
+            read_override("SPEED_Z", NumberKind::Real, &env).unwrap(),
+            None
+        );
+        assert!(read_override("SPEED_Y", NumberKind::Real, &env).is_err());
+    }
+
+    #[test]
+    fn normalized_overrides_parse_as_rust_literals() {
+        for raw in ["600", "-17.3", "0.11", ".5"] {
+            let text = normalize_override("V", raw, NumberKind::Real).unwrap();
+            assert!(syn::parse_str::<syn::LitFloat>(&text).is_ok(), "{}", text);
+            assert!(syn::parse_str::<Expr>(&text).is_ok(), "{}", text);
+        }
+        let text = normalize_override("V", "16", NumberKind::Integer).unwrap();
+        assert!(syn::parse_str::<syn::LitInt>(&text).is_ok());
+    }
+}

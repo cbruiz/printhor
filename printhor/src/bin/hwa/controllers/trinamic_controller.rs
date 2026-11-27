@@ -76,6 +76,23 @@ const TMC_IHOLD_DELAY: u8 = 10;
 /// ~2.8 s), as Marlin. Only for the drivers with a run current
 const TMC_TPOWERDOWN: u8 = 128;
 
+/// Whether the drivers interpolate the micro-steps (see [interpolates]): on, every axis (the
+/// extruder included); off, none. On by default; overridable at build time
+/// (`TMC_INTERPOLATE_ALL_AXES=false`), to compare both on a machine or to avoid the lag
+#[const_env::env_item("TMC_INTERPOLATE_ALL_AXES")]
+const TMC_INTERPOLATE_ALL_AXES: bool = true;
+
+/// Whether the driver of `axis` interpolates each micro-step to 256 (`CHOPCONF.intpol`, the
+/// MicroPlyer): the same for every axis, [TMC_INTERPOLATE_ALL_AXES]. Without it, every micro-step
+/// is a step of the coil currents: the motor sounds at its step rate, a tone that changes with
+/// every speed change, the loudest at low step rates (the extruder runs at a few hundred steps/s
+/// while printing, 0.85 mm/s of filament is 340 steps/s at 400 steps/mm, and pressure advance
+/// changes its speed at every acceleration). The cost is a lag of the motor of up to ~1
+/// micro-step (the driver spreads each one over the period of the previous one)
+fn interpolates(_axis: CoordSel) -> bool {
+    TMC_INTERPOLATE_ALL_AXES
+}
+
 /// The current of a driver set through the UART: run and standstill current scales (`CS`, 0 to
 /// 31) for the sense voltage range `vsense`
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -96,13 +113,55 @@ impl CurrentScale {
         Self { vsense, irun, ihold }
     }
 
-    /// The current scale of the driver of `axis`, when it has a run current
-    fn of_axis(axis: CoordSel) -> Option<Self> {
-        Contract::TRINAMIC_RUN_CURRENT_MA
-            .get_coord(axis)
+    /// The current scale of a driver with the run current `rms_ma` (`M907`, the defaults of the
+    /// board): `None` without one (the driver keeps the current of its `VREF` pin)
+    fn of_ma(rms_ma: Option<u16>) -> Option<Self> {
+        rms_ma
             .filter(|ma| *ma > 0)
             .map(|ma| Self::from_rms_ma(ma, Contract::TRINAMIC_RSENSE_OHMS, Contract::TRINAMIC_HOLD_MULTIPLIER))
     }
+}
+
+/// The chopper configuration: micro-steps (`mres`), interpolation and, with a run current set
+/// through the UART, its sense voltage range (`vsense`)
+fn chop_conf(micro_steps_pow_of_2: u32, intpol: bool, vsense: Option<bool>) -> tmc2209::reg::CHOPCONF {
+    let mut chop_conf = tmc2209::reg::CHOPCONF::default();
+    // Micro-step interpolation (see [interpolates])
+    chop_conf.set_intpol(intpol);
+    #[cfg(not(feature = "pulsed"))]
+    chop_conf.set_dedge(true);
+    chop_conf.set_mres(micro_steps_pow_of_2.into());
+    if let Some(vsense) = vsense {
+        chop_conf.set_vsense(vsense);
+    }
+    chop_conf
+}
+
+/// The run and standstill current scales (IHOLD_IRUN) of a run current
+fn ihold_irun(c: CurrentScale) -> tmc2209::reg::IHOLD_IRUN {
+    let mut ihold_irun = tmc2209::reg::IHOLD_IRUN::default();
+    ihold_irun.set_irun(c.irun);
+    ihold_irun.set_ihold(c.ihold);
+    ihold_irun.set_ihold_delay(TMC_IHOLD_DELAY);
+    ihold_irun
+}
+
+/// The global configuration: the current reference is internal with a run current set through the
+/// UART, otherwise the voltage of the `VREF` pin (analog scaling, the power-on setting)
+fn g_conf(uart_current: bool) -> tmc2209::reg::GCONF {
+    let mut g_conf = tmc2209::reg::GCONF::default();
+    g_conf.set_i_scale_analog(!uart_current);
+    // Invert direction
+    g_conf.set_shaft(false);
+    // Enable UART Comm
+    g_conf.set_pdn_disable(true);
+    // Enable Spread Cycle: Higher Torque, more noise
+    g_conf.set_en_spread_cycle(true);
+    // Enable multistepping
+    g_conf.set_mstep_reg_select(true);
+    // Enable multi-stepping filtering
+    g_conf.set_multistep_filt(false);
+    g_conf
 }
 
 /// Represents a controller for Trinamic UART-based devices.
@@ -123,6 +182,10 @@ pub struct TrinamicController {
     /// of the stepper motors, such as microstep configurations and possibly other
     /// parameters needed to correctly drive the motors.
     motion_config: hwa::controllers::MotionConfig,
+    /// The run current last written to the driver of each axis (index of [TMC_AXES]): `None` when
+    /// unknown or taken from its `VREF` pin. [TrinamicController::apply_currents] writes only what
+    /// changes
+    applied: [Option<CurrentScale>; 4],
 }
 impl TrinamicController {
     pub const fn new(
@@ -132,6 +195,7 @@ impl TrinamicController {
         Self {
             uart,
             motion_config,
+            applied: [None; 4],
         }
     }
 
@@ -145,6 +209,11 @@ impl TrinamicController {
 
         // 1. Get the micro_steps setting from shared config
         let micro_steps_setting = self.motion_config.get_micro_steps();
+        // The run currents (`M907`, the defaults of the board)
+        #[allow(unused)]
+        let currents = self.motion_config.get_motor_current_ma();
+        // Unknown until each driver is configured
+        self.applied = [None; 4];
 
         #[cfg(feature = "with-x-axis")]
         {
@@ -159,6 +228,7 @@ impl TrinamicController {
                 CoordSel::X,
                 address,
                 micro_steps_setting.x.ok_or(TrinamicError::BadSettings)?,
+                currents.get_coord(CoordSel::X),
             )
             .await
             .is_err()
@@ -180,6 +250,7 @@ impl TrinamicController {
                 CoordSel::Y,
                 address,
                 micro_steps_setting.y.ok_or(TrinamicError::BadSettings)?,
+                currents.get_coord(CoordSel::Y),
             )
             .await
             .is_err()
@@ -201,6 +272,7 @@ impl TrinamicController {
                 CoordSel::Z,
                 address,
                 micro_steps_setting.z.ok_or(TrinamicError::BadSettings)?,
+                currents.get_coord(CoordSel::Z),
             )
             .await
             .is_err()
@@ -222,6 +294,7 @@ impl TrinamicController {
                 CoordSel::E,
                 address,
                 micro_steps_setting.e.ok_or(TrinamicError::BadSettings)?,
+                currents.get_coord(CoordSel::E),
             )
             .await
             .is_err()
@@ -230,6 +303,11 @@ impl TrinamicController {
             }
         }
 
+        for (k, axis) in TMC_AXES.iter().enumerate().take(self.applied.len()) {
+            if !failed.contains(*axis) {
+                self.applied[k] = CurrentScale::of_ma(currents.get_coord(*axis));
+            }
+        }
         if !failed.is_empty() {
             hwa::debug!("[TrinamicController] Drivers not configured: {:?}", failed);
             Err(TrinamicError::Unconfigured(failed))
@@ -249,6 +327,89 @@ impl TrinamicController {
     /// The axes having a driver
     pub const fn axes() -> &'static [CoordSel] {
         TMC_AXES
+    }
+
+    /// Applies the run current of the configuration (`M907`) to the drivers of `axes`, without
+    /// configuring them again (nor stopping the motion: the steps keep going meanwhile). Only what
+    /// changes is written (each write is a datagram, ~20 ms at the 4096 baud of the SKR Mini E3),
+    /// ordered so that the current never exceeds the former nor the new one while it changes:
+    /// * the same current: nothing;
+    /// * the same sense voltage range (`vsense`): the scales (IHOLD_IRUN) only;
+    /// * to the lower range: the range first, then the scales; to the higher one, the other way round;
+    /// * a driver whose current is unknown or set by its `VREF` pin: as its configuration (range,
+    ///   scales, standstill delay and the internal current reference).
+    ///
+    /// An axis without a current (`M907` never set it, nor the board) is left as it is.
+    pub async fn apply_currents(&mut self, axes: CoordSel) -> Result<(), TrinamicError> {
+        use hwa::traits::TrinamicUartTrait;
+        let micro_steps = self.motion_config.get_micro_steps();
+        let currents = self.motion_config.get_motor_current_ma();
+        let mut failed = CoordSel::empty();
+        for (k, axis) in TMC_AXES.iter().copied().enumerate().take(self.applied.len()) {
+            if !axes.contains(axis) {
+                continue;
+            }
+            let Some(current) = CurrentScale::of_ma(currents.get_coord(axis)) else {
+                continue;
+            };
+            let former = self.applied[k];
+            if former == Some(current) {
+                continue;
+            }
+            let Some(mres) = micro_steps.get_coord(axis).and_then(|m| to_tmc_micro_steps(m).ok()) else {
+                failed.set(axis, true);
+                continue;
+            };
+            let address = self.uart.get_tmc_address(axis).map_err(|_| TrinamicError::BadSettings)?;
+            if self.uart.select_stepper_of_axis(axis).is_err() {
+                failed.set(axis, true);
+                continue;
+            }
+            let intpol = interpolates(axis);
+            let uart = &mut self.uart;
+            let result = async {
+                match former {
+                    Some(f) if f.vsense == current.vsense => Self::write_register(uart, address, ihold_irun(current)).await,
+                    Some(_) if current.vsense => {
+                        Self::write_register(uart, address, chop_conf(mres, intpol, Some(true))).await?;
+                        Self::write_register(uart, address, ihold_irun(current)).await
+                    }
+                    Some(_) => {
+                        Self::write_register(uart, address, ihold_irun(current)).await?;
+                        Self::write_register(uart, address, chop_conf(mres, intpol, Some(false))).await
+                    }
+                    None => {
+                        Self::write_register(uart, address, chop_conf(mres, intpol, Some(current.vsense))).await?;
+                        Self::write_register(uart, address, ihold_irun(current)).await?;
+                        let mut power_down = tmc2209::reg::TPOWERDOWN::default();
+                        power_down.set(TMC_TPOWERDOWN);
+                        Self::write_register(uart, address, power_down).await?;
+                        // The internal current reference (a driver that used the VREF pin until now)
+                        Self::write_register(uart, address, g_conf(true)).await
+                    }
+                }
+            }
+            .await;
+            hwa::debug!(
+                "[TrinamicController] {:?}: run current {:?} mA RMS (IRUN {}, IHOLD {}, vsense {}): {}",
+                axis,
+                currents.get_coord(axis),
+                current.irun,
+                current.ihold,
+                current.vsense,
+                result.is_ok()
+            );
+            // Unknown after a failed write (the next one writes everything)
+            self.applied[k] = result.is_ok().then_some(current);
+            if result.is_err() {
+                failed.set(axis, true);
+            }
+            let _ = self.uart.select_stepper_of_axis(CoordSel::empty());
+        }
+        match failed.is_empty() {
+            true => Ok(()),
+            false => Err(TrinamicError::Unconfigured(failed)),
+        }
     }
 
     /// Checks the health of the drivers of `axes` (as Klipper does periodically): the global
@@ -321,31 +482,33 @@ impl TrinamicController {
         channel: hwa::CoordSel,
         address: u8,
         configured_micro_steps: u16,
+        current_ma: Option<u16>,
     ) -> Result<(), ()> {
         use hwa::traits::TrinamicUartTrait;
         uart.select_stepper_of_axis(channel)?;
         if let Ok(micro_steps_tmc_power_of_two) = to_tmc_micro_steps(configured_micro_steps) {
-            let current = CurrentScale::of_axis(channel);
+            let current = CurrentScale::of_ma(current_ma);
             if let Some(_c) = current {
                 hwa::debug!(
                     "[TrinamicController] {:?}: run current {} mA RMS (IRUN {}, IHOLD {}, vsense {})",
                     channel,
-                    Contract::TRINAMIC_RUN_CURRENT_MA.get_coord(channel).unwrap_or(0),
+                    current_ma.unwrap_or(0),
                     _c.irun,
                     _c.ihold,
                     _c.vsense
                 );
             }
+            let intpol = interpolates(channel);
             let mut result = Err(TrinamicError::Timeout);
-            for attempt in 1..=INIT_ATTEMPTS {
-                result = Self::init_stepper(uart, address, micro_steps_tmc_power_of_two, current).await;
+            for _attempt in 1..=INIT_ATTEMPTS {
+                result = Self::init_stepper(uart, address, micro_steps_tmc_power_of_two, intpol, current).await;
                 if result.is_ok() {
                     break;
                 }
                 hwa::debug!(
                     "[TrinamicController] {:?} not configured (attempt {} of {})",
                     channel,
-                    attempt,
+                    _attempt,
                     INIT_ATTEMPTS
                 );
                 embassy_time::Timer::after_millis(50).await;
@@ -384,6 +547,7 @@ impl TrinamicController {
         uart: &mut hwa::types::TrinamicUart,
         addr: u8,
         micro_steps_pow_of_2: u32,
+        intpol: bool,
         current: Option<CurrentScale>,
     ) -> Result<(), TrinamicError> {
         // The current registers are written before GCONF: GCONF switches to the internal current
@@ -391,24 +555,12 @@ impl TrinamicController {
         // until IHOLD_IRUN was written
         #[cfg(feature = "trace-commands")]
         hwa::info!("[TrinamicController] applying chopconf on addr {}", addr);
-        let mut chop_conf = tmc2209::reg::CHOPCONF::default();
-        chop_conf.set_intpol(false);
-        #[cfg(not(feature = "pulsed"))]
-        chop_conf.set_dedge(true);
-        chop_conf.set_mres(micro_steps_pow_of_2.into());
-        if let Some(c) = current {
-            chop_conf.set_vsense(c.vsense);
-        }
-        Self::write_register(uart, addr, chop_conf).await?;
+        Self::write_register(uart, addr, chop_conf(micro_steps_pow_of_2, intpol, current.map(|c| c.vsense))).await?;
 
         if let Some(c) = current {
             #[cfg(feature = "trace-commands")]
             hwa::info!("[TrinamicController] applying ihold_irun on addr {}", addr);
-            let mut ihold_irun = tmc2209::reg::IHOLD_IRUN::default();
-            ihold_irun.set_irun(c.irun);
-            ihold_irun.set_ihold(c.ihold);
-            ihold_irun.set_ihold_delay(TMC_IHOLD_DELAY);
-            Self::write_register(uart, addr, ihold_irun).await?;
+            Self::write_register(uart, addr, ihold_irun(c)).await?;
             let mut power_down = tmc2209::reg::TPOWERDOWN::default();
             power_down.set(TMC_TPOWERDOWN);
             Self::write_register(uart, addr, power_down).await?;
@@ -416,21 +568,7 @@ impl TrinamicController {
 
         #[cfg(feature = "trace-commands")]
         hwa::info!("[TrinamicController] applying gconf on {}", addr);
-        let mut g_conf = tmc2209::reg::GCONF::default();
-        // Current reference: internal when the run current is set through the UART, otherwise
-        // the voltage of the VREF pin (analog scaling, the power-on setting)
-        g_conf.set_i_scale_analog(current.is_none());
-        // Invert direction
-        g_conf.set_shaft(false);
-        // Enable UART Comm
-        g_conf.set_pdn_disable(true);
-        // Enable Spread Cycle: Higher Torque, more noise
-        g_conf.set_en_spread_cycle(true);
-        // Enable multistepping
-        g_conf.set_mstep_reg_select(true);
-        // Enable multi-stepping filtering
-        g_conf.set_multistep_filt(false);
-        Self::write_register(uart, addr, g_conf).await?;
+        Self::write_register(uart, addr, g_conf(current.is_some())).await?;
         // Clear the latched status flags (reset, drv_err): from now on, a reset reported by GSTAT
         // means the configuration is lost (see [TrinamicController::check])
         Self::write_register(uart, addr, tmc2209::reg::GSTAT::from(GSTAT_CLEAR_ALL)).await?;
@@ -442,7 +580,7 @@ impl TrinamicController {
         }
         let chop_conf = Self::read_register::<tmc2209::reg::CHOPCONF>(uart, addr).await?;
         #[allow(unused_mut)]
-        let mut matches = chop_conf.intpol() == false
+        let mut matches = chop_conf.intpol() == intpol
             && u32::from(chop_conf.mres()) == micro_steps_pow_of_2
             && current.is_none_or(|c| chop_conf.vsense() == c.vsense);
         #[cfg(not(feature = "pulsed"))]
@@ -569,6 +707,93 @@ fn to_tmc_micro_steps(num_microsteps: u16) -> Result<u32, ()> {
 mod tests {
     use super::*;
 
+    /// Datagrams written to the driver of X so far (its interface counter, IFCNT)
+    #[cfg(all(feature = "native", feature = "with-x-axis"))]
+    async fn x_writes(tmc: &mut TrinamicController) -> u8 {
+        use hwa::traits::TrinamicUartTrait;
+        let address = tmc.uart.get_tmc_address(CoordSel::X).unwrap();
+        tmc.uart.select_stepper_of_axis(CoordSel::X).unwrap();
+        let ifcnt = TrinamicController::read_register::<tmc2209::reg::IFCNT>(&mut tmc.uart, address).await.unwrap();
+        let _ = tmc.uart.select_stepper_of_axis(CoordSel::empty());
+        ifcnt.get()
+    }
+
+    /// `M907` writes only what changes (each datagram takes ~20 ms on the SKR Mini E3): nothing for
+    /// the same current, the scales alone within a sense voltage range, two registers across ranges,
+    /// and the whole sequence for a driver on its VREF current (the simulator board sets none)
+    #[cfg(all(feature = "native", feature = "with-x-axis"))]
+    #[futures_test::test]
+    async fn the_current_registers_are_written_only_when_they_change() {
+        let cfg = hwa::controllers::MotionConfig::new(hwa::make_static_sync_controller!(
+            "MotionConfig",
+            hwa::SyncStandardStrategy<hwa::SyncCsMutexType, hwa::controllers::MotionConfigContent>,
+            hwa::controllers::MotionConfigContent::new()
+        ));
+        cfg.apply_defaults();
+        let mut tmc = TrinamicController::new(hwa::types::TrinamicUart::new(), cfg.clone());
+        tmc.init().await.expect("the simulated drivers are configured");
+        let mut expected = [(580u16, 4u8), (580, 0), (600, 1), (1200, 2), (580, 2), (430, 1)].into_iter();
+        while let Some((ma, writes)) = expected.next() {
+            cfg.update_motor_current_ma(&hwa::math::TVector::new().with_coord(CoordSel::X, Some(ma)));
+            let before = x_writes(&mut tmc).await;
+            tmc.apply_currents(CoordSel::X).await.expect("applied");
+            assert_eq!(x_writes(&mut tmc).await.wrapping_sub(before), writes, "M907 X{}", ma);
+        }
+    }
+
+    /// A micro-stepping the drivers do not have (not a power of two up to 256) leaves every driver
+    /// unconfigured, and its run current unwritten, without a word on the UART: the simulated
+    /// drivers, shared with the integration scenarios running meanwhile, are not touched
+    #[cfg(all(feature = "native", feature = "with-x-axis"))]
+    #[futures_test::test]
+    async fn an_invalid_micro_stepping_leaves_the_drivers_unconfigured() {
+        let cfg = hwa::controllers::MotionConfig::new(hwa::make_static_sync_controller!(
+            "MotionConfig",
+            hwa::SyncStandardStrategy<hwa::SyncCsMutexType, hwa::controllers::MotionConfigContent>,
+            hwa::controllers::MotionConfigContent::new()
+        ));
+        cfg.apply_defaults();
+        let mut axes = CoordSel::empty();
+        for axis in TMC_AXES.iter().copied() {
+            axes.set(axis, true);
+        }
+        cfg.set_micro_steps_per_axis(cfg.get_micro_steps().with_coord(axes, Some(3)));
+        let mut tmc = TrinamicController::new(hwa::types::TrinamicUart::new(), cfg.clone());
+        assert!(
+            matches!(tmc.init().await, Err(TrinamicError::Unconfigured(failed)) if failed == axes),
+            "every driver is reported unconfigured"
+        );
+        assert_eq!(tmc.applied, [None; 4], "no run current is known to be applied");
+        cfg.update_motor_current_ma(&hwa::math::TVector::new().with_coord(axes, Some(580)));
+        assert!(
+            matches!(tmc.apply_currents(axes).await, Err(TrinamicError::Unconfigured(failed)) if failed == axes),
+            "the run currents can not be written"
+        );
+    }
+
+    #[test]
+    fn the_micro_steppings_of_the_drivers() {
+        // MRES: 256 micro-steps is 0, a full step 8
+        let table = [(256u16, 0u32), (128, 1), (64, 2), (32, 3), (16, 4), (8, 5), (4, 6), (2, 7), (1, 8)];
+        for (micro_steps, mres) in table {
+            assert_eq!(to_tmc_micro_steps(micro_steps), Ok(mres), "{} micro-steps", micro_steps);
+        }
+        for invalid in [0u16, 3, 12, 100, 512] {
+            assert!(to_tmc_micro_steps(invalid).is_err(), "{} micro-steps", invalid);
+        }
+    }
+
+    #[test]
+    fn a_driver_is_healthy_when_nothing_is_reported() {
+        let healthy = TrinamicHealth { reset: CoordSel::empty(), fault: CoordSel::empty(), unanswered: CoordSel::empty() };
+        assert!(healthy.is_ok());
+        for (reset, fault, unanswered) in [(true, false, false), (false, true, false), (false, false, true)] {
+            let pick = |set: bool| if set { CoordSel::X } else { CoordSel::empty() };
+            let health = TrinamicHealth { reset: pick(reset), fault: pick(fault), unanswered: pick(unanswered) };
+            assert!(!health.is_ok(), "reset {} fault {} unanswered {}", reset, fault, unanswered);
+        }
+    }
+
     #[test]
     fn current_scale_as_marlin() {
         // Marlin (TMCStepper `rms_current`) with R_sense 0.11 Ω and HOLD_MULTIPLIER 0.5: the low
@@ -577,7 +802,21 @@ mod tests {
         assert_eq!(scale(580), CurrentScale { vsense: true, irun: 17, ihold: 8 });
         assert_eq!(scale(800), CurrentScale { vsense: true, irun: 25, ihold: 12 });
         assert_eq!(scale(1200), CurrentScale { vsense: false, irun: 20, ihold: 10 });
+        // Prusa's MK3 profiles (`M907 E430` while printing, `M907 E538` at the end)
+        assert_eq!(scale(430), CurrentScale { vsense: true, irun: 13, ihold: 6 });
+        assert_eq!(scale(538), CurrentScale { vsense: true, irun: 16, ihold: 8 });
         // Capped to the full scale
         assert_eq!(scale(3000).irun, 31);
+    }
+
+    #[test]
+    fn the_drivers_interpolate_the_micro_steps() {
+        // Every axis, the extruder included, as TMC_INTERPOLATE_ALL_AXES says
+        #[cfg(feature = "with-e-axis")]
+        assert_eq!(interpolates(CoordSel::E), TMC_INTERPOLATE_ALL_AXES);
+        #[cfg(feature = "with-x-axis")]
+        assert_eq!(interpolates(CoordSel::X), TMC_INTERPOLATE_ALL_AXES);
+        #[cfg(feature = "with-z-axis")]
+        assert_eq!(interpolates(CoordSel::Z), TMC_INTERPOLATE_ALL_AXES);
     }
 }

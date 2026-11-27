@@ -29,8 +29,11 @@ use hwa::{Contract, HwiContract};
 
 const MAGIC: [u8; 4] = *b"PTHR";
 /// 2: volumetric extrusion (M200) added. The pressure advance factor (M900) is an optional
-/// section (see [LAYOUT_PRESSURE_ADVANCE])
-const VERSION: u8 = 2;
+/// section (see [LAYOUT_PRESSURE_ADVANCE]).
+/// 3: retract acceleration (M204 R) added; the motor currents (M907) are an optional section
+/// (see [LAYOUT_TRINAMIC])
+/// 4: corner speed change (M205 X/Y, Marlin's classic jerk) added
+const VERSION: u8 = 4;
 const HEADER_LEN: usize = 12;
 /// Exact payload length of this firmware (enabled features). The image buffers are sized with
 /// it: no heap (the smaller boards have a tiny one) and no length to trust from the memory.
@@ -39,8 +42,9 @@ const PAYLOAD_LEN: usize = {
     let mut len = 0usize;
     #[cfg(feature = "with-motion")]
     {
-        // steps per unit, max speed, max accel, max jerk, home offset; print and travel accel
-        len += 5 * CoordSel::num_axis() * 4 + 2 * 4;
+        // steps per unit, max speed, max accel, max jerk, home offset; print, travel and retract
+        // accel, corner speed change
+        len += 5 * CoordSel::num_axis() * 4 + 4 * 4;
         // retraction: length, feed rate, z hop, recover extra, recover feed rate; volumetric
         // extrusion: enabled, diameter, flow limit
         #[cfg(feature = "with-e-axis")]
@@ -61,6 +65,11 @@ const PAYLOAD_LEN: usize = {
         #[cfg(feature = "with-input-shaping")]
         {
             len += 2 * 3 * 4;
+        }
+        // run current of the Trinamic drivers (M907)
+        #[cfg(feature = "with-trinamic")]
+        {
+            len += CoordSel::num_axis() * 4;
         }
     }
     #[cfg(feature = "with-hot-end")]
@@ -92,6 +101,8 @@ const LAYOUT_PROBE: u8 = 1 << 4;
 const LAYOUT_PRESSURE_ADVANCE: u8 = 1 << 5;
 #[allow(unused)]
 const LAYOUT_INPUT_SHAPING: u8 = 1 << 6;
+#[allow(unused)]
+const LAYOUT_TRINAMIC: u8 = 1 << 7;
 
 const fn layout_flags() -> u8 {
     #[allow(unused_mut)]
@@ -123,6 +134,10 @@ const fn layout_flags() -> u8 {
     #[cfg(all(feature = "with-motion", feature = "with-input-shaping"))]
     {
         flags |= LAYOUT_INPUT_SHAPING;
+    }
+    #[cfg(all(feature = "with-motion", feature = "with-trinamic"))]
+    {
+        flags |= LAYOUT_TRINAMIC;
     }
     flags
 }
@@ -250,6 +265,9 @@ struct MotionSettings {
     max_jerk: TVector<Real>,
     print_accel: Option<Real>,
     travel_accel: Option<Real>,
+    retract_accel: Option<Real>,
+    /// `M205 X`/`Y` (units/s, 0: unlimited)
+    corner_speed_change: Option<Real>,
     home_offset: TVector<Real>,
     #[cfg(feature = "with-probe")]
     probe_offset: TVector<Real>,
@@ -263,6 +281,9 @@ struct MotionSettings {
     /// Per axis (X, Y): type, frequency, damping
     #[cfg(feature = "with-input-shaping")]
     input_shaping: [[Option<Real>; 3]; 2],
+    /// Run current of the Trinamic drivers (mA RMS)
+    #[cfg(feature = "with-trinamic")]
+    motor_current: TVector<Real>,
 }
 
 /// Encodes the current settings. Returns the payload and the length written (`PAYLOAD_LEN`)
@@ -281,6 +302,8 @@ async fn encode(processor: &processing::GCodeProcessor) -> ([u8; PAYLOAD_LEN], u
         w.vector(&cfg.get_max_jerk());
         w.real(cfg.get_print_accel());
         w.real(cfg.get_travel_accel());
+        w.real(cfg.get_retract_accel());
+        w.real(Some(cfg.get_corner_speed_change()));
         w.vector(&cfg.get_home_offset());
         #[cfg(feature = "with-probe")]
         w.vector(&cfg.get_probe_offset());
@@ -303,6 +326,8 @@ async fn encode(processor: &processing::GCodeProcessor) -> ([u8; PAYLOAD_LEN], u
             w.real(Some(s.frequency));
             w.real(Some(s.damping));
         }
+        #[cfg(feature = "with-trinamic")]
+        w.vector(&cfg.get_motor_current_ma().map_values(|_, ma| Some(Real::from_f32(ma as f32))));
     }
     #[cfg(feature = "with-hot-end")]
     {
@@ -341,6 +366,8 @@ fn decode(payload: &[u8]) -> Settings {
             max_jerk: r.vector(),
             print_accel: r.real(),
             travel_accel: r.real(),
+            retract_accel: r.real(),
+            corner_speed_change: r.real(),
             home_offset: r.vector(),
             #[cfg(feature = "with-probe")]
             probe_offset: r.vector(),
@@ -352,6 +379,8 @@ fn decode(payload: &[u8]) -> Settings {
             pressure_advance: r.real(),
             #[cfg(feature = "with-input-shaping")]
             input_shaping: [[r.real(), r.real(), r.real()], [r.real(), r.real(), r.real()]],
+            #[cfg(feature = "with-trinamic")]
+            motor_current: r.vector(),
         });
     }
     #[cfg(feature = "with-hot-end")]
@@ -371,6 +400,10 @@ fn decode(payload: &[u8]) -> Settings {
 
 async fn apply(processor: &processing::GCodeProcessor, s: Settings) {
     let _ = processor;
+    // The axes whose stored run current is written to their driver, at the end
+    #[cfg(all(feature = "with-motion", feature = "with-trinamic"))]
+    #[allow(unused_mut, unused_assignments)]
+    let mut _current_axes = CoordSel::empty();
     #[cfg(feature = "with-motion")]
     if let Some(m) = s.motion {
         let positive = |v: &TVector<Real>| v.map_values(|_, x| x.is_defined_positive().then_some(x));
@@ -383,6 +416,11 @@ async fn apply(processor: &processing::GCodeProcessor, s: Settings) {
         cfg.set_max_jerk(jerk);
         cfg.set_print_accel(m.print_accel.filter(|x| x.is_defined_positive()));
         cfg.set_travel_accel(m.travel_accel.filter(|x| x.is_defined_positive()));
+        cfg.set_retract_accel(m.retract_accel.filter(|x| x.is_defined_positive()));
+        // Zero is a valid value (no corner limit)
+        if let Some(dv) = m.corner_speed_change.filter(|dv| !(*dv < hwa::math::ZERO)) {
+            cfg.set_corner_speed_change(dv);
+        }
         cfg.update_home_offset(&m.home_offset);
         #[cfg(feature = "with-probe")]
         cfg.update_probe_offset(&m.probe_offset);
@@ -426,6 +464,16 @@ async fn apply(processor: &processing::GCodeProcessor, s: Settings) {
             }
             cfg.set_input_shaping(shapers);
         }
+        // The run currents: written to the drivers as M907 does, at the end (not awaited here:
+        // the settings would stay alive across the wait, in the state of every task that runs it)
+        #[cfg(feature = "with-trinamic")]
+        {
+            let currents = m.motor_current.map_values(|_, ma| {
+                ma.is_defined_positive().then(|| ma.round().int().clamp(1, u16::MAX as i64) as u16)
+            });
+            cfg.update_motor_current_ma(&currents);
+            _current_axes = currents.not_nan_coords();
+        }
     }
     #[cfg(feature = "with-hot-end")]
     {
@@ -441,6 +489,10 @@ async fn apply(processor: &processing::GCodeProcessor, s: Settings) {
     {
         let (min_temp, allowed) = s.cold_extrusion;
         super::gcode_processor::set_cold_extrusion_settings(min_temp, allowed.map(|v| v != 0.0));
+    }
+    #[cfg(all(feature = "with-motion", feature = "with-trinamic"))]
+    if !_current_axes.is_empty() && !processor.apply_motor_currents(_current_axes).await {
+        hwa::warn!("[settings] The stored motor currents could not be applied");
     }
 }
 

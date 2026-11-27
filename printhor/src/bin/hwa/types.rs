@@ -5,6 +5,22 @@ use crate::processing;
 #[allow(unused)]
 use crate::tasks;
 use hwa::HwiContract;
+
+cfg_if::cfg_if! {
+    if #[cfg(feature = "with-motion-core")] {
+        /// The lock of the firmware controllers (probe, heaters, fans...): shared by both cores
+        /// with `with-motion-core` (the motion commands run on the motion core), so a critical
+        /// section mutex
+        #[allow(unused)]
+        pub type ControllerMutexType = hwa::AsyncCsMutexType;
+    }
+    else {
+        /// The lock of the firmware controllers (probe, heaters, fans...): a single executor
+        #[allow(unused)]
+        pub type ControllerMutexType = hwa::AsyncNoopMutexType;
+    }
+}
+
 //#region "The core and mandatory devices/peripherals"
 
 pub type EventBus = hwa::GenericEventBus<
@@ -128,7 +144,7 @@ cfg_if::cfg_if! {
         >;
 
         pub type ProbeControllerMutexStrategy = hwa::AsyncStandardStrategy<
-                hwa::AsyncNoopMutexType,
+                ControllerMutexType,
                 InnerProbeController,
             >;
 
@@ -150,7 +166,7 @@ cfg_if::cfg_if! {
         >;
 
         pub type HotEndControllerMutexStrategy = hwa::AsyncStandardStrategy<
-            hwa::AsyncNoopMutexType,
+            ControllerMutexType,
             hwa::controllers::HeaterController<
                 <hwa::Contract as HwiContract>::HotEndAdc,
                 <hwa::Contract as HwiContract>::HotEndPwm,
@@ -171,7 +187,7 @@ cfg_if::cfg_if! {
         >;
 
         pub type HotBedControllerMutexStrategy = hwa::AsyncStandardStrategy<
-            hwa::AsyncNoopMutexType,
+            ControllerMutexType,
             hwa::controllers::HeaterController<
                 <hwa::Contract as HwiContract>::HotBedAdc,
                 <hwa::Contract as HwiContract>::HotBedPwm,
@@ -189,7 +205,7 @@ cfg_if::cfg_if! {
         >;
 
         pub type FanLayerControllerMutexStrategy = hwa::AsyncStandardStrategy<
-            hwa::AsyncNoopMutexType,
+            ControllerMutexType,
             InnerFanLayerController,
         >;
 
@@ -201,7 +217,7 @@ cfg_if::cfg_if! {
 }
 
 cfg_if::cfg_if! {
-    if #[cfg(feature = "with-laser")] {
+    if #[cfg(feature = "with-laser-or-spindle")] {
 
         // A nested controller
         pub type InnerLaserController = hwa::controllers::GenericPwmController<
@@ -209,7 +225,7 @@ cfg_if::cfg_if! {
         >;
 
         pub type LaserControllerMutexStrategy = hwa::AsyncStandardStrategy<
-            hwa::AsyncNoopMutexType,
+            ControllerMutexType,
             InnerLaserController,
         >;
 
@@ -228,12 +244,31 @@ cfg_if::cfg_if! {
         >;
 
         pub type FanExtra1ControllerMutexStrategy = hwa::AsyncStandardStrategy<
-            hwa::AsyncNoopMutexType,
+            ControllerMutexType,
             InnerFanExtra1Controller,
         >;
 
         pub type FanExtra1Controller = hwa::StaticAsyncController<
             FanExtra1ControllerMutexStrategy
+        >;
+    }
+}
+
+cfg_if::cfg_if! {
+    if #[cfg(feature = "with-coolant")] {
+
+        // A nested controller
+        pub type InnerCoolantController = hwa::controllers::GenericPwmController<
+            <hwa::Contract as HwiContract>::CoolantPwm
+        >;
+
+        pub type CoolantControllerMutexStrategy = hwa::AsyncStandardStrategy<
+            ControllerMutexType,
+            InnerCoolantController,
+        >;
+
+        pub type CoolantController = hwa::StaticAsyncController<
+            CoolantControllerMutexStrategy
         >;
     }
 }
@@ -250,7 +285,7 @@ cfg_if::cfg_if! {
         >;
 
         pub type SDCardControllerMutexStrategy = hwa::AsyncStandardStrategy<
-            hwa::AsyncNoopMutexType,
+            ControllerMutexType,
             SDCardInnerController,
         >;
 

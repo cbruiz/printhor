@@ -1,0 +1,33 @@
+[package]
+name = "studio-extract"
+description = "Printhor Studio: builds the catalog (boards, features, build-time parameters) from a printhor checkout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+# `cargo run -p studio-extract` regenerates the catalog (studio-footprint needs `--bin`)
+default-run = "studio-extract"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "studio-extract"
+path = "src/main.rs"
+
+# Measures the flash and RAM of printhor builds (catalog/footprint.json)
+[[bin]]
+name = "studio-footprint"
+path = "src/bin/studio-footprint.rs"
+
+[dependencies]
+studio-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml = "1"
+toml_edit = "0.25"
+syn = { version = "2", features = ["full", "visit", "extra-traits"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
