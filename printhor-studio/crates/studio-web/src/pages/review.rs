@@ -8,7 +8,7 @@ use studio_core::validate;
 
 use crate::app::{CodeBlock, use_studio};
 use crate::footprint_ui::FootprintBreakdown;
-use crate::glue;
+use crate::{glue, storage};
 use crate::helper::{BuildRun, HelperCard};
 use crate::pages::flash::SdImagePicker;
 use crate::pages::setup::BuildSetupGuide;
@@ -48,7 +48,7 @@ pub fn ReviewPage() -> impl IntoView {
         })
     };
     // The binary image by hand too (rust-objcopy after the build), remembered in this browser
-    let with_bin = RwSignal::new(glue::local_flag("build-bin", false));
+    let with_bin = RwSignal::new(glue::local_flag(&storage::key("build-bin"), false));
     let command = Signal::derive(move || {
         let bin = with_bin.get();
         studio
@@ -167,7 +167,7 @@ pub fn ReviewPage() -> impl IntoView {
                     prop:checked=move || with_bin.get()
                     on:change=move |ev| {
                         let on = event_target_checked(&ev);
-                        glue::set_local_flag("build-bin", on);
+                        glue::set_local_flag(&storage::key("build-bin"), on);
                         with_bin.set(on);
                     }
                 />

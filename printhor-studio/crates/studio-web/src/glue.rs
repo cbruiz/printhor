@@ -66,6 +66,10 @@ extern "C" {
     pub fn follow_tail(element: &web_sys::Element);
     /// `location.origin`
     pub fn page_origin() -> String;
+    /// The page is served from this computer (the dev server)
+    pub fn page_is_local() -> bool;
+    /// Chrome's Local Network Access permission of this page ("" without one)
+    pub async fn local_network_permission() -> JsValue;
     pub fn serial_supported() -> bool;
     pub fn usb_supported() -> bool;
     #[wasm_bindgen(catch, js_name = serial_pick)]

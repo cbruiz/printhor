@@ -13,7 +13,7 @@ cfg_if::cfg_if! {
     if #[cfg(feature = "with-print-job")] {
         cfg_if::cfg_if! {
             if #[cfg(not(feature = "with-sd-card"))] {
-                compiler_error("Feature with-print-job requires with-sd-card")
+                compile_error!("Feature with-print-job requires with-sd-card");
             }
         }
     }

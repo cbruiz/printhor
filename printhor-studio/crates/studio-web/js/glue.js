@@ -164,6 +164,24 @@ export function page_origin() {
   return window.location.origin;
 }
 
+/// Whether this page is itself served from this computer (the dev server): the browser's local
+/// network rules do not apply to it
+export function page_is_local() {
+  const host = window.location.hostname;
+  return host === "127.0.0.1" || host === "localhost" || host === "[::1]" || window.location.protocol === "file:";
+}
+
+/// The browser's permission for this page to reach the local network, the helper on 127.0.0.1
+/// included (Chrome's Local Network Access): "granted", "denied", "prompt", or "" when the browser
+/// has no such permission
+export async function local_network_permission() {
+  try {
+    return (await navigator.permissions.query({ name: "local-network-access" })).state;
+  } catch (_) {
+    return "";
+  }
+}
+
 // ---- Serial console (Web Serial) and USB reset (WebUSB), see src/console.rs ----
 
 // One port at a time. Commands go one by one: each waits for its "ok" (printhor answers every

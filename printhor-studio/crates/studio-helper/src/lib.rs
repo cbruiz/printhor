@@ -68,8 +68,8 @@ pub struct Config {
     pub check_targets: bool,
 }
 
-/// The origins of the development server (`trunk serve`), always allowed
-pub const DEV_ORIGINS: [&str; 2] = ["http://127.0.0.1:8080", "http://localhost:8080"];
+/// The origins always allowed: the development server and the hosted PWA
+pub use studio_core::helper::DEFAULT_ORIGINS;
 
 #[derive(Debug)]
 pub struct AppState {

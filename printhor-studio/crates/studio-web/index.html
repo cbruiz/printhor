@@ -47,9 +47,14 @@
               }
               sessionStorage.setItem(key, "1");
             } catch (e) {}
+            // Only the caches of this app's scope (named as in sw.js): the beta lives under the
+            // stable app, on the same origin
+            var prefix = "printhor-studio@" + new URL(registration ? registration.scope : "./", location.href).pathname + "#";
             var drop = caches.keys().then(function (keys) {
               return Promise.all(
-                keys.filter(function (k) { return k.indexOf("printhor-studio-") === 0; }).map(function (k) { return caches.delete(k); })
+                keys
+                  .filter(function (k) { return k.indexOf(prefix) === 0 || /^printhor-studio-\d+$/.test(k); })
+                  .map(function (k) { return caches.delete(k); })
               );
             });
             Promise.all([registration ? registration.unregister() : null, drop]).then(function () {

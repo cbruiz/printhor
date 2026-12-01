@@ -27,7 +27,7 @@ use studio_extract::default_printhor_dir;
 use studio_helper::sandbox::{Log, Sandbox};
 use studio_helper::security::{is_valid_token, load_or_create_token, normalize_origin};
 use studio_helper::system;
-use studio_helper::{AppState, Config, DEV_ORIGINS, router};
+use studio_helper::{AppState, Config, DEFAULT_ORIGINS, router};
 
 const USAGE: &str = "usage: studio-helper [--printhor <dir>] [--port N] [--allow-origin <origin>]... \
                      [--token <t> | --new-token] [--target-dir <dir>] [--sandbox <dir> | --system-toolchain] [--setup] [--usage] [--clean <toolchains,builds,sources|all>]";
@@ -36,7 +36,7 @@ const USAGE: &str = "usage: studio-helper [--printhor <dir>] [--port N] [--allow
 async fn main() -> ExitCode {
     let mut printhor: Option<PathBuf> = None;
     let mut port = DEFAULT_PORT;
-    let mut origins: Vec<String> = DEV_ORIGINS.iter().map(|o| o.to_string()).collect();
+    let mut origins: Vec<String> = DEFAULT_ORIGINS.iter().map(|o| o.to_string()).collect();
     let mut token: Option<String> = None;
     let mut new_token = false;
     let mut target_root: Option<PathBuf> = None;

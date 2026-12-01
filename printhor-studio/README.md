@@ -16,7 +16,34 @@ It installs like a desktop app and works offline. Configurations, the workspace 
 need a network. Building needs the local helper (below), a small program that runs cargo on this
 checkout for the app.
 
-The plan, the decisions and the progress are tracked in `../assistant_plan.md`.
+The plan, the decisions and the progress are tracked in `../assistant_plan.md` (hosting:
+`../WEB_roadmap.md`).
+
+## Use it online
+
+| Channel | Address | Built from |
+|---------|---------|------------|
+| Stable | <https://cbruiz.github.io/printhor/studio/> | `main` |
+| Beta | <https://cbruiz.github.io/printhor/studio/beta/> | `beta` |
+
+Both are published to GitHub Pages by `.github/workflows/studio-pages.yml` on every change of the
+studio in either branch. Nothing else is hosted: there is no server of ours and no analytics.
+Configurations stay in the browser, and the firmware is built on your own computer by the local
+helper (below), which the hosted app reaches at `http://127.0.0.1:7878`. The helper allows the hosted
+app by default; it still needs its token.
+
+- **Browsers**: any recent one configures, exports the build command and the settings, and
+  downloads the firmware. Flashing into a folder, the board console and the RP2040 reboot need a
+  Chromium browser (Chrome, Edge), which also installs it as an app.
+- **The local network permission**: Chrome may ask whether the page can "access devices on your
+  local network" the first time it connects to the helper. Allow it (the helper is on this
+  computer). If it was denied, the app says so: re-allow it in the site settings.
+- **Beta**: its own service worker, caches and saved configurations (under `beta.` keys of the
+  browser storage), so trying it never touches the stable workspace. It shows a "beta" badge and
+  installs as "Printhor Studio (beta)". Move configurations between them with Export / Import.
+- **Versions**: the footer shows the app version, channel, git revision and build date; the header,
+  the printhor version of the catalog in use (the helper's checkout when connected). An app and a
+  helper with different protocols say which one to update.
 
 ## Quick start
 
@@ -144,7 +171,11 @@ with-hot-end,with-hot-bed,with-fan-layer,with-motion-cartessian-kinematics,...
   file of an older worker) recovers by itself: the waiting worker takes over, or the caches are
   dropped and the page reloads once (`index.html`).
 - Updates wait until the user clicks "Reload to update".
-- Every URL is relative, so the app works from a sub-path (e.g. GitHub Pages).
+- Every URL is relative, so the app works from a sub-path (GitHub Pages: `/printhor/studio/`).
+  Caches are named after the scope of their worker, and the stable worker leaves `beta/` alone, so
+  the beta can live inside it on the same origin.
+- `STUDIO_CHANNEL=beta` at build time makes the beta (storage keys, badge, manifest name, title);
+  `STUDIO_GIT_REV` and `STUDIO_BUILD_DATE`, the footer (set by the CI).
 - Configurations live in `localStorage`; export them as `.printhor.json`.
 - Flashing writes into a folder the user picks (SD card, `RPI-RP2` drive) with the File System
   Access API in Chromium browsers, and offers a download elsewhere. On an SD card it says what it
@@ -162,6 +193,18 @@ with-hot-end,with-hot-bed,with-fan-layer,with-motion-cartessian-kinematics,...
 ## Building the firmware
 
 ### With the local helper
+
+The helper builds a printhor checkout: it runs from one, also for the hosted app (there is no
+prebuilt helper). The first time, with [Rust](https://rustup.rs) installed:
+
+```shell
+git clone --recursive https://github.com/cbruiz/printhor
+cd printhor/printhor-studio
+```
+
+Keep it up to date with `git pull` (the hosted stable app follows `main`; for the beta,
+`git checkout beta`). If the app and the helper speak different protocols, the app says which one
+to update.
 
 Start it from this directory, then paste the token it prints in "Review & build → Local helper":
 
@@ -240,8 +283,8 @@ Options: `--port N` (default 7878), `--printhor <dir>` (another checkout), `--sa
 
 Security: it listens on `127.0.0.1` only. Every request needs the token (a new one with
 `--new-token`). Browser requests must come from an allowed origin: the development server
-(`http://127.0.0.1:8080`, `http://localhost:8080`) by default, others with `--allow-origin`, such
-as the address the PWA is hosted at. The `Host` header must name the helper itself (no DNS
+(`http://127.0.0.1:8080`, `http://localhost:8080`) and the hosted PWA (`https://cbruiz.github.io`)
+by default, others with `--allow-origin`, such as the address of a fork's own GitHub Pages. The `Host` header must name the helper itself (no DNS
 rebinding). Only catalog features and parameters reach cargo, with values checked against their
 type, and cargo runs without a shell. Downloads are HTTPS only and checked against SHA-256 sums;
 archives are unpacked inside the sandbox only.

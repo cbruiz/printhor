@@ -2,7 +2,7 @@
   "schema": 2,
   "source": {
     "version": "0.0.5",
-    "git_rev": "c8430685fdfe4cd7d2ea62cf5fbf1e618f3c4d50",
+    "git_rev": "69726155fbe4eba8aa661a261f93ed47d2c34ee2",
     "dirty": true
   },
   "boards": [
@@ -8731,9 +8731,7 @@
       ]
     }
   ],
-  "warnings": [
-    "printhor/src/bin/tasks/task_control.rs:16: cfg_if! branch not parsed: expected `!`"
-  ],
+  "warnings": [],
   "peripherals": [
     {
       "board": "skr_mini_e3_v3",

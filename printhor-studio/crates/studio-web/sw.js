@@ -4,7 +4,13 @@
 // `trunk serve` session they are replaced too, so the worker behaves the same in development.
 const VERSION = "__VERSION__";
 const PRECACHE = __PRECACHE__;
-const CACHE = `printhor-studio-${VERSION}`;
+// The caches of this app, by scope: the stable app (`/printhor/studio/`) and the beta
+// (`/printhor/studio/beta/`) share the origin, so the Cache Storage too, and must never drop
+// each other's caches. index.html (its recovery) names them the same way
+const CACHE_PREFIX = `printhor-studio@${new URL(self.registration.scope).pathname}#`;
+const CACHE = `${CACHE_PREFIX}${VERSION}`;
+// The caches of the versions before the scoped names (`printhor-studio-<version>`)
+const LEGACY_CACHE = /^printhor-studio-\d+$/;
 
 // Cross-origin isolation (COOP/COEP) for the in-browser toolchain (phase 7): static hosting cannot
 // set headers, so the worker adds them to its responses. Off until the toolchain needs it.
@@ -21,7 +27,9 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches
       .keys()
-      .then((keys) => Promise.all(keys.filter((k) => k.startsWith("printhor-studio-") && k !== CACHE).map((k) => caches.delete(k))))
+      .then((keys) =>
+        Promise.all(keys.filter((k) => (k.startsWith(CACHE_PREFIX) && k !== CACHE) || LEGACY_CACHE.test(k)).map((k) => caches.delete(k)))
+      )
       .then(() => self.clients.claim())
   );
 });
@@ -85,11 +93,20 @@ function isContentHashed(url) {
   return CONTENT_HASHED.test(path);
 }
 
+// A nested app (the beta under the stable app) has a worker of its own, more specific: its pages
+// are not this worker's business, not even before that worker is installed
+const NESTED = ["beta/"];
+
+function isNested(url) {
+  const scope = new URL(self.registration.scope).pathname;
+  return url.pathname.startsWith(scope) && NESTED.some((dir) => url.pathname.slice(scope.length).startsWith(dir));
+}
+
 self.addEventListener("fetch", (event) => {
   const request = event.request;
   const url = new URL(request.url);
   // Only this origin's GETs: the local helper (127.0.0.1) and anything else go to the network
-  if (request.method !== "GET" || url.origin !== self.location.origin) {
+  if (request.method !== "GET" || url.origin !== self.location.origin || isNested(url)) {
     return;
   }
   // Content-hashed files from the cache; the rest (the page, the snippets, the catalog, the icons)

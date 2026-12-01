@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use studio_core::Catalog;
 use studio_core::helper::{
-    API_VERSION, ApiError, BuildState, BuildStatus, CCompiler, DEFAULT_PORT, Health, PicotoolRun, SandboxUsage, human_size,
+    API_VERSION, ApiError, BuildState, BuildStatus, CCompiler, DEFAULT_ORIGINS, DEFAULT_PORT, Health, PicotoolRun, SandboxUsage, human_size,
     target_install_command,
 };
 use studio_core::validate;
@@ -29,8 +29,6 @@ use crate::{glue, storage};
 /// Lines kept in the log view
 const MAX_LINES: usize = 20_000;
 
-/// The origins the helper allows without `--allow-origin` (the development server)
-const DEV_ORIGINS: [&str; 2] = ["http://127.0.0.1:8080", "http://localhost:8080"];
 
 fn default_address() -> String {
     format!("http://127.0.0.1:{DEFAULT_PORT}")
@@ -152,10 +150,24 @@ fn unreachable_message(address: &str, error: &str) -> String {
     t!("Nothing answers at {address} ({error}). Is the helper running?", address = address, error = error)
 }
 
+/// How to get a checkout for the helper (the hosted app follows `main`)
+const CLONE_COMMAND: &str = "git clone --recursive https://github.com/cbruiz/printhor";
+
+/// What to say when nothing answers, for a hosted page whose browser may block the local network
+async fn unreachable_reason(address: &str, error: &str) -> String {
+    if !glue::page_is_local() && glue::local_network_permission().await.as_string().as_deref() == Some("denied") {
+        return t!(
+            "Your browser does not let this page reach the local network, where the helper runs ({address}). Allow “Local network access” in the settings of this site, then connect again.",
+            address = address
+        );
+    }
+    unreachable_message(address, error)
+}
+
 /// The command that starts the helper for this page
 pub fn start_command() -> String {
     let origin = glue::page_origin();
-    if DEV_ORIGINS.contains(&origin.as_str()) || origin == "null" {
+    if DEFAULT_ORIGINS.contains(&origin.as_str()) || origin == "null" {
         "cargo run --release -p studio-helper".to_string()
     } else {
         format!("cargo run --release -p studio-helper -- --allow-origin {origin}")
@@ -182,7 +194,7 @@ pub async fn connect(studio: Studio, quiet: bool) {
     let reply = match glue::helper_request(&helper.url("/api/health"), "GET", &token, None).await {
         Ok(reply) => reply,
         Err(error) => {
-            helper.link.set(Link::Unreachable(unreachable_message(&address, &error)));
+            helper.link.set(Link::Unreachable(unreachable_reason(&address, &error).await));
             return;
         }
     };
@@ -201,9 +213,18 @@ pub async fn connect(studio: Studio, quiet: bool) {
             return;
         }
     };
-    if health.api != API_VERSION {
+    // The hosted app follows main, the helper the user's checkout: say which one to update
+    if health.api < API_VERSION {
         helper.link.set(Link::Refused(t!(
-            "The helper speaks protocol {theirs} and this app {ours}: update the older one.",
+            "This helper is older than the app (protocol {theirs}, the app needs {ours}): update your printhor checkout (git pull) and restart the helper.",
+            theirs = health.api,
+            ours = API_VERSION
+        )));
+        return;
+    }
+    if health.api > API_VERSION {
+        helper.link.set(Link::Refused(t!(
+            "This helper is newer than the app (protocol {theirs}, the app speaks {ours}): reload the app to update it, or use the app of the same version as your checkout.",
             theirs = health.api,
             ours = API_VERSION
         )));
@@ -723,11 +744,21 @@ pub fn HelperCard() -> impl IntoView {
         };
         view! {
             <ol class="steps small">
+                // The hosted app: the helper builds a printhor checkout, so a first visit needs one
+                {(!glue::page_is_local()).then(|| view! {
+                    <li>
+                        {t!("Once: install Rust (rustup.rs) and get the printhor sources (keep them up to date with git pull):")} " "
+                        <code class="select">{CLONE_COMMAND}</code>
+                    </li>
+                })}
                 <li>
                     {t!("In a terminal, in the printhor-studio directory of your printhor checkout, run")} " "
                     <code class="select">{start_command()}</code>
                 </li>
                 <li>{t!("Paste the token it prints and connect. The app remembers it.")}</li>
+                {(!glue::page_is_local()).then(|| view! {
+                    <li>{t!("Your browser may ask to let this page access devices on your local network: allow it. The helper runs on this computer only, and nothing else is reached.")}</li>
+                })}
             </ol>
             <form
                 class="inline-form helper-form"

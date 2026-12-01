@@ -1,6 +1,7 @@
 ![Minimum Rust: 1.99](https://img.shields.io/badge/Minimum%20Rust%20Version-1.99-green.svg)
 [![crates.io](https://img.shields.io/crates/v/prinThor.svg)](https://crates.io/crates/prinThor)
 ![CI](https://github.com/cbruiz/printhor/actions/workflows/rust.yml/badge.svg)
+[![Printhor Studio](https://img.shields.io/badge/Printhor%20Studio-open-blue.svg)](https://cbruiz.github.io/printhor/studio/)
 [![Coverage Status](https://coveralls.io/repos/github/cbruiz/printhor/badge.svg?branch=main)](https://coveralls.io/github/cbruiz/printhor?branch=main)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 ![Discord Shield](https://discordapp.com/api/guilds/1169965662618259456/widget.png?style=shield)
@@ -28,6 +29,8 @@ This one aims to provide a research environment, not strictly meant for producti
 * Clarity and readability.
 
 This means that the main short-term goal is not to develop a production firmware for end users, but to provide an environment in which anyone can test and experiment with any concrete approach, to feed the community with good quality, state-of-the-art or innovative feature increments.
+
+**[Printhor Studio](https://cbruiz.github.io/printhor/studio/)** (Incubation) is a web app to configure, build and flash the firmware for your board: pick the board, the machine and its features, tune the parameters, and build it on your computer with a small local helper. See [printhor-studio/README.md](printhor-studio/README.md).
 
 ## Documentation (work in progress)
 
@@ -86,12 +89,11 @@ A Discord server has been created for informal discussions. Otherwise, GitHub Is
 
 ## Fast track
 
-<a href="https://idx.google.com/import?url=https%3A%2F%2Fgithub.com%2Fcbruiz%2Fprinthor">
-  <img
-    height="32"
-    alt="Open in IDX"
-    src="https://cdn.idx.dev/btn/open_dark_32.svg">
-</a>
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/cbruiz/printhor?quickstart=1)
+
+A ready-to-use environment in the browser (`.devcontainer/devcontainer.json`): the Rust toolchain
+of `rust-toolchain.toml` with the embedded targets, the submodules and gnuplot. Then, for example,
+`RUST_LOG=info cargo run --bin printhor` (the native simulator).
 
 ## Step by step
 

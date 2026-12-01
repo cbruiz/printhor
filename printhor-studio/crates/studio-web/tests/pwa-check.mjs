@@ -16,7 +16,7 @@
 //   navigator.usb records the BOOTSEL reset request of an RP2040 board.
 // Prints what it finds (`FAIL` lines for broken expectations) and saves screenshots.
 //
-// Usage (Node >= 22, Chrome installed; CHROME overrides its path), on a release build (`trunk build
+// Usage (Node >= 22, Chrome installed; CHROME overrides its path, CHROME_ARGS adds flags), on a release build (`trunk build
 // --release`: the service worker cannot precache the wasm of a debug build):
 //   (cd ../dist && python3 -m http.server 8090 --bind 127.0.0.1) &
 //   node pwa-check.mjs http://127.0.0.1:8090/ /tmp/shots [path/to/printhor.elf]
@@ -29,12 +29,19 @@
 //   cargo build --bin printhor --no-default-features --features native,cartessian-fdm --target-dir ../target/studio/native-sim
 //   PRINTHOR_SIM=../target/studio/native-sim/debug/printhor node .../pwa-check.mjs ...
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const [url, outDir, elfPath] = process.argv.slice(2);
+if (!url || !outDir) {
+  console.log("usage: node pwa-check.mjs <url> <screenshot dir> [printhor.elf]");
+  process.exit(2);
+}
+mkdirSync(outDir, { recursive: true });
+// The beta (served in a beta/ directory) keeps its browser data under keys of its own (`beta.`)
+const CURRENT_KEY = `${/\/beta\/$/.test(new URL(url).pathname) ? "beta." : ""}printhor-studio.current`;
 const helperUrl = process.env.HELPER_URL;
 const helperToken = process.env.HELPER_TOKEN;
 const withHelper = !!(helperUrl && helperToken);
@@ -114,7 +121,10 @@ const chrome = spawn(chromeBin, [
   "--headless=new", "--remote-debugging-port=9333", `--user-data-dir=${profile}`,
   "--no-first-run", "--hide-scrollbars", "--disable-gpu", "--no-default-browser-check", "--window-size=1440,900",
   // The checks read the English texts: the browser's language decides the app's
-  "--lang=en-US", "--accept-lang=en-US,en", "about:blank",
+  "--lang=en-US", "--accept-lang=en-US,en",
+  // Extra flags (CI: `--no-sandbox` where the OS forbids Chrome's sandbox)
+  ...(process.env.CHROME_ARGS || "").split(" ").filter(Boolean),
+  "about:blank",
 ], { stdio: "ignore" });
 
 setTimeout(() => { console.log("! global timeout"); chrome.kill(); process.exit(2); }, Number(process.env.CHECK_TIMEOUT || (withHelper ? 1200000 : 180000)));
@@ -409,8 +419,8 @@ try {
   await sleep(900);
   const homingTop = await topInScroller("param-X_HOME_TO_MAX");
   expect("deep link after a reload lands on the input", homingTop, homingTop !== null && homingTop > 40 && homingTop < 200);
-  expect("restored overrides", await evaluate("Object.keys(JSON.parse(localStorage.getItem('printhor-studio.current')||'{}').overrides||{}).join(',')"), (await evaluate("Object.keys(JSON.parse(localStorage.getItem('printhor-studio.current')||'{}').overrides||{}).length")) === 5);
-  expect("restored geometry layout", await evaluate("JSON.stringify(JSON.parse(localStorage.getItem('printhor-studio.current')||'{}').geometry?.printable)"), (await evaluate("JSON.parse(localStorage.getItem('printhor-studio.current')||'{}').geometry?.printable?.[0]")) === 300);
+  expect("restored overrides", await evaluate(`Object.keys(JSON.parse(localStorage.getItem('${CURRENT_KEY}')||'{}').overrides||{}).join(',')`), (await evaluate(`Object.keys(JSON.parse(localStorage.getItem('${CURRENT_KEY}')||'{}').overrides||{}).length`)) === 5);
+  expect("restored geometry layout", await evaluate(`JSON.stringify(JSON.parse(localStorage.getItem('${CURRENT_KEY}')||'{}').geometry?.printable)`), (await evaluate(`JSON.parse(localStorage.getItem('${CURRENT_KEY}')||'{}').geometry?.printable?.[0]`)) === 300);
 
   // 6. Review
   await goStep("Review");
@@ -678,7 +688,7 @@ try {
   const place = (sel) => evaluate(`(() => { const el = ${sel}; return el ? { top: Math.round(el.getBoundingClientRect().top),
     head: Math.round(document.querySelector('.topbar').getBoundingClientRect().height) } : null })()`);
   const stays = async (label, hash, sel, targetSel, act) => {
-    await evaluate(`localStorage.setItem('printhor-studio.current', ${JSON.stringify(JSON.stringify(fdm))}); location.hash = '${hash}'`);
+    await evaluate(`localStorage.setItem('${CURRENT_KEY}', ${JSON.stringify(JSON.stringify(fdm))}); location.hash = '${hash}'`);
     await send("Page.reload", {});
     await waitFor(`${targetSel} !== null`);
     await sleep(600);
@@ -800,14 +810,14 @@ try {
   // A feature the board does not build says so once (not again with its measured size), and one it
   // builds has no failure: the MKS Robin Nano V3.1, its I2C (not implemented) and its probe
   const mks = { board: "mks_robin_nano_v3_1", profile: "mks_robin_nano", purpose: "fdm" };
-  await evaluate(`localStorage.setItem('printhor-studio.current', ${JSON.stringify(JSON.stringify(mks))}); location.hash = '#/features'`);
+  await evaluate(`localStorage.setItem('${CURRENT_KEY}', ${JSON.stringify(JSON.stringify(mks))}); location.hash = '#/features'`);
   await send("Page.reload", {});
   await waitFor("document.getElementById('feature-with-i2c') && document.getElementById('feature-with-probe')");
   const i2cNotices = await evaluate("document.querySelectorAll('#feature-with-i2c .badge-error, #feature-with-i2c .cost-fail').length");
   expect("MKS V3.1: with-i2c does not build, said once", i2cNotices, i2cNotices === 1);
   const probeFails = await evaluate("document.querySelectorAll('#feature-with-probe .badge-error, #feature-with-probe .cost-fail').length");
   expect("MKS V3.1: with-probe builds", probeFails, probeFails === 0);
-  await evaluate(`localStorage.setItem('printhor-studio.current', ${JSON.stringify(JSON.stringify(fdm))}); location.hash = '#/features'`);
+  await evaluate(`localStorage.setItem('${CURRENT_KEY}', ${JSON.stringify(JSON.stringify(fdm))}); location.hash = '#/features'`);
   await send("Page.reload", {});
   await waitFor("document.getElementById('feature-with-arcs')");
   await setAdvanced(false);
@@ -904,6 +914,10 @@ try {
   const errors = consoleLines.filter((l) => !l.startsWith("debug") && !l.startsWith("log"));
   expect("console", errors.slice(0, 10).join("\n  ") || "(nothing)", errors.length === 0);
   console.log(failures === 0 ? "ALL CHECKS PASSED" : `${failures} CHECK(S) FAILED`);
+} catch (error) {
+  // An exception stops the checks: never a pass (the run did not get to the end)
+  failures++;
+  console.log(`FAIL the checks stopped: ${error?.stack ?? error}`);
 } finally {
   simSocket?.destroy();
   sim?.kill();

@@ -1,0 +1,200 @@
+# Printhor Studio on GitHub Pages (see WEB_roadmap.md):
+#
+#   https://cbruiz.github.io/printhor/studio/       the stable app, built from `main`
+#   https://cbruiz.github.io/printhor/studio/beta/  the beta, built from `beta` (STUDIO_CHANNEL=beta)
+#
+# Pages serves a single site per repository, so every deploy builds both channels and publishes them
+# together: a push to `main` or to `beta` updates the one that changed and rebuilds the other from
+# its branch. Without a `beta` branch only the stable app is published. Pull requests build and test
+# their head (no deploy). The local build helper (studio-helper) is not published here.
+#
+# Settings needed once: Settings → Pages → Source "GitHub Actions"; Settings → Environments →
+# github-pages → Deployment branches: `main` and `beta`.
+name: Studio (GitHub Pages)
+
+on:
+  push:
+    branches: [ "main", "beta" ]
+    paths: [ "printhor-studio/**", ".github/workflows/studio-pages.yml" ]
+  pull_request:
+    branches: [ "main", "beta" ]
+    paths: [ "printhor-studio/**", ".github/workflows/studio-pages.yml" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TRUNK_VERSION: 0.22.2
+
+jobs:
+  # What to build: the pull request's head, or both channels from their branches
+  plan:
+    runs-on: ubuntu-26.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      deploy: ${{ steps.plan.outputs.deploy }}
+    steps:
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            echo 'matrix={"include":[{"channel":"stable","ref":""}]}' >> "$GITHUB_OUTPUT"
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          matrix='{"channel":"stable","ref":"main"}'
+          if gh api "repos/${{ github.repository }}/branches/beta" --silent 2>/dev/null; then
+            matrix="$matrix,"'{"channel":"beta","ref":"beta"}'
+          else
+            echo "::notice::No beta branch: only the stable app is published"
+          fi
+          echo "matrix={\"include\":[$matrix]}" >> "$GITHUB_OUTPUT"
+          echo "deploy=true" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: true
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    name: build (${{ matrix.channel }})
+    defaults:
+      run:
+        working-directory: printhor-studio
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.ref }}
+      # The toolchain of the root rust-toolchain.toml applies here too: the wasm target goes to it
+      - name: Rust toolchain and the WebAssembly target
+        run: |
+          cargo --version
+          rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: printhor-studio -> target
+          key: ${{ matrix.channel }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: trunk@${{ env.TRUNK_VERSION }}
+      - name: Tests (core, extract, helper; the route parser of the web app)
+        run: |
+          cargo test
+          cargo test -p studio-web --bin studio-web route
+      # The catalog bundled with the app must be the one of this printhor source (no warnings either):
+      # regenerate it with `cargo run -p studio-extract` when this fails
+      - name: Catalog up to date
+        run: cargo run --release -p studio-extract -- --check
+      # Trunk fetches the wasm-bindgen and wasm-opt matching Cargo.lock. STUDIO_CHANNEL is read by
+      # the app (storage keys, badge) and by the post_build hook (manifest name, title);
+      # STUDIO_GIT_REV and STUDIO_BUILD_DATE by the app (its footer)
+      - name: Build the PWA
+        working-directory: printhor-studio/crates/studio-web
+        env:
+          STUDIO_CHANNEL: ${{ matrix.channel == 'beta' && 'beta' || '' }}
+        run: |
+          export STUDIO_GIT_REV=$(git rev-parse --short=8 HEAD)
+          export STUDIO_BUILD_DATE=$(date -u +%Y-%m-%d)
+          trunk build --release
+      - name: Summary
+        working-directory: printhor-studio/crates/studio-web/dist
+        run: |
+          wasm=$(ls *_bg.wasm)
+          version=$(sed -n 's/^const VERSION = "\(.*\)";$/\1/p' sw.js)
+          {
+            echo "### ${{ matrix.channel }} (${{ matrix.ref || github.head_ref }} @ $(git rev-parse --short HEAD))"
+            echo "- wasm: $(wc -c < "$wasm") bytes, $(gzip -9c "$wasm" | wc -c) gzipped"
+            echo "- service worker version: $version"
+            echo "- files: $(find . -type f | wc -l)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ -n "$version" ] && [ "$version" != "__VERSION__" ] || { echo "::error::sw.js was not filled by pwa-precache.sh"; exit 1; }
+          # Size budget: the first visit downloads the whole app (a warning, not a failure)
+          gz=$(gzip -9c "$wasm" | wc -c)
+          [ "$gz" -le 1048576 ] || echo "::warning::The wasm is $gz bytes gzipped, over the 1 MiB budget"
+      # The app end to end in headless Chrome (tests/pwa-check.mjs: the wizard, the routes, the service
+      # worker, installability, an offline reload, the phone width), served at its path on Pages
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: browser-actions/setup-chrome@v2
+        id: chrome
+      - name: End-to-end check of the PWA
+        working-directory: printhor-studio/crates/studio-web
+        env:
+          CHROME: ${{ steps.chrome.outputs.chrome-path }}
+          # Ubuntu forbids the unprivileged user namespaces of Chrome's sandbox
+          CHROME_ARGS: --no-sandbox
+        run: |
+          app=printhor/studio/${{ matrix.channel == 'beta' && 'beta/' || '' }}
+          root="$RUNNER_TEMP/site"
+          mkdir -p "$root/$app"
+          cp -R dist/. "$root/$app"
+          python3 -m http.server 8090 --bind 127.0.0.1 --directory "$root" > "$RUNNER_TEMP/http.log" 2>&1 &
+          sleep 1
+          node tests/pwa-check.mjs "http://127.0.0.1:8090/$app" "$RUNNER_TEMP/shots"
+      - name: Screenshots of the check
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pwa-check-${{ matrix.channel }}
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        with:
+          name: studio-${{ matrix.channel }}
+          path: printhor-studio/crates/studio-web/dist
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    needs: [ plan, build ]
+    if: needs.plan.outputs.deploy == 'true'
+    runs-on: ubuntu-26.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}studio/
+    # One deploy at a time, never cancelled halfway
+    concurrency:
+      group: studio-pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: studio-*
+          path: artifacts
+      # The site: the stable app in studio/, the beta in studio/beta/, the root sends to the app
+      - name: Assemble the site
+        run: |
+          mkdir -p site/studio
+          cp -R artifacts/studio-stable/. site/studio/
+          if [ -d artifacts/studio-beta ]; then
+            mkdir -p site/studio/beta
+            cp -R artifacts/studio-beta/. site/studio/beta/
+          fi
+          cat > site/index.html <<'EOF'
+          <!doctype html>
+          <html lang="en">
+            <head>
+              <meta charset="utf-8" />
+              <title>Printhor Studio</title>
+              <meta http-equiv="refresh" content="0; url=studio/" />
+              <link rel="canonical" href="studio/" />
+            </head>
+            <body><a href="studio/">Printhor Studio</a></body>
+          </html>
+          EOF
+          touch site/.nojekyll
+          find site -maxdepth 3 -type d | sort
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v5

@@ -30,6 +30,14 @@ pub const API_VERSION: u32 = 1;
 
 pub const DEFAULT_PORT: u16 = 7878;
 
+/// The address the PWA is published at (GitHub Pages: the stable app in `/printhor/studio/`, the
+/// beta in `/printhor/studio/beta/`, both of this origin)
+pub const HOSTED_ORIGIN: &str = "https://cbruiz.github.io";
+
+/// The browser origins the helper allows without `--allow-origin`: the development server
+/// (`trunk serve`) and the hosted PWA. The token is required from every one of them
+pub const DEFAULT_ORIGINS: [&str; 3] = ["http://127.0.0.1:8080", "http://localhost:8080", HOSTED_ORIGIN];
+
 /// The header carrying the token (a custom header also forces a CORS preflight)
 pub const TOKEN_HEADER: &str = "x-printhor-studio-token";
 

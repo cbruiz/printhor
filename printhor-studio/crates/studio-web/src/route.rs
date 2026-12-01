@@ -227,6 +227,7 @@ mod tests {
         assert_eq!(Step::Purpose.needs(), Need::Board);
         assert!(Step::ALL[2..].iter().all(|s| s.needs() == Need::Purpose));
         assert_eq!(Step::Parameters.next(), Some(Step::Review));
-        assert_eq!(Step::Flash.next(), None);
+        assert_eq!(Step::Flash.next(), Some(Step::Verify));
+        assert_eq!(Step::ALL.last().and_then(Step::next), None);
     }
 }

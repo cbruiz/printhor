@@ -21,7 +21,7 @@ use crate::route::{Need, Route, Step};
 use crate::console::Console;
 use crate::helper::{self, Helper};
 use crate::schematic::Schematic;
-use crate::{glue, storage};
+use crate::{glue, storage, version};
 
 /// A firmware loaded for flashing
 #[derive(Clone, Debug)]
@@ -239,7 +239,7 @@ pub fn App() -> impl IntoView {
         online: RwSignal::new(true),
         // A size below the default (the smallest of the slider) is not kept
         schematic_h: RwSignal::new(
-            Some(glue::local_number(SCHEMATIC_H_KEY)).filter(|h| h.is_finite() && *h > glue::root_px("--schematic-h")),
+            Some(glue::local_number(&storage::key(SCHEMATIC_H_KEY))).filter(|h| h.is_finite() && *h > glue::root_px("--schematic-h")),
         ),
         firmware: RwSignal::new(None),
         notice: RwSignal::new(None),
@@ -300,7 +300,7 @@ pub fn App() -> impl IntoView {
 
     // The configuration being edited survives reloads
     Effect::new(move |_| studio.spec.with(|spec| storage::store_current(spec.as_ref())));
-    Effect::new(move |_| glue::set_local_number(SCHEMATIC_H_KEY, studio.schematic_h.get().unwrap_or(f64::NAN)));
+    Effect::new(move |_| glue::set_local_number(&storage::key(SCHEMATIC_H_KEY), studio.schematic_h.get().unwrap_or(f64::NAN)));
 
     // Toggling or editing something never moves it on screen (content added above it is compensated)
     glue::keep_interactions_in_place();
@@ -376,7 +376,7 @@ pub fn App() -> impl IntoView {
             // Always visible: the summary of the configuration, and what the app is
             <footer class="app-footer">
                 <Summary />
-                <span class="footer-credits muted small">"Printhor Studio"</span>
+                <span class="footer-credits muted small">{version::line()}</span>
             </footer>
             <Show when=move || studio.notice.with(|n| n.is_some())>
                 <div class="toast" role="status" on:click=move |_| studio.notice.set(None)>
@@ -473,7 +473,10 @@ fn Header() -> impl IntoView {
                     >
                         <img src="icons/icon.svg" alt="" width="30" height="30" />
                         <span>
-                            <span class="brand-name">"Printhor Studio"</span>
+                            <span class="brand-name">
+                                "Printhor Studio"
+                                {storage::is_beta().then(|| view! { <span class="brand-channel">"beta"</span> })}
+                            </span>
                             <span class="brand-source">{move || source_line(studio)}</span>
                         </span>
                     </a>
