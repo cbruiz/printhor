@@ -434,3 +434,89 @@ fn the_dynamic_laser_power_follows_the_windows_and_stops_with_the_motion() {
         assert_eq!(ex.laser_permille, 0, "M5: the windows do not turn it on");
     });
 }
+
+//#region Tool actions of the shaped motion (input shaping)
+
+/// Ticks of motion time until the changes delayed `delay_us` are due
+#[cfg(feature = "with-input-shaping")]
+fn ticks_of(delay_us: u32) -> u32 {
+    delay_us / STEPPER_PLANNER_CLOCK_PERIOD_US
+}
+
+/// With input shaping the head lags behind the commanded motion: a tool action (and the laser
+/// power of a window) is applied that lag later, exactly, and in the order they were queued
+#[cfg(feature = "with-input-shaping")]
+#[test]
+fn delayed_tool_changes_follow_the_head() {
+    let timer = SoftTimer::new();
+    timer.apply_tools_now(&ToolActions { cutter: Some(CutterState::CounterClockwise(80)), ..ToolActions::NONE });
+    with_executor(&timer, |ex| {
+        let lag = 12_500u16;
+        ex.schedule(ToolChange::Laser(Some(1000)), lag);
+        ex.schedule(ToolChange::Tools(ToolActions { fan_layer: Some(60), ..ToolActions::NONE }), lag);
+        // Queued later with a shorter delay (the lag of a new motion): never before the others
+        ex.schedule(ToolChange::Laser(Some(500)), 0);
+        for _ in 0..ticks_of(lag.into()) - 1 {
+            ex.tick_tool_delay();
+        }
+        assert_eq!(ex.laser_permille, 0, "not before the head gets there");
+        assert_eq!(ex.applied_tools.fan_layer, None, "not before the head gets there");
+        ex.tick_tool_delay();
+        assert_eq!(ex.applied_tools.fan_layer, Some(60), "due with the head");
+        assert_eq!(ex.laser_permille, 400, "the three changes, in their order");
+        assert!(ex.tool_delay.is_empty());
+        // Without a lag and nothing pending: at once
+        ex.schedule(ToolChange::Tools(ToolActions { fan_layer: Some(0), ..ToolActions::NONE }), 0);
+        assert_eq!(ex.applied_tools.fan_layer, Some(0));
+    });
+}
+
+/// The changes still delayed when the motion stops are applied then (the head stopped too)
+#[cfg(feature = "with-input-shaping")]
+#[test]
+fn delayed_tool_changes_are_applied_when_the_motion_stops() {
+    let timer = SoftTimer::new();
+    with_executor(&timer, |ex| {
+        ex.schedule(ToolChange::Tools(ToolActions { fan_layer: Some(30), ..ToolActions::NONE }), 20_000);
+        assert_eq!(ex.applied_tools.fan_layer, None);
+        assert!(ex.on_interrupt(), "nothing queued: an idle tick");
+        assert_eq!(ex.applied_tools.fan_layer, Some(30), "applied when the motion stopped");
+        assert!(ex.tool_delay.is_empty());
+    });
+}
+
+/// A full delay line applies its oldest change early instead of losing one
+#[cfg(feature = "with-input-shaping")]
+#[test]
+fn a_full_delay_line_applies_the_oldest_change_early() {
+    let timer = SoftTimer::new();
+    with_executor(&timer, |ex| {
+        for k in 0..=TOOL_DELAY_SLOTS {
+            ex.schedule(ToolChange::Tools(ToolActions { fan_layer: Some(k as u8), ..ToolActions::NONE }), 10_000);
+        }
+        assert_eq!(ex.applied_tools.fan_layer, Some(0), "the oldest one, applied early");
+        assert_eq!(ex.tool_delay.len as usize, TOOL_DELAY_SLOTS);
+        for _ in 0..ticks_of(10_000) {
+            ex.tick_tool_delay();
+        }
+        assert_eq!(ex.applied_tools.fan_layer, Some(TOOL_DELAY_SLOTS as u8), "the rest, in order");
+    });
+}
+
+/// The lag set by the stepper is stamped on the plans queued from then on
+#[cfg(feature = "with-input-shaping")]
+#[test]
+fn the_lag_of_the_head_is_stamped_on_the_queued_plans() {
+    let timer = SoftTimer::new();
+    let fan = ToolActions { fan_layer: Some(60), ..ToolActions::NONE };
+    timer.set_tool_delay_us(12_500);
+    queue_plan(&timer, StepPlan::marker(1, fan));
+    timer.set_tool_delay_us(0);
+    queue_plan(&timer, StepPlan::marker(2, fan));
+    with_executor(&timer, |ex| {
+        assert_eq!(ex.queue[0].as_ref().map(|p| p.tool_delay_us), Some(12_500));
+        assert_eq!(ex.queue[1].as_ref().map(|p| p.tool_delay_us), Some(0));
+    });
+}
+
+//#endregion

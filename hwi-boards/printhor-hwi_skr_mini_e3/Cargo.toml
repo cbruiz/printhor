@@ -1,6 +1,6 @@
 [package]
 name = "printhor-hwi_skr_mini_e3"
-version = "0.0.4"
+version = "0.0.5"
 edition = "2024"
 authors = ["Carlos Barrales Ruiz <cbruiz@gmail.com>"]
 description = "Printhor Hardware Abstraction for SKR Mini E3 V3.0 board"
@@ -41,7 +41,7 @@ with-serial-port-1 = ["embedded-io-async", "printhor-hwa-common/with-serial-port
 with-serial-port-2 = ["embedded-io-async", "printhor-hwa-common/with-serial-port-2"]
 
 with-spi = ["printhor-hwa-common/with-spi"]
-with-i2c = []
+with-i2c = ["printhor-hwa-common/with-i2c"]
 with-hot-end = ["printhor-hwa-common/with-hot-end"]
 with-hot-bed = ["printhor-hwa-common/with-hot-bed"]
 with-motion = ["printhor-hwa-common/with-motion"]
@@ -49,16 +49,21 @@ with-motion-cartessian-kinematics = ["printhor-hwa-common/with-motion-cartessian
 with-motion-anthropomorphic-kinematics = ["printhor-hwa-common/with-motion-anthropomorphic-kinematics"]
 with-motion-delta-kinematics = ["printhor-hwa-common/with-motion-delta-kinematics"]
 with-motion-core-xy-kinematics = ["printhor-hwa-common/with-motion-core-xy-kinematics"]
-with-motion-broadcast = ["printhor-hwa-common/with-motion-broadcast"]
+# The motion on its own core: needs a second core (not on this MCU, see the compile_error! of the board)
+with-motion-core = ["printhor-hwa-common/with-motion-core"]
+with-motion-broadcast = ["with-i2c", "printhor-hwa-common/with-motion-broadcast"]
 with-motion-stepper = []
 with-probe = ["printhor-hwa-common/with-probe"]
 with-sd-card = ["printhor-hwa-common/with-sd-card"]
 with-print-job = ["printhor-hwa-common/with-print-job"]
 with-fan-layer = ["printhor-hwa-common/with-fan-layer"]
 with-fan-extra-1 = ["printhor-hwa-common/with-fan-extra-1"]
-with-laser = ["printhor-hwa-common/with-laser"]
+# The coolant output (M7/M8/M9), see README.md
+with-coolant = ["printhor-hwa-common/with-coolant"]
+with-laser-or-spindle = ["printhor-hwa-common/with-laser-or-spindle"]
 with-trinamic = ["printhor-hwa-common/with-trinamic"]
 with-ps-on = ["printhor-hwa-common/with-ps-on"]
+with-endstops = ["printhor-hwa-common/with-endstops"]
 with-eeprom = ["printhor-hwa-common/with-eeprom"]
 with-display = [] # Broken
 without-bootloader = ["embassy-stm32/memory-x"]
@@ -91,8 +96,8 @@ fixed-point-128-impl = ["printhor-hwa-common/fixed-point-128-impl", "rust_decima
 [dependencies]
 defmt = { version = "1.2.0", optional = true, default-features = false, features = [] }
 
-printhor-hwa-common = { version = "0.0.4", default-features = false, features = [], path = "../../printhor-hwa-common"}
-printhor-hwa-utils = { version = "0.0.4", default-features = false, features = [], path = "../../printhor-hwa-utils"}
+printhor-hwa-common = { version = "0.0.5", default-features = false, features = [], path = "../../printhor-hwa-common"}
+printhor-hwa-utils = { version = "0.0.5", default-features = false, features = [], path = "../../printhor-hwa-utils"}
 
 embassy-stm32 = { version = "0.6.0", default-features = false, features = ["rt", "unstable-pac"] }
 embassy-executor = { version = "0.10.0", default-features = false, features = ["executor-thread", "platform-cortex-m", "executor-interrupt"] }
@@ -106,7 +111,7 @@ embedded-alloc = { version = "0.7.0", default-features = false, features = ["llf
 
 embedded-io-async = { version = "0.7.0", default-features = false, optional = true, features = [] }
 
-async-gcode = { package = "printhor-async-gcode", version = "0.4.0", path = "../../libs/async-gcode", default-features = false, features = ["parse-trailing-comment", "parse-checksum", "optional-value", "string-value"] }
+async-gcode = { package = "printhor-async-gcode", version = "0.5.0", path = "../../libs/async-gcode", default-features = false, features = ["parse-trailing-comment", "parse-checksum", "optional-value", "string-value"] }
 
 cfg-if = { version = "1.0.0" }
 const_env = { version = "0.1.5" }

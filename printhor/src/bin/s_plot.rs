@@ -10,6 +10,8 @@ pub mod tasks;
 
 mod instrumentation;
 
+use instrumentation::plot_layout::PlotLayout;
+
 use hwa::HwiContract;
 
 use hwa::CommChannel;
@@ -144,78 +146,10 @@ async fn printhor_main(spawner: embassy_executor::Spawner, _keep_feeding: bool) 
     std::process::exit(0);
 }
 
-/// The machine: the motion defaults of the board, at its homing point. Also before every run
+/// The machine: the motion defaults of the board, at its homing point. Also before every run (see
+/// `instrumentation::machinery::configure_plot_machine`)
 fn configure(motion_planner: &hwa::controllers::MotionPlanner) {
-    cfg_if::cfg_if! {
-        if #[cfg(feature = "with-motion")] {
-            // The motion defaults of the SKR Mini E3 V3 as an FDM printer (`skr_mini_e3_v3_fdm`, the
-            // cartesian branch of hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs: keep
-            // them in sync), so that the plot shows what that machine executes. The X/Y limits can
-            // be overridden to tune them: S_PLOT_SPEED_XY (mm/s), S_PLOT_ACCEL_XY (mm/s²) and
-            // S_PLOT_JERK_XY (mm/s³); the jerk is also set by the job (M800 J). S_PLOT_CORNER_DV
-            // (mm/s) overrides the largest velocity jump at a junction (M205 X).
-            // To reproduce the board exactly, build with its motion constants, axes and chaining:
-            //   SEGMENT_QUEUE_SIZE=40 MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY=100 \
-            //   STEP_PLANNER_CLOCK_FREQUENCY=50000 cargo run --profile release --bin s_plot \
-            //   --no-default-features --features native,cartessian-fdm,s-plot-bin,with-motion-chaining
-            let env_f32 = |name: &str, default: f32| -> f32 {
-                std::env::var(name).ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(default)
-            };
-            let (speed_xy, accel_xy, jerk_xy) = (
-                env_f32("S_PLOT_SPEED_XY", 600.0),
-                env_f32("S_PLOT_ACCEL_XY", 3000.0),
-                env_f32("S_PLOT_JERK_XY", 40000.0),
-            );
-            hwa::info!("[s_plot] X/Y limits: {} mm/s, {} mm/s², {} mm/s³", speed_xy, accel_xy, jerk_xy);
-            let with_xy = |mut v: hwa::math::TVector<hwa::math::Real>, xy: f32| {
-                v.set_coord(hwa::CoordSel::X | hwa::CoordSel::Y, Some(hwa::math::Real::from_f32(xy)));
-                v
-            };
-            let cfg = motion_planner.motion_config();
-
-            cfg.set_max_speed(with_xy(hwa::make_vector_real!(x=600.0, y=600.0, z=20.0, e=100.0), speed_xy));
-            cfg.set_max_accel(with_xy(hwa::make_vector_real!(x=3000.0, y=3000.0, z=500.0, e=3000.0), accel_xy));
-            cfg.set_max_jerk(with_xy(hwa::make_vector_real!(x=40000.0, y=40000.0, z=20000.0, e=200000.0), jerk_xy));
-            cfg.set_corner_speed_change(hwa::math::Real::from_f32(env_f32("S_PLOT_CORNER_DV", 7.0)));
-            cfg.set_default_travel_speed(hwa::make_real!(300.0));
-
-            // Full steps per mm and micro-steps: 80 steps/mm on X and Y, 400 on Z and E
-            cfg.set_space_units_per_world_unit(hwa::make_vector_real!(x=10.0, y=10.0, z=50.0, e=50.0));
-            cfg.set_micro_steps_per_axis(hwa::make_vector!(x=8, y=8, z=8, e=8));
-
-            cfg.set_world_center(hwa::make_vector_real!(x=105.0, y=105.0, z=105.0));
-            cfg.set_world_size(hwa::make_vector_real!(x=237.3, y=223.0, z=220.0));
-            cfg.set_nozzle_offset(hwa::make_vector_real!(x=0.0, y=0.0, z=0.0));
-            cfg.set_probe_offset(hwa::make_vector_real!(x=33.0, y=-4.0, z=-3.9));
-
-            cfg.set_flow_rate(100);
-            cfg.set_speed_rate(100);
-
-            // Compute min speed. Really useful because of discretion effects
-            cfg.compute_min_speed();
-
-            // No home offsets (a job may leave them set: M206)
-            cfg.update_home_offset(&hwa::math::TVector::new_with_coord(
-                hwa::CoordSel::motion_relevant_axis(),
-                Some(hwa::math::ZERO),
-            ));
-
-            // Make homing unneeded: at the homing point of the board (X -17.3, Y -21, Z 0)
-            hwa::info!("Virtually homing");
-            {
-                let position = hwa::controllers::Position::new_with_world_projection(
-                    &hwa::make_vector_real!(x=-17.3, y=-21.0, z=0.0),
-                );
-                motion_planner
-                    .motion_status()
-                    .update_last_planned_position(0, &position);
-                motion_planner
-                    .motion_status()
-                    .update_current_position(0, &position);
-            }
-        }
-    }
-
+    instrumentation::machinery::configure_plot_machine(motion_planner, "S_PLOT");
 }
 
 /// The G-code to plot: the whole pen-test job by default, or the file in `S_PLOT_GCODE`
@@ -363,6 +297,7 @@ async fn run_job(c: &instrumentation::machinery::SplotContext, gcode: &str) -> J
     // The last commanded position (X, Y, Z) and the offset of the frame to it
     #[allow(unused_mut, unused_variables)]
     let (mut last_p, mut frame_offset) = ([0.0f64; 3], [0.0f64; 2]);
+    let mut motor_position = motion::MotorPosition::new();
     let consumer = async {
     loop {
         // As a machine whose planner runs ahead of the motion: the next segment is only taken with
@@ -377,6 +312,12 @@ async fn run_job(c: &instrumentation::machinery::SplotContext, gcode: &str) -> J
         match motion_planner.next_plan(&event_bus).await {
             controllers::motion_control::ExecPlan::Segment(mut segment, _channel, _order_num) => {
                 let current_real_pos = motion_planner.motion_status().get_current_position();
+                // As the stepper: the exact position of the motors (see `motion::MotorPosition`)
+                motor_position.sync(
+                    &current_real_pos.space_pos,
+                    &(motion_planner.motion_config().get_units_per_space_magnitude()
+                        * motion_planner.motion_config().get_micro_steps_as_vector()),
+                );
                 let position_offset = segment.src_pos - current_real_pos.space_pos;
                 #[cfg(feature = "debug-motion")]
                 hwa::info!(
@@ -648,10 +589,10 @@ async fn run_job(c: &instrumentation::machinery::SplotContext, gcode: &str) -> J
                             _adv_steps.excluding_negligible()
                         );
 
-                        let adv_delta = segment.unit_vector_dir.sign() * adv_pos;
-                        let next_real_pos = (current_real_pos.space_pos
-                            + adv_delta.map_nan(&hwa::math::ZERO))
-                        .rdp(6);
+                        let next_real_pos = motor_position.advance_along(
+                            &micro_segment_interpolator.advanced_steps(),
+                            &segment.unit_vector_dir,
+                        );
 
                         // Deviation of the real (stepped) position from the ideal end of the segment,
                         // in steps of each axis that moved. The real position must also stay on
@@ -1054,211 +995,6 @@ fn report(
     }
 
     (ringing, zoom)
-}
-
-/// The page of a figure of `panels` panels, all aligned (the same edges in each column): a title
-/// above each one, room below for the tick and axis labels, on the left for the y label and on the
-/// right for the legend, outside, where it never covers the curves.
-///
-/// The room for the text is fixed in points (it does not shrink with the page), so the panels
-/// get whatever is left. Two pages:
-/// * the PDF: one column, its height growing with the panels (2.3 in each), 9 pt text;
-/// * the window (gnuplot's interactive terminal): `S_PLOT_WINDOW=<width>x<height>` pixels
-///   (1600x900 by default), 9 pt text and, with more than three panels, two columns, so that a
-///   figure fits a screen without squeezing its panels.
-///
-/// The panel titles are wrapped to the width of their panel (two lines at most in the narrow
-/// columns of a window, the room above every panel of the row: they stay aligned)
-struct PlotLayout {
-    panels: usize,
-    columns: usize,
-    /// Whether the panels have a legend (room on the right)
-    legend: bool,
-    /// Size of the page, in its units (points for the PDF, pixels for the window)
-    width: f32,
-    height: f32,
-    /// Units of the page per point of text
-    scale: f32,
-}
-
-impl PlotLayout {
-    /// The title of the figure (two lines)
-    const TITLE_PT: f32 = 40.0;
-    /// Above each panel: its title (one line), and each other line of it
-    const ABOVE_PT: f32 = 22.0;
-    const LINE_PT: f32 = 11.0;
-    /// Mean width of a character of the 9 pt text (sans serif), to wrap the titles
-    const CHAR_PT: f32 = 4.8;
-    /// Below each panel: the tick labels and the axis label
-    const BELOW_PT: f32 = 35.0;
-    /// Left of each panel: the tick labels and the (rotated) y label
-    const LEFT_PT: f32 = 60.0;
-    /// Right of each panel: the legend, or a margin without legend
-    const LEGEND_PT: f32 = 90.0;
-    const RIGHT_PT: f32 = 20.0;
-    /// Width (pt) and height of a panel (pt) of the PDF
-    const PDF_WIDTH_PT: f32 = 792.0;
-    const PDF_PANEL_PT: f32 = 166.0;
-    /// Pixels of the window per point of text (gnuplot's interactive terminals render ~96 dpi)
-    #[cfg(not(test))]
-    const WINDOW_PX_PER_PT: f32 = 1.33;
-
-    fn pdf(panels: usize, legend: bool) -> Self {
-        let panels = panels.max(1);
-        Self {
-            panels,
-            columns: 1,
-            legend,
-            width: Self::PDF_WIDTH_PT,
-            height: Self::TITLE_PT + panels as f32 * Self::PDF_PANEL_PT,
-            scale: 1.0,
-        }
-    }
-
-    #[cfg(not(test))]
-    fn window(panels: usize, legend: bool) -> Self {
-        let (width, height) = std::env::var("S_PLOT_WINDOW")
-            .ok()
-            .and_then(|v| {
-                let (w, h) = v.split_once('x')?;
-                Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?))
-            })
-            .filter(|(w, h)| *w >= 400.0 && *h >= 300.0)
-            .unwrap_or((1600.0, 900.0));
-        let panels = panels.max(1);
-        Self {
-            panels,
-            columns: if panels > 3 { 2 } else { 1 },
-            legend,
-            width,
-            height,
-            scale: Self::WINDOW_PX_PER_PT,
-        }
-    }
-
-    fn columns(&self) -> usize {
-        self.columns
-    }
-
-    fn rows(&self) -> usize {
-        self.panels.div_ceil(self.columns)
-    }
-
-    /// Lines of the panel titles: two in the narrow columns of a window
-    fn title_lines(&self) -> usize {
-        if self.columns > 1 { 2 } else { 1 }
-    }
-
-    /// `text` wrapped at its spaces into lines of `max_chars` at most, and `max_lines` (the last one
-    /// cut with an ellipsis if it does not fit)
-    fn wrap(text: &str, max_chars: usize, max_lines: usize) -> String {
-        let max_chars = max_chars.max(8);
-        let mut lines: Vec<String> = Vec::new();
-        let mut line = String::new();
-        for word in text.split(' ') {
-            if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > max_chars {
-                lines.push(core::mem::take(&mut line));
-            }
-            if !line.is_empty() {
-                line.push(' ');
-            }
-            line.push_str(word);
-        }
-        lines.push(line);
-        if lines.len() > max_lines {
-            let rest = lines.split_off(max_lines.max(1) - 1).join(" ");
-            let mut last: String = rest.chars().take(max_chars - 1).collect();
-            last.push('…');
-            lines.push(last);
-        }
-        lines.join("\n")
-    }
-
-    /// Places the panel `index` (row by row), with its title, axis labels, grid and legend
-    fn place(&self, panel: &mut gnuplot::Axes2D, index: usize, title: &str, y_label: &str, x_label: &str) {
-        use gnuplot::{AlignType::*, AxesCommon, Coordinate::Graph, DashType, LegendOption, MarginSide::*, PlotOption};
-        let (row, column) = (index / self.columns, index % self.columns);
-        let title_h = Self::TITLE_PT * self.scale;
-        let panel_h = (self.height - title_h) / self.rows() as f32;
-        let column_w = self.width / self.columns as f32;
-        let right = match self.legend {
-            true => Self::LEGEND_PT,
-            false => Self::RIGHT_PT,
-        };
-        // The title, within the width of the panel
-        let width_pt = column_w / self.scale - Self::LEFT_PT - right;
-        let title = Self::wrap(title, (width_pt / Self::CHAR_PT) as usize, self.title_lines());
-        let above = Self::ABOVE_PT + (self.title_lines() - 1) as f32 * Self::LINE_PT;
-        panel
-            .set_margins(&[
-                MarginLeft((column as f32 * column_w + Self::LEFT_PT * self.scale) / self.width),
-                MarginRight(((column + 1) as f32 * column_w - right * self.scale) / self.width),
-                MarginTop(1.0 - (title_h + row as f32 * panel_h + above * self.scale) / self.height),
-                MarginBottom(1.0 - (title_h + (row + 1) as f32 * panel_h - Self::BELOW_PT * self.scale) / self.height),
-            ])
-            .set_title(&title, &[])
-            .set_y_label(y_label, &[])
-            .set_x_label(x_label, &[])
-            .set_legend(Graph(1.01), Graph(1.0), &[LegendOption::Placement(AlignLeft, AlignTop)], &[])
-            .set_grid_options(false, &[PlotOption::Color("gray85".into()), PlotOption::LineStyle(DashType::Dot)])
-            .set_x_grid(true)
-            .set_y_grid(true);
-    }
-
-    /// Height (pt) of the plot area of the panels
-    fn plot_height_pt(&self) -> f32 {
-        let panel_h = (self.height - Self::TITLE_PT * self.scale) / self.rows() as f32;
-        let above = Self::ABOVE_PT + (self.title_lines() - 1) as f32 * Self::LINE_PT;
-        panel_h / self.scale - above - Self::BELOW_PT
-    }
-
-    /// Sets the y range of a panel, with as many tick labels as its height holds (one every 18 pt
-    /// at most, at a 1, 2 or 5 step): gnuplot chooses them from the range only, and in a short
-    /// panel they overlap
-    fn y_range(&self, panel: &mut gnuplot::Axes2D, lo: f64, hi: f64) {
-        use gnuplot::{AutoOption::Fix, AxesCommon};
-        let max_ticks = ((self.plot_height_pt() / 18.0) as usize).max(2);
-        let span = (hi - lo).abs();
-        panel.set_y_range(Fix(lo), Fix(hi));
-        if !(span > 0.0) {
-            return;
-        }
-        let magnitude = 10f64.powf((span / max_ticks as f64).log10().floor());
-        let step = [1.0, 2.0, 5.0, 10.0, 20.0]
-            .iter()
-            .map(|m| m * magnitude)
-            .find(|step| span / step <= max_ticks as f64)
-            .unwrap_or(span);
-        panel.set_y_ticks(Some((Fix(step), 0)), &[], &[]);
-    }
-
-    /// Saves the figure that `build` makes for a page as a PDF, and shows it in a window (unless
-    /// `S_PLOT_NO_SHOW`), each one laid out for its own page
-    fn output(build: impl Fn(&PlotLayout) -> gnuplot::Figure, panels: usize, legend: bool, pdf: &str) {
-        let page = Self::pdf(panels, legend);
-        let mut figure = build(&page);
-        figure.set_terminal(
-            &format!("pdfcairo size {}in,{}in font ',9'", page.width / 72.0, page.height / 72.0),
-            pdf,
-        );
-        if let Err(_err) = figure.show() {
-            hwa::error!("Unable to save {}: {:?}", pdf, _err)
-        }
-        // S_PLOT_NO_SHOW: only the files (batch runs, e.g. tuning sweeps)
-        #[cfg(not(test))]
-        if std::env::var("S_PLOT_NO_SHOW").is_err() {
-            let window = Self::window(panels, legend);
-            let mut figure = build(&window);
-            // The interactive terminal of this gnuplot, at the size of the layout
-            figure.set_pre_commands(&format!(
-                "eval sprintf(\"set terminal %s size {},{} font ',9'\", GPVAL_TERM)",
-                window.width, window.height
-            ));
-            if let Err(_err) = figure.show_and_keep_running() {
-                hwa::error!("Unable to show plot: {:?}", _err)
-            }
-        }
-    }
 }
 
 /// Frame excitation of the motion: the acceleration the motors follow (constant inside each

@@ -8,31 +8,61 @@ use printhor_hwa_common as hwa;
 
 pub(crate) mod device;
 pub(crate) mod io;
+
+// The motion on its own core needs a second core: the STM32F407 has one
+#[cfg(feature = "with-motion-core")]
+compile_error!("MKS Robin Nano V3.1: `with-motion-core` needs a dual-core MCU and the STM32F407 has a single core (only the SKR Pico implements it)");
 pub(crate) mod types;
 pub(crate) mod comm;
 
 #[global_allocator]
 static HEAP: embedded_alloc::LlffHeap = embedded_alloc::LlffHeap::empty();
 
+/// The channel of the M117 messages (the display): `serial-usb`, `serial-port-1`, `serial-port-2` or
+/// `internal` (no port). Overridable at build time with the `DISPLAY_CHANNEL` environment variable
+#[cfg(feature = "with-serial-port-1")]
+#[const_env::env_item("DISPLAY_CHANNEL")]
+const DISPLAY_CHANNEL: &str = "serial-port-1";
+/// The channel of the M117 messages (the display): `serial-usb`, `serial-port-1`, `serial-port-2` or
+/// `internal` (no port). Overridable at build time with the `DISPLAY_CHANNEL` environment variable
+#[cfg(not(feature = "with-serial-port-1"))]
+#[const_env::env_item("DISPLAY_CHANNEL")]
+const DISPLAY_CHANNEL: &str = "internal";
+
+/// The channel of the M118 messages (the host): `serial-usb`, `serial-port-1`, `serial-port-2` or
+/// `internal` (no port). Overridable at build time with the `HOST_CHANNEL` environment variable
+#[cfg(feature = "with-serial-usb")]
+#[const_env::env_item("HOST_CHANNEL")]
+const HOST_CHANNEL: &str = "serial-usb";
+/// The channel of the M118 messages (the host): `serial-usb`, `serial-port-1`, `serial-port-2` or
+/// `internal` (no port). Overridable at build time with the `HOST_CHANNEL` environment variable
+#[cfg(all(not(feature = "with-serial-usb"), feature = "with-serial-port-1"))]
+#[const_env::env_item("HOST_CHANNEL")]
+const HOST_CHANNEL: &str = "serial-port-1";
+/// The channel of the M118 messages (the host): `serial-usb`, `serial-port-1`, `serial-port-2` or
+/// `internal` (no port). Overridable at build time with the `HOST_CHANNEL` environment variable
+#[cfg(not(any(feature = "with-serial-usb", feature = "with-serial-port-1")))]
+#[const_env::env_item("HOST_CHANNEL")]
+const HOST_CHANNEL: &str = "internal";
+
 pub struct Contract;
 impl HwiContract for Contract {
+    /// The target [hwa::CommChannel] for M117 (display): the `DISPLAY_CHANNEL` build parameter
+    const DISPLAY_CHANNEL: hwa::CommChannel = hwa::CommChannel::from_name(DISPLAY_CHANNEL);
+    /// The target [hwa::CommChannel] for M118 (host): the `HOST_CHANNEL` build parameter
+    const HOST_CHANNEL: hwa::CommChannel = hwa::CommChannel::from_name(HOST_CHANNEL);
+
     //#region "Board specific constants"
 
     /// Machine name reported to hosts and displays (M115 `MACHINE_TYPE`). Overridable at build
     /// time with the `MACHINE_TYPE` environment variable (see `.cargo/config.toml`)
     #[const_env::env_item("MACHINE_TYPE")]
     const MACHINE_TYPE: &'static str = "MKS";
-    const MACHINE_BOARD: &'static str = "SKR_ROBIN_NANO_V3.1";
+    const MACHINE_BOARD: &'static str = "MKS_ROBIN_NANO_V3.1";
     /// ARM Cortex M4F @168MHZ, 192kB SRAM, 512kB Program
     const MACHINE_PROCESSOR: &'static str = "STM32F407VET6";
 
     const PROCESSOR_SYS_CK_MHZ: u32 = 168_000_000;
-
-    /// The target [hwa::CommChannel] for M117 (display)
-    const DISPLAY_CHANNEL: hwa::CommChannel = hwa::CommChannel::SerialPort1;
-
-    /// The target [hwa::CommChannel] for M118 (host)
-    const HOST_CHANNEL: hwa::CommChannel = hwa::CommChannel::SerialUsb;
 
     //#endregion
 
@@ -63,44 +93,58 @@ impl HwiContract for Contract {
         if #[cfg(feature = "with-motion")] {
             cfg_if::cfg_if! {
                 if #[cfg(feature = "with-motion-core-xy-kinematics")] {
-                     const DEFAULT_WORLD_SIZE_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=200.0, y=200.0, z=200.0)
+                     const DEFAULT_WORLD_SIZE_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_SIZE_FU", x=220.0, y=220.0, z=220.0)
                     };
 
-                    const DEFAULT_WORLD_CENTER_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=100.0, y=100.0, z=100.0)
+                    const DEFAULT_WORLD_CENTER_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_CENTER_FU", x=110.0, y=110.0, z=110.0)
+                    };
+
+                    /// The homing feed rates of the fixed step rates the homing takes without them
+                    /// (2000 steps/s on X/Y and 1000 steps/s on Z, the slow approaches a quarter):
+                    /// 100 steps/mm on X/Y and 20 steps/mm on Z
+                    const HOMING_FEED_RATE_PS: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "HOMING_FEED_RATE_PS", x=20.0, y=20.0, z=50.0)
                     };
 
                     const DEFAULT_MAX_SPEED_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=600.0, y=600.0, z=100.0, e=300.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=500.0, y=500.0, z=100.0, e=300.0)
                     };
 
                     const DEFAULT_MAX_ACCEL_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=9800.0, y=9800.0, z=4800.0, e=9800.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_ACCEL_PS", x=9800.0, y=9800.0, z=4800.0, e=9800.0)
                     };
 
                     const DEFAULT_MAX_JERK_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=19600.0, y=19600.0, z=9600.0, e=19600.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_JERK_PS", x=19600.0, y=19600.0, z=9600.0, e=19600.0)
                     };
 
                     const DEFAULT_TRAVEL_SPEED_PS: hwa::math::Real = const {
-                        hwa::make_real!(600.0)
+                        hwa::make_real!(env = "DEFAULT_TRAVEL_SPEED_PS", 600.0)
                     };
 
                     const DEFAULT_UNITS_PER_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=50.0, y=50.0, z=10.0, e=50.0)
+                        hwa::make_vector_real!(env = "DEFAULT_UNITS_PER_WU", x=50.0, y=50.0, z=10.0, e=50.0)
                     };
 
 
                     const DEFAULT_MICRO_STEPS_PER_AXIS: hwa::math::TVector<u16> = const {
-                        hwa::make_vector!(x=2, y=2, z=2, e=2)
+                        hwa::make_vector!(env = "DEFAULT_MICRO_STEPS_PER_AXIS", x=8, y=8, z=8, e=4)
                     };
 
+                    // 500 Hz (benchmark 2026-11-27): the second-order DDA follows the S-curve
+                    // starts within the tick quantization even at j = 500000 mm/s³ (at 100 Hz the
+                    // first steps were off by up to 2 step periods). ~54 µs per window on the F407.
+                    // The rest (minimum) speed is 2·f/steps per mm: 10 mm/s at 100 steps/mm
                     #[const_env::env_item("MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY")]
-                    const MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY: u32 = 100;
+                    const MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY: u32 = 500;
 
+                    // 200 kHz (benchmark 2026-11-27, see MKS_perf.md): one step per tick and motor,
+                    // so 2000 mm/s at 100 steps/mm, and the step interval jitters by one tick (5 µs:
+                    // 15% of the step period at 300 mm/s). ~1.2 µs per tick: 24-29% of the CPU
                     #[const_env::env_item("STEP_PLANNER_CLOCK_FREQUENCY")]
-                    const STEP_PLANNER_CLOCK_FREQUENCY: u32 = 100_000;
+                    const STEP_PLANNER_CLOCK_FREQUENCY: u32 = 200_000;
 
                     #[const_env::env_item("SEGMENT_QUEUE_SIZE")]
                     const SEGMENT_QUEUE_SIZE: u8 = 10;
@@ -113,44 +157,58 @@ impl HwiContract for Contract {
                 }
                 else {
                     // Assuming #[cfg(feature = "with-motion-cartessian-kinematics")]
-                    const DEFAULT_WORLD_SIZE_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=200.0, y=200.0, z=200.0)
+                    const DEFAULT_WORLD_SIZE_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_SIZE_FU", x=220.0, y=220.0, z=220.0)
                     };
 
-                    const DEFAULT_WORLD_CENTER_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=100.0, y=100.0, z=100.0)
+                    const DEFAULT_WORLD_CENTER_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_CENTER_FU", x=110.0, y=110.0, z=110.0)
+                    };
+
+                    /// The homing feed rates of the fixed step rates the homing takes without them
+                    /// (2000 steps/s on X/Y and 1000 steps/s on Z, the slow approaches a quarter):
+                    /// 100 steps/mm on X/Y and 20 steps/mm on Z
+                    const HOMING_FEED_RATE_PS: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "HOMING_FEED_RATE_PS", x=20.0, y=20.0, z=50.0)
                     };
 
                     const DEFAULT_MAX_SPEED_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=600.0, y=600.0, z=100.0, e=300.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=500.0, y=500.0, z=100.0, e=300.0)
                     };
 
                     const DEFAULT_MAX_ACCEL_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=9800.0, y=9800.0, z=4800.0, e=9800.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_ACCEL_PS", x=9800.0, y=9800.0, z=4800.0, e=9800.0)
                     };
 
                     const DEFAULT_MAX_JERK_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=19600.0, y=19600.0, z=9600.0, e=19600.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_JERK_PS", x=19600.0, y=19600.0, z=9600.0, e=19600.0)
                     };
 
                     const DEFAULT_TRAVEL_SPEED_PS: hwa::math::Real = const {
-                        hwa::make_real!(600.0)
+                        hwa::make_real!(env = "DEFAULT_TRAVEL_SPEED_PS", 600.0)
                     };
 
                     const DEFAULT_UNITS_PER_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=50.0, y=50.0, z=10.0, e=50.0)
+                        hwa::make_vector_real!(env = "DEFAULT_UNITS_PER_WU", x=50.0, y=50.0, z=10.0, e=50.0)
                     };
 
 
                     const DEFAULT_MICRO_STEPS_PER_AXIS: hwa::math::TVector<u16> = const {
-                        hwa::make_vector!(x=2, y=2, z=2, e=2)
+                        hwa::make_vector!(env = "DEFAULT_MICRO_STEPS_PER_AXIS", x=8, y=8, z=8, e=4)
                     };
 
+                    // 500 Hz (benchmark 2026-11-27): the second-order DDA follows the S-curve
+                    // starts within the tick quantization even at j = 500000 mm/s³ (at 100 Hz the
+                    // first steps were off by up to 2 step periods). ~54 µs per window on the F407.
+                    // The rest (minimum) speed is 2·f/steps per mm: 10 mm/s at 100 steps/mm
                     #[const_env::env_item("MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY")]
-                    const MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY: u32 = 100;
+                    const MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY: u32 = 500;
 
+                    // 200 kHz (benchmark 2026-11-27, see MKS_perf.md): one step per tick and motor,
+                    // so 2000 mm/s at 100 steps/mm, and the step interval jitters by one tick (5 µs:
+                    // 15% of the step period at 300 mm/s). ~1.2 µs per tick: 24-29% of the CPU
                     #[const_env::env_item("STEP_PLANNER_CLOCK_FREQUENCY")]
-                    const STEP_PLANNER_CLOCK_FREQUENCY: u32 = 100_000;
+                    const STEP_PLANNER_CLOCK_FREQUENCY: u32 = 200_000;
 
                     #[const_env::env_item("SEGMENT_QUEUE_SIZE")]
                     const SEGMENT_QUEUE_SIZE: u8 = 10;
@@ -164,7 +222,13 @@ impl HwiContract for Contract {
     //#region "Trinamic"
     cfg_if::cfg_if! {
         if #[cfg(feature = "with-trinamic")] {
-            const TRINAMIC_UART_BAUD_RATE: u32 = 1200;
+            // The TMC2209 detects the baud rate of its UART from ~9600 baud up (1200 is never
+            // answered). The UART is bit-banged by an async task, whose wake-up latency is a
+            // fraction of the bit time: at 19200 (Marlin's TMC_BAUD_RATE) the replies were
+            // misread every few seconds (the sync byte 0x05 read as 0x07), at 9600 never (measured
+            // on the board, 2026-11-27)
+            #[const_env::env_item("TRINAMIC_UART_BAUD_RATE")]
+            const TRINAMIC_UART_BAUD_RATE: u32 = 9600;
             type TrinamicUartDevice = device::TrinamicUart;
         }
     }
@@ -270,9 +334,9 @@ impl HwiContract for Contract {
 
     cfg_if::cfg_if! {
         if #[cfg(feature = "with-serial-port-2")] {
-            #[const_env::env_item("SERIAL_PORT1_BAUD_RATE")]
+            #[const_env::env_item("SERIAL_PORT2_BAUD_RATE")]
             const SERIAL_PORT2_BAUD_RATE: u32 = 115200;
-            #[const_env::env_item("SERIAL_PORT1_RX_BUFFER_SIZE")]
+            #[const_env::env_item("SERIAL_PORT2_RX_BUFFER_SIZE")]
             const SERIAL_PORT2_RX_BUFFER_SIZE: usize = 128;
 
             type SerialPort2Tx = types::SerialPort2TxMutexStrategy;
@@ -356,7 +420,7 @@ impl HwiContract for Contract {
     }
 
     cfg_if::cfg_if! {
-        if #[cfg(feature = "with-laser")] {
+        if #[cfg(feature = "with-laser-or-spindle")] {
             type LaserPwm = types::LaserPwmMutexStrategy;
             type LaserPwmChannel = hwa::HwiResource<device::PwmLaserChannel>;
         }
@@ -370,8 +434,17 @@ impl HwiContract for Contract {
     }
 
     cfg_if::cfg_if! {
+        if #[cfg(feature = "with-coolant")] {
+            type CoolantPwm = types::CoolantPwmMutexStrategy;
+            type CoolantPwmChannel = hwa::HwiResource<device::CoolantPwmChannel>;
+        }
+    }
+
+    cfg_if::cfg_if! {
         if #[cfg(feature = "with-sd-card")] {
+            #[const_env::env_item("SD_CARD_MAX_FILES")]
             const SD_CARD_MAX_FILES: usize = 4;
+            #[const_env::env_item("SD_CARD_MAX_DIRS")]
             const SD_CARD_MAX_DIRS: usize = 4;
             type SDCardBlockDevice = types::SDCardBlockDevice;
         }
@@ -446,13 +519,15 @@ impl HwiContract for Contract {
                 embassy_stm32::pac::RCC.apb2lpenr().write_value(embassy_stm32::pac::rcc::regs::Apb2lpenr(0x00075F33));
                 embassy_stm32::pac::RCC.plli2scfgr().write_value(embassy_stm32::pac::rcc::regs::Plli2scfgr(0x20003000));
 
+                // VTOR is set by cortex-m-rt (`set-vtor`) in the reset handler, to the vector table
+                // as linked (`mks_robin_nano_3_1/memory.x`), before any interrupt can be taken. A
+                // hard-coded value here mismatched the link address once and every interrupt
+                // vectored into code, locking up the core
                 unsafe {
-                    hwa::info!("Setting VTOR...");
-                    #[allow(unused_mut)]
-                    let mut p = cortex_m::Peripherals::steal();
-                    hwa::trace!("VTOR WAS AT: {} ", p.SCB.vtor.read());
-                    p.SCB.vtor.write(0x7000);
-                    hwa::trace!("VTOR SET TO: {} ", p.SCB.vtor.read());
+                    // Only read by the log (absent without one)
+                    #[allow(unused_variables)]
+                    let p = cortex_m::Peripherals::steal();
+                    hwa::info!("VTOR at {:#x}", p.SCB.vtor.read());
                 }
             }
         }
@@ -481,6 +556,31 @@ impl HwiContract for Contract {
         config.rcc.mux.clk48sel = embassy_stm32::rcc::mux::Clk48sel::PLL1_Q;
 
         let p = embassy_stm32::init(config);
+
+        // ART accelerator: embassy only writes the flash latency (5 wait states at 168 MHz), which
+        // leaves the instruction/data caches and the prefetch off: every flash fetch then stalls
+        // the core. The caches are reset while disabled (RM0090 3.5.2), then turned on
+        {
+            let acr = embassy_stm32::pac::FLASH.acr();
+            acr.modify(|w| {
+                w.set_icen(false);
+                w.set_dcen(false);
+            });
+            acr.modify(|w| {
+                w.set_icrst(true);
+                w.set_dcrst(true);
+            });
+            acr.modify(|w| {
+                w.set_icrst(false);
+                w.set_dcrst(false);
+            });
+            acr.modify(|w| {
+                w.set_prften(true);
+                w.set_icen(true);
+                w.set_dcen(true);
+            });
+            hwa::info!("Flash ART on (prefetch, I-cache, D-cache)");
+        }
 
         //#endregion
 
@@ -662,6 +762,18 @@ impl HwiContract for Contract {
 
         //#region "with-trinamic"
 
+        // Driver sockets of the MKS Robin Nano V3.1 (as Marlin's pins_MKS_ROBIN_NANO_V3_common.h).
+        // E1 is not supported yet: its pins are reserved (see the board README)
+        //
+        // | Socket | STEP | DIR  | EN   | UART (half duplex) | DIAG (end-stop)   |
+        // |--------|------|------|------|--------------------|-------------------|
+        // | X      | PE3  | PE2  | PE4  | PD5                | PA15              |
+        // | Y      | PE0  | PB9  | PE1  | PD7                | PD2               |
+        // | Z      | PB5  | PB4  | PB8  | PD4                | PC8               |
+        // | E0     | PD6  | PD3  | PB3  | PD9                | PC4 (Z max)       |
+        // | E1     | PD15 | PA1  | PA3  | PD8                | PE7               |
+        //
+        // The UART is bit-banged at TRINAMIC_UART_BAUD_RATE, every driver at address 0
         cfg_if::cfg_if! {
             if #[cfg(feature = "with-trinamic")] {
                 let trinamic_uart = device::TrinamicUart::new(
@@ -669,7 +781,7 @@ impl HwiContract for Contract {
                     #[cfg(feature = "with-x-axis")]
                     comm::trinamic::AnyPinWrapper(embassy_stm32::gpio::Flex::new(p.PD5)),
                     #[cfg(feature = "with-y-axis")]
-                    comm::trinamic::AnyPinWrapper(embassy_stm32::gpio::Flex::new(p.PD1)),
+                    comm::trinamic::AnyPinWrapper(embassy_stm32::gpio::Flex::new(p.PD7)),
                     #[cfg(feature = "with-z-axis")]
                     comm::trinamic::AnyPinWrapper(embassy_stm32::gpio::Flex::new(p.PD4)),
                     #[cfg(feature = "with-e-axis")]
@@ -694,13 +806,13 @@ impl HwiContract for Contract {
                     z_enable_pin: embassy_stm32::gpio::Output::new(p.PB8, embassy_stm32::gpio::Level::High, embassy_stm32::gpio::Speed::VeryHigh),
                     #[cfg(feature = "with-e-axis")]
                     e_enable_pin: embassy_stm32::gpio::Output::new(p.PB3, embassy_stm32::gpio::Level::High, embassy_stm32::gpio::Speed::VeryHigh),
-                    #[cfg(feature = "with-x-axis")]
+                    #[cfg(all(feature = "with-endstops", feature = "with-x-axis"))]
                     x_endstop_pin: embassy_stm32::gpio::Input::new(p.PA15, embassy_stm32::gpio::Pull::Down),
-                    #[cfg(feature = "with-y-axis")]
+                    #[cfg(all(feature = "with-endstops", feature = "with-y-axis"))]
                     y_endstop_pin: embassy_stm32::gpio::Input::new(p.PD2, embassy_stm32::gpio::Pull::Down),
-                    #[cfg(feature = "with-z-axis")]
+                    #[cfg(all(feature = "with-endstops", feature = "with-z-axis"))]
                     z_endstop_pin: embassy_stm32::gpio::Input::new(p.PC8, embassy_stm32::gpio::Pull::Down),
-                    #[cfg(feature = "with-e-axis")]
+                    #[cfg(all(feature = "with-endstops", feature = "with-e-axis"))]
                     e_endstop_pin: embassy_stm32::gpio::Input::new(p.PC4, embassy_stm32::gpio::Pull::Down),
                     #[cfg(feature = "with-x-axis")]
                     x_step_pin: embassy_stm32::gpio::Output::new(p.PE3, embassy_stm32::gpio::Level::Low, embassy_stm32::gpio::Speed::VeryHigh),
@@ -814,20 +926,47 @@ impl HwiContract for Contract {
             }
         }
 
+        // TIM3: FAN2 (PB1, CH4) for the layer fan, HE1 (PB0, CH3: the heater of the second
+        // extruder, not supported) for the coolant pump or valve. On/off: M7/M8 full on
         cfg_if::cfg_if! {
-            if #[cfg(feature = "with-fan-layer")] {
-                let fan_layer_pwm = hwa::make_static_sync_controller!(
-                    "PwmFanLayer",
-                    types::FanLayerPwmMutexStrategy,
-                    device::PwmFanLayer::new(
+            if #[cfg(any(feature = "with-fan-layer", feature = "with-coolant"))] {
+                let pwm_tim3 = hwa::make_static_sync_controller!(
+                    "PwmTim3",
+                    types::Tim3PwmMutexStrategy,
+                    device::PwmTim3::new(
                         p.TIM3,
-                        None, None, None,
-                        Some(embassy_stm32::timer::simple_pwm::PwmPin::new(p.PB1, embassy_stm32::gpio::OutputType::PushPull)),
+                        None,
+                        None,
+                        {
+                            #[cfg(feature = "with-coolant")]
+                            { Some(embassy_stm32::timer::simple_pwm::PwmPin::new(p.PB0, embassy_stm32::gpio::OutputType::PushPull)) }
+                            #[cfg(not(feature = "with-coolant"))]
+                            { None }
+                        },
+                        {
+                            #[cfg(feature = "with-fan-layer")]
+                            { Some(embassy_stm32::timer::simple_pwm::PwmPin::new(p.PB1, embassy_stm32::gpio::OutputType::PushPull)) }
+                            #[cfg(not(feature = "with-fan-layer"))]
+                            { None }
+                        },
                         embassy_stm32::time::hz(100),
                         embassy_stm32::timer::low_level::CountingMode::EdgeAlignedUp,
                     )
                 );
+            }
+        }
+
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "with-fan-layer")] {
+                let fan_layer_pwm = pwm_tim3.clone();
                 let fan_layer_pwm_channel = hwa::HwiResource::new(embassy_stm32::timer::Channel::Ch4);
+            }
+        }
+
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "with-coolant")] {
+                let coolant_pwm = pwm_tim3.clone();
+                let coolant_pwm_channel = hwa::HwiResource::new(embassy_stm32::timer::Channel::Ch3);
             }
         }
 
@@ -841,6 +980,58 @@ impl HwiContract for Contract {
                     ))
                 );
                 let fan_extra1_pwm_channel = hwa::HwiResource::new(());
+            }
+        }
+
+        //#endregion
+
+        //#region "Laser (TIM1)"
+
+        // The TTL input of a laser module, on the BLTouch / servo header: PA8 (TIM1_CH1), 3.3 V
+        // logic, 5 kHz (as the Nucleo CNC hat). The header of the probe: one or the other (see
+        // `device::PwmProbe`). Switched by the step executor along the motion (M3/M4 power, off on
+        // the rapids): a critical section mutex (see `types::LaserMutexType`)
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "with-laser-or-spindle")] {
+                let laser_pwm = hwa::make_static_sync_controller!(
+                    "PwmLaser",
+                    types::LaserPwmMutexStrategy,
+                    device::PwmLaser::new(
+                        p.TIM1,
+                        Some(embassy_stm32::timer::simple_pwm::PwmPin::new(p.PA8, embassy_stm32::gpio::OutputType::PushPull)),
+                        None,
+                        None,
+                        None,
+                        embassy_stm32::time::hz(5_000),
+                        embassy_stm32::timer::low_level::CountingMode::EdgeAlignedUp,
+                    )
+                );
+                let laser_pwm_channel = hwa::HwiResource::new(embassy_stm32::timer::Channel::Ch1);
+            }
+        }
+
+        //#endregion
+
+        //#region "Probe (TIM1)"
+
+        // The BLTouch servo on the BLTouch / servo header: PA8 (TIM1_CH1), 50 Hz. The probe
+        // triggers the Z- end-stop (PC8)
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "with-probe")] {
+                let probe_pwm = hwa::make_static_sync_controller!(
+                    "PwmProbe",
+                    types::ProbePwmMutexStrategy,
+                    device::PwmProbe::new(
+                        p.TIM1,
+                        Some(embassy_stm32::timer::simple_pwm::PwmPin::new(p.PA8, embassy_stm32::gpio::OutputType::PushPull)),
+                        None,
+                        None,
+                        None,
+                        embassy_stm32::time::hz(50),
+                        embassy_stm32::timer::low_level::CountingMode::EdgeAlignedUp,
+                    )
+                );
+                let probe_pwm_channel = hwa::HwiResource::new(embassy_stm32::timer::Channel::Ch1);
             }
         }
 
@@ -884,13 +1075,13 @@ impl HwiContract for Contract {
             #[cfg(feature = "with-motion-broadcast")]
             motion_sender,
             #[cfg(feature = "with-probe")]
-            probe_pwm: compile_error!("with-probe is not (yet) supported on this board"),
+            probe_pwm,
             #[cfg(feature = "with-probe")]
-            probe_pwm_channel: compile_error!("with-probe is not (yet) supported on this board"),
-            #[cfg(feature = "with-laser")]
-            laser_pwm: compile_error!("with-laser is not (yet) supported on this board"),
-            #[cfg(feature = "with-laser")]
-            laser_pwm_channel: compile_error!("with-laser is not (yet) supported on this board"),
+            probe_pwm_channel,
+            #[cfg(feature = "with-laser-or-spindle")]
+            laser_pwm,
+            #[cfg(feature = "with-laser-or-spindle")]
+            laser_pwm_channel,
             #[cfg(feature = "with-fan-layer")]
             fan_layer_pwm,
             #[cfg(feature = "with-fan-layer")]
@@ -899,6 +1090,10 @@ impl HwiContract for Contract {
             fan_extra1_pwm,
             #[cfg(feature = "with-fan-extra-1")]
             fan_extra1_pwm_channel,
+            #[cfg(feature = "with-coolant")]
+            coolant_pwm,
+            #[cfg(feature = "with-coolant")]
+            coolant_pwm_channel,
             #[cfg(feature = "with-hot-end")]
             hot_end_adc,
             #[cfg(feature = "with-hot-end")]

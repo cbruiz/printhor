@@ -1,6 +1,6 @@
 [package]
 name = "printhor-hwi_nucleo_64_arduino_cnc_hat"
-version = "0.0.4"
+version = "0.0.5"
 edition = "2024"
 authors = ["Carlos Barrales Ruiz <cbruiz@gmail.com>"]
 description = "Printhor Hardware Abstraction for STM32 Nucleo-64 with Arduino CNC Hat V3.x"
@@ -60,20 +60,27 @@ with-motion-cartessian-kinematics = ["printhor-hwa-common/with-motion-cartessian
 with-motion-delta-kinematics = ["printhor-hwa-common/with-motion-delta-kinematics"]
 with-motion-core-xy-kinematics = ["printhor-hwa-common/with-motion-core-xy-kinematics"]
 with-motion-anthropomorphic-kinematics = ["printhor-hwa-common/with-motion-anthropomorphic-kinematics"]
-with-motion-broadcast = ["printhor-hwa-common/with-motion-broadcast"]
+# The motion on its own core: needs a second core (not on this MCU, see the compile_error! of the board)
+with-motion-core = ["printhor-hwa-common/with-motion-core"]
+# Not implemented on these boards (see the compile_error! of the board)
+with-eeprom = ["printhor-hwa-common/with-eeprom"]
+with-motion-broadcast = ["with-i2c", "printhor-hwa-common/with-motion-broadcast"]
 with-probe = ["printhor-hwa-common/with-probe"]
 with-sd-card = ["printhor-hwa-common/with-sd-card"]
 sd-card-uses-spi = []
 
 with-fan-layer = ["printhor-hwa-common/with-fan-layer"]
 with-fan-extra-1 = ["printhor-hwa-common/with-fan-extra-1"]
-with-laser = ["printhor-hwa-common/with-laser"]
+with-laser-or-spindle = ["printhor-hwa-common/with-laser-or-spindle"]
+# The coolant output (M7/M8/M9): the coolant enable of the CNC shield (A3: PB0), see README.md
+with-coolant = ["printhor-hwa-common/with-coolant"]
 with-defmt = [
     "defmt", "printhor-hwa-common/with-defmt",
     "printhor-hwa-utils/with-defmt", "embassy-stm32/defmt", "embassy-executor/defmt",
 ]
 with-trinamic = ["printhor-hwa-common/with-trinamic"]
 with-ps-on = ["printhor-hwa-common/with-ps-on"]
+with-endstops = ["printhor-hwa-common/with-endstops"]
 
 with-e-axis = ["printhor-hwa-common/with-e-axis"]
 with-x-axis = ["printhor-hwa-common/with-x-axis"]
@@ -108,9 +115,9 @@ embassy-stm32 = { version = "0.6.0", default-features = false, features = ["rt",
 embassy-executor = { version = "0.10.0", default-features = false, features = ["platform-cortex-m", "executor-interrupt"] }
 embassy-time = { version = "0.5.1", default-features = false, features = [] }
 
-printhor-hwa-common = { version = "0.0.4", default-features = false, features = [], path = "../../printhor-hwa-common" }
-printhor-hwa-utils = { version = "0.0.4", default-features = false, features = [], path = "../../printhor-hwa-utils" }
-async-gcode = { package = "printhor-async-gcode", version = "0.4.0", path = "../../libs/async-gcode", default-features = false, features=["parse-trailing-comment", "optional-value", "string-value"] }
+printhor-hwa-common = { version = "0.0.5", default-features = false, features = [], path = "../../printhor-hwa-common" }
+printhor-hwa-utils = { version = "0.0.5", default-features = false, features = [], path = "../../printhor-hwa-utils" }
+async-gcode = { package = "printhor-async-gcode", version = "0.5.0", path = "../../libs/async-gcode", default-features = false, features=["parse-trailing-comment", "optional-value", "string-value"] }
 embedded-io-async = { version = "0.7.0", default-features = false, optional = true, features = [] }
 
 pwm-pca9685 = { version = "1.0.0", default-features = false, optional = true}

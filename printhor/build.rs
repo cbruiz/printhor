@@ -36,7 +36,7 @@ fn main() {
             println!("cargo:rustc-link-arg-bins=--nmagic");
             println!("cargo:rustc-link-arg-bins=-Tlink.x");
         }
-        else if #[cfg(feature="rp-2040")] {
+        else if #[cfg(any(feature="rp-2040", feature="skr_pico_v1"))] {
             let out = &std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
             let memory_x_path = board_memory_x("DEP_PRINTHOR_HWI_RP_2040_MEMORY_X");
             let memory_x_path_str = memory_x_path.as_path().to_str().unwrap();
@@ -71,7 +71,7 @@ fn main() {
             println!("cargo:rustc-link-arg-bins=--nmagic");
             println!("cargo:rustc-link-arg-bins=-Tlink.x");
         }
-        else if #[cfg(any(feature="skr_mini_e3_v3", feature="skr_mini_e3_v3_fdm"))] {
+        else if #[cfg(feature="skr_mini_e3_v3")] {
             cfg_if::cfg_if! {
                 if #[cfg(feature="without-bootloader")] {
                 }

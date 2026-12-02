@@ -5,6 +5,8 @@ mod micro_segment_interpolation;
 mod motion_chaining;
 mod motion_profile_hybrid;
 mod motion_profile_traits;
+/// The position of the motors, exact (whole steps since an anchor)
+mod motor_position;
 /// Input shaping (feature `with-input-shaping`, `M593`)
 #[cfg(feature = "with-input-shaping")]
 mod input_shaping;
@@ -19,6 +21,9 @@ pub mod mcu_bench;
 mod perf_bench;
 #[cfg(all(test, feature = "op-count"))]
 mod op_cost;
+/// Step timing regularity of the executed step train (host)
+#[cfg(test)]
+mod step_timing_tests;
 // Re-exports
 
 pub use micro_segment_interpolation::*;
@@ -28,6 +33,7 @@ pub use motion_chaining::*;
 pub use motion_chaining::counters as motion_chaining_counters;
 pub use motion_profile_hybrid::*;
 pub use motion_profile_traits::*;
+pub use motor_position::*;
 #[cfg(feature = "with-input-shaping")]
 pub use input_shaping::*;
 #[cfg(feature = "with-pressure-advance")]

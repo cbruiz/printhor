@@ -108,6 +108,8 @@ fn chaining_batched(batch: usize, verbose: bool) {
             dest_world_pos: Default::default(),
             tool_power: hwa::math::ZERO,
             speed_programmed_su_s: hwa::math::ZERO,
+            #[cfg(feature = "with-pressure-advance")]
+            pressure_advance_k: Default::default(),
             constraints: constraints(),
         };
         rb.data[k] = PlanEntry::PlannedMove(seg, Default::default(), Default::default(), false, k as u32);
@@ -191,3 +193,37 @@ fn op_cost_stepper_segment() {
     std::println!("OPCOST windows={} dda only: {:.0} us", windows, op_count::cost_us(&dda));
     report("stepper: sampling+dda (all windows)", 1);
 }
+
+/// The position of the motors at the end of a segment moving X and Y: the exact one (anchor plus
+/// whole steps, see `motion::MotorPosition`) and, as a reference, the floating point accumulation it
+/// replaced (`p + dir·steps/spu`, rounded to 6 decimals)
+#[cfg(all(feature = "with-x-axis", feature = "with-y-axis", feature = "with-z-axis"))]
+#[test]
+fn op_cost_stepper_position() {
+    use hwa::math::TVector;
+    let spu = hwa::make_vector_real!(x = 80.0, y = 80.0, z = 400.0);
+    let start = hwa::make_vector_real!(x = 117.3, y = 52.1, z = 0.2);
+    let dir = hwa::make_vector_real!(x = 0.6, y = 0.8);
+    let advanced: TVector<u32> = hwa::make_vector!(x = 26, y = 35, z = 0);
+    let mut exact = motion::MotorPosition::new();
+    op_count::reset();
+    exact.sync(&start, &spu);
+    report("stepper: position anchor", 1);
+    let published = exact.advance_along(&advanced, &dir);
+    op_count::reset();
+    exact.sync(&published, &spu);
+    let _ = exact.advance_along(&advanced, &dir);
+    report("stepper: position (exact)", 1);
+    op_count::reset();
+    let units = advanced.map_values(|_, c| match c > 0 {
+        true => Some(Real::from_lit(c.into(), 0)),
+        false => None,
+    }) / spu;
+    let _ = (published + (dir.sign() * units).map_nan(&hwa::math::ZERO)).rdp(6);
+    report("stepper: position (accumulated, before)", 1);
+    // The planner's extruder-only test it replaced: the norm of the motion axes
+    op_count::reset();
+    let _ = hwa::make_vector_real!(x = 0.6, y = 0.8, z = 0.0).norm2();
+    report("planner: motion axes norm (before)", 1);
+}
+

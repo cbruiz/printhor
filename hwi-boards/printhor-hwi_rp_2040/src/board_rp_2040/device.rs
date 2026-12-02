@@ -5,7 +5,6 @@ use hwa::HwiContract;
 
 cfg_if::cfg_if! {
     if #[cfg(feature="with-serial-usb")] {
-        pub type SerialUsbDriver = embassy_rp::usb::Driver<'static, embassy_rp::peripherals::USB>;
         pub use super::io::serial_usb::*;
     }
 }
@@ -48,6 +47,20 @@ cfg_if::cfg_if! {
     }
 }
 
+cfg_if::cfg_if! {
+    if #[cfg(feature = "with-i2c")] {
+        /// I2C0 (SDA GPIO16, SCL GPIO17) with a PCA9685 servo driver
+        pub type I2c = super::io::motion_i2c::MotionI2c;
+    }
+}
+
+cfg_if::cfg_if! {
+    if #[cfg(feature = "with-motion-broadcast")] {
+        /// The motion broadcast sender: the PCA9685 of the I2C bus
+        pub type MotionSender = super::io::motion_i2c::MotionI2c;
+    }
+}
+
 /// Wraps the gap between stm32 and rp8020 Watchdog API specs
 pub struct WatchdogAdapter {
     inner: embassy_rp::watchdog::Watchdog,
@@ -81,13 +94,13 @@ cfg_if::cfg_if! {
         pub struct StepActuator {
             #[cfg(any(feature = "with-x-axis", feature = "with-y-axis", feature = "with-z-axis", feature = "with-e-axis"))]
             pub all_enable_pin: embassy_rp::gpio::Output<'static>,
-            #[cfg(feature = "with-x-axis")]
+            #[cfg(all(feature = "with-endstops", feature = "with-x-axis"))]
             pub x_endstop_pin: embassy_rp::gpio::Input<'static>,
-            #[cfg(feature = "with-y-axis")]
+            #[cfg(all(feature = "with-endstops", feature = "with-y-axis"))]
             pub y_endstop_pin: embassy_rp::gpio::Input<'static>,
-            #[cfg(feature = "with-z-axis")]
+            #[cfg(all(feature = "with-endstops", feature = "with-z-axis"))]
             pub z_endstop_pin: embassy_rp::gpio::Input<'static>,
-            #[cfg(feature = "with-e-axis")]
+            #[cfg(all(feature = "with-endstops", feature = "with-e-axis"))]
             pub e_endstop_pin: embassy_rp::gpio::Input<'static>,
 
             #[cfg(feature = "with-x-axis")]
@@ -110,6 +123,7 @@ cfg_if::cfg_if! {
         }
 
         impl hwa::traits::StepActuatorTrait for StepActuator {
+            #[unsafe(link_section = ".data.ram_func")]
             fn set_enabled(&mut self, _channels: hwa::CoordSel, _enabled: bool) {
                 #[allow(unused_mut)]
                 let mut hit_channel = hwa::CoordSel::empty();
@@ -141,6 +155,7 @@ cfg_if::cfg_if! {
                 }
             }
 
+            #[unsafe(link_section = ".data.ram_func")]
             fn set_forward_direction(&mut self, _channels: hwa::CoordSel, _mask: hwa::CoordSel) {
                 #[cfg(feature = "with-x-axis")]
                 if _mask.contains(hwa::CoordSel::X) {
@@ -180,6 +195,7 @@ cfg_if::cfg_if! {
                 }
             }
 
+            #[unsafe(link_section = ".data.ram_func")]
             fn step_toggle(&mut self, _channels: hwa::CoordSel) {
                 #[cfg(feature = "with-x-axis")]
                 if _channels.contains(hwa::CoordSel::X) {
@@ -199,6 +215,7 @@ cfg_if::cfg_if! {
                 }
             }
 
+            #[unsafe(link_section = ".data.ram_func")]
             fn step_high(&mut self, _channels: hwa::CoordSel) {
                 #[cfg(feature = "with-x-axis")]
                 if _channels.contains(hwa::CoordSel::X) {
@@ -218,6 +235,7 @@ cfg_if::cfg_if! {
                 }
             }
 
+            #[unsafe(link_section = ".data.ram_func")]
             fn step_low(&mut self, _channels: hwa::CoordSel) {
                 #[cfg(feature = "with-x-axis")]
                 if _channels.contains(hwa::CoordSel::X) {
@@ -237,6 +255,8 @@ cfg_if::cfg_if! {
                 }
             }
 
+            #[unsafe(link_section = ".data.ram_func")]
+            #[cfg(feature = "with-endstops")]
             fn endstop_triggered(&mut self, _channels: hwa::CoordSel) -> bool {
                 #[allow(unused_mut)]
                 let mut triggered = false;

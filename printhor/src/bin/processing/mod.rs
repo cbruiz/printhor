@@ -76,12 +76,17 @@ impl S {
 #[cfg_attr(test, derive(PartialEq))]
 pub struct SJ {
     pub s: Option<Real>,
+    /// The jerk of every motion axis (the extruder excluded)
     pub j: Option<Real>,
+    /// The jerk per axis (`E X Y Z...`), applied after `J`. The `J` word is always the jerk of every
+    /// motion axis (the J axis included), so `J` first and then the other axes leaves each axis at
+    /// its own value
+    pub axes: EXYZ,
 }
 
 impl SJ {
     pub const fn new() -> Self {
-        Self { s: None, j: None }
+        Self { s: None, j: None, axes: EXYZ::new() }
     }
 }
 
@@ -154,8 +159,9 @@ gcode_args!(
 );
 
 gcode_args!(
-    /// M204 acceleration: `S`=generic, `P`=print, `T`=travel (all in world units/s²)
-    SPT { s, p, t }
+    /// M204 acceleration: `S`=print and travel, `P`=print, `R`=retract (extruder-only moves),
+    /// `T`=travel (all in world units/s²)
+    SPRT { s, p, r, t }
 );
 
 gcode_args!(
@@ -175,6 +181,13 @@ gcode_args!(
     KT { k, t }
 );
 
+#[cfg(feature = "with-pressure-advance")]
+gcode_args!(
+    /// M572 pressure advance (RepRapFirmware, Prusa): `S`=factor (seconds, 0 disables it),
+    /// `D`=extruder index
+    DS { d, s }
+);
+
 #[cfg(feature = "with-input-shaping")]
 gcode_args!(
     /// M593 input shaping: `F`=frequency (Hz, 0 disables it), `D`=damping ratio, `T`=type (0 ZV,
@@ -182,9 +195,11 @@ gcode_args!(
     DFTXY { d, f, t, x, y }
 );
 
-/// Arc move (G2/G3) in the XY plane.
+/// Arc move (G2/G3) in the selected plane (G17 XY, G18 ZX, G19 YZ).
 ///
-/// `I` and `J` are the center offsets relative to the start point. `R` is the radius (alternative form).
+/// `I`, `J` and `K` are the center offsets along X, Y and Z relative to the start point (those of
+/// the axes of the plane: I/J, K/I or J/K). `R` is the radius (alternative form). The coordinate of
+/// the axis normal to the plane, when given, makes it a helix
 #[cfg(feature = "with-arcs")]
 #[derive(Clone, Debug)]
 #[cfg_attr(test, derive(PartialEq))]
@@ -192,6 +207,7 @@ pub struct ARC {
     pub coords: EFSXYZ,
     pub i: Option<Real>,
     pub j: Option<Real>,
+    pub k: Option<Real>,
     pub r: Option<Real>,
 }
 
@@ -202,12 +218,13 @@ impl ARC {
             coords: EFSXYZ::new(),
             i: None,
             j: None,
+            k: None,
             r: None,
         }
     }
 }
 
-/// Cubic Bézier spline move (G5) in the XY plane.
+/// Cubic Bézier spline move (G5) in the XY plane (only with G17, as LinuxCNC).
 ///
 /// `I`/`J`: offset of the first control point relative to the start point. `P`/`Q`: offset of the
 /// second control point relative to the end point.
@@ -665,7 +682,7 @@ impl defmt::Format for EFSXYZ {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[cfg_attr(test, derive(PartialEq))]
 pub struct GCodeCmd {
     /// The gcode sequential number as coming from parser
@@ -758,14 +775,17 @@ pub enum GCodeValue {
     #[cfg(feature = "with-motion")]
     G11,
 
+    /// Plane of the arcs: XY (the default)
     #[cfg(feature = "with-motion")]
     G17,
 
+    /// Plane of the arcs: ZX
     #[cfg(feature = "with-motion")]
     G18,
 
+    /// Plane of the arcs: YZ
     #[cfg(feature = "with-motion")]
-    G19, // CNC Plane selection
+    G19,
 
     #[cfg(feature = "with-motion")]
     G21, // Settings
@@ -1078,12 +1098,13 @@ pub enum GCodeValue {
 
     /// Set starting acceleration (world units/s²)
     #[cfg(feature = "with-motion")]
-    M204(SPT),
+    M204(SPRT),
 
     /// Set Advanced Settings: `X` (or `Y`) is, as in Marlin, the largest instantaneous speed change
     /// (world units/s), applied at the corners between moves (see
     /// `HwiContract::DEFAULT_CORNER_SPEED_CHANGE_PS`; `0` disables it). The jerk of the S-curve
-    /// profile (world units/s³) is set with `M800 J`. Other words are ignored
+    /// profile (world units/s³) is set with `M800` (per axis, or `J` on every motion axis). Other words
+    /// are ignored
     M205(EXYZ),
 
     /// Set Home Offsets: shifts the coordinate system so that, after homing, the logical
@@ -1179,14 +1200,21 @@ pub enum GCodeValue {
     /// Report Current Settings
     M503(S),
 
-    /// Motion execution metrics (feature `motion-metrics`). `S0` resets them, `J<mm/s³>` sets the
-    /// S-curve jerk of the motion axes (tuning)
+    /// Motion execution metrics (feature `motion-metrics`). `S0` resets them. Also the S-curve jerk
+    /// (world units/s³): `J` sets it on every motion axis, the axis words (`E X Y Z...`) on each one
+    /// (after `J`). Without `S` nor jerk words it reports the metrics
     #[cfg(feature = "with-motion")]
     M800(SJ),
 
     /// On-target benchmarks of the motion hot paths (feature `mcu-bench`)
     #[cfg(feature = "with-motion")]
     M801,
+
+    /// Thermistor readings (diagnostic): per heater, the resistance the ADC measures (Ohms), the
+    /// temperature it gives, and the model (nominal resistance at 25 °C, beta, pull-up). An open
+    /// thermistor reads a huge resistance, a short one close to 0
+    #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+    M802,
 
     M504,
 
@@ -1207,6 +1235,16 @@ pub enum GCodeValue {
     M555,
 
     M563,
+
+    /// Pressure advance as RepRapFirmware and Prusa (`S` seconds, as `M900 K`; accepted, without
+    /// effect: see the `with-pressure-advance` feature)
+    #[cfg(all(feature = "with-motion", not(feature = "with-pressure-advance")))]
+    M572,
+
+    /// Pressure advance as RepRapFirmware and Prusa: set (`S`, seconds, the `K` of `M900`) or
+    /// report it
+    #[cfg(all(feature = "with-motion", feature = "with-pressure-advance"))]
+    M572(DS),
 
     /// Set (`X Y Z`) or report the probe offset (the probe position relative to the nozzle)
     #[cfg(feature = "with-motion")]
@@ -1240,9 +1278,15 @@ pub enum GCodeValue {
     #[cfg(all(feature = "with-motion", feature = "with-input-shaping"))]
     M593(DFTXY),
 
-    /// Set motor current
-    #[cfg(feature = "with-motion")]
+    /// Set motor current (accepted, without effect: the drivers of the board are not configurable,
+    /// see the `with-trinamic` feature)
+    #[cfg(all(feature = "with-motion", not(feature = "with-trinamic")))]
     M907,
+
+    /// Set (`X Y Z E`, mA RMS, as Prusa's firmware) or report the run current of the Trinamic
+    /// drivers
+    #[cfg(all(feature = "with-motion", feature = "with-trinamic"))]
+    M907(EXYZ),
 
     M929, // Logging
 

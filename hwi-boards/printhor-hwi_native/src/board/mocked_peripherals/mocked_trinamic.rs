@@ -5,8 +5,9 @@
 //! firmware sees a driver answering in no time. No task nor timer runs: the model only works when
 //! the firmware talks to it.
 //!
-//! The registers the firmware uses are modelled (GCONF, CHOPCONF, GSTAT, IFCNT, DRV_STATUS; any
-//! other readable register answers 0), with their power-on state. Faults are injected through
+//! The registers the firmware uses are modelled (GCONF, CHOPCONF, IHOLD_IRUN, GSTAT, IFCNT,
+//! DRV_STATUS; any other readable register answers 0), with their power-on state. The run current
+//! the firmware set is exposed through [trinamic_run_current]. Faults are injected through
 //! [crate::test_hooks] to exercise the health check of the firmware:
 //! - reset: the driver goes back to its power-on state (GSTAT.reset set), as after a supply dip.
 //! - fault: over-temperature (DRV_STATUS.ot); latched in GSTAT.drv_err until cleared (written 1)
@@ -37,6 +38,22 @@ static INJECTED: [AtomicU8; NUM_DRIVERS] = [const { AtomicU8::new(0) }; NUM_DRIV
 /// configured the driver after a reset (power-on included)
 static RESETS_CLEARED: [core::sync::atomic::AtomicU32; NUM_DRIVERS] =
     [const { core::sync::atomic::AtomicU32::new(0) }; NUM_DRIVERS];
+
+/// The current registers of each driver slot as last written (GCONF, CHOPCONF, IHOLD_IRUN): what
+/// [trinamic_run_current] decodes
+static CURRENT_REGS: [[core::sync::atomic::AtomicU32; 3]; NUM_DRIVERS] =
+    [const { [const { core::sync::atomic::AtomicU32::new(0) }; 3] }; NUM_DRIVERS];
+
+/// The run current the firmware set through the UART on the driver of `axis`: the sense voltage
+/// range (`vsense`) and the run and standstill scales (`IRUN`, `IHOLD`). `None` when the driver
+/// takes its current from the `VREF` pin (`GCONF.i_scale_analog`, the power-on setting)
+pub fn trinamic_run_current(axis: CoordSel) -> Option<(bool, u8, u8)> {
+    let regs = &CURRENT_REGS[slot_of(axis)?];
+    let gconf = tmc2209::reg::GCONF::from(regs[0].load(Ordering::Acquire));
+    let chopconf = tmc2209::reg::CHOPCONF::from(regs[1].load(Ordering::Acquire));
+    let ihold_irun = tmc2209::reg::IHOLD_IRUN::from(regs[2].load(Ordering::Acquire));
+    (!gconf.i_scale_analog()).then(|| (chopconf.vsense(), ihold_irun.irun(), ihold_irun.ihold()))
+}
 
 /// Times the driver of `axis` has been configured after a reset (its GSTAT.reset cleared)
 pub fn trinamic_resets_cleared(axis: CoordSel) -> u32 {
@@ -110,6 +127,7 @@ const DRV_STATUS_OT: u32 = 0b10;
 struct MockedTmc2209 {
     gconf: u32,
     chopconf: u32,
+    ihold_irun: u32,
     gstat: u32,
     /// Counter of the successful writes (8 bits, wraps)
     ifcnt: u8,
@@ -121,6 +139,7 @@ impl MockedTmc2209 {
         Self {
             gconf: tmc2209::reg::GCONF::default().into(),
             chopconf: tmc2209::reg::CHOPCONF::default().into(),
+            ihold_irun: tmc2209::reg::IHOLD_IRUN::default().into(),
             gstat: GSTAT_RESET,
             ifcnt: 0,
         }
@@ -131,6 +150,7 @@ impl MockedTmc2209 {
         let injected = INJECTED[slot].fetch_and(!INJECT_RESET, Ordering::AcqRel);
         if injected & INJECT_RESET != 0 {
             *self = Self::power_on();
+            self.mirror(slot);
         }
         if injected & INJECT_FAULT != 0 {
             self.gstat |= GSTAT_DRV_ERR;
@@ -138,10 +158,18 @@ impl MockedTmc2209 {
         injected & INJECT_MUTE == 0
     }
 
+    /// Publishes the current registers of the slot (see [trinamic_run_current])
+    fn mirror(&self, slot: usize) {
+        for (reg, value) in CURRENT_REGS[slot].iter().zip([self.gconf, self.chopconf, self.ihold_irun]) {
+            reg.store(value, Ordering::Release);
+        }
+    }
+
     fn write(&mut self, slot: usize, address: u8, value: u32) {
         match tmc2209::reg::Address::try_from(address) {
             Ok(tmc2209::reg::Address::GCONF) => self.gconf = value,
             Ok(tmc2209::reg::Address::CHOPCONF) => self.chopconf = value,
+            Ok(tmc2209::reg::Address::IHOLD_IRUN) => self.ihold_irun = value,
             Ok(tmc2209::reg::Address::GSTAT) => {
                 // Write 1 to clear. drv_err stays while the fault is active
                 let mut clear = value & GSTAT_MASK;
@@ -161,6 +189,7 @@ impl MockedTmc2209 {
             }
         }
         self.ifcnt = self.ifcnt.wrapping_add(1);
+        self.mirror(slot);
     }
 
     fn read(&self, slot: usize, address: u8) -> u32 {

@@ -81,9 +81,46 @@ cfg_if::cfg_if! {
 }
 
 cfg_if::cfg_if! {
-    if #[cfg(feature = "with-laser")] {
+    if #[cfg(feature = "with-coolant")] {
+        /// A critical section mutex: the step executor (ISR) switches it along the motion
+        pub type CoolantPwmMutexStrategy = hwa::SyncStandardStrategy<hwa::SyncCsMutexType, super::device::PwmCoolant>;
+    }
+}
+
+cfg_if::cfg_if! {
+    if #[cfg(feature = "with-laser-or-spindle")] {
         pub type LaserMutexType = hwa::SyncCsMutexType;
         pub type LaserPwmMutexStrategy = hwa::SyncStandardStrategy<LaserMutexType, super::device::PwmLaser>;
     }
 }
 //#endregion
+cfg_if::cfg_if! {
+    if #[cfg(feature = "with-probe")] {
+        pub type ProbeMutexType = hwa::SyncCsMutexType;
+        pub type ProbePwmMutexStrategy = hwa::SyncStandardStrategy<ProbeMutexType, super::device::PwmProbe>;
+    }
+}
+
+cfg_if::cfg_if! {
+    if #[cfg(any(feature="with-hot-end", feature = "with-hot-bed"))] {
+        pub type HotEndHotBedAdcMutexType = hwa::SyncCsMutexType;
+        pub type HotEndHotBedAdcMutexStrategy = hwa::AsyncStandardStrategy<HotEndHotBedAdcMutexType, super::device::HotEndHotBedAdc>;
+
+        pub type HotEndHotBedPwmMutexType = hwa::SyncNoopMutexType;
+        pub type HotEndHotBedPwmMutexStrategy = hwa::SyncStandardStrategy<HotEndHotBedPwmMutexType, super::device::HotEndHotBedPwm>;
+    }
+}
+
+cfg_if::cfg_if! {
+    if #[cfg(feature="with-hot-end")] {
+        pub type HotEndAdcMutexStrategy = HotEndHotBedAdcMutexStrategy;
+        pub type HotEndPwmMutexStrategy = HotEndHotBedPwmMutexStrategy;
+    }
+}
+
+cfg_if::cfg_if! {
+    if #[cfg(feature="with-hot-bed")] {
+        pub type HotBedAdcMutexStrategy = HotEndHotBedAdcMutexStrategy;
+        pub type HotBedPwmMutexStrategy = HotEndHotBedPwmMutexStrategy;
+    }
+}

@@ -1,0 +1,37 @@
+[package]
+name = "studio-helper"
+description = "Printhor Studio: the local build helper, a server on 127.0.0.1 that builds the firmware with cargo for the web app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "studio-helper"
+path = "src/main.rs"
+
+[dependencies]
+studio-core.workspace = true
+studio-extract = { path = "../studio-extract" }
+serde.workspace = true
+serde_json.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "net", "sync", "time", "io-util", "signal", "fs"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+getrandom = "0.3"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+sha2 = "0.10"
+flate2 = "1"
+tar = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

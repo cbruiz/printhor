@@ -19,7 +19,7 @@ cfg_if::cfg_if! {
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "with-spi")] {
-        pub type Spi = embassy_stm32::spi::Spi<'static, embassy_stm32::mode::Async>;
+        pub type Spi = embassy_stm32::spi::Spi<'static, embassy_stm32::mode::Async, embassy_stm32::spi::mode::Master>;
     }
 }
 
@@ -34,8 +34,11 @@ cfg_if::cfg_if! {
         pub struct StepActuator {
             pub all_enable_pin: embassy_stm32::gpio::Output<'static>, // D8
 
+            #[cfg(feature = "with-endstops")]
             pub x_endstop_pin: embassy_stm32::gpio::Input<'static>, // D9
+            #[cfg(feature = "with-endstops")]
             pub y_endstop_pin: embassy_stm32::gpio::Input<'static>, // D10
+            #[cfg(feature = "with-endstops")]
             pub z_endstop_pin: embassy_stm32::gpio::Input<'static>, // D11
 
             pub x_step_pin: embassy_stm32::gpio::Output<'static>, // D2
@@ -143,6 +146,7 @@ cfg_if::cfg_if! {
                     // The CNC Hat has no E driver: nothing to do (never panics)
                 }
             }
+            #[cfg(feature = "with-endstops")]
             fn endstop_triggered(&mut self, _channels: hwa::CoordSel) -> bool {
                 #[allow(unused_mut)]
                 let mut triggered = false;
@@ -182,13 +186,12 @@ cfg_if::cfg_if! {
 
 cfg_if::cfg_if!{
     if #[cfg(feature = "with-fan-layer")] {
-        pub type PwmFanLayer = embassy_stm32::timer::simple_pwm::SimplePwm<'static, embassy_stm32::peripherals::TIM2>;
-        pub type PwmFanChannel = embassy_stm32::timer::Channel;
+        // Not available: see the compile_error! of board_stm32f4/mod.rs
     }
 }
 
 cfg_if::cfg_if!{
-    if #[cfg(feature = "with-laser")] {
+    if #[cfg(feature = "with-laser-or-spindle")] {
         pub type PwmLaser = embassy_stm32::timer::simple_pwm::SimplePwm<'static, embassy_stm32::peripherals::TIM1>;
         pub type PwmLaserChannel = embassy_stm32::timer::Channel;
     }
@@ -196,16 +199,21 @@ cfg_if::cfg_if!{
 
 cfg_if::cfg_if!{
     if #[cfg(feature = "with-probe")] {
-        pub type PwmProbe = embassy_stm32::timer::simple_pwm::SimplePwm<'static, embassy_stm32::peripherals::TIM3>;
+        /// The probe (BLTouch) servo: PC12 (TIM11_CH1, morpho CN7), 50 Hz. The STM32F410 has no
+        /// TIM3 (the PC8 of the L476RG): TIM11, a timer of its own
+        pub type PwmProbe = embassy_stm32::timer::simple_pwm::SimplePwm<'static, embassy_stm32::peripherals::TIM11>;
         pub type PwmProbeChannel = embassy_stm32::timer::Channel;
     }
 }
 
 cfg_if::cfg_if!{
     if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))] {
-        pub type HotEndHotBedAdc = super::io::adc::AdcWrapper<embassy_stm32::peripherals::ADC1, embassy_stm32::peripherals::DMA1_CH1>;
-        pub type HotEndHotBedAdcPin = embassy_stm32::adc::AnyAdcChannel<embassy_stm32::peripherals::ADC1>;
-        pub type HotEndHotBedPwm = embassy_stm32::timer::simple_pwm::SimplePwm<'static, embassy_stm32::peripherals::TIM15>;
+        pub type HotEndHotBedAdc = super::io::adc::AdcWrapper<embassy_stm32::peripherals::ADC1>;
+        pub type HotEndHotBedAdcPin = embassy_stm32::adc::AnyAdcChannel<'static, embassy_stm32::peripherals::ADC1>;
+        /// The heaters: hot-end PC10 (TIM5_CH2), bed PC11 (TIM5_CH3), on the morpho header CN7 (logic
+        /// outputs for external MOSFET modules: the CNC shield has no heater outputs). The STM32F410
+        /// has no TIM15 (the PB14/PB15 of the L476RG, here the SPI2 of the SD card)
+        pub type HotEndHotBedPwm = embassy_stm32::timer::simple_pwm::SimplePwm<'static, embassy_stm32::peripherals::TIM5>;
     }
 }
 
@@ -224,5 +232,13 @@ cfg_if::cfg_if!{
         //pub type HotBedPwm = HotEndHotBedPwm;
         pub type HotBedAdcPin = HotEndHotBedAdcPin; //embassy_stm32::peripherals::PC3;
         pub type HotBedPwmChannel = embassy_stm32::timer::Channel;
+    }
+}
+
+cfg_if::cfg_if! {
+    if #[cfg(feature = "with-coolant")] {
+        /// The coolant enable of the CNC shield (A3: PB0), on/off
+        pub type PwmCoolant = super::io::OnOffPwm;
+        pub type CoolantPwmChannel = ();
     }
 }

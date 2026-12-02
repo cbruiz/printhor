@@ -1675,6 +1675,8 @@ mod tests {
             dest_world_pos: Default::default(),
             tool_power: Default::default(),
             speed_programmed_su_s: Default::default(),
+            #[cfg(feature = "with-pressure-advance")]
+            pressure_advance_k: Default::default(),
             constraints: crate::motion::Constraints {
                 v_max: Real::from_f32(v_max),
                 a_max: Real::from_f32(a_max),

@@ -218,6 +218,16 @@ impl MotionStatus {
         self.cfg.apply(|m| m.absolute_positioning)
     }
 
+    /// Selects the plane of the arcs (G17/G18/G19)
+    pub fn set_plane(&self, plane: super::Plane) {
+        self.cfg.apply_mut(|m| m.plane = plane);
+    }
+
+    /// The plane of the arcs (G17/G18/G19)
+    pub fn get_plane(&self) -> super::Plane {
+        self.cfg.apply(|m| m.plane)
+    }
+
     /// Sets the extruder positioning mode (M82: absolute, M83: relative)
     pub fn set_relative_extrusion(&self, relative: bool) {
         self.cfg.apply_mut(|m| m.relative_extrusion = relative);
@@ -251,6 +261,13 @@ impl MotionStatus {
 
     pub fn set_feed_rate(&self, feed_rate_wu_s: Real) {
         self.cfg.apply_mut(|m| m.feed_rate_wu_s = Some(feed_rate_wu_s));
+    }
+
+    /// No modal feed rate, as at the start: the moves without `F` take the default travel speed
+    /// until an `F` is received (a new job of the plotting tools, `s_plot` and `laser_plot`)
+    #[allow(unused)]
+    pub fn reset_feed_rate(&self) {
+        self.cfg.apply_mut(|m| m.feed_rate_wu_s = None);
     }
 
     /// Firmware retraction state (G10/G11)
@@ -314,7 +331,7 @@ impl Clone for MotionStatus {
 }
 
 /// Represents the motion status with optional real and planned positions,
-/// absolute positioning flag, and an optional laser flag when the `with-laser` feature is enabled.
+/// absolute positioning flag, and an optional laser flag when the `with-laser-or-spindle` feature is enabled.
 pub struct MotionStatusContent {
     /// Last recorded real position in World Units and (Work)Space Units. See [Position]
     pub current_position: Position,
@@ -334,8 +351,10 @@ pub struct MotionStatusContent {
     pub homed_axes: CoordSel,
     /// Soft end-stops enabled (M211)
     pub soft_endstops: bool,
-    /// Flag indicating if the laser is enabled (only present when the `with-laser` feature is enabled).
-    #[cfg(feature = "with-laser")]
+    /// The plane of the arcs (G17/G18/G19)
+    pub plane: super::Plane,
+    /// Flag indicating if the laser is enabled (only present when the `with-laser-or-spindle` feature is enabled).
+    #[cfg(feature = "with-laser-or-spindle")]
     #[allow(unused)]
     pub laser: bool,
 }
@@ -346,7 +365,7 @@ impl MotionStatusContent {
     /// # Returns
     ///
     /// A new instance of `MotionStatus` with `last_real_pos` and `last_planned_pos` set to `None`,
-    /// `absolute_positioning` set to `true`, and `laser` set to `false` when the `with-laser` feature is enabled.
+    /// `absolute_positioning` set to `true`, and `laser` set to `false` when the `with-laser-or-spindle` feature is enabled.
     pub const fn new() -> Self {
         Self {
             current_position: Position::new(),
@@ -358,7 +377,8 @@ impl MotionStatusContent {
             retracted: false,
             homed_axes: CoordSel::empty(),
             soft_endstops: true,
-            #[cfg(feature = "with-laser")]
+            plane: super::Plane::XY,
+            #[cfg(feature = "with-laser-or-spindle")]
             laser: false,
         }
     }

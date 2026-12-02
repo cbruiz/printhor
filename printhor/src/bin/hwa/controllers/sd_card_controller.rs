@@ -578,8 +578,8 @@ where
                         None
                     }
                 }
-                Err(e) => {
-                    hwa::error!("SDCardStream: read error: {:?}", e);
+                Err(_e) => {
+                    hwa::error!("SDCardStream: read error: {:?}", _e);
                     None
                 }
             }

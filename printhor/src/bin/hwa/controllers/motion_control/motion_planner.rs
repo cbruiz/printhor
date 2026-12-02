@@ -2,11 +2,26 @@
 use crate::{hwa, motion, processing};
 use hwa::Contract;
 use hwa::HwiContract;
+#[cfg(feature = "with-homing")]
 use hwa::controllers::ExecPlan::Homing;
 use hwa::math;
 
 use hwa::controllers::motion_control::motion_ring_buffer::RingBuffer;
 use hwa::controllers::{MovType, PlanEntry, ScheduledMove, motion_control};
+
+/// The segment of a displacement, before it is queued (see `MotionPlanner::prepare_displacement`)
+enum PreparedMove {
+    /// A negligible displacement: nothing to move
+    Nothing,
+    Segment(motion_control::Segment),
+}
+
+/// A `G0`/`G1` built ahead, committed and not yet queued (see `MotionPlanner::build_move`)
+pub struct BuiltMove {
+    segment: motion_control::Segment,
+    mnemonic: &'static str,
+    action: hwa::DeferAction,
+}
 use hwa::{EventFlags, EventStatus, PersistentState};
 use math::Real;
 
@@ -17,6 +32,7 @@ pub enum ExecPlan {
     Segment(motion_control::Segment, hwa::CommChannel, u32),
     Dwell(Option<u32>, hwa::CommChannel, u32),
     SetPosition(motion_control::Position, hwa::CommChannel, u32),
+    #[cfg(feature = "with-homing")]
     Homing(hwa::CommChannel, u32, motion_control::HomingPlan),
     /// Tool actions queued alone (see [PlanEntry::Tools]): applied once consumed
     Tools(hwa::CommChannel, u32),
@@ -57,6 +73,27 @@ pub struct MotionPlanner {
     motion_config: hwa::controllers::MotionConfig,
     motion_status: hwa::controllers::MotionStatus,
     motion_driver: hwa::types::MotionDriver,
+    /// The step pins of the motion driver (a handle), reachable without waiting for the motion
+    /// driver: see [MotionPlanner::step_actuator]
+    step_actuator: hwa::controllers::StepActuatorController,
+}
+
+/// The path acceleration limit of a move (`M204`), Marlin's: the retract acceleration (`R`) for the
+/// extruder-only moves (retractions and recoveries, `G10`/`G11` included), the print acceleration
+/// (`P`) for the other extruding moves, the travel acceleration (`T`) otherwise. Without `R`, the
+/// extruder-only moves take the print acceleration. `None`: only the per axis limits apply
+fn move_accel_limit(
+    is_extruding: bool,
+    extruder_only: bool,
+    print: Option<Real>,
+    retract: Option<Real>,
+    travel: Option<Real>,
+) -> Option<Real> {
+    match (is_extruding, extruder_only) {
+        (true, true) => retract.or(print),
+        (true, false) => print,
+        (false, _) => travel,
+    }
 }
 
 /// Moves appended between two motion chainings. A chaining costs its window (the moves within
@@ -134,7 +171,7 @@ impl MotionPlanner {
     /// let motion_driver: MotionDriverRef = /* initialize motion driver */;
     /// let event_bus: EventBusRef = /* initialize event bus */;
     ///
-    /// let motion_planner = MotionPlanner::new(defer_channel, motion_config, motion_driver);
+    /// let motion_planner = MotionPlanner::new(defer_channel, motion_config, motion_status, motion_driver, step_actuator);
     ///
     /// // To make the motion_planner ready, call the `start` method
     /// async {
@@ -148,6 +185,7 @@ impl MotionPlanner {
         motion_config: hwa::controllers::MotionConfig,
         motion_status: hwa::controllers::MotionStatus,
         motion_driver: hwa::types::MotionDriver,
+        step_actuator: hwa::controllers::StepActuatorController,
     ) -> Self {
         type PersistentStateType<M> = hwa::PersistentState<M, bool>;
 
@@ -171,6 +209,7 @@ impl MotionPlanner {
             ),
             motion_status,
             motion_driver,
+            step_actuator,
         }
     }
 
@@ -276,6 +315,7 @@ impl MotionPlanner {
                         );
                         return ExecPlan::Segment(planned_data, channel, order_num);
                     }
+                    #[cfg(feature = "with-homing")]
                     PlanEntry::Homing(channel, _deferred, order_num, plan) => {
                         event_bus
                             .publish_event(hwa::EventStatus::containing(hwa::EventFlags::HOMING))
@@ -341,6 +381,7 @@ impl MotionPlanner {
             _ => 0,
         };
         match &rb.data[head as usize] {
+            #[cfg(feature = "with-homing")]
             PlanEntry::Executing(MovType::Homing(channel), _is_defer, order_num) => {
                 event_bus
                     .publish_event(hwa::EventStatus::not_containing(hwa::EventFlags::HOMING))
@@ -536,6 +577,8 @@ impl MotionPlanner {
         line_tag: Option<u32>,
     ) -> Result<processing::CodeExecutionSuccess, processing::CodeExecutionFailure> {
         hwa::debug!("schedule_raw_move() BEGIN");
+        // A move built ahead advanced the last planned position already (see `build_move`)
+        let position_committed = matches!(move_type, ScheduledMove::BuiltMove(..));
         loop {
             self.available.wait().await;
             {
@@ -566,7 +609,8 @@ impl MotionPlanner {
                     };
 
                     let (curr_planned_entry, event) = match move_type {
-                        ScheduledMove::Move(curr_segment_in, _order_num) => {
+                        ScheduledMove::Move(curr_segment_in, _order_num)
+                        | ScheduledMove::BuiltMove(curr_segment_in, _order_num) => {
                             // Created at rest with zero boundary accelerations: the chaining
                             // (closed-form model) needs nothing else from it
                             #[allow(unused_mut)]
@@ -682,7 +726,7 @@ impl MotionPlanner {
                                 curr_segment.speed_target_su_s,
                                 curr_segment.unit_vector_dir.abs() * curr_segment.speed_target_su_s
                             );
-                            {
+                            if !position_committed {
                                 let pos = hwa::controllers::Position::new_from(
                                     curr_segment.dest_world_pos,
                                     curr_segment.dest_pos,
@@ -701,6 +745,7 @@ impl MotionPlanner {
                                 hwa::EventStatus::containing(EventFlags::NOTHING),
                             )
                         }
+                        #[cfg(feature = "with-homing")]
                         ScheduledMove::Homing(order_num, plan) => {
                             is_defer = true;
                             // The position the moves queued after it start from
@@ -875,6 +920,15 @@ impl MotionPlanner {
         &self.motion_driver
     }
 
+    /// The step pins (end-stops, enable, direction), the same as those of the motion driver,
+    /// without waiting for it: the Trinamic task holds the motion driver during each configuration
+    /// or check of the drivers (up to seconds while they do not answer). For the commands that only
+    /// read the end-stops or switch the drivers off (`M119`, `M84`, the emergency stop). Each pin
+    /// access takes the critical section of the actuator, as the step ticker does
+    pub fn step_actuator(&self) -> &hwa::controllers::StepActuatorController {
+        &self.step_actuator
+    }
+
     /// Plans and schedules a series of motion commands based on the given GCode.
     ///
     /// Depending on the provided GCode, this method performs different motion planning
@@ -991,7 +1045,7 @@ impl MotionPlanner {
                     )
                     .await?)
             }
-            #[cfg(feature = "with-motion")]
+                        #[cfg(all(feature = "with-motion", feature = "with-homing"))]
             processing::GCodeValue::G28(_x) => {
                 // The axes given (with or without a value, as Marlin): none means all of them
                 let requested = TVector::<Real>::from(_x.into()).not_nan_coords();
@@ -1100,6 +1154,43 @@ impl MotionPlanner {
         order_num: u32,
         line: Option<u32>,
     ) -> Result<processing::CodeExecutionSuccess, processing::CodeExecutionFailure> {
+        let (prepared, _e_target) =
+            self.prepare_move(mnemonic, action, p1_wu, f_wu_min, speed_wu_s, order_num, line)?;
+        let result = match prepared {
+            PreparedMove::Nothing => Ok(processing::CodeExecutionSuccess::OK),
+            PreparedMove::Segment(segment) => {
+                self.schedule_raw_move(
+                    mnemonic,
+                    channel,
+                    action,
+                    ScheduledMove::Move(segment, order_num),
+                    blocking,
+                    event_bus,
+                    order_num,
+                    line,
+                )
+                .await
+            }
+        };
+        #[cfg(feature = "with-e-axis")]
+        if let (Ok(_), Some(e)) = (&result, _e_target) {
+            self.motion_status.set_logical_e(e);
+        }
+        result
+    }
+
+    /// The segment of a linear move (see [Self::schedule_move]) without queueing it, and the
+    /// logical extruder position it leaves (when it has an `E` word). Updates the modal feed rate
+    fn prepare_move(
+        &self,
+        mnemonic: &'static str,
+        action: hwa::DeferAction,
+        p1_wu: TVector<Real>,
+        f_wu_min: Option<Real>,
+        speed_wu_s: Option<Real>,
+        order_num: u32,
+        line: Option<u32>,
+    ) -> Result<(PreparedMove, Option<Real>), processing::CodeExecutionFailure> {
         let p0_pos = self.motion_status.get_last_planned_position();
         if !p0_pos.is_set {
             return Err(processing::CodeExecutionFailure::HomingRequired);
@@ -1131,19 +1222,69 @@ impl MotionPlanner {
             None => (math::ZERO, None),
         };
         #[cfg(not(feature = "with-e-axis"))]
-        let e_delta = math::ZERO;
+        let (e_delta, e_target) = (math::ZERO, None);
 
-        let result = self
-            .schedule_displacement(
-                mnemonic, channel, action, &p0_pos, &target_wu, e_delta, feed_rate, true, blocking,
-                event_bus, order_num, line,
-            )
-            .await;
+        let prepared = self.prepare_displacement(
+            mnemonic, action, &p0_pos, &target_wu, e_delta, feed_rate, true, order_num, line,
+        )?;
+        Ok((prepared, e_target))
+    }
+
+    /// Builds the segment of a `G0`/`G1` without queueing it (`with-motion-core`: on the main core,
+    /// while the motion core queues the previous one, see `tasks::task_motion_core`). The move is
+    /// committed: the last planned position and the logical extruder position advance to its end
+    /// now, so that the next move is built from there. `None`: nothing to move.
+    /// [Self::schedule_built_move] queues it.
+    pub fn build_move(
+        &self,
+        gc: &processing::GCodeCmd,
+    ) -> Result<Option<BuiltMove>, processing::CodeExecutionFailure> {
+        let (mnemonic, action, p1_wu, f_wu_min): (&'static str, hwa::DeferAction, TVector<Real>, Option<Real>) =
+            match &gc.value {
+                processing::GCodeValue::G0(t) => ("G0", hwa::DeferAction::RapidMove, t.into(), t.f),
+                processing::GCodeValue::G1(t) => ("G1", hwa::DeferAction::LinearMove, t.as_vector(), t.f),
+                _ => return Err(processing::CodeExecutionFailure::NotYetImplemented),
+            };
+        let (prepared, _e_target) =
+            self.prepare_move(mnemonic, action, p1_wu, f_wu_min, None, gc.order_num, gc.line_tag)?;
         #[cfg(feature = "with-e-axis")]
-        if let (Ok(_), Some(e)) = (&result, e_target) {
+        if let Some(e) = _e_target {
             self.motion_status.set_logical_e(e);
         }
-        result
+        match prepared {
+            PreparedMove::Nothing => Ok(None),
+            PreparedMove::Segment(segment) => {
+                self.motion_status.update_last_planned_position(
+                    gc.order_num,
+                    &hwa::controllers::Position::new_from(segment.dest_world_pos, segment.dest_pos),
+                );
+                Ok(Some(BuiltMove { segment, mnemonic, action }))
+            }
+        }
+    }
+
+    /// Queues a move built by [Self::build_move] (on the motion core): the throughput slowdown,
+    /// the corner projections and the look-ahead chaining, as any move
+    pub async fn schedule_built_move(
+        &self,
+        channel: hwa::CommChannel,
+        built: BuiltMove,
+        blocking: bool,
+        event_bus: &hwa::types::EventBus,
+        order_num: u32,
+        line: Option<u32>,
+    ) -> Result<processing::CodeExecutionSuccess, processing::CodeExecutionFailure> {
+        self.schedule_raw_move(
+            built.mnemonic,
+            channel,
+            built.action,
+            ScheduledMove::BuiltMove(built.segment, order_num),
+            blocking,
+            event_bus,
+            order_num,
+            line,
+        )
+        .await
     }
 
     /// Plans a firmware retraction (G10) or recover (G11) according to M207/M208 settings.
@@ -1223,9 +1364,11 @@ impl MotionPlanner {
         }
     }
 
-    /// Plans an arc (G2 clockwise / G3 counter-clockwise) in the XY plane, approximated by
-    /// linear segments of at most [ARC_SEGMENT_LENGTH_WU] world units, shortened as needed so that
-    /// the path stays within the chordal tolerance ([MotionPlanner::chord_tolerance]).
+    /// Plans an arc (G2 clockwise / G3 counter-clockwise) in the selected plane (G17 XY, G18 ZX,
+    /// G19 YZ, see [motion_control::Plane]): a helix when the coordinate of the axis normal to the
+    /// plane is given. Approximated by linear segments of at most [ARC_SEGMENT_LENGTH_WU] world
+    /// units, shortened as needed so that the path stays within the chordal tolerance
+    /// ([MotionPlanner::chord_tolerance]).
     ///
     /// Intermediate segments are scheduled as internal blocking moves, so that the issuer only
     /// gets a single response, corresponding to the last segment.
@@ -1247,88 +1390,55 @@ impl MotionPlanner {
         }
         let feed_rate = self.update_feed_rate(arc.coords.f);
         let absolute = self.motion_status.is_absolute_positioning();
+        let plane = self.motion_status.get_plane();
+        // The first and second axes of the plane, and the normal one (the linear axis of a helix)
+        let (first, second, normal) = plane.axes();
+        // The coordinate word of an axis (only those of the machine exist)
+        let word = |_axis: CoordSel| -> Option<Real> {
+            #[cfg(feature = "with-x-axis")]
+            if _axis == CoordSel::X {
+                return arc.coords.x;
+            }
+            #[cfg(feature = "with-y-axis")]
+            if _axis == CoordSel::Y {
+                return arc.coords.y;
+            }
+            #[cfg(feature = "with-z-axis")]
+            if _axis == CoordSel::Z {
+                return arc.coords.z;
+            }
+            None
+        };
 
         let start = p0_pos.world_pos;
-        let x0 = start.get_coord(CoordSel::X).unwrap_or(math::ZERO);
-        let y0 = start.get_coord(CoordSel::Y).unwrap_or(math::ZERO);
-        let resolve = |value: Option<Real>, origin: Real| -> Real {
-            match value {
+        let origin = |axis: CoordSel| start.get_coord(axis).unwrap_or(math::ZERO);
+        let resolve = |axis: CoordSel| -> Real {
+            match word(axis) {
                 Some(v) if absolute => v,
-                Some(v) => origin + v,
-                None => origin,
+                Some(v) => origin(axis) + v,
+                None => origin(axis),
             }
         };
-        let x1 = resolve(arc.coords.x, x0);
-        let y1 = resolve(arc.coords.y, y0);
-        #[cfg(feature = "with-z-axis")]
-        let z0 = start.get_coord(CoordSel::Z).unwrap_or(math::ZERO);
-        #[cfg(feature = "with-z-axis")]
-        let z1 = resolve(arc.coords.z, z0);
+        let p0 = (origin(first), origin(second));
+        let p1 = (resolve(first), resolve(second));
+        let (n0, n1) = (origin(normal), resolve(normal));
 
-        // Center of the arc
-        let (cx, cy) = match (arc.i, arc.j, arc.r) {
-            (None, None, Some(r)) => {
-                // Radius form. Positive R: shortest arc (< 180º). Negative R: longest arc.
-                let dx = x1 - x0;
-                let dy = y1 - y0;
-                let d2 = dx * dx + dy * dy;
-                if d2.is_negligible() {
-                    hwa::error!("[MotionPlanner] {}: R form requires distinct end point", mnemonic);
-                    return Err(processing::CodeExecutionFailure::ERR);
-                }
-                let h2 = (r * r) / d2 - Real::from_lit(25, 2);
-                let mut h = match h2.sqrt() {
-                    Some(h) if !h2.is_negligible() && h2.is_positive() => h,
-                    _ => math::ZERO,
-                };
-                if clockwise {
-                    h = -h;
-                }
-                if r.is_positive() == false {
-                    h = -h;
-                }
-                (
-                    x0 + dx * math::HALF - h * dy,
-                    y0 + dy * math::HALF + h * dx,
-                )
-            }
-            (i, j, _) if i.is_some() || j.is_some() => {
-                (x0 + i.unwrap_or(math::ZERO), y0 + j.unwrap_or(math::ZERO))
-            }
-            _ => {
-                hwa::error!("[MotionPlanner] {}: missing I/J or R", mnemonic);
+        let geometry = match motion_control::ArcGeometry::new(
+            p0,
+            p1,
+            plane.offsets(arc.i, arc.j, arc.k),
+            arc.r,
+            clockwise,
+        ) {
+            Ok(g) => g,
+            Err(_why) => {
+                hwa::error!("[MotionPlanner] {} ({}): {}", mnemonic, plane.code(), _why);
                 return Err(processing::CodeExecutionFailure::ERR);
             }
         };
+        let radius = geometry.radius;
 
-        let r0x = x0 - cx;
-        let r0y = y0 - cy;
-        let r1x = x1 - cx;
-        let r1y = y1 - cy;
-        let radius = match (r0x * r0x + r0y * r0y).sqrt() {
-            Some(r) if !r.is_negligible() => r,
-            _ => {
-                hwa::error!("[MotionPlanner] {}: null radius", mnemonic);
-                return Err(processing::CodeExecutionFailure::ERR);
-            }
-        };
-        let two_pi = math::PI * math::TWO;
-        // Angular travel (always positive, in the direction of the arc)
-        let a0 = r0y.atan2(r0x);
-        let a1 = r1y.atan2(r1x);
-        let mut angular_travel = if clockwise { a0 - a1 } else { a1 - a0 };
-        if !angular_travel.is_defined_positive() {
-            angular_travel += two_pi;
-        }
-        // Same start and end point means a full circle
-        if (x1 - x0).is_negligible()
-            && (y1 - y0).is_negligible()
-            && (angular_travel - two_pi).abs() < Real::from_lit(1, 3)
-        {
-            angular_travel = two_pi;
-        }
-
-        let arc_length = angular_travel * radius;
+        let arc_length = geometry.length();
         // Chordal tolerance: a chord of length c has a sagitta R - √(R² - c²/4) <= tol for
         // c <= 2·√(2·R·tol - tol²). Taking c as the arc length of each segment is conservative
         // (the arc is longer than its chord)
@@ -1367,23 +1477,13 @@ impl MotionPlanner {
         for segment in 1..=num_segments {
             let last = segment == num_segments;
             let fraction = Real::from_lit(segment, 0) / n;
-            let (x, y) = if last {
-                (x1, y1)
-            } else {
-                let angle = if clockwise {
-                    a0 - angular_travel * fraction
-                } else {
-                    a0 + angular_travel * fraction
-                };
-                (cx + radius * angle.cos(), cy + radius * angle.sin())
-            };
-            #[allow(unused_mut)]
+            let (a, b) = if last { p1 } else { geometry.point(fraction) };
             let mut target_wu = TVector::new()
-                .with_coord(CoordSel::X, Some(x))
-                .with_coord(CoordSel::Y, Some(y));
-            #[cfg(feature = "with-z-axis")]
-            if arc.coords.z.is_some() {
-                target_wu.set_coord(CoordSel::Z, Some(z0 + (z1 - z0) * fraction));
+                .with_coord(first, Some(a))
+                .with_coord(second, Some(b));
+            // A helix: the normal axis moves linearly along the arc
+            if word(normal).is_some() {
+                target_wu.set_coord(normal, Some(n0 + (n1 - n0) * fraction));
             }
             let p_from = self.motion_status.get_last_planned_position();
             result = self
@@ -1439,6 +1539,11 @@ impl MotionPlanner {
         }
         if bz.i.is_none() && bz.j.is_none() || bz.p.is_none() && bz.q.is_none() {
             hwa::error!("[MotionPlanner] G5: missing I/J or P/Q");
+            return Err(processing::CodeExecutionFailure::ERR);
+        }
+        // The control points are in XY: only with G17 (as LinuxCNC)
+        if self.motion_status.get_plane() != motion_control::Plane::XY {
+            hwa::error!("[MotionPlanner] G5: only in the XY plane (G17)");
             return Err(processing::CodeExecutionFailure::ERR);
         }
         let feed_rate = self.update_feed_rate(bz.coords.f);
@@ -1577,7 +1682,12 @@ impl MotionPlanner {
             let (min, max) = self.motion_config.get_logical_travel();
             target.apply_values(|coord, v| {
                 let mut clipped = *v;
-                if coord != hwa::CoordSel::Z {
+                // Z has no lower soft end-stop (probing, bed below the homing plane)
+                #[cfg(feature = "with-z-axis")]
+                let clip_low = coord != hwa::CoordSel::Z;
+                #[cfg(not(feature = "with-z-axis"))]
+                let clip_low = true;
+                if clip_low {
                     if let Some(low) = min.get_coord(coord) {
                         clipped = clipped.max(low);
                     }
@@ -1616,6 +1726,43 @@ impl MotionPlanner {
         _order_num: u32,
         line: Option<u32>,
     ) -> Result<processing::CodeExecutionSuccess, processing::CodeExecutionFailure> {
+        match self.prepare_displacement(
+            mnemonic, action, p0_pos, target_wu, e_delta, feed_rate_wu_s, apply_rates, _order_num, line,
+        )? {
+            PreparedMove::Nothing => Ok(processing::CodeExecutionSuccess::OK),
+            PreparedMove::Segment(segment) => {
+                self.schedule_raw_move(
+                    mnemonic,
+                    channel,
+                    action,
+                    ScheduledMove::Move(segment, _order_num),
+                    blocking,
+                    event_bus,
+                    _order_num,
+                    line,
+                )
+                .await
+            }
+        }
+    }
+
+    /// The segment of the displacement from `p0_pos` to `target_wu` (see
+    /// [Self::schedule_displacement]), without queueing it: the speed, acceleration and jerk limits
+    /// along the path, the rates (M220, M221, M204) and the kinematics. Pure computation (no
+    /// await): with `with-motion-core` the moves of a host are built on the main core
+    fn prepare_displacement(
+        &self,
+        mnemonic: &'static str,
+        action: hwa::DeferAction,
+        p0_pos: &hwa::controllers::Position,
+        target_wu: &TVector<Real>,
+        e_delta: Real,
+        feed_rate_wu_s: Option<Real>,
+        apply_rates: bool,
+        _order_num: u32,
+        line: Option<u32>,
+    ) -> Result<PreparedMove, processing::CodeExecutionFailure> {
+        let _ = mnemonic;
         #[allow(unused_mut)]
         let mut p0_pos = *p0_pos;
         let target_wu = &self.clip_to_travel(target_wu);
@@ -1773,15 +1920,24 @@ impl MotionPlanner {
         let module_target_accel = axis_cap(module_target_accel, max_accel);
         let module_target_jerk = axis_cap(module_target_jerk, max_jerk);
 
-        // Path acceleration limit (M204): print acceleration for extruding moves, travel otherwise
+        // Path acceleration limit (M204, see [move_accel_limit])
         #[cfg(feature = "with-e-axis")]
         let is_extruding = !e_delta.is_zero();
         #[cfg(not(feature = "with-e-axis"))]
         let is_extruding = false;
-        let path_accel_limit = match is_extruding {
-            true => self.motion_config.get_print_accel(),
-            false => self.motion_config.get_travel_accel(),
-        };
+        // No motion axis moves (their negligible displacements are unset): no square root
+        let extruder_only = is_extruding
+            && displacement
+                .selecting(hwa::CoordSel::motion_relevant_axis())
+                .not_nan_coords()
+                .is_empty();
+        let path_accel_limit = move_accel_limit(
+            is_extruding,
+            extruder_only,
+            self.motion_config.get_print_accel(),
+            self.motion_config.get_retract_accel(),
+            self.motion_config.get_travel_accel(),
+        );
         let module_target_accel = match path_accel_limit {
             Some(limit) if limit.is_defined_positive() => module_target_accel.min(limit),
             _ => module_target_accel,
@@ -1798,7 +1954,7 @@ impl MotionPlanner {
                 module_target_speed.rdp(3),
                 speed_vector
             );
-            Ok(processing::CodeExecutionSuccess::OK)
+            Ok(PreparedMove::Nothing)
         } else if !module_target_speed.is_zero()
             && !module_target_accel.is_zero()
             && !module_target_jerk.is_zero()
@@ -1832,6 +1988,10 @@ impl MotionPlanner {
                     hwa::DeferAction::RapidMove => math::ZERO,
                     _ => speed_module,
                 },
+                // The K in effect at this point of the G-code: M900/M572 apply from the next move
+                // planned, not to those already queued
+                #[cfg(feature = "with-pressure-advance")]
+                pressure_advance_k: self.motion_config.get_pressure_advance(),
                 constraints: motion::Constraints {
                     v_max: module_target_speed,
                     a_max: module_target_accel,
@@ -1841,19 +2001,6 @@ impl MotionPlanner {
                 proj_next: Real::one(),
             };
 
-            let r = self
-                .schedule_raw_move(
-                    mnemonic,
-                    channel,
-                    action,
-                    ScheduledMove::Move(segment_data, _order_num),
-                    blocking,
-                    event_bus,
-                    _order_num,
-                    line,
-                )
-                .await?;
-
             hwa::debug!(
                 "speed: {:?} -> {:?} ",
                 requested_motion_speed.unwrap_or(Real::zero()).rdp(4),
@@ -1862,7 +2009,7 @@ impl MotionPlanner {
             hwa::debug!("speed_vector: {:?}", speed_vector.rdp(4));
             hwa::debug!("speed_rates: {:?}", speed_rate.rdp(4));
             hwa::debug!("speed_module: {:?}", module_target_speed.rdp(4));
-            return Ok(r);
+            return Ok(PreparedMove::Segment(segment_data));
         } else {
             hwa::warn!(
                 "[MotionPlanner] order_num:{:?} L:{:?} Bad plan. src: [{:?}], dest: [{:?}], vmax: [ {:?}, [{:?}] ]",
@@ -1882,6 +2029,7 @@ impl MotionPlanner {
     /// last planned position. No axis, or every one: the full homing. `None` when Z is requested
     /// while X or Y is neither homed nor requested: Z is homed at the safe homing point, so their
     /// position must be known (Marlin's "Home XY first")
+    #[cfg(feature = "with-homing")]
     pub fn plan_homing(&self, requested: hwa::CoordSel) -> Option<motion_control::HomingPlan> {
         use motion_control::HomingPlan;
         use hwa::CoordSel;
@@ -1909,7 +2057,8 @@ impl MotionPlanner {
             .motion_config
             .native_from_logical(&last.world_pos)
             .selecting(known);
-        let homing_point = Contract::DEFAULT_WORLD_HOMING_POINT_WU;
+        #[allow(unused)]
+        let homing_point = Contract::DEFAULT_WORLD_ORIGIN_WU;
         let xy = homing_axes.intersection(CoordSel::X.union(CoordSel::Y));
         #[allow(unused_mut)]
         let mut end = start;
@@ -1927,13 +2076,16 @@ impl MotionPlanner {
             z_clearance = Some(target);
             end.z = Some(target);
         }
-        // The homed X/Y axes end at their end-stops (the homing point)
+        // The homed X/Y axes end at their end-stops (the homing point, or the end of their travel
+        // when homed towards their maximum)
+        let endstops = self.motion_config.get_native_endstop_position();
         for coord in [CoordSel::X, CoordSel::Y] {
             if requested.contains(coord) {
-                end.set_coord(coord, homing_point.get_coord(coord));
+                end.set_coord(coord, endstops.get_coord(coord));
             }
         }
         // Z is homed at the safe homing point: the machine ends as after the full homing
+        #[cfg(feature = "with-z-axis")]
         if requested.contains(CoordSel::Z) {
             if !homed.union(requested).contains(xy) {
                 return None;
@@ -1956,6 +2108,7 @@ impl MotionPlanner {
 
     /// The (logical) position after the homing of `plan`, from `position`: only the coordinates
     /// the homing makes known change
+    #[cfg(feature = "with-homing")]
     pub fn homing_end_position(
         &self,
         position: &hwa::controllers::Position,
@@ -1969,6 +2122,7 @@ impl MotionPlanner {
     }
 
     /// Runs the homing. Returns the native (machine) position reached
+    #[cfg(feature = "with-homing")]
     pub async fn do_homing(
         &self,
         order_num: u32,
@@ -2001,6 +2155,7 @@ impl Clone for MotionPlanner {
             motion_config: self.motion_config.clone(),
             motion_status: self.motion_status.clone(),
             motion_driver: self.motion_driver.clone(),
+            step_actuator: self.step_actuator.clone(),
         }
     }
 }
@@ -2106,5 +2261,22 @@ pub mod motion_planner_test {
         /*
         Work in progress
         */
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// M204: the extruder-only moves take the retract acceleration (the print one without it), the
+    /// other extrusions the print one, and the travels the travel one
+    #[test]
+    fn test_move_accel_limit() {
+        let (p, r, t) = (Some(Real::from_f32(800.0)), Some(Real::from_f32(1250.0)), Some(Real::from_f32(1500.0)));
+        assert_eq!(move_accel_limit(true, true, p, r, t), r);
+        assert_eq!(move_accel_limit(true, true, p, None, t), p);
+        assert_eq!(move_accel_limit(true, false, p, r, t), p);
+        assert_eq!(move_accel_limit(false, false, p, r, t), t);
+        assert_eq!(move_accel_limit(false, false, p, r, None), None);
     }
 }
