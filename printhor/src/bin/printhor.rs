@@ -8,6 +8,7 @@ extern crate alloc;
 extern crate core;
 pub mod helpers;
 pub mod hwa;
+#[cfg(feature = "with-motion")]
 pub mod motion;
 pub mod processing;
 pub mod tasks;
@@ -347,10 +348,10 @@ async fn init_controllers_and_spawn_tasks(
 
     //#endregion
 
-    //#region "Init Laser controller (if with-laser is set)"
+    //#region "Init Laser controller (if with-laser-or-spindle is set)"
 
     cfg_if::cfg_if! {
-        if #[cfg(feature = "with-laser")] {
+        if #[cfg(feature = "with-laser-or-spindle")] {
 
             let laser_controller = hwa::make_static_async_controller!(
                 "LaserController",
@@ -376,6 +377,24 @@ async fn init_controllers_and_spawn_tasks(
                 hwa::types::InnerFanLayerController::new(
                     _context.fan_layer_pwm,
                     _context.fan_layer_pwm_channel.take(),
+                )
+            );
+        }
+    }
+
+    //#endregion
+
+    //#region "Init Coolant controller (if with-coolant is set)"
+
+    cfg_if::cfg_if! {
+        if #[cfg(feature = "with-coolant")] {
+
+            let coolant_controller = hwa::make_static_async_controller!(
+                "CoolantController",
+                hwa::types::CoolantControllerMutexStrategy,
+                hwa::types::InnerCoolantController::new(
+                    _context.coolant_pwm,
+                    _context.coolant_pwm_channel.take(),
                 )
             );
         }
@@ -468,7 +487,7 @@ async fn init_controllers_and_spawn_tasks(
                     "MotionDriver",
                     hwa::types::MotionDriverMutexStrategy,
                     hwa::drivers::MotionDriver::new(
-                        step_actuator,
+                        step_actuator.clone(),
                         #[cfg(feature = "with-trinamic")]
                         trinamic_controller,
                         #[cfg(feature = "with-probe")]
@@ -477,8 +496,10 @@ async fn init_controllers_and_spawn_tasks(
                         fan_layer_controller.clone(),
                         #[cfg(feature = "with-fan-extra-1")]
                         fan_extra1_controller.clone(),
-                        #[cfg(feature = "with-laser")]
+                        #[cfg(feature = "with-laser-or-spindle")]
                         laser_controller.clone(),
+                        #[cfg(feature = "with-coolant")]
+                        coolant_controller.clone(),
                     )
                 );
 
@@ -487,6 +508,7 @@ async fn init_controllers_and_spawn_tasks(
                     motion_config.clone(),
                     motion_status.clone(),
                     motion_driver,
+                    step_actuator,
                 )
             };
 
@@ -519,8 +541,10 @@ async fn init_controllers_and_spawn_tasks(
         fan_layer_controller.clone(),
         #[cfg(feature = "with-fan-extra-1")]
         fan_extra1_controller.clone(),
-        #[cfg(feature = "with-laser")]
+        #[cfg(feature = "with-laser-or-spindle")]
         laser_controller,
+        #[cfg(feature = "with-coolant")]
+        coolant_controller,
         #[cfg(feature = "with-eeprom")]
         _context.eeprom,
     );
@@ -541,7 +565,7 @@ async fn init_controllers_and_spawn_tasks(
             {
                 hwa::warn!("Virtually homing");
                 let pos = hwa::controllers::Position::new_with_world_projection(
-                    &Contract::DEFAULT_WORLD_HOMING_POINT_WU
+                    &Contract::DEFAULT_WORLD_ORIGIN_WU
                 );
                 motion_status.update_last_planned_position(0, &pos);
                 motion_status.update_current_position(0, &pos);
@@ -592,6 +616,7 @@ async fn init_controllers_and_spawn_tasks(
 
     cfg_if::cfg_if! {
         if #[cfg(feature = "with-motion")] {
+            #[cfg(not(feature = "with-motion-core"))]
             spawner.spawn(
                 tasks::task_stepper::task_stepper(
                     event_bus.clone(),
@@ -599,6 +624,25 @@ async fn init_controllers_and_spawn_tasks(
                     _wd,
                 ).map_err(|_| ())?
             );
+
+            // The stepper task and the motion commands (planning) on the motion core, with the
+            // step ticker: the rest stays on this core (see tasks::task_motion_core)
+            #[cfg(feature = "with-motion-core")]
+            {
+                let stepper_event_bus = event_bus.clone();
+                let stepper_motion_planner = processor.motion_planner.clone();
+                let motion_processor = processor.clone();
+                hwa::Contract::launch_motion_core(_context.motion_core, move |core_spawner| {
+                    match tasks::task_stepper::task_stepper(stepper_event_bus, stepper_motion_planner, _wd) {
+                        Ok(token) => core_spawner.spawn(token),
+                        Err(_) => hwa::error!("Unable to spawn the stepper task on the motion core"),
+                    }
+                    match tasks::task_motion_core::task_motion_core(motion_processor) {
+                        Ok(token) => core_spawner.spawn(token),
+                        Err(_) => hwa::error!("Unable to spawn the motion commands task on the motion core"),
+                    }
+                });
+            }
 
             cfg_if::cfg_if! {
                 if #[cfg(feature = "with-motion-broadcast")] {

@@ -78,6 +78,10 @@ cfg_if::cfg_if! {
     }
 }
 
+// The SD card needs its bus: the one of the board (printhor's `sd-card-uses-spi` or `sd-card-uses-sdio`)
+#[cfg(all(feature = "with-sd-card", not(any(feature = "sd-card-spi", feature = "sd-card-sdio"))))]
+compile_error!("with-sd-card needs the bus of the SD card of the board: `sd-card-uses-spi` (most boards) or `sd-card-uses-sdio` (MKS Robin Nano V1.2)");
+
 pub use crate::math::CoordSel;
 pub use event_bus_channel::*;
 
@@ -105,6 +109,102 @@ impl Default for CommChannel {
     fn default() -> Self {
         CommChannel::Internal
     }
+}
+
+impl CommChannel {
+    /// The channel named `name`: the value of the `DISPLAY_CHANNEL` (M117) and `HOST_CHANNEL` (M118)
+    /// build parameters of the boards. `serial-usb`, `serial-port-1`, `serial-port-2` or `internal`
+    /// (no port: only the log). A port not compiled in (its `with-serial-*` feature off) or an
+    /// unknown name stops the build
+    pub const fn from_name(name: &str) -> CommChannel {
+        if const_str_eq(name, "serial-usb") {
+            #[cfg(feature = "with-serial-usb")]
+            return CommChannel::SerialUsb;
+            #[cfg(not(feature = "with-serial-usb"))]
+            panic!("channel `serial-usb` (DISPLAY_CHANNEL/HOST_CHANNEL) needs the feature `with-serial-usb`");
+        } else if const_str_eq(name, "serial-port-1") {
+            #[cfg(feature = "with-serial-port-1")]
+            return CommChannel::SerialPort1;
+            #[cfg(not(feature = "with-serial-port-1"))]
+            panic!("channel `serial-port-1` (DISPLAY_CHANNEL/HOST_CHANNEL) needs the feature `with-serial-port-1`");
+        } else if const_str_eq(name, "serial-port-2") {
+            #[cfg(feature = "with-serial-port-2")]
+            return CommChannel::SerialPort2;
+            #[cfg(not(feature = "with-serial-port-2"))]
+            panic!("channel `serial-port-2` (DISPLAY_CHANNEL/HOST_CHANNEL) needs the feature `with-serial-port-2`");
+        } else if const_str_eq(name, "internal") {
+            CommChannel::Internal
+        } else {
+            panic!("unknown channel (DISPLAY_CHANNEL/HOST_CHANNEL): serial-usb, serial-port-1, serial-port-2 or internal")
+        }
+    }
+}
+
+#[cfg(test)]
+mod comm_channel_tests {
+    use super::*;
+
+    #[test]
+    fn channels_by_name() {
+        assert_eq!(CommChannel::from_name("internal"), CommChannel::Internal);
+        #[cfg(feature = "with-serial-usb")]
+        assert_eq!(CommChannel::from_name("serial-usb"), CommChannel::SerialUsb);
+        #[cfg(feature = "with-serial-port-1")]
+        assert_eq!(CommChannel::from_name("serial-port-1"), CommChannel::SerialPort1);
+        #[cfg(feature = "with-serial-port-2")]
+        assert_eq!(CommChannel::from_name("serial-port-2"), CommChannel::SerialPort2);
+    }
+
+    #[test]
+    fn names_compare_by_bytes() {
+        assert!(const_str_eq("serial-usb", "serial-usb"));
+        assert!(!const_str_eq("serial-usb", "serial-us"));
+        assert!(!const_str_eq("serial-port-1", "serial-port-2"));
+        assert!(const_str_eq("", ""));
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown channel")]
+    fn an_unknown_name_stops() {
+        let _ = CommChannel::from_name("serial-port-9");
+    }
+
+    #[test]
+    #[cfg(not(feature = "with-serial-usb"))]
+    #[should_panic(expected = "needs the feature `with-serial-usb`")]
+    fn a_port_not_compiled_in_stops_usb() {
+        let _ = CommChannel::from_name("serial-usb");
+    }
+
+    #[test]
+    #[cfg(not(feature = "with-serial-port-1"))]
+    #[should_panic(expected = "needs the feature `with-serial-port-1`")]
+    fn a_port_not_compiled_in_stops_port_1() {
+        let _ = CommChannel::from_name("serial-port-1");
+    }
+
+    #[test]
+    #[cfg(not(feature = "with-serial-port-2"))]
+    #[should_panic(expected = "needs the feature `with-serial-port-2`")]
+    fn a_port_not_compiled_in_stops_port_2() {
+        let _ = CommChannel::from_name("serial-port-2");
+    }
+}
+
+/// `a == b`, in a const context
+const fn const_str_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 cfg_if::cfg_if! {

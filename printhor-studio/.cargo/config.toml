@@ -1,0 +1,17 @@
+# The studio is nested in the printhor repository, so cargo also merges the repository root
+# `.cargo/config.toml` (firmware oriented: `[env]` of the boards and per-package profile settings
+# with debug assertions and overflow checks in release). This file is nearer, so its values win:
+# the studio keeps the usual dev/release behavior for its dependencies.
+
+[profile.dev.package."*"]
+codegen-units = 16
+debug = 1
+debug-assertions = true
+overflow-checks = true
+
+[profile.release.package."*"]
+codegen-units = 1
+opt-level = "z"
+debug = 0
+debug-assertions = false
+overflow-checks = false

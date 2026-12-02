@@ -1,0 +1,196 @@
+//! The runtime settings script: the G-code that applies the configured values to a running
+//! printhor (over the serial console, or from the SD card) and saves them (`M500`, boards with
+//! `with-eeprom`).
+//!
+//! Only part of the build-time parameters has a runtime command (see [RUNTIME_SETTINGS]); the rest
+//! (world size, homing point...) needs a new firmware.
+//!
+//! Marlin compatibility: Marlin's "jerk" (`M205 X Y Z E`, mm/s) is the largest instantaneous speed
+//! change, printhor's corner speed change (`M205 X` or `Y`, one value: the script sets both). The
+//! jerk of printhor's S-curve profile (mm/s³) has no Marlin counterpart: it is set with `M800` (a
+//! code Marlin does not use), per axis.
+
+use crate::spec::ResolvedSpec;
+
+/// A parameter settable at runtime
+#[derive(Clone, Copy, Debug)]
+pub struct RuntimeSetting {
+    /// The G-code (`M203`)
+    pub code: &'static str,
+    /// The parameter it sets
+    pub param: &'static str,
+    /// Feature of the firmware the command needs (besides `with-motion`)
+    pub feature: Option<&'static str>,
+    pub comment: &'static str,
+}
+
+/// The runtime commands of printhor for the board defaults. `M92` is special: it takes the total
+/// steps per unit (`DEFAULT_UNITS_PER_WU` × `DEFAULT_MICRO_STEPS_PER_AXIS`), see [settings_gcode]
+pub const RUNTIME_SETTINGS: &[RuntimeSetting] = &[
+    RuntimeSetting { code: "M92", param: "DEFAULT_UNITS_PER_WU", feature: None, comment: "steps per unit (full steps × micro-steps)" },
+    RuntimeSetting { code: "M203", param: "DEFAULT_MAX_SPEED_PS", feature: None, comment: "max speed (units/s)" },
+    RuntimeSetting { code: "M201", param: "DEFAULT_MAX_ACCEL_PS", feature: None, comment: "max acceleration (units/s²)" },
+    RuntimeSetting { code: "M205", param: "DEFAULT_CORNER_SPEED_CHANGE_PS", feature: None, comment: "corner speed change (units/s), Marlin's classic jerk" },
+    RuntimeSetting { code: "M800", param: "DEFAULT_MAX_JERK_PS", feature: None, comment: "S-curve jerk (units/s³)" },
+    RuntimeSetting { code: "M851", param: "DEFAULT_PROBE_OFFSET_FU", feature: Some("with-probe"), comment: "probe offset (units)" },
+    RuntimeSetting { code: "M907", param: "TRINAMIC_RUN_CURRENT_MA", feature: Some("with-trinamic"), comment: "motor run current (mA)" },
+];
+
+/// The runtime command of a parameter, if it has one (the micro-steps reach `M92` too)
+pub fn runtime_code(param: &str) -> Option<&'static str> {
+    if param == "DEFAULT_MICRO_STEPS_PER_AXIS" {
+        return Some("M92");
+    }
+    RUNTIME_SETTINGS.iter().find(|s| s.param == param).map(|s| s.code)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsScope {
+    /// Every runtime setting, with its value in this build
+    All,
+    /// Only the settings whose parameters the specification overrides
+    Changed,
+}
+
+/// Formats a number for G-code: no exponent, at most 4 decimals, no trailing zeros
+pub fn gcode_number(value: f64) -> String {
+    let text = format!("{value:.4}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text == "-0" { "0".to_string() } else { text.to_string() }
+}
+
+/// The settings script of a build
+pub fn settings_gcode(r: &ResolvedSpec, scope: SettingsScope) -> String {
+    let mut out = String::new();
+    let title = if r.spec.name.is_empty() { r.board.label.clone() } else { format!("{} — {}", r.spec.name, r.board.label) };
+    out.push_str(&format!("; Printhor Studio settings: {title} ({})\n", r.profile.label));
+    out.push_str(&format!(
+        "; printhor {}{}\n",
+        r.catalog.source.version,
+        r.catalog.source.git_rev.as_deref().map(|rev| format!(" ({})", &rev[..rev.len().min(10)])).unwrap_or_default()
+    ));
+    let mut lines = 0;
+    if r.has_feature("with-motion") {
+        let changed = |param: &str| r.spec.overrides.contains_key(param);
+        for setting in RUNTIME_SETTINGS {
+            if setting.feature.is_some_and(|f| !r.has_feature(f)) {
+                continue;
+            }
+            if r.catalog.param(setting.param).is_none() || !r.params().iter().any(|p| p.name == setting.param) {
+                continue;
+            }
+            let words = if setting.code == "M92" {
+                if scope == SettingsScope::Changed && !changed("DEFAULT_UNITS_PER_WU") && !changed("DEFAULT_MICRO_STEPS_PER_AXIS") {
+                    continue;
+                }
+                let micro = r.vector("DEFAULT_MICRO_STEPS_PER_AXIS");
+                r.vector("DEFAULT_UNITS_PER_WU")
+                    .into_iter()
+                    .filter_map(|(axis, units)| micro.get(&axis).map(|m| (axis, units * m)))
+                    .collect::<Vec<_>>()
+            } else {
+                if scope == SettingsScope::Changed && !changed(setting.param) {
+                    continue;
+                }
+                let param = r.catalog.param(setting.param).unwrap();
+                if param.is_vector() {
+                    r.vector(setting.param).into_iter().collect()
+                } else {
+                    // M205 X Y: the corner speed change, as Marlin's classic jerk of X and Y
+                    r.scalar(setting.param)
+                        .map(|v| vec![("x".to_string(), v), ("y".to_string(), v)])
+                        .unwrap_or_default()
+                }
+            };
+            if words.is_empty() {
+                continue;
+            }
+            let words: Vec<String> = ordered(words)
+                .into_iter()
+                .map(|(axis, v)| format!("{}{}", axis.to_uppercase(), gcode_number(v)))
+                .collect();
+            out.push_str(&format!("{} {} ; {}\n", setting.code, words.join(" "), setting.comment));
+            lines += 1;
+        }
+    }
+    if lines == 0 {
+        out.push_str("; Nothing to apply at runtime\n");
+        return out;
+    }
+    if r.has_feature("with-eeprom") {
+        out.push_str("M500 ; save to the EEPROM\n");
+    } else {
+        out.push_str("; No EEPROM in this build: these settings last until the next reset\n");
+    }
+    out.push_str("M503 ; report the settings\n");
+    out
+}
+
+/// Axis words in printhor's order (E first, then X Y Z...), as `M503` prints them
+fn ordered(mut words: Vec<(String, f64)>) -> Vec<(String, f64)> {
+    let position = |axis: &str| crate::catalog::AXES.iter().position(|a| *a == axis).unwrap_or(usize::MAX);
+    words.sort_by_key(|(axis, _)| position(axis));
+    words
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::ParamValue;
+    use crate::spec::BuildSpec;
+    use crate::spec::tests::catalog;
+
+    #[test]
+    fn formats_numbers() {
+        assert_eq!(gcode_number(80.0), "80");
+        assert_eq!(gcode_number(-4.8), "-4.8");
+        assert_eq!(gcode_number(0.125), "0.125");
+        assert_eq!(gcode_number(1.0 / 3.0), "0.3333");
+        assert_eq!(gcode_number(-0.00001), "0");
+    }
+
+    #[test]
+    fn all_settings_of_an_fdm_build() {
+        let catalog = catalog();
+        let spec = BuildSpec::new("test", "test_board_fdm");
+        let r = spec.resolve(&catalog).unwrap();
+        let script = settings_gcode(&r, SettingsScope::All);
+        assert!(script.contains("M92 E400 X80 Y80 Z400 ;"), "{script}");
+        assert!(script.contains("M203 E100 X500 Y500 Z20 ;"), "{script}");
+        assert!(script.contains("M201 E3000 X3000 Y3000 Z500 ;"), "{script}");
+        assert!(script.contains("M205 X7 Y7 ;"), "{script}");
+        assert!(script.contains("M800 E200000 X40000 Y40000 Z2000 ;"), "{script}");
+        assert!(script.contains("M851 X33 Y-4 Z-4.8 ;"), "{script}");
+        // No with-trinamic in this build
+        assert!(!script.contains("M907"), "{script}");
+        assert!(script.contains("M500"), "{script}");
+        assert!(script.ends_with("M503 ; report the settings\n"), "{script}");
+    }
+
+    #[test]
+    fn only_the_changed_settings() {
+        let catalog = catalog();
+        let mut spec = BuildSpec::new("test", "test_board");
+        let r = spec.resolve(&catalog).unwrap();
+        assert!(settings_gcode(&r, SettingsScope::Changed).contains("Nothing to apply"));
+
+        spec.overrides.insert(
+            "DEFAULT_MICRO_STEPS_PER_AXIS".into(),
+            ParamValue::Vector([("x".to_string(), "16".to_string())].into()),
+        );
+        let r = spec.resolve(&catalog).unwrap();
+        let script = settings_gcode(&r, SettingsScope::Changed);
+        assert!(script.contains("M92 X160 Y80 Z400 ;"), "{script}");
+        assert!(!script.contains("M203"), "{script}");
+        // No EEPROM in this profile
+        assert!(!script.contains("M500") && script.contains("until the next reset"), "{script}");
+    }
+
+    #[test]
+    fn runtime_codes() {
+        assert_eq!(runtime_code("DEFAULT_MAX_SPEED_PS"), Some("M203"));
+        assert_eq!(runtime_code("DEFAULT_MICRO_STEPS_PER_AXIS"), Some("M92"));
+        assert_eq!(runtime_code("DEFAULT_MAX_JERK_PS"), Some("M800"));
+        assert_eq!(runtime_code("DEFAULT_WORLD_SIZE_FU"), None);
+    }
+}

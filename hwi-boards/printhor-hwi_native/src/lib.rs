@@ -10,8 +10,8 @@ pub mod test_hooks {
     /// Fault injection on the simulated Trinamic drivers (see `MockedTrinamicUart`)
     #[cfg(feature = "with-trinamic")]
     pub use crate::board::mocked_peripherals::{
-        trinamic_clear_injections, trinamic_inject_reset, trinamic_resets_cleared, trinamic_set_fault,
-        trinamic_set_mute,
+        trinamic_clear_injections, trinamic_inject_reset, trinamic_resets_cleared, trinamic_run_current,
+        trinamic_set_fault, trinamic_set_mute,
     };
     use crate::board::mocked_peripherals::{SERIAL_PIPE, SERIAL_PORT_1_CAPTURE};
 
@@ -107,6 +107,127 @@ pub mod test_hooks {
         pub fn close(self) {
             let _ = self.stream.shutdown(std::net::Shutdown::Both);
         }
+    }
+}
+
+/// The build-time overrides (hwi-boards/README.md, "Build-time overrides") reach the contract
+/// constants: with a variable set when this crate is built, the constant takes its value; without
+/// it, the value written in the source. E.g.
+/// `DEFAULT_MAX_SPEED_PS_X=250 cargo test -p printhor-hwi_native build_time_overrides`
+#[cfg(all(test, feature = "with-motion", feature = "with-x-axis"))]
+mod build_time_overrides_test {
+    use crate::Contract;
+    use printhor_hwa_common as hwa;
+    use hwa::{CoordSel, HwiContract};
+
+    /// The value the constant must have: the override (as seen by the build) or the source default
+    fn expected(var: Option<&str>, default: f64) -> f64 {
+        var.map(|v| v.parse::<f64>().expect("a decimal override")).unwrap_or(default)
+    }
+
+    #[test]
+    fn vector_and_real_constants_take_the_build_time_overrides() {
+        // Real vector (make_vector_real!): 500 in every kinematics of this board
+        let max_speed_x = Contract::DEFAULT_MAX_SPEED_PS.get_coord(CoordSel::X).unwrap().to_f64();
+        assert_eq!(max_speed_x, expected(option_env!("DEFAULT_MAX_SPEED_PS_X"), 500.0));
+        // Real (make_real!)
+        let travel_speed = Contract::DEFAULT_TRAVEL_SPEED_PS.to_f64();
+        assert_eq!(travel_speed, expected(option_env!("DEFAULT_TRAVEL_SPEED_PS"), 300.0));
+        // Integer vector (make_vector!): 10 micro-steps in the anthropomorphic kinematics, 8 otherwise
+        let micro_steps_x = Contract::DEFAULT_MICRO_STEPS_PER_AXIS.get_coord(CoordSel::X).unwrap();
+        let micro_steps_default =
+            if cfg!(feature = "with-motion-anthropomorphic-kinematics") { 10.0 } else { 8.0 };
+        assert_eq!(
+            micro_steps_x as f64,
+            expected(option_env!("DEFAULT_MICRO_STEPS_PER_AXIS_X"), micro_steps_default)
+        );
+        println!(
+            "DEFAULT_MAX_SPEED_PS.x = {}, DEFAULT_TRAVEL_SPEED_PS = {}, DEFAULT_MICRO_STEPS_PER_AXIS.x = {}",
+            max_speed_x, travel_speed, micro_steps_x
+        );
+    }
+}
+
+/// Every `#[const_env::env_item("NAME")]` names the constant it annotates: a constant reading the
+/// variable of another one is overridden together with it. Regression of `HOT_END_THERM_BETA`
+/// reading `HOT_END_THERM_NOMINAL_RESISTANCE` (Nucleo F4/L4, boilerplate, esp32: the `[env]` of the
+/// checkout set the beta to 100000) and of the MKS `SERIAL_PORT2_*` reading `SERIAL_PORT1_*`.
+///
+/// It scans the sources of the repository checkout (all the board crates and the workspace crates),
+/// so it runs on the host for the boards that cannot. Built out of the checkout (e.g. from the
+/// crates.io registry) there is nothing to scan and it passes
+#[cfg(test)]
+mod env_item_names_test {
+    use std::path::{Path, PathBuf};
+
+    fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|n| n != "target") {
+                    rust_sources(&path, out);
+                }
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// `(line, variable, constant)` of every `env_item` whose variable is not the constant name
+    fn mismatches(source: &str) -> Vec<(usize, String, String)> {
+        const ATTR: &str = "#[const_env::env_item(\"";
+        let lines: Vec<&str> = source.lines().collect();
+        let mut found = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            // An attribute starts its line (comments and string literals mentioning it do not)
+            let Some(rest) = line.trim_start().strip_prefix(ATTR) else { continue };
+            let Some(end) = rest.find('"') else { continue };
+            let var = &rest[..end];
+            // The annotated constant: the next `const NAME:` (attributes and docs may come between)
+            let constant = lines[i + 1..].iter().take(8).find_map(|l| {
+                let l = l.trim_start();
+                let after = l.split_once("const ")?.1;
+                let name = after.split(':').next()?.trim();
+                (!name.is_empty() && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+                    .then(|| name.to_string())
+            });
+            match constant {
+                Some(c) if c == var => {}
+                Some(c) => found.push((i + 1, var.to_string(), c)),
+                None => found.push((i + 1, var.to_string(), "<no constant>".to_string())),
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn mismatches_are_detected() {
+        let source = "#[const_env::env_item(\"A_B\")]\nconst A_B: u32 = 1;\n\
+                      /// Doc\n#[const_env::env_item(\"X_1\")]\n#[allow(unused)]\nconst X_2: f32 = 1.0;\n";
+        assert_eq!(mismatches(source), vec![(4, "X_1".to_string(), "X_2".to_string())]);
+    }
+
+    #[test]
+    fn every_env_item_names_its_constant() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let repository = manifest.join("../..");
+        if !repository.join("hwi-boards").is_dir() || !repository.join("printhor-hwa-common").is_dir() {
+            return;
+        }
+        let mut sources = Vec::new();
+        for dir in ["hwi-boards", "printhor", "printhor-hwa-common", "printhor-hwa-utils"] {
+            rust_sources(&repository.join(dir), &mut sources);
+        }
+        assert!(!sources.is_empty());
+        let mut report = Vec::new();
+        for path in &sources {
+            let source = std::fs::read_to_string(path).unwrap();
+            for (line, var, constant) in mismatches(&source) {
+                report.push(format!("{}:{}: env_item(\"{}\") on {}", path.display(), line, var, constant));
+            }
+        }
+        assert!(report.is_empty(), "env_item names differing from their constant:\n{}", report.join("\n"));
     }
 }
 

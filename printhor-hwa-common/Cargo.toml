@@ -1,6 +1,6 @@
 [package]
 name = "printhor-hwa-common"
-version = "0.0.4"
+version = "0.0.5"
 edition = "2024"
 authors = ["Carlos Barrales Ruiz <cbruiz@gmail.com>"]
 description = "Printhor hardware abstraction layer: common contract and machinery"
@@ -34,12 +34,20 @@ with-serial-port-2 = ["async-gcode", "embedded-io-async"]
 with-spi = ["embedded-hal-0"]
 with-i2c = ["embedded-hal-0"]
 with-ps-on = []
+# The end-stop inputs of the boards (homing, M119): without it the boards neither take their pins nor
+# read them
+with-endstops = []
 with-probe = ["embedded-hal-0"]
-with-laser = ["embedded-hal-0"]
+with-laser-or-spindle = ["embedded-hal-0"]
 with-fan-layer = ["embedded-hal-0"]
 with-fan-extra-1 = ["embedded-hal-0"]
+# The coolant output (M7 mist / M8 flood / M9 off), switched along the motion
+with-coolant = ["embedded-hal-0"]
 with-motion = ["embedded-hal-0"]
 with-motion-broadcast = []
+# The motion planning and the stepping run on a dedicated core (RP2040: core 1), with its own
+# executor: the board provides it (HwiContract::launch_motion_core)
+with-motion-core = ["with-motion"]
 with-motion-cartessian-kinematics = []
 with-motion-delta-kinematics = []
 with-motion-core-xy-kinematics = []
@@ -52,6 +60,8 @@ with-trinamic = []
 with-eeprom = ["dep:embedded-hal-async"]
 
 sd-card-spi = []
+# The SD card on the SDIO bus of the MCU (the board crate provides the block device)
+sd-card-sdio = []
 
 # Math backend (exactly one is meant to be selected; fixed-point-128-impl, then float-point-f64-impl, take precedence)
 float-point-f32-impl = ["printhor-hwa-common-macros/float-point-f32-impl", "dep:micromath"]
@@ -82,8 +92,8 @@ with-v-axis = []
 with-w-axis = []
 
 [dependencies]
-printhor-hwa-common-macros = { version = "0.0.4", default-features = false, path = "../printhor-hwa-common-macros" }
-printhor-hwa-utils = { version = "0.0.4",  default-features = false, path = "../printhor-hwa-utils", features = [] }
+printhor-hwa-common-macros = { version = "0.0.5", default-features = false, path = "../printhor-hwa-common-macros" }
+printhor-hwa-utils = { version = "0.0.5",  default-features = false, path = "../printhor-hwa-utils", features = [] }
 const_env = { version = "0.1.5"}
 
 embassy-sync = { version = "0.8.0", features = [] }
@@ -94,7 +104,7 @@ embedded-hal-0 = { package = "embedded-hal", version = "0.2.7", features = ["unp
 embedded-sdmmc = { version = "0.10.0", default-features = false, features = [], optional = true }
 embedded-io-async = { version = "0.7.0", default-features = false, features = [], optional = true }
 embedded-hal-async = { version = "1.0.0", default-features = false, features = [], optional = true }
-async-gcode = { package = "printhor-async-gcode", version = "0.4.0", path = "../libs/async-gcode", default-features = false, features = [], optional = true}
+async-gcode = { package = "printhor-async-gcode", version = "0.5.0", path = "../libs/async-gcode", default-features = false, features = [], optional = true}
 
 heapless = { version = "0.9.3", default-features = false, features = [], optional = true }
 

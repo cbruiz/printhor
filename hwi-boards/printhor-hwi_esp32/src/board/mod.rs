@@ -62,37 +62,37 @@ impl HwiContract for Contract {
         if #[cfg(feature = "with-motion")] {
             cfg_if::cfg_if! {
                 if #[cfg(feature = "with-motion-cartessian-kinematics")] {
-                     const DEFAULT_WORLD_SIZE_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=200.0, y=200.0, z=200.0)
+                     const DEFAULT_WORLD_SIZE_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_SIZE_FU", x=220.0, y=220.0, z=220.0)
                     };
 
-                    const DEFAULT_WORLD_CENTER_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=100.0, y=100.0, z=100.0)
+                    const DEFAULT_WORLD_CENTER_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_CENTER_FU", x=110.0, y=110.0, z=110.0)
                     };
 
                     const DEFAULT_MAX_SPEED_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=600.0, y=600.0, z=100.0, e=300.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=500.0, y=500.0, z=100.0, e=300.0)
                     };
 
                     const DEFAULT_MAX_ACCEL_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=9800.0, y=9800.0, z=4800.0, e=9800.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_ACCEL_PS", x=9800.0, y=9800.0, z=4800.0, e=9800.0)
                     };
 
                     const DEFAULT_MAX_JERK_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=19600.0, y=19600.0, z=9600.0, e=19600.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_JERK_PS", x=19600.0, y=19600.0, z=9600.0, e=19600.0)
                     };
 
                     const DEFAULT_TRAVEL_SPEED_PS: hwa::math::Real = const {
-                        hwa::make_real!(600.0)
+                        hwa::make_real!(env = "DEFAULT_TRAVEL_SPEED_PS", 600.0)
                     };
 
                     const DEFAULT_UNITS_PER_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(x=50.0, y=50.0, z=10.0, e=50.0)
+                        hwa::make_vector_real!(env = "DEFAULT_UNITS_PER_WU", x=50.0, y=50.0, z=10.0, e=50.0)
                     };
 
 
                     const DEFAULT_MICRO_STEPS_PER_AXIS: hwa::math::TVector<u16> = const {
-                        hwa::make_vector!(x=2, y=2, z=2, e=2)
+                        hwa::make_vector!(env = "DEFAULT_MICRO_STEPS_PER_AXIS", x=8, y=8, z=8, e=4)
                     };
 
                     #[const_env::env_item("MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY")]
@@ -124,7 +124,7 @@ impl HwiContract for Contract {
             #[const_env::env_item("HOT_END_ADC_V_REF_DEFAULT_SAMPLE")]
             const HOT_END_ADC_V_REF_DEFAULT_SAMPLE: u16 = todo!("fill me");
 
-            #[const_env::env_item("HOT_END_THERM_NOMINAL_RESISTANCE")]
+            #[const_env::env_item("HOT_END_THERM_BETA")]
             const HOT_END_THERM_BETA: f32 = todo!("fill me");
 
             #[const_env::env_item("HOT_END_THERM_NOMINAL_RESISTANCE")]
@@ -288,7 +288,7 @@ impl HwiContract for Contract {
     }
 
     cfg_if::cfg_if! {
-        if #[cfg(feature = "with-laser")] {
+        if #[cfg(feature = "with-laser-or-spindle")] {
             type LaserPwm = types::LaserPwmMutexStrategy;
             type LaserPwmChannel = hwa::HwiResource<device::PwmLaserChannel>;
         }
@@ -303,7 +303,9 @@ impl HwiContract for Contract {
 
     cfg_if::cfg_if! {
         if #[cfg(feature = "with-sd-card")] {
+            #[const_env::env_item("SD_CARD_MAX_FILES")]
             const SD_CARD_MAX_FILES: usize = 4;
+            #[const_env::env_item("SD_CARD_MAX_DIRS")]
             const SD_CARD_MAX_DIRS: usize = 4;
             type SDCardBlockDevice = types::SDCardBlockDevice;
         }
@@ -317,6 +319,7 @@ impl HwiContract for Contract {
 
     cfg_if::cfg_if! {
         if #[cfg(feature = "with-trinamic")] {
+            #[const_env::env_item("TRINAMIC_UART_BAUD_RATE")]
             const TRINAMIC_UART_BAUD_RATE: u32 = 4096;
         }
     }
@@ -445,9 +448,9 @@ impl HwiContract for Contract {
             probe_pwm: todo!("fill me"),
             #[cfg(feature = "with-probe")]
             probe_pwm_channel: todo!("fill me"),
-            #[cfg(feature = "with-laser")]
+            #[cfg(feature = "with-laser-or-spindle")]
             laser_pwm: todo!("fill me"),
-            #[cfg(feature = "with-laser")]
+            #[cfg(feature = "with-laser-or-spindle")]
             laser_pwm_channel: todo!("fill me"),
             #[cfg(feature = "with-fan-layer")]
             fan_layer_pwm: todo!("fill me"),

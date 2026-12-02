@@ -220,6 +220,11 @@ pub struct StepPlan {
     /// [hwa::controllers::dynamic_power_permille]). `None` when there is no programmed cutting
     /// speed (rapids, homing): the laser is off over the window (`M3` and `M4`).
     pub speed_ratio: Option<u16>,
+    /// With input shaping, how long (µs) the head lags behind the commanded motion of the plan
+    /// (zero at rest): its tool actions and the laser power of its window are applied that much
+    /// later, where the head is (see `SoftTimer::set_tool_delay_us`)
+    #[cfg(feature = "with-input-shaping")]
+    pub tool_delay_us: u16,
 }
 
 impl StepPlan {
@@ -242,6 +247,8 @@ impl StepPlan {
             tools: hwa::controllers::ToolActions::NONE,
             watch: None,
             speed_ratio: None,
+            #[cfg(feature = "with-input-shaping")]
+            tool_delay_us: 0,
         }
     }
 
@@ -282,12 +289,14 @@ impl StepPlan {
 
     /// Whether the plan takes no time and emits no step (see [StepPlan::marker])
     #[inline]
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
     pub fn is_marker(&self) -> bool {
         self.interval_width == 0 && !self.has_pending_steps()
     }
 
     /// Drops the steps still pending and closes the window now (an end-stop triggered)
     #[inline]
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
     pub fn cancel(&mut self) {
         self.remaining = [0; CoordSel::num_axis()];
         self.interval_width = 0;
@@ -330,6 +339,8 @@ impl StepPlan {
             tools: hwa::controllers::ToolActions::NONE,
             watch: None,
             speed_ratio: None,
+            #[cfg(feature = "with-input-shaping")]
+            tool_delay_us: 0,
         };
         instance.reset();
         instance
@@ -338,10 +349,12 @@ impl StepPlan {
     /// Resets the StepPlanner to its initial state.
     /// `true` while some channel still has steps to emit in this window.
     #[inline]
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
     pub fn has_pending_steps(&self) -> bool {
         self.remaining.iter().any(|r| *r > 0)
     }
 
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
     fn reset(&mut self) {
         self.ref_time_us = 0;
     }
@@ -356,6 +369,7 @@ impl StepPlan {
     /// # Returns
     ///
     /// The stepper channels that must emit a step in this tick.
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
     pub fn next(&mut self, step_width: u32) -> Option<CoordSel> {
         self.ref_time_us += step_width;
         let flush = self.ref_time_us >= self.interval_width;

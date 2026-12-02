@@ -119,7 +119,7 @@ cfg_if::cfg_if! {
 }
 
 cfg_if::cfg_if! {
-    if #[cfg(feature = "with-laser")] {
+    if #[cfg(feature = "with-laser-or-spindle")] {
         pub type LaserMutexType = hwa::SyncCsMutexType;
         pub type LaserPwmMutexStrategy = hwa::SyncStandardStrategy<LaserMutexType, super::device::PwmLaser>;
     }
@@ -154,8 +154,22 @@ cfg_if::cfg_if! {
 }
 
 cfg_if::cfg_if! {
+    if #[cfg(any(feature = "with-fan-layer", feature = "with-coolant"))] {
+        /// TIM3 is shared by the layer fan and the coolant, both switched by the step executor
+        /// (ISR): a critical section mutex
+        pub type Tim3PwmMutexStrategy = hwa::SyncStandardStrategy<hwa::SyncCsMutexType, super::device::PwmTim3>;
+    }
+}
+
+cfg_if::cfg_if! {
     if #[cfg(feature="with-fan-layer")] {
-        pub type FanLayerPwmMutexStrategy = hwa::SyncStandardStrategy<hwa::SyncCsMutexType, super::device::PwmFanLayer>;
+        pub type FanLayerPwmMutexStrategy = Tim3PwmMutexStrategy;
+    }
+}
+
+cfg_if::cfg_if! {
+    if #[cfg(feature="with-coolant")] {
+        pub type CoolantPwmMutexStrategy = Tim3PwmMutexStrategy;
     }
 }
 

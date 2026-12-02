@@ -21,6 +21,7 @@ impl StepActuatorController {
         }
     }
 
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
     pub fn enable_steppers(&self, channels: hwa::CoordSel) {
         use hwa::traits::StepActuatorTrait;
         hwa::debug!("enable_steppers {:?}", channels);
@@ -28,24 +29,32 @@ impl StepActuatorController {
             .apply_mut(|pins| pins.set_enabled(channels, true))
     }
 
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
     pub fn set_forward_direction(&self, channels: hwa::CoordSel, mask: hwa::CoordSel) {
         use hwa::traits::StepActuatorTrait;
         hwa::debug!("set_forward_direction {:?}", channels);
         #[cfg(all(test, feature = "native"))]
         step_trace::set_direction(channels, mask);
+        // The motors wired the other way round (with the usual constant empty mask, the
+        // operation is optimized away)
+        let channels = channels.symmetric_difference(
+            <hwa::Contract as hwa::HwiContract>::STEPPER_DIR_INVERTED.intersection(mask),
+        );
         self.actuator.apply_mut(|pins| {
             pins.set_forward_direction(channels, mask);
         })
     }
 
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
     pub fn disable_steppers(&self, channels: hwa::CoordSel) {
         use hwa::traits::StepActuatorTrait;
         hwa::debug!("disable_steppers {:?}", channels);
         self.actuator.apply_mut(|pins| pins.disable(channels))
     }
 
-    /// The drivers whose (active low) enable pin is asserted in the simulator.
-    #[cfg(all(test, feature = "native"))]
+    /// The drivers whose (active low) enable pin is asserted in the simulator. Also for the
+    /// integration scenarios run as the binary (`cargo run --features integration-test`)
+    #[cfg(all(feature = "native", any(test, feature = "integration-test")))]
     pub fn enabled_steppers(&self) -> hwa::CoordSel {
         self.actuator.apply_mut(|_pins| {
             #[allow(unused_mut)]
@@ -60,12 +69,27 @@ impl StepActuatorController {
         })
     }
 
+    /// Only with end-stops (`with-endstops`): without them the board neither takes nor reads their pins
+    #[cfg(feature = "with-endstops")]
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
     pub fn end_stop_triggered(&self, channels: hwa::CoordSel) -> bool {
         use hwa::traits::StepActuatorTrait;
-        self.actuator
-            .apply_mut(|pins| pins.endstop_triggered(channels))
+        // The end-stops with an inverted signal (see `HwiContract::ENDSTOP_INVERTED`): none by
+        // default, then the board answers for every channel at once (the step ticker calls this)
+        const INVERTED: hwa::CoordSel = <hwa::Contract as hwa::HwiContract>::ENDSTOP_INVERTED;
+        if INVERTED.is_empty() {
+            return self.actuator.apply_mut(|pins| pins.endstop_triggered(channels));
+        }
+        self.actuator.apply_mut(|pins| {
+            let mut triggered = false;
+            for axis in channels.iter() {
+                triggered |= pins.endstop_triggered(axis) != INVERTED.contains(axis);
+            }
+            triggered
+        })
     }
 
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
     pub fn step_toggle(&self, channels: hwa::CoordSel) {
         use hwa::traits::StepActuatorTrait;
         hwa::trace!("step_toggle {:?}", channels);

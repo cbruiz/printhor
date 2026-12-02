@@ -1,0 +1,22 @@
+// Development container for GitHub Codespaces (the "Open in GitHub Codespaces" button of the README)
+// and for local Dev Containers. The Rust image comes with rustup, so the toolchain of
+// rust-toolchain.toml (stable, rustfmt, rustc-dev) is installed by the first cargo command.
+{
+  "name": "printhor",
+  "image": "mcr.microsoft.com/devcontainers/rust:1",
+  // The submodules (libs/async-gcode), the toolchain of rust-toolchain.toml with the embedded
+  // targets, and gnuplot for the plotting tools (s_plot, laser_plot, milling_plot)
+  "postCreateCommand": "git submodule update --init --recursive && cargo --version && rustup target add thumbv6m-none-eabi thumbv7em-none-eabi thumbv7em-none-eabihf thumbv7m-none-eabi && sudo apt-get update && sudo apt-get -y install --no-install-recommends gnuplot-nox",
+  "customizations": {
+    "codespaces": {
+      "openFiles": ["printhor/src/bin/s_plot.rs"]
+    },
+    "vscode": {
+      "extensions": [
+        "rust-lang.rust-analyzer",
+        "vadimcn.vscode-lldb",
+        "fill-labs.dependi"
+      ]
+    }
+  }
+}

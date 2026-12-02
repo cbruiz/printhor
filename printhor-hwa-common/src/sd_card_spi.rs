@@ -23,6 +23,18 @@ pub const SD_INIT_FREQUENCY: u32 = 400_000;
 #[cfg(feature = "with-sd-card")]
 use sd_cmd::*;
 
+/// "Enter SPI mode" (CMD0) attempts before giving up with [Error::CardNotFound] (as SdFat's
+/// `SD_CMD0_RETRY`). The card is initialized in a blocking way (the executor does not run
+/// meanwhile), so without a card this must fail fast: each attempt waits for the response at most
+/// [CMD0_RESPONSE_RETRIES] bytes and flushes 255 more, ~0.2 s in all at [SD_INIT_FREQUENCY].
+/// It was `Delay::new_command()` attempts (10 000) of 10 000 response polls each: about an hour
+/// without a card, so the boot never ended (the watchdog reset the board over and over)
+const CMD0_ATTEMPTS: u32 = 10;
+
+/// Response polls (one byte and 10 us each) of a CMD0. A card answers a command within NCR, at
+/// most 8 bytes (SD Physical Layer spec); SdFat polls 255 bytes as well
+const CMD0_RESPONSE_RETRIES: u32 = 0xFF;
+
 /// SD command indices (SD Physical Layer spec). embedded-sdmmc >= 0.10 no longer exports them as
 /// plain constants (it uses `CmdId`/`AcmdId`), so they are kept here with the same values.
 #[allow(dead_code)]
@@ -209,8 +221,8 @@ where
             s.write_bytes(&[0xFF; 10])?;
             // Assert CS
             s.cs_low()?;
-            // Enter SPI mode.
-            let mut delay = Delay::new_command();
+            // Enter SPI mode. Bounded by CMD0_ATTEMPTS: this is what fails without a card
+            let mut delay = Delay::new(CMD0_ATTEMPTS);
             for _attempts in 1.. {
                 hwa::debug!("Enter SPI mode, attempt: {}..", _attempts);
                 match s.card_command(CMD0, 0) {
@@ -360,7 +372,13 @@ where
             let _result = self.read_byte()?;
         }
 
-        let mut delay = Delay::new_command();
+        // CMD0 probes for the card: without one nothing ever answers, so it is not waited for as
+        // long as the other commands (see CMD0_ATTEMPTS)
+        let mut delay = if command == CMD0 {
+            Delay::new(CMD0_RESPONSE_RETRIES)
+        } else {
+            Delay::new_command()
+        };
         loop {
             let result = self.read_byte()?;
             if (result & 0x80) == ERROR_OK {
@@ -679,5 +697,73 @@ impl Delay {
             self.retries_left -= 1;
             Ok(())
         }
+    }
+}
+
+#[cfg(all(test, feature = "with-sd-card"))]
+mod no_card_tests {
+    use super::*;
+    use hwa::traits::AsyncSDBlockDevice;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Bytes clocked over the bus by [NoCardSpi]
+    static CLOCKED_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+    /// An SPI bus with no card: MISO stays high (pull-up), every byte read is 0xFF
+    struct NoCardSpi;
+
+    impl embedded_hal_0::blocking::spi::Transfer<u8> for NoCardSpi {
+        type Error = ();
+        fn transfer<'w>(&mut self, words: &'w mut [u8]) -> Result<&'w [u8], ()> {
+            CLOCKED_BYTES.fetch_add(words.len(), Ordering::Relaxed);
+            words.fill(0xFF);
+            Ok(words)
+        }
+    }
+
+    impl embedded_hal_0::blocking::spi::Write<u8> for NoCardSpi {
+        type Error = ();
+        fn write(&mut self, words: &[u8]) -> Result<(), ()> {
+            CLOCKED_BYTES.fetch_add(words.len(), Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    struct CsPin;
+
+    impl embedded_hal_0::digital::v2::OutputPin for CsPin {
+        type Error = ();
+        fn set_low(&mut self) -> Result<(), ()> {
+            Ok(())
+        }
+        fn set_high(&mut self) -> Result<(), ()> {
+            Ok(())
+        }
+    }
+
+    /// Without a card the initialization must give up fast: it blocks the executor, and the
+    /// boot mounts the card (MKS Robin Nano: the board never booted without a card, the watchdog
+    /// reset it in the middle of an ~1 h CMD0 retry loop)
+    #[futures_test::test]
+    async fn acquire_without_card_gives_up_fast() {
+        type SpiStrategy = hwa::AsyncHoldableStrategy<hwa::AsyncNoopMutexType, NoCardSpi>;
+        let spi = hwa::make_static_async_controller!("NoCardSpi", SpiStrategy, NoCardSpi);
+        let adapter = SPIAdapter::new(spi, CsPin);
+        let lock = adapter.do_lock().await.expect("the bus is free");
+        adapter.do_hold(lock).expect("the bus is held");
+
+        let started = std::time::Instant::now();
+        assert!(matches!(adapter.acquire(), Err(Error::CardNotFound)));
+
+        // 10 wake-up bytes, then each CMD0 attempt: 6 bytes of command, the response polls and
+        // 255 bytes of flush; and 1 byte after the deselect. `Delay::new(n)` lets n retries:
+        // n + 1 attempts / polls
+        let per_attempt = 6 + (CMD0_RESPONSE_RETRIES as usize + 1) + 0xFF;
+        let expected = 10 + (CMD0_ATTEMPTS as usize + 1) * per_attempt + 1;
+        assert_eq!(CLOCKED_BYTES.load(Ordering::Relaxed), expected);
+        // ~20 us per byte at SD_INIT_FREQUENCY on the board: well below a second
+        assert!(expected * 20 < 250_000, "{} bytes take too long at 400 kHz", expected);
+        // Here only the 10 us delays of the polls count
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 }

@@ -28,6 +28,46 @@ const TMC_CHECK_WHILE_MOVING: bool = false;
 /// The machine is busy (not idle) while any of these is set
 const MOTION_BUSY_FLAGS: EventFlags = EventFlags::MOVING.union(EventFlags::HOMING);
 
+/// How long the machine must have been idle, without interruption, before a driver is checked
+/// (ms). A job streamed to the machine leaves its motion queue empty for a moment between moves,
+/// and a check holds the motion driver (one register read is ~13 ms at 9600 baud, up to its 1 s
+/// deadline when the reply is lost): checked in those moments, the motion waited for it and the
+/// replies, read while the planner and the stepper were busy, came out garbled (the driver was
+/// then given up, and the motion stopped). See [IdleGate]
+#[const_env::env_item("TMC_CHECK_IDLE_MS")]
+const TMC_CHECK_IDLE_MS: u64 = 2000;
+
+/// Whether the machine is idle: nothing queued nor moving (homing included)
+#[inline]
+fn is_idle(status: EventFlags) -> bool {
+    status.contains(EventFlags::MOV_QUEUE_EMPTY) && !status.intersects(MOTION_BUSY_FLAGS)
+}
+
+/// For how long the machine has been idle without interruption, from samples of its status (one
+/// per [TMC_IDLE_PERIOD_MS] while the task sleeps, see [sleep_while_configured])
+pub(crate) struct IdleGate {
+    /// When the current idle run was first seen (ms)
+    since_ms: Option<u64>,
+}
+
+impl IdleGate {
+    pub(crate) const fn new() -> Self {
+        Self { since_ms: None }
+    }
+
+    /// Records whether the machine is `idle` at `now_ms`. Returns whether it has been idle at every
+    /// sample for `min_ms` at least
+    #[inline]
+    pub(crate) fn sample(&mut self, idle: bool, now_ms: u64, min_ms: u64) -> bool {
+        if !idle {
+            self.since_ms = None;
+            return false;
+        }
+        let since = *self.since_ms.get_or_insert(now_ms);
+        now_ms.saturating_sub(since) >= min_ms
+    }
+}
+
 /// Period between configuration attempts while a driver can not be configured
 #[const_env::env_item("TMC_RETRY_PERIOD_MS")]
 const TMC_RETRY_PERIOD_MS: u64 = 1000;
@@ -60,6 +100,53 @@ pub fn request_configuration() {
     CONFIGURATION_REQUESTED.store(true, core::sync::atomic::Ordering::Release);
 }
 
+/// The axes whose run current (`M907`, `M501`) has to be written to their drivers
+/// ([hwa::CoordSel] bits), by this task: the processor only waits for [CURRENTS_APPLIED], so the
+/// state of the UART writes does not weigh on every task that executes G-code
+/// (A critical section: the Cortex-M0+ has no atomic read-modify-write)
+static CURRENTS_REQUESTED: critical_section::Mutex<core::cell::Cell<u32>> =
+    critical_section::Mutex::new(core::cell::Cell::new(0));
+
+/// Adds `bits` to the requested axes (see [CURRENTS_REQUESTED])
+fn request_currents(bits: u32) {
+    critical_section::with(|cs| {
+        let requested = CURRENTS_REQUESTED.borrow(cs);
+        requested.set(requested.get() | bits);
+    })
+}
+
+/// Takes the requested axes (see [CURRENTS_REQUESTED])
+fn take_requested_currents() -> u32 {
+    critical_section::with(|cs| CURRENTS_REQUESTED.borrow(cs).replace(0))
+}
+
+/// Whether some run current is requested (see [CURRENTS_REQUESTED])
+fn currents_requested() -> bool {
+    critical_section::with(|cs| CURRENTS_REQUESTED.borrow(cs).get() != 0)
+}
+
+/// Whether the run currents last requested were written
+static CURRENTS_APPLIED: hwa::PersistentState<hwa::AsyncCsMutexType, bool> = hwa::PersistentState::new();
+
+/// Writes the run currents of the configuration to the drivers of `axes` (see
+/// `TrinamicController::apply_currents`) and waits for it (bounded). Drivers not configured yet take
+/// them with their next configuration (one in progress, begun before, is done again). Returns
+/// whether they were written (or will be)
+pub async fn apply_currents(event_bus: &hwa::types::EventBus, axes: hwa::CoordSel) -> bool {
+    if !event_bus.has_flags(EventFlags::TMC_OK).await {
+        request_configuration();
+        return true;
+    }
+    CURRENTS_APPLIED.reset();
+    request_currents(u32::from(axes.bits()));
+    with_timeout(
+        Duration::from_millis(crate::helpers::MOTION_READY_TIMEOUT_MS),
+        CURRENTS_APPLIED.wait(),
+    )
+    .await
+    .unwrap_or(false)
+}
+
 /// The outcome of an operation on the drivers, bounded by the timeouts
 enum Outcome<T> {
     /// Completed
@@ -79,6 +166,8 @@ pub async fn task_trinamic(processor: processing::GCodeProcessor) {
     let mut unanswered_checks = [0u8; 4];
     // The next driver to check (index of [TrinamicController::axes])
     let mut next_check: usize = 0;
+    // The drivers are only checked once the machine has been idle for a while (see [IdleGate])
+    let mut idle_gate = IdleGate::new();
 
     hwa::info!(
         "[task_trinamic] Started (health check: {})",
@@ -151,14 +240,36 @@ pub async fn task_trinamic(processor: processing::GCodeProcessor) {
         }
 
         // Configured: periodic health check. The status is watched meanwhile: a configuration
-        // request (M80, M502) or a power off is attended at once
-        if !sleep_while_configured(&processor, TMC_CHECK_PERIOD_MS).await
-            || !hwa::controllers::TrinamicController::can_read()
-        {
+        // request (M80, M502), a run current request (M907) or a power off is attended at once
+        let slept = sleep_while_configured(&processor, TMC_CHECK_PERIOD_MS, &mut idle_gate).await;
+        let requested = take_requested_currents();
+        if requested != 0 {
+            let axes = hwa::CoordSel::from_bits_truncate(requested as _);
+            let applied = match event_bus.has_flags(EventFlags::TMC_OK).await {
+                true => match apply(&processor, axes).await {
+                    Outcome::Done(result) => result.is_ok(),
+                    // The motion driver is busy (homing): tried again in the next period
+                    Outcome::Busy => {
+                        request_currents(requested);
+                        continue;
+                    }
+                    Outcome::Timeout => false,
+                },
+                // Unconfigured meanwhile: its configuration takes them
+                false => true,
+            };
+            CURRENTS_APPLIED.signal(applied);
+            continue;
+        }
+        if !slept || !hwa::controllers::TrinamicController::can_read() {
             continue;
         }
         let status = event_bus.get_status().await;
-        let idle = status.contains(EventFlags::MOV_QUEUE_EMPTY) && !status.intersects(MOTION_BUSY_FLAGS);
+        let idle = idle_gate.sample(
+            is_idle(status),
+            embassy_time::Instant::now().as_millis(),
+            TMC_CHECK_IDLE_MS,
+        );
         if !idle && !TMC_CHECK_WHILE_MOVING {
             continue;
         }
@@ -214,14 +325,22 @@ fn count_unanswered(streaks: &mut [u8; 4], index: usize) -> bool {
     }
 }
 
-/// Sleeps `period_ms` while the drivers stay configured and powered. Returns whether they did
-async fn sleep_while_configured(processor: &processing::GCodeProcessor, period_ms: u64) -> bool {
+/// Sleeps `period_ms` while the drivers stay configured and powered, sampling the idleness of the
+/// machine into `idle_gate`. Returns whether they did
+async fn sleep_while_configured(
+    processor: &processing::GCodeProcessor,
+    period_ms: u64,
+    idle_gate: &mut IdleGate,
+) -> bool {
     let deadline = embassy_time::Instant::now() + Duration::from_millis(period_ms);
     while embassy_time::Instant::now() < deadline {
         Timer::after(Duration::from_millis(TMC_IDLE_PERIOD_MS)).await;
-        if !processor.event_bus.has_flags(EventFlags::TMC_OK).await
-            || !still_powered(processor).await
-        {
+        if currents_requested() {
+            return true;
+        }
+        let status = processor.event_bus.get_status().await;
+        idle_gate.sample(is_idle(status), embassy_time::Instant::now().as_millis(), TMC_CHECK_IDLE_MS);
+        if !status.contains(EventFlags::TMC_OK) || !still_powered(processor).await {
             return false;
         }
     }
@@ -264,6 +383,32 @@ async fn configure(
     match with_timeout(
         Duration::from_millis(TMC_OPERATION_TIMEOUT_MS),
         driver.trinamic_controller.init(),
+    )
+    .await
+    {
+        Ok(result) => Outcome::Done(result),
+        Err(_) => Outcome::Timeout,
+    }
+}
+
+/// Writes the run currents of `axes`, bounded (see [Outcome])
+async fn apply(
+    processor: &processing::GCodeProcessor,
+    axes: hwa::CoordSel,
+) -> Outcome<Result<(), hwa::controllers::TrinamicError>> {
+    let motion_driver = processor.motion_planner.motion_driver();
+    let mut driver = match with_timeout(
+        Duration::from_millis(TMC_LOCK_TIMEOUT_MS),
+        motion_driver.lock(),
+    )
+    .await
+    {
+        Ok(driver) => driver,
+        Err(_) => return Outcome::Busy,
+    };
+    match with_timeout(
+        Duration::from_millis(TMC_OPERATION_TIMEOUT_MS),
+        driver.trinamic_controller.apply_currents(axes),
     )
     .await
     {
@@ -321,4 +466,50 @@ async fn report_configuration_failure(
     msg.push_str(". Retrying\n");
     hwa::error!("[task_trinamic] {}", msg.as_str());
     processor.write_all(msg.as_str()).await;
+}
+
+#[cfg(test)]
+mod idle_gate_tests {
+    use super::IdleGate;
+
+    /// Samples every 50 ms (the task polling period) as the given runs of (idle, ms) and returns
+    /// at which times (ms) a check would have been allowed
+    fn allowed_at(runs: &[(bool, u64)], min_ms: u64) -> Vec<u64> {
+        let (mut gate, mut t, mut out) = (IdleGate::new(), 0u64, Vec::new());
+        for &(idle, duration) in runs {
+            let end = t + duration;
+            while t < end {
+                t += 50;
+                if gate.sample(idle, t, min_ms) {
+                    out.push(t);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_streamed_job_is_never_interrupted_by_a_driver_check() {
+        // Regression (MKS Robin Nano, 2026-11-27): the motion queue of a job streamed over USB is
+        // empty for a moment now and then (100-300 ms here). A check was started in one of those
+        // moments: the motion waited for the driver UART and the replies came out garbled
+        let mut job = Vec::new();
+        for gap in [100u64, 300, 150, 250, 200, 300, 100] {
+            job.push((false, 400));
+            job.push((true, gap));
+        }
+        assert!(allowed_at(&job, 2000).is_empty());
+        // Checked whenever it was seen idle (the former behaviour), the job was interrupted
+        assert!(!allowed_at(&job, 0).is_empty());
+    }
+
+    #[test]
+    fn the_drivers_are_checked_once_the_machine_rests() {
+        // After the job, once idle for 2 s without interruption
+        let allowed = allowed_at(&[(false, 1000), (true, 3000)], 2000);
+        assert_eq!(allowed.first(), Some(&3050));
+        // Any motion starts the wait again
+        let allowed = allowed_at(&[(true, 1500), (false, 50), (true, 2500)], 2000);
+        assert_eq!(allowed.first(), Some(&3600));
+    }
 }

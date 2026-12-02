@@ -24,7 +24,7 @@
 //! - `with-probe`: Enables probe hardware support.
 //! - `with-hot-end`, `with-hot-bed`: Enable hotend and hotbed control respectively.
 //! - `with-fan-layer`, `with-fan-extra-1`: Enable additional fan control.
-//! - `with-laser`: Enables laser PWM control.
+//! - `with-laser-or-spindle`: Enables laser PWM control.
 //!
 //! # Usage
 //!
@@ -76,6 +76,11 @@ static COLD_EXTRUSION_MIN_TEMP: core::sync::atomic::AtomicU32 =
 pub static FAN_EXTRA1_MANUAL_POWER: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(0);
 
+/// The coolant requested without motion (see [hwa::controllers::coolant_state]). With motion, the
+/// step executor keeps it (see `ToolOutputs`)
+#[cfg(all(feature = "with-coolant", not(feature = "with-motion")))]
+static COOLANT_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
 /// Whether cold extrusion is allowed (M302 P1)
 #[cfg(all(feature = "with-hot-end", feature = "with-e-axis"))]
 static COLD_EXTRUSION_ALLOWED: core::sync::atomic::AtomicBool =
@@ -124,6 +129,26 @@ impl core::fmt::Display for AxisWords<'_> {
     }
 }
 
+/// The run currents of the Trinamic drivers as G-code words (`X580 Y580 Z580 E800`, mA)
+#[cfg(all(feature = "with-motion", feature = "with-trinamic"))]
+struct CurrentWords(hwa::math::TVector<u16>);
+
+#[cfg(all(feature = "with-motion", feature = "with-trinamic"))]
+impl core::fmt::Display for CurrentWords {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut result = Ok(());
+        let mut first = true;
+        self.0.foreach_values(|coord, value| {
+            if result.is_ok() {
+                let sep = if first { "" } else { " " };
+                first = false;
+                result = write!(f, "{}{}{}", sep, coord.name(), value);
+            }
+        });
+        result
+    }
+}
+
 /// `M503` setting: the G-code + per axis " X" + a number (16 chars is plenty for any setting)
 const M503_LINE_CAPACITY: usize = {
     let per_axis = 18 * hwa::CoordSel::num_axis();
@@ -140,11 +165,10 @@ fn clamp_rate(v: i32) -> u8 {
     v.clamp(10, 255) as u8
 }
 
-/// Longest `M503` section title (77 chars, the M204 one). Longer ones are truncated
+/// Longest `M503` section title (77 chars). Longer ones are truncated
 const M503_TITLE_CAPACITY: usize = 80;
 
-/// One `M503` section: "echo:; " + title + "\n" + "echo:  " + setting + "\n" (also fits a
-/// comment section: "echo:; " + title + " " + value + "\n")
+/// One `M503` section: "echo:; " + title + "\n" + "echo:  " + setting + "\n"
 const M503_SECTION_CAPACITY: usize = 7 + M503_TITLE_CAPACITY + 1 + 7 + M503_LINE_CAPACITY + 1;
 
 /// Formats one `M503` section (the setting line, preceded by its title line when `detailed`)
@@ -167,19 +191,6 @@ fn m503_section(
     }
     out.push_str("echo:  ");
     let _ = core::fmt::Write::write_fmt(&mut out, setting);
-    out.push_newline();
-    out
-}
-
-/// Formats a comment-only `M503` line (a setting without a G-code to restore it), for the
-/// detailed report only: displays such as the BTT TFT pop up any `echo:` line that is neither a
-/// `echo:;` comment nor a `echo:  G`/`echo:  M` setting. See [m503_section]
-fn m503_comment(title: &str, value: core::fmt::Arguments<'_>) -> LineBuf<M503_SECTION_CAPACITY> {
-    let mut out = LineBuf::new();
-    out.push_str("echo:; ");
-    out.push_str(title);
-    out.push_str(" ");
-    let _ = core::fmt::Write::write_fmt(&mut out, value);
     out.push_newline();
     out
 }
@@ -259,8 +270,13 @@ pub struct GCodeProcessor {
     #[cfg(feature = "with-fan-extra-1")]
     pub fan_extra1: hwa::types::FanExtra1Controller,
 
-    #[cfg(feature = "with-laser")]
+    #[cfg(feature = "with-laser-or-spindle")]
     pub _laser: hwa::types::LaserController,
+
+    /// The coolant output (only driven from here without motion: with it, the step executor
+    /// switches it along the motion)
+    #[cfg(feature = "with-coolant")]
+    pub _coolant: hwa::types::CoolantController,
 
     #[cfg(feature = "with-eeprom")]
     pub eeprom: hwa::types::EepromController,
@@ -284,7 +300,9 @@ impl GCodeProcessor {
 
         #[cfg(feature = "with-fan-extra-1")] fan_extra1: hwa::types::FanExtra1Controller,
 
-        #[cfg(feature = "with-laser")] _laser: hwa::types::LaserController,
+        #[cfg(feature = "with-laser-or-spindle")] _laser: hwa::types::LaserController,
+
+        #[cfg(feature = "with-coolant")] _coolant: hwa::types::CoolantController,
 
         #[cfg(feature = "with-eeprom")] eeprom: hwa::types::EepromController,
     ) -> Self {
@@ -310,8 +328,10 @@ impl GCodeProcessor {
             fan_layer,
             #[cfg(feature = "with-fan-extra-1")]
             fan_extra1,
-            #[cfg(feature = "with-laser")]
+            #[cfg(feature = "with-laser-or-spindle")]
             _laser,
+            #[cfg(feature = "with-coolant")]
+            _coolant,
             #[cfg(feature = "with-eeprom")]
             eeprom,
         }
@@ -492,6 +512,49 @@ impl GCodeProcessor {
     }
 
     /// Fails with [CodeExecutionFailure::PowerRequired] when the ATX power is off
+    /// `M900`/`M572`: sets the pressure advance factor `k` (0 to 10 s, as Marlin) of the extruder
+    /// `tool` (0 only), or reports it without `k`. Synchronized with the motion: each move takes
+    /// the factor in effect when it is planned, so a new one applies from the next move in G-code
+    /// order, never to the moves already queued (see `motion::pressure_advance`)
+    #[cfg(all(feature = "with-motion", feature = "with-pressure-advance"))]
+    async fn pressure_advance(
+        &self,
+        channel: CommChannel,
+        k: Option<math::Real>,
+        tool: Option<math::Real>,
+        k_out_of_range: &str,
+        tool_out_of_range: &str,
+    ) -> Result<CodeExecutionSuccess, CodeExecutionFailure> {
+        let cfg = self.motion_planner.motion_config();
+        // A single extruder (E0)
+        if tool.is_some_and(|t| !t.is_zero()) {
+            self.write(channel, tool_out_of_range).await;
+            return Ok(CodeExecutionSuccess::OK);
+        }
+        match k {
+            None => {
+                let msg = LineBuf::<{ 15 + 24 + 1 }>::from_fmt(format_args!(
+                    "echo:Advance K={:?}\n",
+                    cfg.get_pressure_advance().rdp(4)
+                ));
+                self.write(channel, msg.as_str()).await;
+            }
+            Some(k) if k >= math::ZERO && k <= math::TEN => cfg.set_pressure_advance(k),
+            Some(_) => self.write(channel, k_out_of_range).await,
+        }
+        Ok(CodeExecutionSuccess::OK)
+    }
+
+    /// Applies the run currents of the configuration (`M907`, `M501`) to the drivers of `axes`
+    /// right away (see `TrinamicController::apply_currents`) when they are configured. Otherwise
+    /// their next configuration takes them (one in progress, begun before, is done again).
+    /// Returns whether they were applied (or will be)
+    #[cfg(all(feature = "with-motion", feature = "with-trinamic"))]
+    pub(crate) async fn apply_motor_currents(&self, axes: hwa::CoordSel) -> bool {
+        // Written by the task of the drivers (see `task_trinamic::apply_currents`)
+        crate::tasks::task_trinamic::apply_currents(&self.event_bus, axes).await
+    }
+
     #[allow(unused)]
     async fn require_power(&self) -> Result<(), CodeExecutionFailure> {
         #[cfg(feature = "with-ps-on")]
@@ -526,6 +589,8 @@ impl GCodeProcessor {
     /// their own task (e.g. right after `M80`), so they are waited for, with a timeout: on
     /// timeout (or in alarm mode) the command fails with [CodeExecutionFailure::PowerRequired].
     #[cfg(feature = "with-motion")]
+    // Out of line: awaited from several commands (its future is not repeated in each one)
+    #[inline(never)]
     async fn require_motion_ready(&self, _channel: CommChannel) -> Result<(), CodeExecutionFailure> {
         self.require_power().await?;
         if crate::helpers::wait_for_flags_timeout(
@@ -584,10 +649,6 @@ impl GCodeProcessor {
         }
     }
 
-    /// Discards every queued move and interrupts the ongoing one (M410, M112).
-    ///
-    /// The planned position is synchronized with the real one afterward.
-    #[cfg(feature = "with-motion")]
     /// `M27` report (Marlin format): `SD printing byte <pos>/<size>`, or `Not SD printing`
     #[cfg(feature = "with-print-job")]
     pub async fn write_sd_status(&self, channel: CommChannel) {
@@ -877,6 +938,10 @@ impl GCodeProcessor {
             .unwrap_or(math::ZERO)
     }
 
+    /// Discards every queued move and interrupts the ongoing one (M410, M112).
+    ///
+    /// The planned position is synchronized with the real one afterward.
+    #[cfg(feature = "with-motion")]
     pub async fn quick_stop(&self) {
         crate::tasks::task_stepper::abort_motion(true);
         let _ = embassy_time::with_timeout(embassy_time::Duration::from_secs(5), async {
@@ -930,7 +995,7 @@ impl GCodeProcessor {
                 FAN_EXTRA1_MANUAL_POWER.store(power, core::sync::atomic::Ordering::Relaxed);
                 self.fan_extra1.lock().await.set_power(power);
             }
-            #[cfg(feature = "with-laser")]
+            #[cfg(feature = "with-laser-or-spindle")]
             if let Some(cutter) = actions.cutter {
                 // Without motion, the dynamic power (M4) is always off
                 let power = match cutter {
@@ -938,6 +1003,14 @@ impl GCodeProcessor {
                     _ => cutter.power(),
                 };
                 self._laser.lock().await.set_power(power);
+            }
+            #[cfg(feature = "with-coolant")]
+            if actions.coolant_mist.is_some() || actions.coolant_flood.is_some() {
+                // A single output: on while mist or flood is on
+                use core::sync::atomic::Ordering::Relaxed;
+                let state = hwa::controllers::coolant_state(COOLANT_STATE.load(Relaxed), &actions);
+                COOLANT_STATE.store(state, Relaxed);
+                self._coolant.lock().await.set_power(if state != 0 { 100 } else { 0 });
             }
             let _ = actions;
             Ok(CodeExecutionSuccess::OK)
@@ -950,8 +1023,13 @@ impl GCodeProcessor {
         #[cfg(feature = "with-motion")]
         hwa::controllers::motion_control::STEP_DRIVER
             .apply_tools_now(&hwa::controllers::ToolActions::CUTTER_AND_COOLANT_OFF);
-        #[cfg(all(not(feature = "with-motion"), feature = "with-laser"))]
+        #[cfg(all(not(feature = "with-motion"), feature = "with-laser-or-spindle"))]
         self._laser.lock().await.set_power(0);
+        #[cfg(all(not(feature = "with-motion"), feature = "with-coolant"))]
+        {
+            COOLANT_STATE.store(0, core::sync::atomic::Ordering::Relaxed);
+            self._coolant.lock().await.set_power(0);
+        }
     }
 
     /// Turns every heater off (target = 0)
@@ -977,10 +1055,8 @@ impl GCodeProcessor {
         #[cfg(feature = "with-motion")]
         {
             self.quick_stop().await;
+            // Not through the motion driver, which a TMC operation may hold for seconds
             self.motion_planner
-                .motion_driver()
-                .lock()
-                .await
                 .step_actuator()
                 .disable_steppers(hwa::CoordSel::all_axis());
             // The next move must enable its drivers again
@@ -1024,6 +1100,8 @@ impl GCodeProcessor {
             | GCodeValue::M999 => true,
             #[cfg(feature = "with-motion")]
             GCodeValue::M114 | GCodeValue::M119 | GCodeValue::M800(_) | GCodeValue::M801 => true,
+            #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+            GCodeValue::M802 => true,
             #[cfg(feature = "with-ps-on")]
             GCodeValue::M81 => true,
             _ => false,
@@ -1092,6 +1170,8 @@ impl GCodeProcessor {
 
     /// Writes an error report when a heater rejects a target temperature
     #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+    // Out of line: awaited from several commands (its future is not repeated in each one)
+    #[inline(never)]
     async fn report_heater_error(
         &self,
         channel: CommChannel,
@@ -1150,13 +1230,212 @@ impl GCodeProcessor {
         gc: &GCodeCmd,
         _blocking: bool,
     ) -> CodeExecutionResult {
-        if !Self::allowed_while_halted(&gc.value)
-            && self.event_bus.has_flags(EventFlags::SYS_ALARM).await
+        // The moves of a host are built here and queued on the motion core, the other motion
+        // commands run there, and the rest after the moves handed to it (see
+        // `tasks::task_motion_core`)
+        #[cfg(feature = "with-motion-core")]
         {
+            if crate::tasks::task_motion_core::builds_on_main_core(&gc.value, _blocking) {
+                return self.execute_built_move(channel, gc).await;
+            }
+            if crate::tasks::task_motion_core::runs_on_motion_core(&gc.value) {
+                return crate::tasks::task_motion_core::execute(channel, gc, _blocking).await;
+            }
+            crate::tasks::task_motion_core::barrier().await;
+        }
+        self.execute_here(channel, gc, _blocking).await
+    }
+
+    /// A `G0`/`G1` of a host (`with-motion-core`): the checks of [Self::execute_here] for a move,
+    /// then its segment is built here (committed) and queued by the motion core
+    #[cfg(feature = "with-motion-core")]
+    async fn execute_built_move(&mut self, channel: CommChannel, gc: &GCodeCmd) -> CodeExecutionResult {
+        self.refuse_when_halted(channel, &gc.value).await?;
+        #[cfg(all(feature = "with-hot-end", feature = "with-e-axis"))]
+        let replacement = self.prevent_cold_extrusion(channel, gc).await;
+        #[cfg(all(feature = "with-hot-end", feature = "with-e-axis"))]
+        let gc = replacement.as_ref().unwrap_or(gc);
+        self.require_motion_ready(channel).await?;
+        match self.motion_planner.build_move(gc)? {
+            None => Ok(CodeExecutionSuccess::OK),
+            Some(built) => crate::tasks::task_motion_core::queue_built_move(channel, gc, built).await,
+        }
+    }
+
+    /// Fails a command that is not allowed in alarm mode (M112, a fault) while in it
+    async fn refuse_when_halted(&self, channel: CommChannel, value: &GCodeValue) -> Result<(), CodeExecutionFailure> {
+        if !Self::allowed_while_halted(value) && self.event_bus.has_flags(EventFlags::SYS_ALARM).await {
             self.write_failure_reason(channel, "echo: Printer halted. Send M999 to resume\n")
                 .await;
             return Err(CodeExecutionFailure::ERR);
         }
+        Ok(())
+    }
+
+    /// The settings report (M503): one section per setting, as Marlin. Out of the future of
+    /// [Self::execute_reports] (see [Self::execute_heaters])
+    #[inline(never)]
+    async fn report_settings(&self, channel: CommChannel, detailed: bool) {
+        self.write(channel, m503_section(detailed, "Units in mm", format_args!("G21")).as_str()).await;
+        #[cfg(feature = "with-motion")]
+        {
+            let cfg = self.motion_planner.motion_config();
+            let status = self.motion_planner.motion_status();
+            self.write(channel, m503_section(detailed,
+                "Steps per unit:",
+                format_args!("M92 {}", AxisWords(&cfg.get_steps_per_space_unit_as_vector())),
+            ).as_str()).await;
+            self.write(channel, m503_section(detailed,
+                "Maximum feedrates (units/s):",
+                format_args!("M203 {}", AxisWords(&cfg.get_max_speed())),
+            ).as_str()).await;
+            self.write(channel, m503_section(detailed,
+                "Maximum Acceleration (units/s2):",
+                format_args!("M201 {}", AxisWords(&cfg.get_max_accel())),
+            ).as_str()).await;
+            self.write(channel, m503_section(detailed,
+                "Acceleration (units/s2): P<print> R<retract> T<travel> (0 = per axis limits)",
+                format_args!(
+                    "M204 P{:?} R{:?} T{:?}",
+                    cfg.get_print_accel().unwrap_or(math::ZERO).rdp(2),
+                    cfg.get_retract_accel().unwrap_or(math::ZERO).rdp(2),
+                    cfg.get_travel_accel().unwrap_or(math::ZERO).rdp(2)
+                ),
+            ).as_str()).await;
+            // As Marlin's classic jerk (`Advanced:` section): the largest speed change at a
+            // corner, one value for X and Y
+            let corner = cfg.get_corner_speed_change().rdp(2);
+            self.write(channel, m503_section(detailed,
+                "Advanced: X<max_x_jerk> Y<max_y_jerk> (units/s, corner speed change)",
+                format_args!("M205 X{:?} Y{:?}", corner, corner),
+            ).as_str()).await;
+            self.write(channel, m503_section(detailed,
+                "Jerk (units/s3, S-curve profile):",
+                format_args!("M800 {}", AxisWords(&cfg.get_max_jerk())),
+            ).as_str()).await;
+            #[cfg(feature = "with-probe")]
+            self.write(channel, m503_section(detailed,
+                "Z-Probe Offset (mm):",
+                format_args!(
+                    "M851 {}",
+                    AxisWords(&cfg.get_probe_offset().selecting(hwa::CoordSel::motion_relevant_axis()))
+                ),
+            ).as_str()).await;
+            self.write(channel, m503_section(detailed,
+                "Home offset:",
+                format_args!("M206 {}", AxisWords(&cfg.get_home_offset())),
+            ).as_str()).await;
+            self.write(channel, m503_section(detailed,
+                "Feedrate / Flow percentage:",
+                format_args!("M220 S{} ; M221 S{}", cfg.get_speed_rate(), cfg.get_flow_rate()),
+            ).as_str()).await;
+            self.write(channel, m503_section(detailed,
+                "Extruder mode:",
+                format_args!("{}", match status.is_relative_extrusion() {
+                    true => "M83",
+                    false => "M82",
+                }),
+            ).as_str()).await;
+            #[cfg(feature = "with-e-axis")]
+            {
+                let r = cfg.get_retraction();
+                self.write(channel, m503_section(detailed,
+                    "Retract: S<length> F<units/m> Z<lift>",
+                    format_args!(
+                        "M207 S{:?} F{:?} Z{:?}",
+                        r.length.rdp(2),
+                        (r.feed_rate * math::Real::from_lit(60, 0)).rdp(2),
+                        r.z_hop.rdp(2)
+                    ),
+                ).as_str()).await;
+                self.write(channel, m503_section(detailed,
+                    "Recover: S<length> F<units/m>",
+                    format_args!(
+                        "M208 S{:?} F{:?}",
+                        r.recover_extra.rdp(2),
+                        (r.recover_feed_rate * math::Real::from_lit(60, 0)).rdp(2)
+                    ),
+                ).as_str()).await;
+                let v = cfg.get_volumetric();
+                self.write(channel, m503_section(detailed,
+                    match v.enabled {
+                        true => "Filament settings:",
+                        false => "Filament settings (Disabled):",
+                    },
+                    format_args!("{}", M200Setting(v)),
+                ).as_str()).await;
+                #[cfg(feature = "with-pressure-advance")]
+                self.write(channel, m503_section(detailed,
+                    "Linear Advance:",
+                    format_args!("M900 K{:?}", cfg.get_pressure_advance().rdp(4)),
+                ).as_str()).await;
+            }
+            #[cfg(feature = "with-trinamic")]
+            if {
+                let mut any = false;
+                cfg.get_motor_current_ma().foreach_values(|_, _| any = true);
+                any
+            } {
+                self.write(channel, m503_section(detailed,
+                    "Stepper driver current (mA RMS):",
+                    format_args!("M907 {}", CurrentWords(cfg.get_motor_current_ma())),
+                ).as_str()).await;
+            }
+            #[cfg(feature = "with-input-shaping")]
+            for (k, (axis, shaper)) in ["X", "Y"].into_iter().zip(cfg.get_input_shaping()).enumerate() {
+                self.write(channel, m503_section(detailed && k == 0,
+                    "Input Shaping:",
+                    format_args!("{}", M593Setting(axis, shaper)),
+                ).as_str()).await;
+            }
+        }
+        #[cfg(feature = "with-hot-end")]
+        {
+            let (kp, ki, kd) = self.hot_end.lock().await.get_pid();
+            self.write(channel, m503_section(detailed,
+                "Hotend PID settings:",
+                format_args!(
+                    "M301 P{:?} I{:?} D{:?}",
+                    math::Real::from_f32(kp).rdp(2),
+                    math::Real::from_f32(ki).rdp(3),
+                    math::Real::from_f32(kd).rdp(2)
+                ),
+            ).as_str()).await;
+        }
+        #[cfg(feature = "with-hot-bed")]
+        {
+            let (kp, ki, kd) = self.hot_bed.lock().await.get_pid();
+            self.write(channel, m503_section(detailed,
+                "Bed PID settings:",
+                format_args!(
+                    "M304 P{:?} I{:?} D{:?}",
+                    math::Real::from_f32(kp).rdp(2),
+                    math::Real::from_f32(ki).rdp(3),
+                    math::Real::from_f32(kd).rdp(2)
+                ),
+            ).as_str()).await;
+        }
+        #[cfg(all(feature = "with-hot-end", feature = "with-e-axis"))]
+        self.write(channel, m503_section(detailed,
+            "Cold extrusion: S<min temp> P<1 = allowed>",
+            format_args!(
+                "M302 S{:?} P{}",
+                math::Real::from_f32(f32::from_bits(
+                    COLD_EXTRUSION_MIN_TEMP.load(core::sync::atomic::Ordering::Relaxed)
+                )),
+                COLD_EXTRUSION_ALLOWED.load(core::sync::atomic::Ordering::Relaxed) as u8
+            ),
+        ).as_str()).await;
+    }
+
+    /// Executes the command on the calling task (see [Self::execute])
+    pub(crate) async fn execute_here(
+        &mut self,
+        channel: CommChannel,
+        gc: &GCodeCmd,
+        _blocking: bool,
+    ) -> CodeExecutionResult {
+        self.refuse_when_halted(channel, &gc.value).await?;
         // Dry run (M37): temperatures are ignored (as in Marlin)
         #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
         if Self::is_temperature_command(&gc.value)
@@ -1170,31 +1449,6 @@ impl GCodeProcessor {
         #[cfg(all(feature = "with-hot-end", feature = "with-e-axis"))]
         let gc = replacement.as_ref().unwrap_or(gc);
         let result = match &gc.value {
-            #[cfg(feature = "grbl-compat")]
-            GCodeValue::GRBLCmd => {
-                for piece in [
-                    "[VER:1.1 ",
-                    Contract::FIRMWARE_NAME,
-                    " v",
-                    Contract::FIRMWARE_VERSION,
-                    ":]\n[MSG: Machine: ",
-                    Contract::MACHINE_BOARD,
-                    " ",
-                    Contract::MACHINE_TYPE,
-                    "]\n",
-                ] {
-                    self.write(channel, piece).await;
-                }
-                Ok(CodeExecutionSuccess::OK)
-            }
-            GCodeValue::G => {
-                for x in GCodeValue::VARIANTS.iter().filter(|x| x.starts_with("G")) {
-                    self.write(channel, "echo: ").await;
-                    self.write(channel, x).await;
-                    self.write(channel, "\n").await;
-                }
-                Ok(CodeExecutionSuccess::OK)
-            }
             #[cfg(feature = "with-motion")]
             GCodeValue::G0(_) | GCodeValue::G1(_) => {
                 self.require_motion_ready(channel).await?;
@@ -1235,11 +1489,509 @@ impl GCodeProcessor {
             }
             #[cfg(all(feature = "with-motion", not(feature = "with-e-axis")))]
             GCodeValue::G10 | GCodeValue::G11 => Ok(CodeExecutionSuccess::OK),
+            // The plane of the arcs (modal): read when an arc is planned. The arcs and moves already
+            // queued keep theirs
             #[cfg(feature = "with-motion")]
-            GCodeValue::G17 => Ok(CodeExecutionSuccess::OK),
+            GCodeValue::G17 => {
+                self.motion_planner.motion_status().set_plane(hwa::controllers::Plane::XY);
+                Ok(CodeExecutionSuccess::OK)
+            }
+            #[cfg(all(feature = "with-motion", feature = "with-z-axis"))]
+            GCodeValue::G18 | GCodeValue::G19 => {
+                let plane = match gc.value {
+                    GCodeValue::G18 => hwa::controllers::Plane::ZX,
+                    _ => hwa::controllers::Plane::YZ,
+                };
+                self.motion_planner.motion_status().set_plane(plane);
+                Ok(CodeExecutionSuccess::OK)
+            }
+            // The ZX and YZ planes need a Z axis
+            #[cfg(all(feature = "with-motion", not(feature = "with-z-axis")))]
+            GCodeValue::G18 | GCodeValue::G19 => {
+                hwa::error!("[GCodeProcessor] G18/G19: the plane needs a Z axis");
+                Err(CodeExecutionFailure::ERR)
+            }
             #[cfg(feature = "with-motion")]
             GCodeValue::G21 => Ok(CodeExecutionSuccess::OK),
             #[cfg(feature = "with-motion")]
+            GCodeValue::G29 => Ok(CodeExecutionSuccess::OK),
+            #[cfg(feature = "with-motion")]
+            GCodeValue::G29_1 => Ok(CodeExecutionSuccess::OK),
+            #[cfg(feature = "with-motion")]
+            GCodeValue::G29_2 => Ok(CodeExecutionSuccess::OK),
+            GCodeValue::G80 => Ok(CodeExecutionSuccess::OK),
+            #[cfg(feature = "with-motion")]
+            GCodeValue::G90 => {
+                self.motion_planner
+                    .motion_status()
+                    .set_absolute_positioning(true);
+                Ok(CodeExecutionSuccess::OK)
+            }
+            #[cfg(feature = "with-motion")]
+            GCodeValue::G91 => {
+                self.motion_planner
+                    .motion_status()
+                    .set_absolute_positioning(false);
+                Ok(CodeExecutionSuccess::OK)
+            }
+            #[cfg(feature = "with-motion")]
+            // The planner's answer is returned as is: when the position change fills the queue,
+            // it is DEFERRED (answered by the defer task once a slot is freed). Answering OK here
+            // as well gave the host two `ok` for one command
+            GCodeValue::G92(_pos) => Ok(self
+                .motion_planner
+                .plan(channel, &gc, _blocking, &self.event_bus)
+                .await?),
+            #[cfg(feature = "with-motion")]
+            GCodeValue::G94 => Ok(CodeExecutionSuccess::OK),
+            // Laser/spindle and coolant: queued with the motion
+            GCodeValue::M3(p) => {
+                let power = Self::power_percent(p.s);
+                self.queue_tool_actions(channel, gc.order_num, hwa::controllers::ToolActions {
+                    cutter: Some(hwa::controllers::CutterState::Clockwise(power)),
+                    ..hwa::controllers::ToolActions::NONE
+                })
+                .await
+            }
+            GCodeValue::M4(p) => {
+                let power = Self::power_percent(p.s);
+                self.queue_tool_actions(channel, gc.order_num, hwa::controllers::ToolActions {
+                    cutter: Some(hwa::controllers::CutterState::CounterClockwise(power)),
+                    ..hwa::controllers::ToolActions::NONE
+                })
+                .await
+            }
+            GCodeValue::M5 => {
+                self.queue_tool_actions(channel, gc.order_num, hwa::controllers::ToolActions {
+                    cutter: Some(hwa::controllers::CutterState::Off),
+                    ..hwa::controllers::ToolActions::NONE
+                })
+                .await
+            }
+            GCodeValue::M7 => {
+                self.queue_tool_actions(channel, gc.order_num, hwa::controllers::ToolActions {
+                    coolant_mist: Some(true),
+                    ..hwa::controllers::ToolActions::NONE
+                })
+                .await
+            }
+            GCodeValue::M8 => {
+                self.queue_tool_actions(channel, gc.order_num, hwa::controllers::ToolActions {
+                    coolant_flood: Some(true),
+                    ..hwa::controllers::ToolActions::NONE
+                })
+                .await
+            }
+            GCodeValue::M9 => {
+                self.queue_tool_actions(channel, gc.order_num, hwa::controllers::ToolActions {
+                    coolant_mist: Some(false),
+                    coolant_flood: Some(false),
+                    ..hwa::controllers::ToolActions::NONE
+                })
+                .await
+            }
+            GCodeValue::M73(_p) => {
+                #[cfg(feature = "with-print-job")]
+                {
+                    let percent = _p.p.map(|v| v.int().clamp(0, 100) as u8);
+                    let remaining = _p.r.map(|v| v.int().clamp(0, i64::from(u32::MAX - 1)) as u32);
+                    if percent.is_none() && remaining.is_none() {
+                        self.write_progress(channel).await;
+                    } else {
+                        hwa::controllers::JOB_PROGRESS.set_slicer_progress(percent, remaining);
+                    }
+                }
+                Ok(CodeExecutionSuccess::OK)
+            }
+            #[cfg(feature = "with-motion")]
+            GCodeValue::M82 => {
+                self.motion_planner
+                    .motion_status()
+                    .set_relative_extrusion(false);
+                Ok(CodeExecutionSuccess::OK)
+            }
+            #[cfg(feature = "with-motion")]
+            GCodeValue::M83 => {
+                self.motion_planner
+                    .motion_status()
+                    .set_relative_extrusion(true);
+                Ok(CodeExecutionSuccess::OK)
+            }
+            GCodeValue::M105 => {
+                // Hosts poll M105 every few seconds, also while moving or homing. The report is
+                // built in a stack buffer with integer arithmetic (no heap, no float formatting
+                // machinery), which matters on FPU-less cores (e.g. the Cortex-M0+ of the SKR)
+                let mut report = LineBuf::<M105_CAPACITY>::new();
+                report.push_str("ok");
+                self.push_temperatures(&mut report).await;
+                report.push_str("\n");
+                let _ = self.write(channel, report.as_str()).await;
+                Ok(CodeExecutionSuccess::CONSUMED)
+            }
+            // Available with any fan. The layer fan (P0) of a machine without it is ignored (sliced
+            // files always set it: the job must go on), an unknown index is rejected. Queued with
+            // the motion (see `queue_tool_actions`)
+            #[cfg(any(feature = "with-fan-layer", feature = "with-fan-extra-1"))]
+            GCodeValue::M106(_fan) => {
+                // No power required (as Marlin): only the duty is set, the fan spins once the ATX
+                // power is on
+                // S in [0, 255] (default: full power) mapped to the PWM scale [0, 100]
+                let _percent = Self::power_percent(_fan.s);
+                #[allow(unused_mut)]
+                let mut actions = hwa::controllers::ToolActions::NONE;
+                match _fan.p.and_then(|v| v.to_i32()).unwrap_or(0) {
+                    #[cfg(feature = "with-fan-layer")]
+                    0 => actions.fan_layer = Some(_percent),
+                    #[cfg(not(feature = "with-fan-layer"))]
+                    0 => hwa::debug!("M106: no layer fan (ignored)"),
+                    #[cfg(feature = "with-fan-extra-1")]
+                    1 => actions.fan_extra1 = Some(_percent),
+                    _ => {
+                        self.write(channel, "echo: M106: unknown fan index\n").await;
+                        return Err(CodeExecutionFailure::ERR);
+                    }
+                }
+                self.queue_tool_actions(channel, gc.order_num, actions).await
+            }
+            #[cfg(any(feature = "with-fan-layer", feature = "with-fan-extra-1"))]
+            GCodeValue::M107 => {
+                // No layer fan: nothing to turn off (sliced files always send it)
+                #[cfg(not(feature = "with-fan-layer"))]
+                hwa::debug!("M107: no layer fan (ignored)");
+                self.queue_tool_actions(channel, gc.order_num, hwa::controllers::ToolActions {
+                    #[cfg(feature = "with-fan-layer")]
+                    fan_layer: Some(0),
+                    ..hwa::controllers::ToolActions::NONE
+                })
+                .await
+            }
+            GCodeValue::M110(_n) => Ok(CodeExecutionSuccess::OK),
+            GCodeValue::M117(_msg) => {
+                // An empty M117 only clears the status: nothing to show (an empty `echo:` line is
+                // popped up as a blank message by the displays)
+                if let Some(msg) = _msg.as_ref().map(|m| m.trim()).filter(|m| !m.is_empty()) {
+                    // Marlin host status notification: the BTT TFT shows it in its status bar
+                    #[cfg(feature = "marlin-compat")]
+                    let prefix = "//action:notification ";
+                    #[cfg(not(feature = "marlin-compat"))]
+                    let prefix = "echo: ";
+                    // Written in pieces: no heap
+                    let _ = self.write(Contract::DISPLAY_CHANNEL, prefix).await;
+                    let _ = self.write(Contract::DISPLAY_CHANNEL, msg).await;
+                    let _ = self.write(Contract::DISPLAY_CHANNEL, "\n").await;
+                }
+                Ok(CodeExecutionSuccess::OK)
+            }
+            GCodeValue::M118(_msg) => {
+                if let Some(msg) = _msg {
+                    let _ = self.write(Contract::HOST_CHANNEL, "echo: ").await;
+                    let _ = self.write(Contract::HOST_CHANNEL, msg.as_str()).await;
+                    let _ = self.write(Contract::HOST_CHANNEL, "\n").await;
+                }
+                Ok(CodeExecutionSuccess::OK)
+            }
+            #[cfg(feature = "with-motion")]
+            GCodeValue::M400 => Ok(self
+                .motion_planner
+                .plan(channel, &gc, _blocking, &self.event_bus)
+                .await?),
+            // The rest: out of this future (see `execute_heaters`)
+            _ => self.execute_heaters(channel, gc, _blocking).await,
+        };
+        result
+    }
+
+    /// The heater commands of [Self::execute_here], split from its future: a smaller async state
+    /// machine is noticeably smaller code (the Thumb-1 loads and stores reach only small offsets)
+    #[inline(never)]
+    async fn execute_heaters(&self, channel: CommChannel, gc: &GCodeCmd, _blocking: bool) -> CodeExecutionResult {
+        match &gc.value {
+            // Set hotend temperature
+            // An immediate command
+            #[cfg(feature = "with-hot-end")]
+            GCodeValue::M104(s) => {
+                #[cfg(feature = "with-ps-on")]
+                if !self
+                    .event_bus
+                    .get_status()
+                    .await
+                    .contains(EventFlags::ATX_ON)
+                {
+                    return Err(CodeExecutionFailure::PowerRequired);
+                }
+                let val = s.s.map(|v| v.to_f64() as f32).unwrap_or(0.0);
+                let mut h = self.hot_end.lock().await;
+                let max = h.max_target_temp();
+                match h
+                    .set_target_temp(
+                        CommChannel::Internal,
+                        DeferAction::HotEndTemperature,
+                        val,
+                        gc.order_num,
+                        false,
+                    )
+                    .await
+                {
+                    Ok(_) => Ok(CodeExecutionSuccess::OK),
+                    Err(e) => {
+                        drop(h);
+                        Err(self.report_heater_error(channel, e, max).await)
+                    }
+                }
+            }
+            // Wait for hot-end temperature
+            // Mostly deferred code
+            #[cfg(feature = "with-hot-end")]
+            GCodeValue::M109(s) => {
+                #[cfg(feature = "with-ps-on")]
+                if !self
+                    .event_bus
+                    .get_status()
+                    .await
+                    .contains(EventFlags::ATX_ON)
+                {
+                    return Err(CodeExecutionFailure::PowerRequired);
+                }
+                let mut he = self.hot_end.lock().await;
+                let max = he.max_target_temp();
+                let result = match (s.s, s.r) {
+                    // M109 R: wait for heating and cooling
+                    (_, Some(r)) => he
+                        .set_target_temp(channel, DeferAction::HotEndTemperature, r.to_f64() as f32, gc.order_num, true)
+                        .await,
+                    // M109 S: wait only when heating
+                    (Some(v), None) => he
+                        .set_target_temp(channel, DeferAction::HotEndTemperature, v.to_f64() as f32, gc.order_num, false)
+                        .await,
+                    // M109: wait for the current target
+                    (None, None) => Ok(he
+                        .ping_subscribe(channel, DeferAction::HotEndTemperature, gc.order_num)
+                        .await),
+                };
+                drop(he);
+                match result {
+                    Ok(true) => Ok(CodeExecutionSuccess::DEFERRED(EventStatus::containing(
+                        EventFlags::HOT_END_TEMP_OK,
+                    ))),
+                    Ok(false) => Ok(CodeExecutionSuccess::OK),
+                    Err(e) => Err(self.report_heater_error(channel, e, max).await),
+                }
+            }
+            // Set hot-bed temperature
+            // An immediate command
+            #[cfg(feature = "with-hot-bed")]
+            GCodeValue::M140(s) => {
+                #[cfg(feature = "with-ps-on")]
+                if !self
+                    .event_bus
+                    .get_status()
+                    .await
+                    .contains(EventFlags::ATX_ON)
+                {
+                    return Err(CodeExecutionFailure::PowerRequired);
+                }
+                let val = s.s.map(|v| v.to_f64() as f32).unwrap_or(0.0);
+                let mut h = self.hot_bed.lock().await;
+                let max = h.max_target_temp();
+                match h
+                    .set_target_temp(
+                        CommChannel::Internal,
+                        DeferAction::HotBedTemperature,
+                        val,
+                        gc.order_num,
+                        false,
+                    )
+                    .await
+                {
+                    Ok(_) => Ok(CodeExecutionSuccess::OK),
+                    Err(e) => {
+                        drop(h);
+                        Err(self.report_heater_error(channel, e, max).await)
+                    }
+                }
+            }
+            // Wait for hot-bed temperature
+            // A normally deferred command
+            #[cfg(feature = "with-hot-bed")]
+            GCodeValue::M190(s) => {
+                #[cfg(feature = "with-ps-on")]
+                if !self
+                    .event_bus
+                    .get_status()
+                    .await
+                    .contains(EventFlags::ATX_ON)
+                {
+                    return Err(CodeExecutionFailure::PowerRequired);
+                }
+                let mut he = self.hot_bed.lock().await;
+                let max = he.max_target_temp();
+                let result = match (s.s, s.r) {
+                    (_, Some(r)) => he
+                        .set_target_temp(channel, DeferAction::HotBedTemperature, r.to_f64() as f32, gc.order_num, true)
+                        .await,
+                    (Some(v), None) => he
+                        .set_target_temp(channel, DeferAction::HotBedTemperature, v.to_f64() as f32, gc.order_num, false)
+                        .await,
+                    (None, None) => Ok(he
+                        .ping_subscribe(channel, DeferAction::HotBedTemperature, gc.order_num)
+                        .await),
+                };
+                drop(he);
+                match result {
+                    Ok(true) => Ok(CodeExecutionSuccess::DEFERRED(EventStatus::containing(
+                        EventFlags::HOT_BED_TEMP_OK,
+                    ))),
+                    Ok(false) => Ok(CodeExecutionSuccess::OK),
+                    Err(e) => Err(self.report_heater_error(channel, e, max).await),
+                }
+            }
+            #[cfg(feature = "with-hot-end")]
+            GCodeValue::M301(pid) => {
+                let f = |v: Option<math::Real>| v.map(|x| x.to_f64() as f32);
+                self.hot_end.lock().await.set_pid(f(pid.p), f(pid.i), f(pid.d));
+                Ok(CodeExecutionSuccess::OK)
+            }
+            #[cfg(feature = "with-hot-bed")]
+            GCodeValue::M304(pid) => {
+                let f = |v: Option<math::Real>| v.map(|x| x.to_f64() as f32);
+                self.hot_bed.lock().await.set_pid(f(pid.p), f(pid.i), f(pid.d));
+                Ok(CodeExecutionSuccess::OK)
+            }
+            #[cfg(all(feature = "with-hot-end", feature = "with-e-axis"))]
+            GCodeValue::M302(p) => {
+                match (p.s, p.p) {
+                    (None, None) => {
+                        let msg = match self.cold_extrusion_min_temp() {
+                            Some(t) => LineBuf::<128>::from_fmt(format_args!(
+                                "echo: Cold extrudes are disabled (min temp {:?}C)\n",
+                                math::Real::from_f32(t)
+                            )),
+                            None => LineBuf::<128>::from_fmt(format_args!("echo: Cold extrudes are enabled\n")),
+                        };
+                        self.write(channel, msg.as_str()).await;
+                    }
+                    (s, p) => {
+                        if let Some(s) = s {
+                            COLD_EXTRUSION_MIN_TEMP.store(
+                                (s.to_f64() as f32).max(0.0).to_bits(),
+                                core::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
+                        if let Some(p) = p {
+                            COLD_EXTRUSION_ALLOWED
+                                .store(!p.is_zero(), core::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+                Ok(CodeExecutionSuccess::OK)
+            }
+            // PID autotune (see `heater_controller::autotune`), reported as Marlin does. It runs in
+            // the temperature control loop: a host gets the response (`ok`) once it ends, and can
+            // go on polling the temperatures meanwhile. A print job waits for it
+            #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+            GCodeValue::M303(p) => {
+                self.require_power().await?;
+                let heater = p.e.and_then(|v| v.to_i32()).unwrap_or(0);
+                let mut request = hwa::controllers::AutotuneRequest {
+                    target: 0.0,
+                    cycles: p.c.and_then(|v| v.to_i32()).unwrap_or(5).clamp(3, 20) as u8,
+                    rule: hwa::controllers::TuningRule::ClassicPid,
+                    apply: p.u.is_some_and(|u| !u.is_zero()),
+                    channel,
+                    order_num: gc.order_num,
+                    deferred: !_blocking && !matches!(channel, CommChannel::Internal | CommChannel::Sink),
+                };
+                let target = |default: f32| p.s.map_or(default, |v| v.to_f64() as f32);
+                // Waits (a print job) for the end of the autotune of the heater
+                macro_rules! run {
+                    ($heater:expr) => {{
+                        let mut h = $heater.lock().await;
+                        let max = h.max_target_temp();
+                        let started = h.start_autotune(request).await.map_err(|e| (e, max));
+                        drop(h);
+                        if started.is_ok() {
+                            self.write(channel, "PID Autotune start\n").await;
+                            if !request.deferred {
+                                while $heater.lock().await.is_autotuning() {
+                                    embassy_time::Timer::after_millis(500).await;
+                                }
+                            }
+                        }
+                        started
+                    }};
+                }
+                let result = match heater {
+                    #[cfg(feature = "with-hot-bed")]
+                    -1 => {
+                        request.target = target(70.0);
+                        request.rule = hwa::controllers::TuningRule::NoOvershoot;
+                        run!(self.hot_bed)
+                    }
+                    #[cfg(feature = "with-hot-end")]
+                    0 => {
+                        request.target = target(150.0);
+                        run!(self.hot_end)
+                    }
+                    _ => {
+                        self.write(channel, "PID Autotune failed! Bad heater id\n").await;
+                        return Err(CodeExecutionFailure::ERR);
+                    }
+                };
+                match result {
+                    Ok(()) if request.deferred => Ok(CodeExecutionSuccess::DEFERRED(EventStatus::containing(
+                        EventFlags::NOTHING,
+                    ))),
+                    Ok(()) => Ok(CodeExecutionSuccess::OK),
+                    Err((hwa::controllers::HeaterError::TargetTooHigh, _)) => {
+                        self.write(channel, "PID Autotune failed! Temperature too high\n").await;
+                        Err(CodeExecutionFailure::ERR)
+                    }
+                    Err((e, max)) => Err(self.report_heater_error(channel, e, max).await),
+                }
+            }
+            #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+            GCodeValue::M802 => {
+                // `echo:M802 T R:98765.43 C:24.90 R25:100000.00 beta:3950.00 pullup:4700.00`: what
+                // the ADC measures, and the model that turns it into a temperature
+                macro_rules! report {
+                    ($heater:expr, $name:expr) => {{
+                        let mut h = $heater.lock().await;
+                        let (r, t) = (h.get_current_resistance(), h.get_current_temp());
+                        let (r25, beta, pull_up) = h.thermistor_model();
+                        drop(h);
+                        let mut line = LineBuf::<M802_CAPACITY>::new();
+                        line.push_str("echo:M802 ");
+                        line.push_str($name);
+                        for (key, value) in [(" R:", r), (" C:", t), (" R25:", r25), (" beta:", beta), (" pullup:", pull_up)] {
+                            line.push_str(key);
+                            if value.is_finite() {
+                                line.push_fixed2(value);
+                            } else {
+                                line.push_str("nan");
+                            }
+                        }
+                        line.push_str("\n");
+                        self.write(channel, line.as_str()).await;
+                    }};
+                }
+                #[cfg(feature = "with-hot-end")]
+                report!(self.hot_end, "T");
+                #[cfg(feature = "with-hot-bed")]
+                report!(self.hot_bed, "B");
+                Ok(CodeExecutionSuccess::OK)
+            }
+            _ => self.execute_machine(channel, gc, _blocking).await,
+        }
+    }
+
+    /// The commands of [Self::execute_here] that drive the machine: power, probe, homing, stops
+    /// (see [Self::execute_heaters])
+    #[inline(never)]
+    async fn execute_machine(&self, channel: CommChannel, gc: &GCodeCmd, _blocking: bool) -> CodeExecutionResult {
+        match &gc.value {
+            // The homing: only with `with-homing` (otherwise not implemented: the board does not take
+            // the end-stops)
+            #[cfg(all(feature = "with-motion", feature = "with-homing"))]
             GCodeValue::G28(_) => match self.event_bus.has_flags(EventFlags::HOMING).await {
                 true => Err(CodeExecutionFailure::BUSY),
                 false => {
@@ -1257,12 +2009,6 @@ impl GCodeProcessor {
                     result
                 }
             },
-            #[cfg(feature = "with-motion")]
-            GCodeValue::G29 => Ok(CodeExecutionSuccess::OK),
-            #[cfg(feature = "with-motion")]
-            GCodeValue::G29_1 => Ok(CodeExecutionSuccess::OK),
-            #[cfg(feature = "with-motion")]
-            GCodeValue::G29_2 => Ok(CodeExecutionSuccess::OK),
             #[cfg(all(feature = "with-probe", feature = "with-z-axis"))]
             GCodeValue::G30(_xy) => {
                 #[cfg(feature = "with-x-axis")]
@@ -1354,85 +2100,6 @@ impl GCodeProcessor {
                     .await;
                 Ok(CodeExecutionSuccess::OK)
             }
-            GCodeValue::G80 => Ok(CodeExecutionSuccess::OK),
-            #[cfg(feature = "with-motion")]
-            GCodeValue::G90 => {
-                self.motion_planner
-                    .motion_status()
-                    .set_absolute_positioning(true);
-                Ok(CodeExecutionSuccess::OK)
-            }
-            #[cfg(feature = "with-motion")]
-            GCodeValue::G91 => {
-                self.motion_planner
-                    .motion_status()
-                    .set_absolute_positioning(false);
-                Ok(CodeExecutionSuccess::OK)
-            }
-            #[cfg(feature = "with-motion")]
-            // The planner's answer is returned as is: when the position change fills the queue,
-            // it is DEFERRED (answered by the defer task once a slot is freed). Answering OK here
-            // as well gave the host two `ok` for one command
-            GCodeValue::G92(_pos) => Ok(self
-                .motion_planner
-                .plan(channel, &gc, _blocking, &self.event_bus)
-                .await?),
-            #[cfg(feature = "with-motion")]
-            GCodeValue::G94 => Ok(CodeExecutionSuccess::OK),
-            GCodeValue::M => {
-                for x in GCodeValue::VARIANTS.iter().filter(|x| x.starts_with("M")) {
-                    self.write(channel, "echo: ").await;
-                    self.write(channel, x).await;
-                    self.write(channel, "\n").await;
-                }
-                Ok(CodeExecutionSuccess::OK)
-            }
-            // Laser/spindle and coolant: queued with the motion
-            GCodeValue::M3(p) => {
-                let power = Self::power_percent(p.s);
-                self.queue_tool_actions(channel, gc.order_num, hwa::controllers::ToolActions {
-                    cutter: Some(hwa::controllers::CutterState::Clockwise(power)),
-                    ..hwa::controllers::ToolActions::NONE
-                })
-                .await
-            }
-            GCodeValue::M4(p) => {
-                let power = Self::power_percent(p.s);
-                self.queue_tool_actions(channel, gc.order_num, hwa::controllers::ToolActions {
-                    cutter: Some(hwa::controllers::CutterState::CounterClockwise(power)),
-                    ..hwa::controllers::ToolActions::NONE
-                })
-                .await
-            }
-            GCodeValue::M5 => {
-                self.queue_tool_actions(channel, gc.order_num, hwa::controllers::ToolActions {
-                    cutter: Some(hwa::controllers::CutterState::Off),
-                    ..hwa::controllers::ToolActions::NONE
-                })
-                .await
-            }
-            GCodeValue::M7 => {
-                self.queue_tool_actions(channel, gc.order_num, hwa::controllers::ToolActions {
-                    coolant_mist: Some(true),
-                    ..hwa::controllers::ToolActions::NONE
-                })
-                .await
-            }
-            GCodeValue::M8 => {
-                self.queue_tool_actions(channel, gc.order_num, hwa::controllers::ToolActions {
-                    coolant_flood: Some(true),
-                    ..hwa::controllers::ToolActions::NONE
-                })
-                .await
-            }
-            GCodeValue::M9 => {
-                self.queue_tool_actions(channel, gc.order_num, hwa::controllers::ToolActions {
-                    coolant_mist: Some(false),
-                    coolant_flood: Some(false),
-                    ..hwa::controllers::ToolActions::NONE
-                })
-                .await
-            }
             GCodeValue::M37(t) => {
                 let dry_run_set = !t.s.unwrap_or(math::ZERO).is_zero();
                 let _ = self
@@ -1447,19 +2114,6 @@ impl GCodeProcessor {
                     let _ = self.write(channel, "echo: DRY_RUN mode enabled\n").await;
                 } else {
                     let _ = self.write(channel, "echo: DRY_RUN mode disabled\n").await;
-                }
-                Ok(CodeExecutionSuccess::OK)
-            }
-            GCodeValue::M73(_p) => {
-                #[cfg(feature = "with-print-job")]
-                {
-                    let percent = _p.p.map(|v| v.int().clamp(0, 100) as u8);
-                    let remaining = _p.r.map(|v| v.int().clamp(0, i64::from(u32::MAX - 1)) as u32);
-                    if percent.is_none() && remaining.is_none() {
-                        self.write_progress(channel).await;
-                    } else {
-                        hwa::controllers::JOB_PROGRESS.set_slicer_progress(percent, remaining);
-                    }
                 }
                 Ok(CodeExecutionSuccess::OK)
             }
@@ -1533,20 +2187,6 @@ impl GCodeProcessor {
                 Ok(CodeExecutionSuccess::OK)
             }
             #[cfg(feature = "with-motion")]
-            GCodeValue::M82 => {
-                self.motion_planner
-                    .motion_status()
-                    .set_relative_extrusion(false);
-                Ok(CodeExecutionSuccess::OK)
-            }
-            #[cfg(feature = "with-motion")]
-            GCodeValue::M83 => {
-                self.motion_planner
-                    .motion_status()
-                    .set_relative_extrusion(true);
-                Ok(CodeExecutionSuccess::OK)
-            }
-            #[cfg(feature = "with-motion")]
             GCodeValue::M84 => {
                 // Wait for the queued moves before disabling the steppers (bounded, so that a
                 // stalled motion, e.g. ATX power off, can not block the issuer forever)
@@ -1555,10 +2195,8 @@ impl GCodeProcessor {
                     self.wait_for_motion_idle(),
                 )
                 .await;
+                // Not through the motion driver, which a TMC operation may hold for seconds
                 self.motion_planner
-                    .motion_driver()
-                    .lock()
-                    .await
                     .step_actuator()
                     .disable_steppers(hwa::CoordSel::all_axis());
                 // The next move must enable its drivers again
@@ -1566,11 +2204,395 @@ impl GCodeProcessor {
                 Ok(CodeExecutionSuccess::OK)
             }
             #[cfg(feature = "with-motion")]
+            GCodeValue::M410 => {
+                self.quick_stop().await;
+                Ok(CodeExecutionSuccess::OK)
+            }
+            GCodeValue::M112 => {
+                self.emergency_stop("Emergency stop (M112)").await;
+                Ok(CodeExecutionSuccess::OK)
+            }
+            GCodeValue::M999 => {
+                #[cfg(feature = "with-hot-end")]
+                self.hot_end.lock().await.clear_fault();
+                #[cfg(feature = "with-hot-bed")]
+                self.hot_bed.lock().await.clear_fault();
+                self.event_bus
+                    .publish_event(EventStatus::not_containing(EventFlags::SYS_ALARM))
+                    .await;
+                #[cfg(feature = "with-motion")]
+                if !self
+                    .motion_planner
+                    .motion_status()
+                    .get_last_planned_position()
+                    .is_set
+                {
+                    self.write(channel, "echo: Resumed. Homing (G28) is required\n").await;
+                }
+                Ok(CodeExecutionSuccess::OK)
+            }
+            _ => self.execute_settings(channel, gc, _blocking).await,
+        }
+    }
+
+    /// The settings commands of [Self::execute_here] (see [Self::execute_heaters])
+    #[inline(never)]
+    async fn execute_settings(&self, channel: CommChannel, gc: &GCodeCmd, _blocking: bool) -> CodeExecutionResult {
+        match &gc.value {
+            #[cfg(feature = "with-motion")]
             GCodeValue::M92(steps) => {
                 let v: hwa::math::TVector<math::Real> = steps.into();
                 self.motion_planner
                     .motion_config()
                     .update_steps_per_space_unit(&v);
+                Ok(CodeExecutionSuccess::OK)
+            }
+            // Volumetric extrusion (Marlin semantics): `D` sets the filament diameter and enables
+            // it (`D0` disables it), `S` enables or disables it, `L` limits the volumetric flow.
+            // Without words, the settings are reported
+            #[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
+            GCodeValue::M200(p) => {
+                let cfg = self.motion_planner.motion_config();
+                if p.d.is_none() && p.s.is_none() && p.l.is_none() {
+                    self.write(channel, m503_section(false, "", format_args!("{}", M200Setting(cfg.get_volumetric()))).as_str())
+                        .await;
+                    return Ok(CodeExecutionSuccess::OK);
+                }
+                // A single extruder (E0): any other one is reported as invalid (as Marlin)
+                let t = p.t.and_then(|t| t.to_i32()).unwrap_or(0);
+                if t != 0 {
+                    let mut msg = LineBuf::<{ 27 + I32_LEN + 1 }>::new();
+                    msg.push_str("echo:M200 Invalid extruder ");
+                    msg.push_i32(t);
+                    msg.push_str("\n");
+                    self.write(channel, msg.as_str()).await;
+                    return Ok(CodeExecutionSuccess::OK);
+                }
+                let mut v = cfg.get_volumetric();
+                let (mut enable, mut can_enable) = (v.enabled, true);
+                if let Some(d) = p.d {
+                    if d.is_defined_positive() {
+                        v.diameter = d;
+                        enable = true;
+                    } else {
+                        can_enable = false;
+                    }
+                }
+                v.enabled = can_enable && p.s.map_or(enable, |s| !s.is_zero());
+                if let Some(l) = p.l {
+                    if l >= math::ZERO && l <= math::TWENTY {
+                        v.limit = l;
+                    } else {
+                        self.write(channel, "echo:?L value out of range (0-20).\n").await;
+                    }
+                }
+                cfg.set_volumetric(v);
+                Ok(CodeExecutionSuccess::OK)
+            }
+            #[cfg(feature = "with-motion")]
+            GCodeValue::M201(accel) => {
+                let v: hwa::math::TVector<math::Real> = accel.into();
+                self.motion_planner
+                    .motion_config()
+                    .update_max_accel(&v.map_values(|_, x| x.is_defined_positive().then_some(x)));
+                Ok(CodeExecutionSuccess::OK)
+            }
+            #[cfg(feature = "with-motion")]
+            GCodeValue::M203(speed) => {
+                let v: hwa::math::TVector<math::Real> = speed.into();
+                self.motion_planner
+                    .motion_config()
+                    .update_max_speed(&v.map_values(|_, x| x.is_defined_positive().then_some(x)));
+                Ok(CodeExecutionSuccess::OK)
+            }
+            #[cfg(feature = "with-motion")]
+            GCodeValue::M204(accel) => {
+                let positive = |v: Option<math::Real>| v.filter(|x| x.is_defined_positive());
+                let cfg = self.motion_planner.motion_config();
+                if let Some(s) = positive(accel.s) {
+                    cfg.set_print_accel(Some(s));
+                    cfg.set_travel_accel(Some(s));
+                }
+                if let Some(p) = positive(accel.p) {
+                    cfg.set_print_accel(Some(p));
+                }
+                if let Some(t) = positive(accel.t) {
+                    cfg.set_travel_accel(Some(t));
+                }
+                if let Some(r) = positive(accel.r) {
+                    cfg.set_retract_accel(Some(r));
+                }
+                Ok(CodeExecutionSuccess::OK)
+            }
+            GCodeValue::M205(_param) => {
+                // X (or Y): the largest velocity change at a corner, as Marlin's classic jerk
+                #[cfg(feature = "with-motion")]
+                {
+                    let v: hwa::math::TVector<math::Real> = _param.into();
+                    if let Some(dv) = v
+                        .get_coord(hwa::CoordSel::X)
+                        .or(v.get_coord(hwa::CoordSel::Y))
+                        .filter(|dv| !(*dv < math::ZERO))
+                    {
+                        self.motion_planner.motion_config().set_corner_speed_change(dv);
+                    }
+                }
+                Ok(CodeExecutionSuccess::OK)
+            }
+            #[cfg(feature = "with-motion")]
+            GCodeValue::M206(offset) => {
+                // As Marlin: the logical coordinates shift right away (the machine does not move),
+                // and the next homings keep the offset
+                let v: hwa::math::TVector<math::Real> = offset.into();
+                let cfg = self.motion_planner.motion_config();
+                let before = cfg.get_home_offset();
+                cfg.update_home_offset(&v);
+                let delta = cfg.get_home_offset() - before;
+                self.shift_logical_position(gc.order_num, &delta).await;
+                Ok(CodeExecutionSuccess::OK)
+            }
+            #[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
+            GCodeValue::M207(p) => {
+                let cfg = self.motion_planner.motion_config();
+                let mut r = cfg.get_retraction();
+                if let Some(s) = p.s {
+                    r.length = s.abs();
+                }
+                if let Some(f) = p.f.filter(|f| f.is_defined_positive()) {
+                    r.feed_rate = f / math::Real::from_lit(60, 0);
+                }
+                if let Some(z) = p.z {
+                    r.z_hop = z.abs();
+                }
+                cfg.set_retraction(r);
+                Ok(CodeExecutionSuccess::OK)
+            }
+            #[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
+            GCodeValue::M208(p) => {
+                let cfg = self.motion_planner.motion_config();
+                let mut r = cfg.get_retraction();
+                if let Some(s) = p.s {
+                    r.recover_extra = s;
+                }
+                if let Some(f) = p.f.filter(|f| f.is_defined_positive()) {
+                    r.recover_feed_rate = f / math::Real::from_lit(60, 0);
+                }
+                cfg.set_retraction(r);
+                Ok(CodeExecutionSuccess::OK)
+            }
+            #[cfg(feature = "with-eeprom")]
+            GCodeValue::M500 => match crate::processing::settings_store::store(self).await {
+                Ok((size, crc)) => {
+                    let msg = LineBuf::<128>::from_fmt(format_args!("echo:Settings Stored ({} bytes; crc {})\n", size, crc));
+                    self.write(channel, msg.as_str()).await;
+                    Ok(CodeExecutionSuccess::OK)
+                }
+                Err(e) => {
+                    let msg = LineBuf::<128>::from_fmt(format_args!("echo:EEPROM error: {}\n", e.description()));
+                    self.write(channel, msg.as_str()).await;
+                    Err(CodeExecutionFailure::ERR)
+                }
+            },
+            #[cfg(feature = "with-eeprom")]
+            GCodeValue::M501 => match crate::processing::settings_store::retrieve(self).await {
+                Ok((size, crc)) => {
+                    let msg = LineBuf::<128>::from_fmt(format_args!(
+                        "echo:Stored settings retrieved ({} bytes; crc {})\n",
+                        size,
+                        crc
+                    ));
+                    self.write(channel, msg.as_str()).await;
+                    Ok(CodeExecutionSuccess::OK)
+                }
+                Err(e) => {
+                    let msg = LineBuf::<128>::from_fmt(format_args!("echo:EEPROM error: {}\n", e.description()));
+                    self.write(channel, msg.as_str()).await;
+                    Err(CodeExecutionFailure::ERR)
+                }
+            },
+            GCodeValue::M502 => {
+                // Restore the default settings
+                #[cfg(feature = "with-motion")]
+                self.motion_planner.motion_config().apply_defaults();
+                #[cfg(feature = "with-hot-end")]
+                self.hot_end.lock().await.reset_pid();
+                #[cfg(feature = "with-hot-bed")]
+                self.hot_bed.lock().await.reset_pid();
+                #[cfg(all(feature = "with-hot-end", feature = "with-e-axis"))]
+                {
+                    COLD_EXTRUSION_MIN_TEMP.store(
+                        <Contract as HwiContract>::EXTRUDE_MIN_TEMP.to_bits(),
+                        core::sync::atomic::Ordering::Relaxed,
+                    );
+                    COLD_EXTRUSION_ALLOWED.store(false, core::sync::atomic::Ordering::Relaxed);
+                }
+                // The drivers are configured again (by their task) with the defaults. Waited for
+                // (bounded) when they can be configured (powered, not in alarm mode)
+                #[cfg(feature = "with-trinamic")]
+                {
+                    crate::tasks::task_trinamic::request_configuration();
+                    self.event_bus
+                        .publish_event(EventStatus::not_containing(EventFlags::TMC_OK))
+                        .await;
+                    if self.require_power().await.is_ok()
+                        && !self.event_bus.has_flags(EventFlags::SYS_ALARM).await
+                        && crate::helpers::wait_for_flags_timeout(
+                            &self.event_bus,
+                            EventFlags::TMC_OK,
+                            embassy_time::Duration::from_millis(crate::helpers::MOTION_READY_TIMEOUT_MS),
+                        )
+                        .await
+                        .is_err()
+                    {
+                        self.write(channel, "echo: M502 Trinamic init failed\n").await;
+                    }
+                }
+                self.write(channel, "echo: Hardcoded Default Settings Loaded\n").await;
+                Ok(CodeExecutionSuccess::OK)
+            }
+            #[cfg(feature = "with-motion")]
+            GCodeValue::M862_1 => Ok(CodeExecutionSuccess::OK),
+            #[cfg(feature = "with-motion")]
+            GCodeValue::M862_3 => Ok(CodeExecutionSuccess::OK),
+            #[cfg(all(feature = "with-motion", not(feature = "with-pressure-advance")))]
+            GCodeValue::M900 | GCodeValue::M572 => Ok(CodeExecutionSuccess::OK),
+            // Input shaping (Marlin's semantics): `F` sets the frequency (0 disables it, else 20 Hz
+            // or above), `D` the damping ratio (0 to 0.5), `T` the type (0 ZV, 1 EI, 2 MZV, 3 ZVD),
+            // of the axes given (`X`, `Y`; both without them). Without values, they are reported.
+            // Applied from the next stop (see `motion::input_shaping`)
+            #[cfg(all(feature = "with-motion", feature = "with-input-shaping"))]
+            GCodeValue::M593(p) => {
+                use crate::motion::{ShaperConfig, ShaperKind};
+                let cfg = self.motion_planner.motion_config();
+                let mut shapers = cfg.get_input_shaping();
+                if p.d.is_none() && p.f.is_none() && p.t.is_none() {
+                    for (k, axis) in ["X", "Y"].into_iter().enumerate() {
+                        let section = m503_section(k == 0, "Input Shaping:", format_args!("{}", M593Setting(axis, shapers[k])));
+                        self.write(channel, section.as_str()).await;
+                    }
+                    return Ok(CodeExecutionSuccess::OK);
+                }
+                let axes = match (p.x.is_some(), p.y.is_some()) {
+                    (false, false) => [true, true],
+                    (x, y) => [x, y],
+                };
+                let mut set = |apply: &dyn Fn(&mut ShaperConfig)| {
+                    for (k, shaper) in shapers.iter_mut().enumerate() {
+                        if axes[k] {
+                            apply(shaper);
+                        }
+                    }
+                };
+                if let Some(d) = p.d {
+                    match ShaperConfig::is_valid_damping(d) {
+                        true => set(&|s| s.damping = d),
+                        false => self.write(channel, "echo:?Zeta (D) value out of range (0-0.5)\n").await,
+                    }
+                }
+                if let Some(f) = p.f {
+                    match ShaperConfig::is_valid_frequency(f) {
+                        true => set(&|s| s.frequency = f),
+                        false => {
+                            self.write(channel, "echo:?Frequency (F) must be greater than 20.00 or 0 to disable\n")
+                                .await
+                        }
+                    }
+                }
+                if let Some(t) = p.t {
+                    match t.to_i32().and_then(ShaperKind::from_index) {
+                        Some(kind) => set(&|s| s.kind = kind),
+                        None => self.write(channel, "echo:?Type (T) value out of range (0-3)\n").await,
+                    }
+                }
+                cfg.set_input_shaping(shapers);
+                Ok(CodeExecutionSuccess::OK)
+            }
+            // Pressure advance (Marlin's linear advance): `K` sets the factor (seconds, 0 disables
+            // it, 0 to 10 as Marlin). Without `K`, it is reported
+            #[cfg(all(feature = "with-motion", feature = "with-pressure-advance"))]
+            GCodeValue::M900(p) => {
+                self.pressure_advance(channel, p.k, p.t, "echo:?K value out of range (0-10).\n", "echo:?T value out of range.\n")
+                    .await
+            }
+            // Pressure advance as RepRapFirmware and Prusa: `S` is the same factor as `M900 K`, `D`
+            // the extruder (0 only). Prusa's smoothing time (`W`) is not modelled: ignored
+            #[cfg(all(feature = "with-motion", feature = "with-pressure-advance"))]
+            GCodeValue::M572(p) => {
+                self.pressure_advance(channel, p.s, p.d, "echo:?S value out of range (0-10).\n", "echo:?D value out of range.\n")
+                    .await
+            }
+            #[cfg(all(feature = "with-motion", not(feature = "with-trinamic")))]
+            GCodeValue::M907 => Ok(CodeExecutionSuccess::OK),
+            // Run current of the Trinamic drivers (mA RMS, as Prusa's firmware; Marlin's M906): the
+            // axes given (positive values; above the full scale of the driver, it saturates).
+            // Applied right away, as Marlin and Prusa (the motion is not waited for), when the
+            // drivers are configured; otherwise from their next configuration. Without values,
+            // reported. In `M503`/`M500`, reset by `M502`
+            #[cfg(all(feature = "with-motion", feature = "with-trinamic"))]
+            GCodeValue::M907(coord) => {
+                let cfg = self.motion_planner.motion_config();
+                let words: hwa::math::TVector<math::Real> = coord.into();
+                let mut axes = hwa::CoordSel::empty();
+                let mut currents = hwa::math::TVector::<u16>::new();
+                words.foreach_values(|axis, ma| {
+                    axes.set(axis, true);
+                    if ma.is_defined_positive() {
+                        currents.set_coord(axis, Some(ma.round().int().clamp(1, u16::MAX as i64) as u16));
+                    }
+                });
+                if axes.is_empty() {
+                    let msg = LineBuf::<M503_LINE_CAPACITY>::from_fmt(format_args!(
+                        "echo:M907 {}\n",
+                        CurrentWords(cfg.get_motor_current_ma())
+                    ));
+                    self.write(channel, msg.as_str()).await;
+                    return Ok(CodeExecutionSuccess::OK);
+                }
+                cfg.update_motor_current_ma(&currents);
+                if !self.apply_motor_currents(axes).await {
+                    self.write(channel, "echo: M907 Trinamic current not applied\n").await;
+                }
+                Ok(CodeExecutionSuccess::OK)
+            }
+            _ => self.execute_reports(channel, gc, _blocking).await,
+        }
+    }
+
+    /// The reporting commands of [Self::execute_here] (see [Self::execute_heaters])
+    #[inline(never)]
+    async fn execute_reports(&self, channel: CommChannel, gc: &GCodeCmd, _blocking: bool) -> CodeExecutionResult {
+        match &gc.value {
+            #[cfg(feature = "grbl-compat")]
+            GCodeValue::GRBLCmd => {
+                for piece in [
+                    "[VER:1.1 ",
+                    Contract::FIRMWARE_NAME,
+                    " v",
+                    Contract::FIRMWARE_VERSION,
+                    ":]\n[MSG: Machine: ",
+                    Contract::MACHINE_BOARD,
+                    " ",
+                    Contract::MACHINE_TYPE,
+                    "]\n",
+                ] {
+                    self.write(channel, piece).await;
+                }
+                Ok(CodeExecutionSuccess::OK)
+            }
+            GCodeValue::G => {
+                for x in GCodeValue::VARIANTS.iter().filter(|x| x.starts_with("G")) {
+                    self.write(channel, "echo: ").await;
+                    self.write(channel, x).await;
+                    self.write(channel, "\n").await;
+                }
+                Ok(CodeExecutionSuccess::OK)
+            }
+            GCodeValue::M => {
+                for x in GCodeValue::VARIANTS.iter().filter(|x| x.starts_with("M")) {
+                    self.write(channel, "echo: ").await;
+                    self.write(channel, x).await;
+                    self.write(channel, "\n").await;
+                }
                 Ok(CodeExecutionSuccess::OK)
             }
             GCodeValue::M100 => {
@@ -1614,126 +2636,6 @@ impl GCodeProcessor {
                 self.write(channel, "\n").await;
                 Ok(CodeExecutionSuccess::OK)
             }
-            // Set hotend temperature
-            // An immediate command
-            #[cfg(feature = "with-hot-end")]
-            GCodeValue::M104(s) => {
-                #[cfg(feature = "with-ps-on")]
-                if !self
-                    .event_bus
-                    .get_status()
-                    .await
-                    .contains(EventFlags::ATX_ON)
-                {
-                    return Err(CodeExecutionFailure::PowerRequired);
-                }
-                let val = s.s.map(|v| v.to_f64() as f32).unwrap_or(0.0);
-                let mut h = self.hot_end.lock().await;
-                let max = h.max_target_temp();
-                match h
-                    .set_target_temp(
-                        CommChannel::Internal,
-                        DeferAction::HotEndTemperature,
-                        val,
-                        gc.order_num,
-                        false,
-                    )
-                    .await
-                {
-                    Ok(_) => Ok(CodeExecutionSuccess::OK),
-                    Err(e) => {
-                        drop(h);
-                        Err(self.report_heater_error(channel, e, max).await)
-                    }
-                }
-            }
-            GCodeValue::M105 => {
-                // Hosts poll M105 every few seconds, also while moving or homing. The report is
-                // built in a stack buffer with integer arithmetic (no heap, no float formatting
-                // machinery), which matters on FPU-less cores (e.g. the Cortex-M0+ of the SKR)
-                let mut report = LineBuf::<M105_CAPACITY>::new();
-                report.push_str("ok");
-                self.push_temperatures(&mut report).await;
-                report.push_str("\n");
-                let _ = self.write(channel, report.as_str()).await;
-                Ok(CodeExecutionSuccess::CONSUMED)
-            }
-            // Available with any fan. The layer fan (P0) of a machine without it is ignored (sliced
-            // files always set it: the job must go on), an unknown index is rejected. Queued with
-            // the motion (see `queue_tool_actions`)
-            #[cfg(any(feature = "with-fan-layer", feature = "with-fan-extra-1"))]
-            GCodeValue::M106(_fan) => {
-                // No power required (as Marlin): only the duty is set, the fan spins once the ATX
-                // power is on
-                // S in [0, 255] (default: full power) mapped to the PWM scale [0, 100]
-                let _percent = Self::power_percent(_fan.s);
-                #[allow(unused_mut)]
-                let mut actions = hwa::controllers::ToolActions::NONE;
-                match _fan.p.and_then(|v| v.to_i32()).unwrap_or(0) {
-                    #[cfg(feature = "with-fan-layer")]
-                    0 => actions.fan_layer = Some(_percent),
-                    #[cfg(not(feature = "with-fan-layer"))]
-                    0 => hwa::debug!("M106: no layer fan (ignored)"),
-                    #[cfg(feature = "with-fan-extra-1")]
-                    1 => actions.fan_extra1 = Some(_percent),
-                    _ => {
-                        self.write(channel, "echo: M106: unknown fan index\n").await;
-                        return Err(CodeExecutionFailure::ERR);
-                    }
-                }
-                self.queue_tool_actions(channel, gc.order_num, actions).await
-            }
-            #[cfg(any(feature = "with-fan-layer", feature = "with-fan-extra-1"))]
-            GCodeValue::M107 => {
-                // No layer fan: nothing to turn off (sliced files always send it)
-                #[cfg(not(feature = "with-fan-layer"))]
-                hwa::debug!("M107: no layer fan (ignored)");
-                self.queue_tool_actions(channel, gc.order_num, hwa::controllers::ToolActions {
-                    #[cfg(feature = "with-fan-layer")]
-                    fan_layer: Some(0),
-                    ..hwa::controllers::ToolActions::NONE
-                })
-                .await
-            }
-            // Wait for hot-end temperature
-            // Mostly deferred code
-            #[cfg(feature = "with-hot-end")]
-            GCodeValue::M109(s) => {
-                #[cfg(feature = "with-ps-on")]
-                if !self
-                    .event_bus
-                    .get_status()
-                    .await
-                    .contains(EventFlags::ATX_ON)
-                {
-                    return Err(CodeExecutionFailure::PowerRequired);
-                }
-                let mut he = self.hot_end.lock().await;
-                let max = he.max_target_temp();
-                let result = match (s.s, s.r) {
-                    // M109 R: wait for heating and cooling
-                    (_, Some(r)) => he
-                        .set_target_temp(channel, DeferAction::HotEndTemperature, r.to_f64() as f32, gc.order_num, true)
-                        .await,
-                    // M109 S: wait only when heating
-                    (Some(v), None) => he
-                        .set_target_temp(channel, DeferAction::HotEndTemperature, v.to_f64() as f32, gc.order_num, false)
-                        .await,
-                    // M109: wait for the current target
-                    (None, None) => Ok(he
-                        .ping_subscribe(channel, DeferAction::HotEndTemperature, gc.order_num)
-                        .await),
-                };
-                drop(he);
-                match result {
-                    Ok(true) => Ok(CodeExecutionSuccess::DEFERRED(EventStatus::containing(
-                        EventFlags::HOT_END_TEMP_OK,
-                    ))),
-                    Ok(false) => Ok(CodeExecutionSuccess::OK),
-                    Err(e) => Err(self.report_heater_error(channel, e, max).await),
-                }
-            }
-            GCodeValue::M110(_n) => Ok(CodeExecutionSuccess::OK),
             #[cfg(feature = "with-motion")]
             GCodeValue::M114 => {
                 let _pos: hwa::controllers::Position = self
@@ -1861,36 +2763,14 @@ impl GCodeProcessor {
                 let _ = self.write(channel, "\n").await;
                 Ok(CodeExecutionSuccess::OK)
             }
-            GCodeValue::M117(_msg) => {
-                // An empty M117 only clears the status: nothing to show (an empty `echo:` line is
-                // popped up as a blank message by the displays)
-                if let Some(msg) = _msg.as_ref().map(|m| m.trim()).filter(|m| !m.is_empty()) {
-                    // Marlin host status notification: the BTT TFT shows it in its status bar
-                    #[cfg(feature = "marlin-compat")]
-                    let prefix = "//action:notification ";
-                    #[cfg(not(feature = "marlin-compat"))]
-                    let prefix = "echo: ";
-                    // Written in pieces: no heap
-                    let _ = self.write(Contract::DISPLAY_CHANNEL, prefix).await;
-                    let _ = self.write(Contract::DISPLAY_CHANNEL, msg).await;
-                    let _ = self.write(Contract::DISPLAY_CHANNEL, "\n").await;
-                }
-                Ok(CodeExecutionSuccess::OK)
-            }
-            GCodeValue::M118(_msg) => {
-                if let Some(msg) = _msg {
-                    let _ = self.write(Contract::HOST_CHANNEL, "echo: ").await;
-                    let _ = self.write(Contract::HOST_CHANNEL, msg.as_str()).await;
-                    let _ = self.write(Contract::HOST_CHANNEL, "\n").await;
-                }
-                Ok(CodeExecutionSuccess::OK)
-            }
-            #[cfg(feature = "with-motion")]
+            // The end-stops: only when the board takes them (`with-endstops`)
+            #[cfg(all(feature = "with-motion", feature = "with-endstops"))]
             GCodeValue::M119 => {
-                // A disabled axis has no end-stop: reported as not triggered
-                let mg = self.motion_planner.motion_driver().lock().await;
+                // A disabled axis has no end-stop: reported as not triggered. Not through the
+                // motion driver, which a TMC operation may hold for seconds
+                let step_actuator = self.motion_planner.step_actuator();
                 #[allow(unused_variables)]
-                let triggered = |c: hwa::CoordSel| mg.step_actuator.end_stop_triggered(c);
+                let triggered = |c: hwa::CoordSel| step_actuator.end_stop_triggered(c);
                 #[cfg(feature = "with-x-axis")]
                 let x_endstop = triggered(hwa::CoordSel::X);
                 #[cfg(not(feature = "with-x-axis"))]
@@ -1903,7 +2783,6 @@ impl GCodeProcessor {
                 let z_endstop = triggered(hwa::CoordSel::Z);
                 #[cfg(not(feature = "with-z-axis"))]
                 let z_endstop = false;
-                drop(mg);
                 // Marlin format: hosts and displays (BTT TFT) parse it
                 #[cfg(feature = "marlin-compat")]
                 {
@@ -1932,175 +2811,6 @@ impl GCodeProcessor {
                 }
                 Ok(CodeExecutionSuccess::OK)
             }
-            // Set hot-bed temperature
-            // An immediate command
-            #[cfg(feature = "with-hot-bed")]
-            GCodeValue::M140(s) => {
-                #[cfg(feature = "with-ps-on")]
-                if !self
-                    .event_bus
-                    .get_status()
-                    .await
-                    .contains(EventFlags::ATX_ON)
-                {
-                    return Err(CodeExecutionFailure::PowerRequired);
-                }
-                let val = s.s.map(|v| v.to_f64() as f32).unwrap_or(0.0);
-                let mut h = self.hot_bed.lock().await;
-                let max = h.max_target_temp();
-                match h
-                    .set_target_temp(
-                        CommChannel::Internal,
-                        DeferAction::HotBedTemperature,
-                        val,
-                        gc.order_num,
-                        false,
-                    )
-                    .await
-                {
-                    Ok(_) => Ok(CodeExecutionSuccess::OK),
-                    Err(e) => {
-                        drop(h);
-                        Err(self.report_heater_error(channel, e, max).await)
-                    }
-                }
-            }
-            // Wait for hot-bed temperature
-            // A normally deferred command
-            #[cfg(feature = "with-hot-bed")]
-            GCodeValue::M190(s) => {
-                #[cfg(feature = "with-ps-on")]
-                if !self
-                    .event_bus
-                    .get_status()
-                    .await
-                    .contains(EventFlags::ATX_ON)
-                {
-                    return Err(CodeExecutionFailure::PowerRequired);
-                }
-                let mut he = self.hot_bed.lock().await;
-                let max = he.max_target_temp();
-                let result = match (s.s, s.r) {
-                    (_, Some(r)) => he
-                        .set_target_temp(channel, DeferAction::HotBedTemperature, r.to_f64() as f32, gc.order_num, true)
-                        .await,
-                    (Some(v), None) => he
-                        .set_target_temp(channel, DeferAction::HotBedTemperature, v.to_f64() as f32, gc.order_num, false)
-                        .await,
-                    (None, None) => Ok(he
-                        .ping_subscribe(channel, DeferAction::HotBedTemperature, gc.order_num)
-                        .await),
-                };
-                drop(he);
-                match result {
-                    Ok(true) => Ok(CodeExecutionSuccess::DEFERRED(EventStatus::containing(
-                        EventFlags::HOT_BED_TEMP_OK,
-                    ))),
-                    Ok(false) => Ok(CodeExecutionSuccess::OK),
-                    Err(e) => Err(self.report_heater_error(channel, e, max).await),
-                }
-            }
-            // Volumetric extrusion (Marlin semantics): `D` sets the filament diameter and enables
-            // it (`D0` disables it), `S` enables or disables it, `L` limits the volumetric flow.
-            // Without words, the settings are reported
-            #[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
-            GCodeValue::M200(p) => {
-                let cfg = self.motion_planner.motion_config();
-                if p.d.is_none() && p.s.is_none() && p.l.is_none() {
-                    self.write(channel, m503_section(false, "", format_args!("{}", M200Setting(cfg.get_volumetric()))).as_str())
-                        .await;
-                    return Ok(CodeExecutionSuccess::OK);
-                }
-                // A single extruder (E0): any other one is reported as invalid (as Marlin)
-                let t = p.t.and_then(|t| t.to_i32()).unwrap_or(0);
-                if t != 0 {
-                    let mut msg = LineBuf::<{ 27 + I32_LEN + 1 }>::new();
-                    msg.push_str("echo:M200 Invalid extruder ");
-                    msg.push_i32(t);
-                    msg.push_str("\n");
-                    self.write(channel, msg.as_str()).await;
-                    return Ok(CodeExecutionSuccess::OK);
-                }
-                let mut v = cfg.get_volumetric();
-                let (mut enable, mut can_enable) = (v.enabled, true);
-                if let Some(d) = p.d {
-                    if d.is_defined_positive() {
-                        v.diameter = d;
-                        enable = true;
-                    } else {
-                        can_enable = false;
-                    }
-                }
-                v.enabled = can_enable && p.s.map_or(enable, |s| !s.is_zero());
-                if let Some(l) = p.l {
-                    if l >= math::ZERO && l <= math::TWENTY {
-                        v.limit = l;
-                    } else {
-                        self.write(channel, "echo:?L value out of range (0-20).\n").await;
-                    }
-                }
-                cfg.set_volumetric(v);
-                Ok(CodeExecutionSuccess::OK)
-            }
-            #[cfg(feature = "with-motion")]
-            GCodeValue::M201(accel) => {
-                let v: hwa::math::TVector<math::Real> = accel.into();
-                self.motion_planner
-                    .motion_config()
-                    .update_max_accel(&v.map_values(|_, x| x.is_defined_positive().then_some(x)));
-                Ok(CodeExecutionSuccess::OK)
-            }
-            #[cfg(feature = "with-motion")]
-            GCodeValue::M203(speed) => {
-                let v: hwa::math::TVector<math::Real> = speed.into();
-                self.motion_planner
-                    .motion_config()
-                    .update_max_speed(&v.map_values(|_, x| x.is_defined_positive().then_some(x)));
-                Ok(CodeExecutionSuccess::OK)
-            }
-            #[cfg(feature = "with-motion")]
-            GCodeValue::M204(accel) => {
-                let positive = |v: Option<math::Real>| v.filter(|x| x.is_defined_positive());
-                let cfg = self.motion_planner.motion_config();
-                if let Some(s) = positive(accel.s) {
-                    cfg.set_print_accel(Some(s));
-                    cfg.set_travel_accel(Some(s));
-                }
-                if let Some(p) = positive(accel.p) {
-                    cfg.set_print_accel(Some(p));
-                }
-                if let Some(t) = positive(accel.t) {
-                    cfg.set_travel_accel(Some(t));
-                }
-                Ok(CodeExecutionSuccess::OK)
-            }
-            GCodeValue::M205(_param) => {
-                // X (or Y): the largest velocity change at a corner, as Marlin's classic jerk
-                #[cfg(feature = "with-motion")]
-                {
-                    let v: hwa::math::TVector<math::Real> = _param.into();
-                    if let Some(dv) = v
-                        .get_coord(hwa::CoordSel::X)
-                        .or(v.get_coord(hwa::CoordSel::Y))
-                        .filter(|dv| !(*dv < math::ZERO))
-                    {
-                        self.motion_planner.motion_config().set_corner_speed_change(dv);
-                    }
-                }
-                Ok(CodeExecutionSuccess::OK)
-            }
-            #[cfg(feature = "with-motion")]
-            GCodeValue::M206(offset) => {
-                // As Marlin: the logical coordinates shift right away (the machine does not move),
-                // and the next homings keep the offset
-                let v: hwa::math::TVector<math::Real> = offset.into();
-                let cfg = self.motion_planner.motion_config();
-                let before = cfg.get_home_offset();
-                cfg.update_home_offset(&v);
-                let delta = cfg.get_home_offset() - before;
-                self.shift_logical_position(gc.order_num, &delta).await;
-                Ok(CodeExecutionSuccess::OK)
-            }
             #[cfg(feature = "with-motion")]
             GCodeValue::M851(offset) => {
                 let v: hwa::math::TVector<math::Real> = offset.into();
@@ -2124,35 +2834,6 @@ impl GCodeProcessor {
                 }
                 Ok(CodeExecutionSuccess::OK)
             }
-            #[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
-            GCodeValue::M207(p) => {
-                let cfg = self.motion_planner.motion_config();
-                let mut r = cfg.get_retraction();
-                if let Some(s) = p.s {
-                    r.length = s.abs();
-                }
-                if let Some(f) = p.f.filter(|f| f.is_defined_positive()) {
-                    r.feed_rate = f / math::Real::from_lit(60, 0);
-                }
-                if let Some(z) = p.z {
-                    r.z_hop = z.abs();
-                }
-                cfg.set_retraction(r);
-                Ok(CodeExecutionSuccess::OK)
-            }
-            #[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
-            GCodeValue::M208(p) => {
-                let cfg = self.motion_planner.motion_config();
-                let mut r = cfg.get_retraction();
-                if let Some(s) = p.s {
-                    r.recover_extra = s;
-                }
-                if let Some(f) = p.f.filter(|f| f.is_defined_positive()) {
-                    r.recover_feed_rate = f / math::Real::from_lit(60, 0);
-                }
-                cfg.set_retraction(r);
-                Ok(CodeExecutionSuccess::OK)
-            }
             GCodeValue::M211(_s) => {
                 // M211 S<0|1>: soft end-stops off/on (on by default: moves are clipped to the
                 // travel of the axes, shifted by the M206 offsets). Reported in Marlin format (and
@@ -2170,7 +2851,12 @@ impl GCodeProcessor {
                     msg.push_str(if status.soft_endstops() { "On" } else { "Off" });
                     for (label, v) in [("  Min:", &min), ("  Max:", &max)] {
                         msg.push_str(label);
-                        for (name, c) in [(" X", v.x), (" Y", v.y), (" Z", v.z)] {
+                        for (name, c) in [
+                            (" X", v.x),
+                            (" Y", v.y),
+                            #[cfg(feature = "with-z-axis")]
+                            (" Z", v.z),
+                        ] {
                             msg.push_str(name);
                             msg.push_fixed2(c.unwrap_or(math::ZERO).to_f64() as f32);
                         }
@@ -2242,213 +2928,6 @@ impl GCodeProcessor {
                 let _ = _args;
                 Ok(CodeExecutionSuccess::OK)
             }
-            #[cfg(feature = "with-hot-end")]
-            GCodeValue::M301(pid) => {
-                let f = |v: Option<math::Real>| v.map(|x| x.to_f64() as f32);
-                self.hot_end.lock().await.set_pid(f(pid.p), f(pid.i), f(pid.d));
-                Ok(CodeExecutionSuccess::OK)
-            }
-            #[cfg(feature = "with-hot-bed")]
-            GCodeValue::M304(pid) => {
-                let f = |v: Option<math::Real>| v.map(|x| x.to_f64() as f32);
-                self.hot_bed.lock().await.set_pid(f(pid.p), f(pid.i), f(pid.d));
-                Ok(CodeExecutionSuccess::OK)
-            }
-            #[cfg(all(feature = "with-hot-end", feature = "with-e-axis"))]
-            GCodeValue::M302(p) => {
-                match (p.s, p.p) {
-                    (None, None) => {
-                        let msg = match self.cold_extrusion_min_temp() {
-                            Some(t) => LineBuf::<128>::from_fmt(format_args!(
-                                "echo: Cold extrudes are disabled (min temp {:?}C)\n",
-                                math::Real::from_f32(t)
-                            )),
-                            None => LineBuf::<128>::from_fmt(format_args!("echo: Cold extrudes are enabled\n")),
-                        };
-                        self.write(channel, msg.as_str()).await;
-                    }
-                    (s, p) => {
-                        if let Some(s) = s {
-                            COLD_EXTRUSION_MIN_TEMP.store(
-                                (s.to_f64() as f32).max(0.0).to_bits(),
-                                core::sync::atomic::Ordering::Relaxed,
-                            );
-                        }
-                        if let Some(p) = p {
-                            COLD_EXTRUSION_ALLOWED
-                                .store(!p.is_zero(), core::sync::atomic::Ordering::Relaxed);
-                        }
-                    }
-                }
-                Ok(CodeExecutionSuccess::OK)
-            }
-            // PID autotune (see `heater_controller::autotune`), reported as Marlin does. It runs in
-            // the temperature control loop: a host gets the response (`ok`) once it ends, and can
-            // go on polling the temperatures meanwhile. A print job waits for it
-            #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
-            GCodeValue::M303(p) => {
-                self.require_power().await?;
-                let heater = p.e.and_then(|v| v.to_i32()).unwrap_or(0);
-                let mut request = hwa::controllers::AutotuneRequest {
-                    target: 0.0,
-                    cycles: p.c.and_then(|v| v.to_i32()).unwrap_or(5).clamp(3, 20) as u8,
-                    rule: hwa::controllers::TuningRule::ClassicPid,
-                    apply: p.u.is_some_and(|u| !u.is_zero()),
-                    channel,
-                    order_num: gc.order_num,
-                    deferred: !_blocking && !matches!(channel, CommChannel::Internal | CommChannel::Sink),
-                };
-                let target = |default: f32| p.s.map_or(default, |v| v.to_f64() as f32);
-                // Waits (a print job) for the end of the autotune of the heater
-                macro_rules! run {
-                    ($heater:expr) => {{
-                        let mut h = $heater.lock().await;
-                        let max = h.max_target_temp();
-                        let started = h.start_autotune(request).await.map_err(|e| (e, max));
-                        drop(h);
-                        if started.is_ok() {
-                            self.write(channel, "PID Autotune start\n").await;
-                            if !request.deferred {
-                                while $heater.lock().await.is_autotuning() {
-                                    embassy_time::Timer::after_millis(500).await;
-                                }
-                            }
-                        }
-                        started
-                    }};
-                }
-                let result = match heater {
-                    #[cfg(feature = "with-hot-bed")]
-                    -1 => {
-                        request.target = target(70.0);
-                        request.rule = hwa::controllers::TuningRule::NoOvershoot;
-                        run!(self.hot_bed)
-                    }
-                    #[cfg(feature = "with-hot-end")]
-                    0 => {
-                        request.target = target(150.0);
-                        run!(self.hot_end)
-                    }
-                    _ => {
-                        self.write(channel, "PID Autotune failed! Bad heater id\n").await;
-                        return Err(CodeExecutionFailure::ERR);
-                    }
-                };
-                match result {
-                    Ok(()) if request.deferred => Ok(CodeExecutionSuccess::DEFERRED(EventStatus::containing(
-                        EventFlags::NOTHING,
-                    ))),
-                    Ok(()) => Ok(CodeExecutionSuccess::OK),
-                    Err((hwa::controllers::HeaterError::TargetTooHigh, _)) => {
-                        self.write(channel, "PID Autotune failed! Temperature too high\n").await;
-                        Err(CodeExecutionFailure::ERR)
-                    }
-                    Err((e, max)) => Err(self.report_heater_error(channel, e, max).await),
-                }
-            }
-            #[cfg(feature = "with-motion")]
-            GCodeValue::M400 => Ok(self
-                .motion_planner
-                .plan(channel, &gc, _blocking, &self.event_bus)
-                .await?),
-            #[cfg(feature = "with-motion")]
-            GCodeValue::M410 => {
-                self.quick_stop().await;
-                Ok(CodeExecutionSuccess::OK)
-            }
-            GCodeValue::M112 => {
-                self.emergency_stop("Emergency stop (M112)").await;
-                Ok(CodeExecutionSuccess::OK)
-            }
-            GCodeValue::M999 => {
-                #[cfg(feature = "with-hot-end")]
-                self.hot_end.lock().await.clear_fault();
-                #[cfg(feature = "with-hot-bed")]
-                self.hot_bed.lock().await.clear_fault();
-                self.event_bus
-                    .publish_event(EventStatus::not_containing(EventFlags::SYS_ALARM))
-                    .await;
-                #[cfg(feature = "with-motion")]
-                if !self
-                    .motion_planner
-                    .motion_status()
-                    .get_last_planned_position()
-                    .is_set
-                {
-                    self.write(channel, "echo: Resumed. Homing (G28) is required\n").await;
-                }
-                Ok(CodeExecutionSuccess::OK)
-            }
-            #[cfg(feature = "with-eeprom")]
-            GCodeValue::M500 => match crate::processing::settings_store::store(self).await {
-                Ok((size, crc)) => {
-                    let msg = LineBuf::<128>::from_fmt(format_args!("echo:Settings Stored ({} bytes; crc {})\n", size, crc));
-                    self.write(channel, msg.as_str()).await;
-                    Ok(CodeExecutionSuccess::OK)
-                }
-                Err(e) => {
-                    let msg = LineBuf::<128>::from_fmt(format_args!("echo:EEPROM error: {}\n", e.description()));
-                    self.write(channel, msg.as_str()).await;
-                    Err(CodeExecutionFailure::ERR)
-                }
-            },
-            #[cfg(feature = "with-eeprom")]
-            GCodeValue::M501 => match crate::processing::settings_store::retrieve(self).await {
-                Ok((size, crc)) => {
-                    let msg = LineBuf::<128>::from_fmt(format_args!(
-                        "echo:Stored settings retrieved ({} bytes; crc {})\n",
-                        size,
-                        crc
-                    ));
-                    self.write(channel, msg.as_str()).await;
-                    Ok(CodeExecutionSuccess::OK)
-                }
-                Err(e) => {
-                    let msg = LineBuf::<128>::from_fmt(format_args!("echo:EEPROM error: {}\n", e.description()));
-                    self.write(channel, msg.as_str()).await;
-                    Err(CodeExecutionFailure::ERR)
-                }
-            },
-            GCodeValue::M502 => {
-                // Restore the default settings
-                #[cfg(feature = "with-motion")]
-                self.motion_planner.motion_config().apply_defaults();
-                #[cfg(feature = "with-hot-end")]
-                self.hot_end.lock().await.reset_pid();
-                #[cfg(feature = "with-hot-bed")]
-                self.hot_bed.lock().await.reset_pid();
-                #[cfg(all(feature = "with-hot-end", feature = "with-e-axis"))]
-                {
-                    COLD_EXTRUSION_MIN_TEMP.store(
-                        <Contract as HwiContract>::EXTRUDE_MIN_TEMP.to_bits(),
-                        core::sync::atomic::Ordering::Relaxed,
-                    );
-                    COLD_EXTRUSION_ALLOWED.store(false, core::sync::atomic::Ordering::Relaxed);
-                }
-                // The drivers are configured again (by their task) with the defaults. Waited for
-                // (bounded) when they can be configured (powered, not in alarm mode)
-                #[cfg(feature = "with-trinamic")]
-                {
-                    crate::tasks::task_trinamic::request_configuration();
-                    self.event_bus
-                        .publish_event(EventStatus::not_containing(EventFlags::TMC_OK))
-                        .await;
-                    if self.require_power().await.is_ok()
-                        && !self.event_bus.has_flags(EventFlags::SYS_ALARM).await
-                        && crate::helpers::wait_for_flags_timeout(
-                            &self.event_bus,
-                            EventFlags::TMC_OK,
-                            embassy_time::Duration::from_millis(crate::helpers::MOTION_READY_TIMEOUT_MS),
-                        )
-                        .await
-                        .is_err()
-                    {
-                        self.write(channel, "echo: M502 Trinamic init failed\n").await;
-                    }
-                }
-                self.write(channel, "echo: Hardcoded Default Settings Loaded\n").await;
-                Ok(CodeExecutionSuccess::OK)
-            }
             #[cfg(feature = "with-motion")]
             GCodeValue::M801 => {
                 #[cfg(not(feature = "mcu-bench"))]
@@ -2467,247 +2946,39 @@ impl GCodeProcessor {
             }
             #[cfg(feature = "with-motion")]
             GCodeValue::M800(_param) => {
-                // J: S-curve jerk of the motion axes (the queued moves keep theirs)
-                if let Some(j) = _param.j.filter(|j| j.is_defined_positive()) {
+                // The S-curve jerk (the queued moves keep theirs): J on every motion axis, then
+                // the axis words on each one
+                let axes: hwa::math::TVector<math::Real> = (&_param.axes).into();
+                let set_jerk = _param.j.is_some() || !axes.is_nan_or_zero();
+                if set_jerk {
+                    let positive = |v: &hwa::math::TVector<math::Real>| {
+                        v.map_values(|_, x| x.is_defined_positive().then_some(x))
+                    };
                     let cfg = self.motion_planner.motion_config();
                     let mut jerk = cfg.get_max_jerk();
-                    jerk.assign_if_set(
-                        hwa::CoordSel::motion_relevant_axis(),
-                        &jerk.map_values(|_, _| Some(j)),
-                    );
+                    if let Some(j) = _param.j.filter(|j| j.is_defined_positive()) {
+                        jerk.assign_if_set(
+                            hwa::CoordSel::motion_relevant_axis(),
+                            &jerk.map_values(|_, _| Some(j)),
+                        );
+                    }
+                    jerk.assign_if_set(hwa::CoordSel::all_axis(), &positive(&axes));
                     cfg.set_max_jerk(jerk);
                 }
                 if _param.s.is_some_and(|s| s.is_zero()) {
                     #[cfg(feature = "motion-metrics")]
                     hwa::controllers::motion_control::motion_metrics::reset();
-                } else if _param.j.is_none() {
+                } else if !set_jerk {
                     self.report_motion_metrics(channel).await;
                 }
                 Ok(CodeExecutionSuccess::OK)
             }
             GCodeValue::M503(_param) => {
-                let detailed = !_param.s.unwrap_or(hwa::math::ONE).is_zero();
-                self.write(channel, m503_section(detailed, "Units in mm", format_args!("G21")).as_str()).await;
-                #[cfg(feature = "with-motion")]
-                {
-                    let cfg = self.motion_planner.motion_config();
-                    let status = self.motion_planner.motion_status();
-                    self.write(channel, m503_section(detailed,
-                        "Steps per unit:",
-                        format_args!("M92 {}", AxisWords(&cfg.get_steps_per_space_unit_as_vector())),
-                    ).as_str()).await;
-                    self.write(channel, m503_section(detailed,
-                        "Maximum feedrates (units/s):",
-                        format_args!("M203 {}", AxisWords(&cfg.get_max_speed())),
-                    ).as_str()).await;
-                    self.write(channel, m503_section(detailed,
-                        "Maximum Acceleration (units/s2):",
-                        format_args!("M201 {}", AxisWords(&cfg.get_max_accel())),
-                    ).as_str()).await;
-                    self.write(channel, m503_section(detailed,
-                        "Acceleration (units/s2): P<print_accel> T<travel_accel> (0 = per axis limits)",
-                        format_args!(
-                            "M204 P{:?} T{:?}",
-                            cfg.get_print_accel().unwrap_or(math::ZERO).rdp(2),
-                            cfg.get_travel_accel().unwrap_or(math::ZERO).rdp(2)
-                        ),
-                    ).as_str()).await;
-                    if detailed {
-                        self.write(channel, m503_comment(
-                            "Jerk (units/s3, S-curve profile):",
-                            format_args!("{}", AxisWords(&cfg.get_max_jerk())),
-                        ).as_str()).await;
-                    }
-                    #[cfg(feature = "with-probe")]
-                    self.write(channel, m503_section(detailed,
-                        "Z-Probe Offset (mm):",
-                        format_args!(
-                            "M851 {}",
-                            AxisWords(&cfg.get_probe_offset().selecting(hwa::CoordSel::motion_relevant_axis()))
-                        ),
-                    ).as_str()).await;
-                    self.write(channel, m503_section(detailed,
-                        "Home offset:",
-                        format_args!("M206 {}", AxisWords(&cfg.get_home_offset())),
-                    ).as_str()).await;
-                    self.write(channel, m503_section(detailed,
-                        "Feedrate / Flow percentage:",
-                        format_args!("M220 S{} ; M221 S{}", cfg.get_speed_rate(), cfg.get_flow_rate()),
-                    ).as_str()).await;
-                    self.write(channel, m503_section(detailed,
-                        "Extruder mode:",
-                        format_args!("{}", match status.is_relative_extrusion() {
-                            true => "M83",
-                            false => "M82",
-                        }),
-                    ).as_str()).await;
-                    #[cfg(feature = "with-e-axis")]
-                    {
-                        let r = cfg.get_retraction();
-                        self.write(channel, m503_section(detailed,
-                            "Retract: S<length> F<units/m> Z<lift>",
-                            format_args!(
-                                "M207 S{:?} F{:?} Z{:?}",
-                                r.length.rdp(2),
-                                (r.feed_rate * math::Real::from_lit(60, 0)).rdp(2),
-                                r.z_hop.rdp(2)
-                            ),
-                        ).as_str()).await;
-                        self.write(channel, m503_section(detailed,
-                            "Recover: S<length> F<units/m>",
-                            format_args!(
-                                "M208 S{:?} F{:?}",
-                                r.recover_extra.rdp(2),
-                                (r.recover_feed_rate * math::Real::from_lit(60, 0)).rdp(2)
-                            ),
-                        ).as_str()).await;
-                        let v = cfg.get_volumetric();
-                        self.write(channel, m503_section(detailed,
-                            match v.enabled {
-                                true => "Filament settings:",
-                                false => "Filament settings (Disabled):",
-                            },
-                            format_args!("{}", M200Setting(v)),
-                        ).as_str()).await;
-                        #[cfg(feature = "with-pressure-advance")]
-                        self.write(channel, m503_section(detailed,
-                            "Linear Advance:",
-                            format_args!("M900 K{:?}", cfg.get_pressure_advance().rdp(4)),
-                        ).as_str()).await;
-                    }
-                    #[cfg(feature = "with-input-shaping")]
-                    for (k, (axis, shaper)) in ["X", "Y"].into_iter().zip(cfg.get_input_shaping()).enumerate() {
-                        self.write(channel, m503_section(detailed && k == 0,
-                            "Input Shaping:",
-                            format_args!("{}", M593Setting(axis, shaper)),
-                        ).as_str()).await;
-                    }
-                }
-                #[cfg(feature = "with-hot-end")]
-                {
-                    let (kp, ki, kd) = self.hot_end.lock().await.get_pid();
-                    self.write(channel, m503_section(detailed,
-                        "Hotend PID settings:",
-                        format_args!(
-                            "M301 P{:?} I{:?} D{:?}",
-                            math::Real::from_f32(kp).rdp(2),
-                            math::Real::from_f32(ki).rdp(3),
-                            math::Real::from_f32(kd).rdp(2)
-                        ),
-                    ).as_str()).await;
-                }
-                #[cfg(feature = "with-hot-bed")]
-                {
-                    let (kp, ki, kd) = self.hot_bed.lock().await.get_pid();
-                    self.write(channel, m503_section(detailed,
-                        "Bed PID settings:",
-                        format_args!(
-                            "M304 P{:?} I{:?} D{:?}",
-                            math::Real::from_f32(kp).rdp(2),
-                            math::Real::from_f32(ki).rdp(3),
-                            math::Real::from_f32(kd).rdp(2)
-                        ),
-                    ).as_str()).await;
-                }
-                #[cfg(all(feature = "with-hot-end", feature = "with-e-axis"))]
-                self.write(channel, m503_section(detailed,
-                    "Cold extrusion: S<min temp> P<1 = allowed>",
-                    format_args!(
-                        "M302 S{:?} P{}",
-                        math::Real::from_f32(f32::from_bits(
-                            COLD_EXTRUSION_MIN_TEMP.load(core::sync::atomic::Ordering::Relaxed)
-                        )),
-                        COLD_EXTRUSION_ALLOWED.load(core::sync::atomic::Ordering::Relaxed) as u8
-                    ),
-                ).as_str()).await;
+                self.report_settings(channel, !_param.s.unwrap_or(hwa::math::ONE).is_zero()).await;
                 Ok(CodeExecutionSuccess::OK)
             }
-            #[cfg(feature = "with-motion")]
-            GCodeValue::M862_1 => Ok(CodeExecutionSuccess::OK),
-            #[cfg(feature = "with-motion")]
-            GCodeValue::M862_3 => Ok(CodeExecutionSuccess::OK),
-            #[cfg(all(feature = "with-motion", not(feature = "with-pressure-advance")))]
-            GCodeValue::M900 => Ok(CodeExecutionSuccess::OK),
-            // Input shaping (Marlin's semantics): `F` sets the frequency (0 disables it, else 20 Hz
-            // or above), `D` the damping ratio (0 to 0.5), `T` the type (0 ZV, 1 EI, 2 MZV, 3 ZVD),
-            // of the axes given (`X`, `Y`; both without them). Without values, they are reported.
-            // Applied from the next stop (see `motion::input_shaping`)
-            #[cfg(all(feature = "with-motion", feature = "with-input-shaping"))]
-            GCodeValue::M593(p) => {
-                use crate::motion::{ShaperConfig, ShaperKind};
-                let cfg = self.motion_planner.motion_config();
-                let mut shapers = cfg.get_input_shaping();
-                if p.d.is_none() && p.f.is_none() && p.t.is_none() {
-                    for (k, axis) in ["X", "Y"].into_iter().enumerate() {
-                        let section = m503_section(k == 0, "Input Shaping:", format_args!("{}", M593Setting(axis, shapers[k])));
-                        self.write(channel, section.as_str()).await;
-                    }
-                    return Ok(CodeExecutionSuccess::OK);
-                }
-                let axes = match (p.x.is_some(), p.y.is_some()) {
-                    (false, false) => [true, true],
-                    (x, y) => [x, y],
-                };
-                let mut set = |apply: &dyn Fn(&mut ShaperConfig)| {
-                    for (k, shaper) in shapers.iter_mut().enumerate() {
-                        if axes[k] {
-                            apply(shaper);
-                        }
-                    }
-                };
-                if let Some(d) = p.d {
-                    match ShaperConfig::is_valid_damping(d) {
-                        true => set(&|s| s.damping = d),
-                        false => self.write(channel, "echo:?Zeta (D) value out of range (0-0.5)\n").await,
-                    }
-                }
-                if let Some(f) = p.f {
-                    match ShaperConfig::is_valid_frequency(f) {
-                        true => set(&|s| s.frequency = f),
-                        false => {
-                            self.write(channel, "echo:?Frequency (F) must be greater than 20.00 or 0 to disable\n")
-                                .await
-                        }
-                    }
-                }
-                if let Some(t) = p.t {
-                    match t.to_i32().and_then(ShaperKind::from_index) {
-                        Some(kind) => set(&|s| s.kind = kind),
-                        None => self.write(channel, "echo:?Type (T) value out of range (0-3)\n").await,
-                    }
-                }
-                cfg.set_input_shaping(shapers);
-                Ok(CodeExecutionSuccess::OK)
-            }
-            // Pressure advance (Marlin's linear advance): `K` sets the factor (seconds, 0 disables
-            // it, 0 to 10 as Marlin). Without `K`, it is reported. Applied from the next move
-            // executed: the change of lead is spread along it (see `motion::pressure_advance`)
-            #[cfg(all(feature = "with-motion", feature = "with-pressure-advance"))]
-            GCodeValue::M900(p) => {
-                let cfg = self.motion_planner.motion_config();
-                // A single extruder (E0)
-                if p.t.is_some_and(|t| !t.is_zero()) {
-                    self.write(channel, "echo:?T value out of range.\n").await;
-                    return Ok(CodeExecutionSuccess::OK);
-                }
-                match p.k {
-                    None => {
-                        let msg = LineBuf::<{ 15 + 24 + 1 }>::from_fmt(format_args!(
-                            "echo:Advance K={:?}\n",
-                            cfg.get_pressure_advance().rdp(4)
-                        ));
-                        self.write(channel, msg.as_str()).await;
-                    }
-                    Some(k) if k >= math::ZERO && k <= math::TEN => cfg.set_pressure_advance(k),
-                    Some(_) => self.write(channel, "echo:?K value out of range (0-10).\n").await,
-                }
-                Ok(CodeExecutionSuccess::OK)
-            }
-            #[cfg(feature = "with-motion")]
-            GCodeValue::M907 => Ok(CodeExecutionSuccess::OK),
             _ => Err(CodeExecutionFailure::NotYetImplemented),
-        };
-        result
+        }
     }
 }
 
@@ -2838,6 +3109,10 @@ const G30_REPORT_CAPACITY: usize = 7 + FIXED2_LEN + 4 + FIXED2_LEN + 4 + FIXED2_
 
 /// The version of the firmware, as compiled (the version of this crate)
 const FIRMWARE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// `M802`: "echo:M802 T" + five " key:" + fixed2 numbers (up to 10 digits each) + "\n"
+#[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+const M802_CAPACITY: usize = 12 + 5 * (8 + 14) + 1;
 
 /// `M114`: per enabled axis (E included) " X:" + position and " X:" + step count, plus
 /// " Count:" and "\n"
@@ -3074,6 +3349,22 @@ mod line_buf_tests {
         let mut b = LineBuf::<4>::new();
         let _ = write!(b, "abcñ");
         assert_eq!(b.as_str(), "abc");
+    }
+
+    /// A full line keeps its end of line, dropping whole chars to make room; it shows as its text
+    #[test]
+    fn a_full_line_keeps_its_end_and_shows_as_text() {
+        use core::fmt::Write;
+        // "abcñ" fills the 5 bytes: the "ñ" (2 bytes) is dropped whole, not split
+        let mut b = LineBuf::<5>::from("abcñ");
+        assert_eq!(b.as_str(), "abcñ");
+        b.push_newline();
+        assert_eq!(b.as_str(), "abc\n");
+        assert_eq!(alloc::format!("{:?}", LineBuf::<8>::from("a\"b")), "\"a\\\"b\"");
+        // `write!` through the cursor of the line
+        let mut b = LineBuf::<8>::new();
+        let _ = write!(b.cursor(), "x{}", 1);
+        assert_eq!(b.as_str(), "x1");
     }
 
     fn fixed2(v: f32) -> alloc::string::String {

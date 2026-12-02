@@ -24,7 +24,8 @@ HOT_BED_THERM_BETA = "3950.0"
 
 DEFMT_LOG = "info"
 RUST_LOG = "warn"
-EMBASSY_USB_MAX_INTERFACE_COUNT = "2"
+# 3: the CDC-ACM serial port (2) and the reset interface of the RP2040 boards (picotool)
+EMBASSY_USB_MAX_INTERFACE_COUNT = "3"
 
 ###########################
 ## Configuration -  END  ##
@@ -53,14 +54,26 @@ runner = "probe-rs run --chip STM32G0B1RETx --disable-progressbars --log-format 
 runner = "echo PLEASE DON'T probe-rs run --chip STM32G0B1RETx --disable-progressbars --log-format {L}{s}"
 
 [target.'cfg(all(any(board="mks_robin_nano"), target_arch="arm", target_os="none"))']
-runner = "probe-rs run --chip STM32F407VETx --disable-progressbars --log-format {L}{s} --base-address 08007000 --connect-under-reset"
+runner = "probe-rs run --chip STM32F407VETx --disable-progressbars --log-format {L}{s} --base-address 0800C000 --connect-under-reset"
 
 [target.'cfg(all(any(board="mks_robin_nano-no-bootloader"), target_arch="arm", target_os="none"))']
 runner = "echo PLEASE DON'T probe-rs run --chip STM32F407VETx --disable-progressbars --log-format {L}{s}"
 
+# MKS Robin Nano V1.2 (STM32F103VET6): behind the MKS bootloader, at 0x08007000
+[target.'cfg(all(any(board="mks_robin_nano_v1_2"), target_arch="arm", target_os="none"))']
+runner = "probe-rs run --chip STM32F103VE --disable-progressbars --log-format {L}{s} --base-address 08007000 --connect-under-reset"
+
 [target.'cfg(all(any(board="rp2040"), target_arch="arm", target_os="none"))']
 #runner = "probe-rs run --chip RP2040"
-runner = "elf2uf2-rs --deploy --serial --verbose"
+#runner = "elf2uf2-rs --deploy --serial --verbose"
+# As the SKR Pico (below): through the USB reset interface, without a probe
+runner = "../hwi-boards/printhor-hwi_rp_2040/flash-picotool.sh"
+
+# No debug probe: picotool reboots the running firmware in BOOTSEL mode through its USB reset
+# interface, loads the image and runs it (see the script). The very first time (another firmware),
+# put the board in BOOTSEL mode by hand: hold BOOT, press and release RESET, release BOOT
+[target.'cfg(all(any(board="skr_pico_v1"), target_arch="arm", target_os="none"))']
+runner = "../hwi-boards/printhor-hwi_rp_2040/flash-picotool.sh"
 
 [build]
 rustdocflags = [ "--html-in-header", "doc/doc.header.html" ]

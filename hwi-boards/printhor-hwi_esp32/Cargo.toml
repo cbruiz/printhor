@@ -1,6 +1,6 @@
 [package]
 name = "printhor-hwi_esp32"
-version = "0.0.4"
+version = "0.0.5"
 edition = "2024"
 authors = ["Carlos Barrales Ruiz <cbruiz@gmail.com>"]
 description = "Printhor Hardware Abstraction for Espressif ESP32"
@@ -35,10 +35,11 @@ with-probe = ["printhor-hwa-common/with-probe"]
 with-sd-card = ["printhor-hwa-common/with-sd-card"]
 with-fan-layer = ["printhor-hwa-common/with-fan-layer"]
 with-fan-extra-1 = ["printhor-hwa-common/with-fan-extra-1"]
-with-laser = ["printhor-hwa-common/with-laser"]
+with-laser-or-spindle = ["printhor-hwa-common/with-laser-or-spindle"]
 with-defmt = ["defmt", "printhor-hwa-common/with-defmt", "printhor-hwa-utils/with-defmt", "esp-alloc/defmt", "embassy-executor/defmt"]
 with-trinamic = ["printhor-hwa-common/with-trinamic"]
 with-ps-on = ["printhor-hwa-common/with-ps-on"]
+with-endstops = ["printhor-hwa-common/with-endstops"]
 
 with-e-axis = ["printhor-hwa-common/with-e-axis"]
 with-x-axis = ["printhor-hwa-common/with-x-axis"]
@@ -77,9 +78,9 @@ embassy-executor = { version = "0.10.0", default-features = false, features = []
 embassy-time = { version = "0.5.1", default-features = false, features = ["tick-hz-1_000_000", "generic-queue-128"] }
 embassy-usb = { version = "0.6.0", default-features = false, features = [], optional = true }
 
-printhor-hwa-common = { version = "0.0.4", default-features = false, features = [], path = "../../printhor-hwa-common" }
-printhor-hwa-utils = { version = "0.0.4", default-features = false, features = [], path = "../../printhor-hwa-utils" }
-async-gcode = { package = "printhor-async-gcode", version = "0.4.0", path = "../../libs/async-gcode", default-features = false, features=["parse-checksum", "parse-trailing-comment", "optional-value", "string-value"] }
+printhor-hwa-common = { version = "0.0.5", default-features = false, features = [], path = "../../printhor-hwa-common" }
+printhor-hwa-utils = { version = "0.0.5", default-features = false, features = [], path = "../../printhor-hwa-utils" }
+async-gcode = { package = "printhor-async-gcode", version = "0.5.0", path = "../../libs/async-gcode", default-features = false, features=["parse-checksum", "parse-trailing-comment", "optional-value", "string-value"] }
 
 embedded-io-async = { version = "0.7.0", default-features = false, optional = true, features = [] }
 

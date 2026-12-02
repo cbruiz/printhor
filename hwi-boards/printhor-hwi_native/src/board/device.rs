@@ -54,6 +54,33 @@ cfg_if::cfg_if! {
     }
 }
 
+/// The motors pulsed in the same call to the actuator (at most X, Y and Z), stepped together by
+/// the simulation (see [simulation::step_motors])
+#[cfg(feature = "with-motion")]
+struct Pulsed {
+    motors: [simulation::Axis; simulation::NUM_AXES],
+    len: usize,
+}
+
+#[cfg(feature = "with-motion")]
+#[allow(dead_code)]
+impl Pulsed {
+    const fn new() -> Self {
+        Self { motors: [simulation::Axis::X; simulation::NUM_AXES], len: 0 }
+    }
+
+    fn push(&mut self, motor: simulation::Axis) {
+        self.motors[self.len] = motor;
+        self.len += 1;
+    }
+
+    fn apply(&self) {
+        if self.len > 0 {
+            simulation::step_motors(&self.motors[..self.len]);
+        }
+    }
+}
+
 #[cfg(feature = "with-motion")]
 pub struct StepActuator {
     pub x_enable_pin: board::mocked_peripherals::MockedIOPin,
@@ -61,9 +88,13 @@ pub struct StepActuator {
     pub z_enable_pin: board::mocked_peripherals::MockedIOPin,
     pub e_enable_pin: board::mocked_peripherals::MockedIOPin,
 
+    #[cfg(feature = "with-endstops")]
     pub x_endstop_pin: board::mocked_peripherals::MockedIOPin,
+    #[cfg(feature = "with-endstops")]
     pub y_endstop_pin: board::mocked_peripherals::MockedIOPin,
+    #[cfg(feature = "with-endstops")]
     pub z_endstop_pin: board::mocked_peripherals::MockedIOPin,
+    #[cfg(feature = "with-endstops")]
     pub e_endstop_pin: board::mocked_peripherals::MockedIOPin,
 
     pub x_step_pin: board::mocked_peripherals::MockedIOPin,
@@ -161,21 +192,25 @@ impl hwa::traits::StepActuatorTrait for StepActuator {
     }
 
     fn step_toggle(&mut self, _channels: hwa::CoordSel) {
+        // The motors pulsed at once step together (see [simulation::step_motors])
+        #[allow(unused_mut)]
+        let mut pulsed = Pulsed::new();
         #[cfg(feature = "with-x-axis")]
         if _channels.contains(hwa::CoordSel::X) {
             self.x_step_pin.toggle();
-            simulation::step(simulation::Axis::X);
+            pulsed.push(simulation::Axis::X);
         }
         #[cfg(feature = "with-y-axis")]
         if _channels.contains(hwa::CoordSel::Y) {
             self.y_step_pin.toggle();
-            simulation::step(simulation::Axis::Y);
+            pulsed.push(simulation::Axis::Y);
         }
         #[cfg(feature = "with-z-axis")]
         if _channels.contains(hwa::CoordSel::Z) {
             self.z_step_pin.toggle();
-            simulation::step(simulation::Axis::Z);
+            pulsed.push(simulation::Axis::Z);
         }
+        pulsed.apply();
         #[cfg(feature = "with-e-axis")]
         if _channels.contains(hwa::CoordSel::E) {
             self.e_step_pin.toggle();
@@ -183,30 +218,32 @@ impl hwa::traits::StepActuatorTrait for StepActuator {
     }
 
     fn step_high(&mut self, _channels: hwa::CoordSel) {
+        // A step is the rising edge of the pulse. The motors pulsed at once step together (see
+        // [simulation::step_motors])
+        #[allow(unused_mut)]
+        let mut pulsed = Pulsed::new();
         #[cfg(feature = "with-x-axis")]
         if _channels.contains(hwa::CoordSel::X) {
-            // A step is the rising edge of the pulse
             if self.x_step_pin.is_low() {
-                simulation::step(simulation::Axis::X);
+                pulsed.push(simulation::Axis::X);
             }
             self.x_step_pin.set_high();
         }
         #[cfg(feature = "with-y-axis")]
         if _channels.contains(hwa::CoordSel::Y) {
-            // A step is the rising edge of the pulse
             if self.y_step_pin.is_low() {
-                simulation::step(simulation::Axis::Y);
+                pulsed.push(simulation::Axis::Y);
             }
             self.y_step_pin.set_high();
         }
         #[cfg(feature = "with-z-axis")]
         if _channels.contains(hwa::CoordSel::Z) {
-            // A step is the rising edge of the pulse
             if self.z_step_pin.is_low() {
-                simulation::step(simulation::Axis::Z);
+                pulsed.push(simulation::Axis::Z);
             }
             self.z_step_pin.set_high();
         }
+        pulsed.apply();
         #[cfg(feature = "with-e-axis")]
         if _channels.contains(hwa::CoordSel::E) {
             self.e_step_pin.set_high();
@@ -232,6 +269,7 @@ impl hwa::traits::StepActuatorTrait for StepActuator {
         }
     }
 
+    #[cfg(feature = "with-endstops")]
     fn endstop_triggered(&mut self, _channels: hwa::CoordSel) -> bool {
         #[allow(unused_mut)]
         let mut triggered = false;
@@ -278,7 +316,8 @@ cfg_if::cfg_if! {
 
 cfg_if::cfg_if! {
     if #[cfg(any(feature = "with-probe", feature = "with-hot-end",feature = "with-hot-bed",
-        feature = "with-laser", feature = "with-fan-layer", feature = "with-fan-extra-1"))] {
+        feature = "with-laser-or-spindle", feature = "with-fan-layer", feature = "with-fan-extra-1",
+        feature = "with-coolant"))] {
 
         pub type Pwm1 = board::mocked_peripherals::MockedPwm;
         //pub type Pwm2 = board::mocked_peripherals::MockedPwm;
@@ -336,7 +375,14 @@ cfg_if::cfg_if! {
 }
 
 cfg_if::cfg_if! {
-    if #[cfg(feature = "with-laser")] {
+    if #[cfg(feature = "with-coolant")] {
+        pub type CoolantPwm = Pwm1;
+        pub type CoolantPwmChannel = <CoolantPwm as hwa::traits::Pwm>::Channel;
+    }
+}
+
+cfg_if::cfg_if! {
+    if #[cfg(feature = "with-laser-or-spindle")] {
         pub type LaserPwm = Pwm1;
         pub type LaserPwmChannel = <LaserPwm as hwa::traits::Pwm>::Channel;
     }

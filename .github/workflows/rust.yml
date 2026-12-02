@@ -1,29 +1,17 @@
 name: CI
 
+# `main` and the publishing branches (dev, beta, release: see releasing.md), on a push and as the
+# base of a pull request. The globs cover a segment of the name (`dev/0.0.5`, `cbruiz/beta/0.0.6`)
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "dev", "dev/**", "dev-**", "**/dev", "**/dev/**", "**/dev-**", "beta", "beta/**", "**/beta", "**/beta/**", "release", "release/**", "**/release", "**/release/**" ]
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main", "dev", "dev/**", "dev-**", "**/dev", "**/dev/**", "**/dev-**", "beta", "beta/**", "**/beta", "**/beta/**", "release", "release/**", "**/release", "**/release/**" ]
   # Allows running the workflow manually from the Actions tab
   workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
-  # The firmware coverage steps also measure the native simulator. It is a path dependency outside the
-  # workspace: `--dep-coverage` gets it instrumented, but the report of `--dep-coverage` only keeps
-  # crates.io dependencies (an empty report here). So the report is generated apart, with the default
-  # file filter (it drops every path outside the workspace) replaced by this equivalent one.
-  # Like the `*_tests.rs` modules, the integration scenarios are test code: they are not measured.
-  FW_COV_IGNORE: '/rustc/[0-9a-f]+/|/\.cargo/(registry|git)/|/\.rustup/toolchains/|/target/|/libs/|/(tests|examples|benches)/|[/_-]tests\.rs$|/task_integration\.rs$'
-  # Input of the G-code parser benchmark (perf-bench feature): a slicer output tracked in libs/async-gcode
-  PRINTHOR_BENCH_GCODE: ${{ github.workspace }}/libs/async-gcode/assets/random_3d_print.gcode
-  # Compact cargo output (no build chatter). `--quiet` would also switch libtest to its terse format
-  # (one `.` per test, interleaved with the logs): `--format pretty` restores one line per test. The
-  # firmware logs (RUST_LOG, `info` by default) are kept: e.g. the MotionConfig summary.
-  # cfg(coverage) is set through RUSTFLAGS (see the step "Set cfg(coverage)") instead of by
-  # cargo-llvm-cov, which prints a notice on every run when it sets it
-  TEST_ARGS: --quiet --no-cfg-coverage --no-cfg-coverage-nightly -- --format pretty
 
 jobs:
   build:
@@ -42,6 +30,28 @@ jobs:
           rustc --version
       - name: Build
         run: cargo build --release --features native --package prinThor --bin printhor
+      # The SKR Mini E3 V3 is the tightest board: the firmware turns its flash prefetch on only when the
+      # whole code (up to __etext) sits in the first flash bank (dual-bank errata ES0548 2.2.10, see
+      # board_stm32g0/mod.rs). Built with every feature of an FDM machine. The code in the second bank
+      # fails (every instruction fetch stalls without the prefetch); only constants there, a warning
+      - name: SKR Mini E3 V3 flash layout
+        run: |
+          rustup target add thumbv6m-none-eabi
+          cargo build --profile release-opt --no-default-features --target thumbv6m-none-eabi --bin printhor --features skr_mini_e3_v3,with-serial-usb,with-serial-port-2,float-point-f32-impl,with-motion,with-motion-stepper,with-x-axis,with-y-axis,with-z-axis,with-e-axis,with-hot-end,with-motion-chaining,with-ps-on,with-probe,with-homing,with-endstops,with-hot-bed,with-fan-layer,marlin-compat,with-print-job,with-sd-card,with-motion-cartessian-kinematics,adc-is-async,with-arcs,with-joint-space-corners,with-beziers,with-pressure-advance,with-input-shaping,with-trinamic,with-eeprom,with-spi,sd-card-uses-spi
+          nm=$(find "$(rustc --print sysroot)/lib/rustlib" -name llvm-nm -type f | head -1)
+          symbol() { echo $((16#$("$nm" target/thumbv6m-none-eabi/release-opt/printhor | awk -v s="$1" '$3 == s { print $1 }'))); }
+          bank2=$((0x08040000))
+          etext=$(symbol __etext)
+          # The image ends with the initial values of .data, loaded after .rodata
+          end=$(( $(symbol __sidata) + $(symbol __edata) - $(symbol __sdata) ))
+          echo "Code: $((bank2 - etext)) bytes before flash bank 2. Image: $((bank2 - end)) bytes before it"
+          if [ $etext -gt $bank2 ]; then
+            echo "::error::The code reaches flash bank 2 by $((etext - bank2)) bytes: the flash prefetch stays off"
+            exit 1
+          fi
+          if [ $end -gt $bank2 ]; then
+            echo "::warning::The image reaches flash bank 2 by $((end - bank2)) bytes (constants only, the prefetch stays on)"
+          fi
       - name: Generate doc
         env:
           RUSTDOCFLAGS: --html-in-header doc/doc.header.html
@@ -50,65 +60,121 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
-      - name: Install lcov
-        run: sudo apt-get update && sudo apt-get -y install lcov
-      # For the coverage steps only (the build and doc above are not affected). As cargo-llvm-cov
-      # does: cfg(coverage_nightly) only with a nightly toolchain
-      - name: Set cfg(coverage)
-        run: |
-          COV_CFG="--cfg=coverage"
-          rustc -V | grep -q nightly && COV_CFG="$COV_CFG --cfg=coverage_nightly"
-          echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }$COV_CFG" >> "$GITHUB_ENV"
-      - name: Generate code coverage of full featured hwa-common with f32 precision (default)
-        run: cargo llvm-cov --profile dev -p printhor-hwa-common --features float-point-f32-impl,with-motion,with-all-axis --ignore-filename-regex libs --lcov --output-path lcov.hwa-f32.info $TEST_ARGS
-      - name: Generate code coverage of full featured hwa-common with f64 precision
-        run: cargo llvm-cov --profile dev -p printhor-hwa-common --features float-point-f64-impl,with-motion,with-all-axis --ignore-filename-regex libs --lcov --output-path lcov.hwa-f64.info $TEST_ARGS
-      - name: Generate code coverage of full featured hwa-common with fixed point 128 precision
-        run: cargo llvm-cov --profile dev -p printhor-hwa-common --features fixed-point-128-impl,with-motion,with-all-axis --ignore-filename-regex libs --lcov --output-path lcov.hwa-fp128.info $TEST_ARGS
+      # lcov merges the reports. gnuplot (without X11) writes the PDFs of the plotting tools
+      # (s_plot, laser_plot, milling_plot): without it they are measured as well, but log an error
+      - name: Install lcov and gnuplot
+        run: sudo apt-get update && sudo apt-get -y install lcov gnuplot-nox
 
-      - name: Generate code coverage of native simulator backend [cartessian] (default)
-        working-directory: ./hwi-boards/printhor-hwi_native
-        run: cargo llvm-cov --profile dev -p printhor-hwi_native --ignore-filename-regex libs --lcov --output-path ../../lcov.hwi-base.info $TEST_ARGS
-      - name: Generate code coverage of native simulator backend [core-xy]
-        working-directory: ./hwi-boards/printhor-hwi_native
-        run: cargo llvm-cov --profile dev  -p printhor-hwi_native --features with-motion-core-xy-kinematics --ignore-filename-regex libs --lcov --output-path ../../lcov.hwi-core-xy.info $TEST_ARGS
-      - name: Generate code coverage of native simulator backend [anthropomorphic]
-        working-directory: ./hwi-boards/printhor-hwi_native
-        run: cargo llvm-cov --profile dev -p printhor-hwi_native --features with-motion-anthropomorphic-kinematics --ignore-filename-regex libs --lcov --output-path ../../lcov.hwi-anthropomorphic.info $TEST_ARGS
-      - name: Generate code coverage for a (default) [cartessian-cnc] machine firmware (native simulator backend)
+      # Code coverage: hwa-common at every precision, the native simulator backend for each
+      # kinematics, the firmware of each machine profile with its integration scenarios, and the
+      # motion, laser and milling plotting tools running their whole job, merged into lcov.info.
+      #
+      # cfg(coverage) (and cfg(coverage_nightly) with a nightly toolchain, as cargo-llvm-cov does) is
+      # set through RUSTFLAGS instead of by cargo-llvm-cov, which prints a notice on every run when it
+      # sets it. Compact output: no cargo build chatter. `--quiet` would also switch libtest to its
+      # terse format: `--format pretty` restores one line per test. Being test binary arguments
+      # (after `--`), TEST_ARGS must stay the last arguments. The firmware runs also measure the
+      # native simulator: a path dependency outside the workspace, instrumented with
+      # `--dep-coverage`. Its report only keeps crates.io dependencies, so each firmware report is
+      # generated apart, with FW_COV_IGNORE (the default filter drops every path outside the
+      # workspace) and checked: a wrong filter or a simulator built without instrumentation does not
+      # fail, it gives an empty or partial report. The integration scenarios are test code: not
+      # measured. Each report covers the runs so far (as the profiles accumulate)
+      - name: Coverage environment
         run: |
-          cargo llvm-cov --no-report --profile dev --workspace --features cartessian-cnc,perf-bench --dep-coverage printhor-hwi_native $TEST_ARGS
-          cargo llvm-cov report --profile dev --no-default-ignore-filename-regex --ignore-filename-regex "$FW_COV_IGNORE" --lcov --output-path lcov.fw-cartessian-cnc.info
-          test -s lcov.fw-cartessian-cnc.info # a wrong filter does not fail: it produces an empty report
-          grep -q '^SF:.*printhor-hwi_native' lcov.fw-cartessian-cnc.info # the simulator is measured
-      # The only configuration built with the motion execution metrics (M800): the FDM one, as the
-      # boards that enable them (see the skr_mini_e3_v3_fdm feature)
-      - name: Generate code coverage for a [cartessian-fdm] machine firmware with motion-metrics (native simulator backend)
+          flags="--cfg=coverage"
+          rustc -V | grep -q nightly && flags="$flags --cfg=coverage_nightly"
+          {
+            echo "RUSTFLAGS=$flags"
+            echo "TEST_ARGS=--quiet --no-cfg-coverage --no-cfg-coverage-nightly -- --format pretty"
+            echo 'FW_COV_IGNORE=/rustc/[0-9a-f]+/|/\.cargo/(registry|git)/|/\.rustup/toolchains/|/target/|/libs/|/(tests|examples|benches)/|[/_-]tests\.rs$|/task_integration\.rs$'
+            # Input of the G-code parser benchmark (perf-bench feature): a slicer output tracked in libs/async-gcode
+            echo "PRINTHOR_BENCH_GCODE=$PWD/libs/async-gcode/assets/random_3d_print.gcode"
+            # Only the files are written (no gnuplot window)
+            echo "S_PLOT_NO_SHOW=1"
+            echo "LASER_PLOT_NO_SHOW=1"
+            echo "MILLING_PLOT_NO_SHOW=1"
+          } >> "$GITHUB_ENV"
+      - name: Coverage of hwa-common (f32, f64, 128-bit fixed point)
         run: |
-          cargo llvm-cov --no-report --profile dev --workspace --features cartessian-fdm,perf-bench,motion-metrics --dep-coverage printhor-hwi_native $TEST_ARGS
-          cargo llvm-cov report --profile dev --no-default-ignore-filename-regex --ignore-filename-regex "$FW_COV_IGNORE" --lcov --output-path lcov.fw-cartessian-fdm.info
-          test -s lcov.fw-cartessian-fdm.info # a wrong filter does not fail: it produces an empty report
-          grep -q '^SF:.*printhor-hwi_native' lcov.fw-cartessian-fdm.info # the simulator is measured
-      - name: Generate code coverage for a [core-xy-fdm] machine firmware (native simulator backend)
+          for precision in float-point-f32-impl:f32 float-point-f64-impl:f64 fixed-point-128-impl:fp128; do
+            cargo llvm-cov --profile release -p printhor-hwa-common --features ${precision%%:*},with-motion,with-all-axis --ignore-filename-regex libs --lcov --output-path lcov.hwa-${precision##*:}.info $TEST_ARGS
+          done
+      - name: Coverage of the native simulator backend (cartesian, core-xy, anthropomorphic)
+        working-directory: hwi-boards/printhor-hwi_native
         run: |
-          cargo llvm-cov --no-report --profile dev --workspace --features core-xy-fdm,perf-bench --dep-coverage printhor-hwi_native $TEST_ARGS
-          cargo llvm-cov report --profile dev --no-default-ignore-filename-regex --ignore-filename-regex "$FW_COV_IGNORE" --lcov --output-path lcov.fw-core-xy-fdm.info
-          test -s lcov.fw-core-xy-fdm.info # a wrong filter does not fail: it produces an empty report
-          grep -q '^SF:.*printhor-hwi_native' lcov.fw-core-xy-fdm.info # the simulator is measured
-      - name: Generate code coverage for an [anthropomorphic-quadruped-robot] machine firmware (native simulator backend)
+          cargo llvm-cov --profile dev -p printhor-hwi_native --ignore-filename-regex libs --lcov --output-path ../../lcov.hwi-base.info $TEST_ARGS
+          cargo llvm-cov --profile dev -p printhor-hwi_native --features with-motion-core-xy-kinematics --ignore-filename-regex libs --lcov --output-path ../../lcov.hwi-core-xy.info $TEST_ARGS
+          cargo llvm-cov --profile dev -p printhor-hwi_native --features with-motion-anthropomorphic-kinematics --ignore-filename-regex libs --lcov --output-path ../../lcov.hwi-anthropomorphic.info $TEST_ARGS
+      # Each firmware run: the tests (--no-report), then the report of the runs so far, checked
+      - name: Coverage of the firmware as a machine (cnc, fdm, core-xy, core-xy homed at max, quadruped robot)
         run: |
-          cargo llvm-cov --no-report --profile dev --workspace --features anthropomorphic-quad-robot,perf-bench --dep-coverage printhor-hwi_native $TEST_ARGS
-          cargo llvm-cov report --profile dev --no-default-ignore-filename-regex --ignore-filename-regex "$FW_COV_IGNORE" --lcov --output-path lcov.fw-anthropomorphic-quad-robot.info
-          test -s lcov.fw-anthropomorphic-quad-robot.info # a wrong filter does not fail: it produces an empty report
-          grep -q '^SF:.*printhor-hwi_native' lcov.fw-anthropomorphic-quad-robot.info # the simulator is measured
-      - name: Generate code coverage for a (default) [cartessian-cnc] machine firmware (s-plot)
+          fw_coverage() {
+            local out=$1
+            shift
+            cargo llvm-cov --no-report "$@" --dep-coverage printhor-hwi_native $TEST_ARGS
+            cargo llvm-cov report --profile dev --no-default-ignore-filename-regex --ignore-filename-regex "$FW_COV_IGNORE" --lcov --output-path "$out"
+            [ -s "$out" ] || { echo "::error::Empty coverage report: $out"; exit 1; }
+            grep -q '^SF:.*printhor-hwi_native' "$out" || { echo "::error::The simulator is not measured in $out"; exit 1; }
+          }
+          # With the arcs and the Bézier curves (G2/G3, G5), which no machine profile enables (the
+          # robot run must go without them: the arcs exclude its I/J axes)
+          fw_coverage lcov.fw-cartessian-cnc.info --profile dev --workspace --features cartessian-cnc,perf-bench,with-coolant,with-arcs,with-beziers
+          # The only one with the motion execution metrics (M800), the pressure advance (M900), the
+          # input shaping (M593) and the (simulated) Trinamic drivers
+          fw_coverage lcov.fw-cartessian-fdm.info --profile dev --workspace --features cartessian-fdm,perf-bench,motion-metrics,with-pressure-advance,with-input-shaping,with-trinamic
+          # The only one with the Marlin host protocol (marlin-compat), the GRBL compatibility and,
+          # as an FDM machine, the coolant outputs next to the extruder and the fans
+          fw_coverage lcov.fw-core-xy-fdm.info --profile dev --workspace --features core-xy-fdm,perf-bench,marlin-compat,grbl-compat,with-coolant
+          # X and Y end-stops at the maximum (as a Voron): the homing scenarios run towards it. Read
+          # by const_env at build time, which cargo does not track: hwa-common is touched so that it
+          # is rebuilt with them, and again afterwards so that no later build reuses it
+          touch printhor-hwa-common/src/contract.rs
+          X_HOME_TO_MAX=true Y_HOME_TO_MAX=true fw_coverage lcov.fw-core-xy-fdm-home-max.info --profile dev --bin printhor --features core-xy-fdm,perf-bench
+          touch printhor-hwa-common/src/contract.rs
+          fw_coverage lcov.fw-anthropomorphic-quad-robot.info --profile dev --workspace --features anthropomorphic-quad-robot,perf-bench
+      # The plotting tools: their unit tests and their whole job, as they are used (a measured run of
+      # the binary: no libtest arguments, they would reach it). A first short run with settings out
+      # of their defaults, then the default one, so the plots left are those of the default run
+      - name: Coverage of the plotting tools (s_plot, laser_plot, milling_plot)
         run: |
-          cargo llvm-cov --no-report --profile dev --features s-plot-bin,cartessian-cnc --dep-coverage printhor-hwi_native $TEST_ARGS
-          cargo llvm-cov report --profile dev --no-default-ignore-filename-regex --ignore-filename-regex "$FW_COV_IGNORE" --lcov --output-path lcov.s-plot.info
-          test -s lcov.s-plot.info # a wrong filter does not fail: it produces an empty report
-          grep -q '^SF:.*printhor-hwi_native' lcov.s-plot.info # the simulator is measured
-      - name: Merge lcov files
-        run: lcov --quiet --add-tracefile lcov.hwa-f32.info -t hwa-f32 -a lcov.hwa-f64.info -t hwa-f64 -a lcov.hwa-fp128.info -t hwa-fp128 -a lcov.hwi-anthropomorphic.info -t t4 -a lcov.hwi-base.info -t t5 -a lcov.hwi-core-xy.info -t t6 -a lcov.fw-anthropomorphic-quad-robot.info -t t7 -a lcov.fw-cartessian-cnc.info -t t8 -a lcov.fw-cartessian-fdm.info -t t9 -a lcov.fw-core-xy-fdm.info -t t10 -a lcov.s-plot.info -t t11 -o lcov.info
+          fw_run() {
+            local bin=$1 features=$2
+            shift 2
+            env "$@" cargo llvm-cov run --no-report --profile dev --features "$features" --bin "$bin" \
+                --dep-coverage printhor-hwi_native --quiet --no-cfg-coverage --no-cfg-coverage-nightly
+          }
+          fw_report() {
+            cargo llvm-cov report --profile dev --no-default-ignore-filename-regex --ignore-filename-regex "$FW_COV_IGNORE" --lcov --output-path "$1"
+            [ -s "$1" ] || { echo "::error::Empty coverage report: $1"; exit 1; }
+            grep -q '^SF:.*printhor-hwi_native' "$1" || { echo "::error::The simulator is not measured in $1"; exit 1; }
+          }
+          # s_plot with input shaping: a short job with the shaper forced and a finer sampling of the
+          # axes, then the tests (the whole job, without shaping and with a shaper tuned from the
+          # ringing of the first run)
+          features=s-plot-bin,cartessian-cnc,with-input-shaping
+          fw_run s_plot $features S_PLOT_GCODE="$PWD/pen-test2.gcode" S_PLOT_SHAPER=zvd,45,0.15 S_PLOT_AXES_DT_US=500
+          cargo llvm-cov --no-report --profile dev --features $features --dep-coverage printhor-hwi_native $TEST_ARGS
+          fw_report lcov.s-plot.info
+          # The laser engraving check: M3 with other settings, then both modes (M4, M3) on the pen test
+          features=laser-plot-bin,cartessian-cnc
+          cargo llvm-cov --no-report --profile dev --features $features --bin laser_plot --dep-coverage printhor-hwi_native $TEST_ARGS
+          fw_run laser_plot $features LASER_PLOT_GCODE="$PWD/pen-test2.gcode" LASER_PLOT_MODE=m3 LASER_PLOT_ZOOM=0.5,2 \
+              LASER_PLOT_POWER=180 LASER_PLOT_SPOT_MM=0.2 LASER_PLOT_TOLERANCE=5
+          fw_run laser_plot $features
+          fw_report lcov.laser-plot.info
+          # The milling check: M4 with other settings, then the default run
+          features=milling-plot-bin,cartessian-cnc
+          cargo llvm-cov --no-report --profile dev --features $features --bin milling_plot --dep-coverage printhor-hwi_native $TEST_ARGS
+          fw_run milling_plot $features MILLING_PLOT_GCODE="$PWD/pen-test2.gcode" MILLING_PLOT_MODE=m4 MILLING_PLOT_ZOOM=0.5,2 \
+              MILLING_PLOT_SPEED=200 MILLING_PLOT_MIN_SPEED=20 MILLING_PLOT_SPINDLE_TAU_S=0 MILLING_PLOT_TEETH=3 MILLING_PLOT_TOLERANCE=5
+          fw_run milling_plot $features
+          fw_report lcov.milling-plot.info
+      # Quiet merge (no per-file chatter), which also drops its summary: printed explicitly
+      - name: Merge the coverage reports
+        run: |
+          lcov --quiet --add-tracefile lcov.hwa-f32.info -t hwa-f32 -a lcov.hwa-f64.info -t hwa-f64 -a lcov.hwa-fp128.info -t hwa-fp128 -a lcov.hwi-anthropomorphic.info -t t4 -a lcov.hwi-base.info -t t5 -a lcov.hwi-core-xy.info -t t6 -a lcov.fw-anthropomorphic-quad-robot.info -t t7 -a lcov.fw-cartessian-cnc.info -t t8 -a lcov.fw-cartessian-fdm.info -t t9 -a lcov.fw-core-xy-fdm.info -t t10 -a lcov.fw-core-xy-fdm-home-max.info -t t14 -a lcov.s-plot.info -t t11 -a lcov.laser-plot.info -t t12 -a lcov.milling-plot.info -t t13 -o lcov.info
+          lcov --summary lcov.info
       - name: Upload coverage to Coveralls
         uses: coverallsapp/github-action@v2
         with:

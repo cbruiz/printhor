@@ -17,6 +17,8 @@ exclude = [
 	"hwi-boards/printhor-hwi_skr_mini_e3",
 	"hwi-boards/printhor-hwi_esp32",
 	"hwi-boards/printhor-hwi_boilerplate",
+	# The firmware configurator (a workspace of its own, partly built for wasm32-unknown-unknown)
+	"printhor-studio",
 ]
 
 [workspace.package]

@@ -152,8 +152,13 @@ extruder) are not shaped.
   `s_plot` tunes on `pen-test.gcode` with the motion of the SKR Mini E3 V3 (Marlin's: ZV, 40 Hz,
   $\zeta$ 0.15), overridable at build time (`DEFAULT_INPUT_SHAPING_FREQ_X`, `..._FREQ_Y`, `..._DAMPING_X`,
   `..._DAMPING_Y`, `..._TYPE`).
-* **Tool actions** (laser `M3`/`M4`, fans) stay synchronized with the commanded motion: the shaped
-  axes lag them by the time centroid of the shaper (a few ms).
+* **Tool actions** (laser `M3`/`M4`, fans) follow the head: the shaped axes lag the commanded
+  motion by the time centroid of the shaper, $\sum_j A_j T_j$ (12.5 ms for an undamped ZVD at
+  40 Hz, 9.7 ms with $\zeta$ 0.15), so the step executor applies the tool actions and the laser power
+  of each window that much later (a delay line in the ISR; the changes keep their order and the
+  pending ones are applied when the motion stops). The laser power is only queued while the laser is
+  on: without one (an FDM printer) the delay line stays empty and costs a comparison per tick. Without it, a laser line
+  ended (and started) $v \cdot$ lag early: 0.6 mm at 50 mm/s.
 
 ### 3.5 `M593`
 
@@ -231,6 +236,9 @@ shaping is 40.01 Hz, $\zeta$ 0.150; the shaper chosen (ZVD) reduces the residual
 * Integration scenario T39 (native simulator): `M593` (defaults, validation, `M503`, `M502`), the
   same square path with and without shaping (the shaped corners are cut, both end on the same
   steps, the position is the one of the steps) and an `M410` halfway through a shaped move.
+* Step executor tests: the tool changes of the shaped motion are applied exactly the lag later, in
+  their order, all of them when the motion stops (and the oldest one early if the delay line is
+  full); the lag is stamped on the plans queued while shaping.
 
 ## References
 

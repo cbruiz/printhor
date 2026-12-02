@@ -37,9 +37,10 @@ cfg_if::cfg_if! {
     }
 }
 
-#[cfg(feature = "with-laser")]
+/// The laser PWM (TTL): the signal of the Neopixel1 header, PA8 (TIM1_CH1), at 5 kHz
+#[cfg(feature = "with-laser-or-spindle")]
 pub type PwmLaser =
-    embassy_stm32::timer::simple_pwm::SimplePwm<'static, embassy_stm32::peripherals::TIM16>;
+    embassy_stm32::timer::simple_pwm::SimplePwm<'static, embassy_stm32::peripherals::TIM1>;
 
 cfg_if::cfg_if! {
     if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))] {
@@ -123,8 +124,16 @@ pub type PwmFan0Fan1HotendHotbed =
     embassy_stm32::timer::simple_pwm::SimplePwm<'static, embassy_stm32::peripherals::TIM3>;
 
 
+/// TIM15 drives the coolant output on FAN2 (PB15, CH2): the only free power output of the board
+#[cfg(feature = "with-coolant")]
+pub type PwmCoolant =
+    embassy_stm32::timer::simple_pwm::SimplePwm<'static, embassy_stm32::peripherals::TIM15>;
+#[cfg(feature = "with-coolant")]
+pub type CoolantPwmChannel = PwmChannel;
+
 #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-probe",
-    feature = "with-fan-layer", feature = "with-fan-extra-1", feature = "with-laser"))]
+    feature = "with-fan-layer", feature = "with-fan-extra-1", feature = "with-laser-or-spindle",
+    feature = "with-coolant"))]
 pub type PwmChannel = embassy_stm32::timer::Channel;
 
 pub type Watchdog =
@@ -143,13 +152,13 @@ cfg_if::cfg_if! {
             #[cfg(feature = "with-e-axis")]
             pub e_enable_pin: embassy_stm32::gpio::Output<'static>,
 
-            #[cfg(feature = "with-x-axis")]
+            #[cfg(all(feature = "with-endstops", feature = "with-x-axis"))]
             pub x_endstop_pin: embassy_stm32::gpio::Input<'static>,
-            #[cfg(feature = "with-y-axis")]
+            #[cfg(all(feature = "with-endstops", feature = "with-y-axis"))]
             pub y_endstop_pin: embassy_stm32::gpio::Input<'static>,
-            #[cfg(feature = "with-z-axis")]
+            #[cfg(all(feature = "with-endstops", feature = "with-z-axis"))]
             pub z_endstop_pin: embassy_stm32::gpio::Input<'static>,
-            #[cfg(feature = "with-e-axis")]
+            #[cfg(all(feature = "with-endstops", feature = "with-e-axis"))]
             pub e_endstop_pin: embassy_stm32::gpio::Input<'static>,
 
             #[cfg(feature = "with-x-axis")]
@@ -308,6 +317,7 @@ cfg_if::cfg_if! {
                 }
             }
 
+            #[cfg(feature = "with-endstops")]
             fn endstop_triggered(&mut self, _channels: CoordSel) -> bool {
                 #[allow(unused_mut)]
                 let mut triggered = false;

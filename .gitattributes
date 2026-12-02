@@ -1,9 +1,16 @@
-*.x linguist-language=linguist-vendored
-*.htpl linguist-language=linguist-vendored
-*.img linguist-language=linguist-vendored
-*.cfg linguist-language=linguist-vendored
-*.gcode linguist-language=linguist-vendored
-*.sh linguist-language=linguist-vendored
-*.html linguist-language=linguist-vendored
-*.json linguist-language=linguist-vendored
-*.nix linguist-language=linguist-vendored
+# GitHub Linguist: only the Rust sources count in the language statistics of the repository. The
+# scripts (CI, tests, web glue), data and templates are left out of them
+*.x linguist-detectable=false
+*.htpl linguist-detectable=false
+*.img linguist-detectable=false
+*.cfg linguist-detectable=false
+*.gcode linguist-detectable=false
+*.nix linguist-detectable=false
+*.sh linguist-detectable=false
+*.py linguist-detectable=false
+*.js linguist-detectable=false
+*.mjs linguist-detectable=false
+*.html linguist-detectable=false
+*.css linguist-detectable=false
+*.json linguist-detectable=false
+*.puml linguist-detectable=false
