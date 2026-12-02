@@ -2,8 +2,8 @@
   "schema": 2,
   "source": {
     "version": "0.0.5",
-    "git_rev": "bb810f87567be38c3322b3a9e1dbe4c6920c00fe",
-    "dirty": true
+    "git_rev": "c887513c2cee917b450e5a2804ca0f0774502834",
+    "dirty": false
   },
   "boards": [
     {
@@ -4391,7 +4391,7 @@
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
           "line": 154,
           "cfg": "all(feature = \"with-motion\", feature = \"with-motion-anthropomorphic-kinematics\")",
-          "default": "600.0",
+          "default": "300.0",
           "docs": "Default max speed in physical units by second"
         },
         {
@@ -4399,7 +4399,7 @@
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
           "line": 225,
           "cfg": "all(feature = \"with-motion\", not(feature = \"with-motion-anthropomorphic-kinematics\"), not(feature = \"with-motion-delta-kinematics\"))",
-          "default": "600.0",
+          "default": "300.0",
           "docs": "Default max speed in physical units by second"
         },
         {
