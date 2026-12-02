@@ -44,3 +44,6 @@ libs/*/target
 /*plot*.csv
 /*plot*.pdf
 /*.gcode
+/dist/
+/run_all_tests.sh
+/tools/*.py

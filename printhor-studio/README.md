@@ -10,7 +10,7 @@ the firmware image where the board takes it.
 The header always shows the steps, a summary of the choices and a 3D schematic of the machine
 (volume, origin, axes, end-stops, probe offset, frame and tool). It follows the configuration live,
 and each part of it links to the input that sets it. Every part of the app has its own address
-(`#/parameters/geometry/DEFAULT_WORLD_SIZE_WU/x`), so links and the back button work.
+(`#/parameters/geometry/DEFAULT_WORLD_SIZE_FU/x`), so links and the back button work.
 
 It installs like a desktop app and works offline. Configurations, the workspace and flashing don't
 need a network. Building needs the local helper (below), a small program that runs cargo on this
@@ -23,11 +23,13 @@ The plan, the decisions and the progress are tracked in `../assistant_plan.md` (
 
 | Channel | Address | Built from |
 |---------|---------|------------|
-| Stable | <https://cbruiz.github.io/printhor/studio/> | `main` |
-| Beta | <https://cbruiz.github.io/printhor/studio/beta/> | `beta` |
+| Stable | <https://cbruiz.github.io/printhor/studio/> | the newest release branch (`…/release/<version>`) |
+| Beta | <https://cbruiz.github.io/printhor/studio/beta/> | the newest beta branch (`…/beta/<version>`) |
 
 Both are published to GitHub Pages by `.github/workflows/studio-pages.yml` on every change of the
-studio in either branch. Nothing else is hosted: there is no server of ours and no analytics.
+studio in a release or beta branch, with the same branch scheme as the prebuilt firmwares (see
+[releasing.md](../releasing.md)): the newest branch of each is the highest version in its name.
+`main` and the `…/dev` branches publish nothing. Nothing else is hosted: there is no server of ours and no analytics.
 Configurations stay in the browser, and the firmware is built on your own computer by the local
 helper (below), which the hosted app reaches at `http://127.0.0.1:7878`. The helper allows the hosted
 app by default; it still needs its token.
@@ -102,6 +104,23 @@ Tests:
 | `crates/studio-web` | The PWA: Leptos (client-side rendering), Trunk, the service worker (`sw.js`), the manifest, icons. `src/route.rs` (hash routes), `src/schematic.rs` (the 3D schematic, plain SVG), `src/pages/` (one page per step) |
 | `crates/studio-helper` | The local build helper: a server on `127.0.0.1` (axum) that serves the catalog of the checkout and runs cargo for the app, streaming the log and returning the ELF. Protocol in `studio-core::helper` |
 | `catalog/boards.toml`, `catalog/params.toml` | Curated data: MCU, memory layout, flashing methods, parameter labels and help |
+
+## Machine geometry convention
+
+The geometry panel edits the firmware parameters themselves (see
+[the coordinate system](../doc/COORDINATE_SYSTEM.md)). The postfix of a name is its units: `_WU`
+(World Units) a magnitude of the machine, not tied to any point; `_FU` (Frame Units) a coordinate
+relative to the frame origin `X0 Y0 Z0` or its center. Both in mm.
+
+| Studio | Parameter | What it is |
+|--------|-----------|------------|
+| Home offset | `DEFAULT_HOME_OFFSET_FU` | Where the logical origin (X0 Y0 Z0, the origin of every `_FU` value) is, from the world origin. A second x′ y′ z′ locator in the schematic, on the world origin when 0. The default `M206` (0 on every board) |
+| World size | `DEFAULT_WORLD_SIZE_FU` | The operating area, drawn as a solid box from the world origin (the x y z locator); the dashed box is the whole navigable world, from the homing point to the margin after the area |
+| Offset to origin | `DEFAULT_WORLD_ORIGIN_WU` | The physical distance from the point of minimum travel, the homing point (where an end-stop at the minimum is), to the world origin. Drawn as a vector from the homing point to the world origin |
+| World center | `DEFAULT_WORLD_CENTER_FU` | The reference point of the kinematics. The robot kinematics (anthropomorphic) take the G-code coordinates relative to it; Cartesian and Core-XY only report it. Computed by the studio (read-only): the center of the world size box from the home offset, `world size / 2 − home offset` |
+| Margin after the area | (studio only) | How far an axis may travel towards a coordinate beyond the world size: the future soft bounds, not used by the firmware yet |
+| Tool to probe offset (Offsets panel) | `DEFAULT_PROBE_OFFSET_FU` | The default `M851` |
+| Z probe point (Offsets panel) | `DEFAULT_Z_PROBE_POINT_FU` | Where the probe homes Z (the center of the travel by default) |
 
 ## Fine-grained features
 
@@ -202,8 +221,8 @@ git clone --recursive https://github.com/cbruiz/printhor
 cd printhor/printhor-studio
 ```
 
-Keep it up to date with `git pull` (the hosted stable app follows `main`; for the beta,
-`git checkout beta`). If the app and the helper speak different protocols, the app says which one
+Keep it up to date with `git pull` (the hosted stable app follows the newest `…/release/<version>`
+branch, the beta the newest `…/beta/<version>`: `git checkout` the one matching the app in use). If the app and the helper speak different protocols, the app says which one
 to update.
 
 Start it from this directory, then paste the token it prints in "Review & build → Local helper":

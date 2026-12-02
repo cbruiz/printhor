@@ -5,7 +5,7 @@
 //! - [console]: the serial console of a running printhor (replies, `M115`, `M503` checks)
 //! - [features]: cargo feature resolution across the firmware and the board crates
 //! - [spec]: the build specification (the saved configuration) and the build it describes
-//! - [geometry]: the machine geometry as edited (printable area, margins, G-code origin)
+//! - [geometry]: the machine geometry as edited (operating area, margins, G-code origin)
 //! - [machine]: the purpose and the kinematics of the machine, and its geometry (schematic)
 //! - [layout]: the parameter panels of the UI and the order of their inputs
 //! - [validate]: checks before building (features, values, motion timing)
@@ -15,6 +15,7 @@
 //! - [footprint]: measured flash/RAM of builds, and the estimate of a configuration
 //! - [helper]: the protocol of the local build helper
 //! - [flash]: the flashing assistant steps
+//! - [prebuilt]: the firmwares published by the repository, and the configuration that builds them
 //! - [i18n]: the languages of the studio (English, Spanish): [t!], [n!], [i18n::tr]
 //!
 //! No browser or OS dependencies: everything here runs and is tested natively.
@@ -31,6 +32,7 @@ pub mod i18n;
 pub mod image;
 pub mod layout;
 pub mod machine;
+pub mod prebuilt;
 pub mod settings;
 pub mod spec;
 pub mod validate;

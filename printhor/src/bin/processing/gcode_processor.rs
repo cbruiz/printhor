@@ -649,10 +649,6 @@ impl GCodeProcessor {
         }
     }
 
-    /// Discards every queued move and interrupts the ongoing one (M410, M112).
-    ///
-    /// The planned position is synchronized with the real one afterward.
-    #[cfg(feature = "with-motion")]
     /// `M27` report (Marlin format): `SD printing byte <pos>/<size>`, or `Not SD printing`
     #[cfg(feature = "with-print-job")]
     pub async fn write_sd_status(&self, channel: CommChannel) {
@@ -942,6 +938,10 @@ impl GCodeProcessor {
             .unwrap_or(math::ZERO)
     }
 
+    /// Discards every queued move and interrupts the ongoing one (M410, M112).
+    ///
+    /// The planned position is synchronized with the real one afterward.
+    #[cfg(feature = "with-motion")]
     pub async fn quick_stop(&self) {
         crate::tasks::task_stepper::abort_motion(true);
         let _ = embassy_time::with_timeout(embassy_time::Duration::from_secs(5), async {

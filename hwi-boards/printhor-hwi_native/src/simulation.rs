@@ -296,7 +296,7 @@ fn default_travel() -> [i64; NUM_AXES] {
             ];
             for (i, coord) in axes.iter().enumerate() {
                 let Some(coord) = coord else { continue };
-                let size = C::DEFAULT_WORLD_SIZE_WU.get_coord(*coord).map(|v| v.to_f64());
+                let size = C::DEFAULT_WORLD_SIZE_FU.get_coord(*coord).map(|v| v.to_f64());
                 let units = C::DEFAULT_UNITS_PER_WU.get_coord(*coord).map(|v| v.to_f64());
                 let micro_steps = C::DEFAULT_MICRO_STEPS_PER_AXIS.get_coord(*coord);
                 if let (Some(size), Some(units), Some(micro_steps)) = (size, units, micro_steps) {

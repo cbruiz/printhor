@@ -326,7 +326,7 @@ pub mod motion_i2c {
                 }; 16],
             };
 
-            if let Ok(space_center) = crate::Contract.project_to_space(&crate::Contract::DEFAULT_WORLD_HOMING_POINT_WU) {
+            if let Ok(space_center) = crate::Contract.project_to_space(&crate::Contract::DEFAULT_WORLD_ORIGIN_WU) {
                 space_center.foreach_values(|coord, angle| {
                     instance.set_angle(coord, angle);
                 });

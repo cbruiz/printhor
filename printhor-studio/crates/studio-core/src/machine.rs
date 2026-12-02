@@ -122,28 +122,37 @@ impl Purpose {
         }
     }
 
-    /// The features the purpose switches on by default (they can be switched off)
-    /// (on the boards that implement them): the chaining, the power supply control, the probe, the
-    /// homing and its end-stops on every one; Marlin compatibility (hosts and displays) on the FDM and the CNC; the
-    /// print jobs from the SD card on the FDM, the CNC and the laser (the SD card brings SPI and the
-    /// SD over SPI; a board without them goes without SPI too)
+    /// The features the purpose switches on by default (they can be switched off), on the boards
+    /// that implement and build them: the chaining, the power supply control, the probe, the homing
+    /// and its end-stops on every one; the arcs on every machine but the robots; the Trinamic
+    /// drivers on every purpose with steppers; the EEPROM settings on the FDM, the CNC and the laser;
+    /// Marlin compatibility (hosts and displays) on the FDM and the CNC; the print jobs from the SD
+    /// card on the FDM, the CNC and the laser (the SD card brings SPI and the SD over SPI; a board
+    /// without them goes without SPI too); the asynchronous ADC, the pressure advance and the input
+    /// shaping on the FDM
     pub fn defaults(&self) -> &'static [&'static str] {
         match self {
             Purpose::Fdm => &[
                 "with-motion-chaining", "with-ps-on", "with-probe", "with-homing", "with-endstops",
                 "with-hot-bed", "with-fan-layer", "marlin-compat",
                 "with-print-job", "with-sd-card",
+                "with-arcs", "with-trinamic", "with-eeprom",
+                "adc-is-async", "with-pressure-advance", "with-input-shaping",
             ],
             Purpose::Cnc => &[
                 "with-motion-chaining", "with-ps-on", "with-probe", "with-homing", "with-endstops",
                 "with-coolant", "marlin-compat",
                 "with-print-job", "with-sd-card",
+                "with-arcs", "with-trinamic", "with-eeprom",
             ],
             Purpose::Laser => &[
                 "with-motion-chaining", "with-ps-on", "with-probe", "with-homing", "with-endstops",
                 "with-print-job", "with-sd-card",
+                "with-arcs", "with-trinamic", "with-eeprom",
             ],
-            Purpose::Robot | Purpose::RobotArm => &["with-motion-chaining", "with-ps-on", "with-probe", "with-homing", "with-endstops"],
+            // The arm: steppers (the Trinamic drivers); the legs of the robot: servos
+            Purpose::RobotArm => &["with-motion-chaining", "with-ps-on", "with-probe", "with-homing", "with-endstops", "with-trinamic"],
+            Purpose::Robot => &["with-motion-chaining", "with-ps-on", "with-probe", "with-homing", "with-endstops"],
         }
     }
 
@@ -727,10 +736,11 @@ impl ResolvedSpec<'_> {
 
 /// The parameters the schematic draws, by role (the inputs it links to)
 pub mod targets {
-    pub const WORLD_SIZE: &str = "DEFAULT_WORLD_SIZE_WU";
-    pub const WORLD_CENTER: &str = "DEFAULT_WORLD_CENTER_WU";
-    pub const HOMING_POINT: &str = "DEFAULT_WORLD_HOMING_POINT_WU";
-    pub const PROBE_OFFSET: &str = "DEFAULT_PROBE_OFFSET_WU";
+    pub const WORLD_SIZE: &str = "DEFAULT_WORLD_SIZE_FU";
+    pub const WORLD_CENTER: &str = "DEFAULT_WORLD_CENTER_FU";
+    pub const HOMING_POINT: &str = "DEFAULT_WORLD_ORIGIN_WU";
+    pub const PROBE_OFFSET: &str = "DEFAULT_PROBE_OFFSET_FU";
+    pub const HOME_OFFSET: &str = "DEFAULT_HOME_OFFSET_FU";
     pub const X_HOME_TO_MAX: &str = "X_HOME_TO_MAX";
     pub const Y_HOME_TO_MAX: &str = "Y_HOME_TO_MAX";
     pub const HOMING_FEED_RATE: &str = "HOMING_FEED_RATE_PS";
@@ -754,9 +764,12 @@ pub struct MachineGeometry {
     pub size_known: [bool; 3],
     /// The world center
     pub center: [f64; 3],
-    /// The minimum of the travel (the homing point)
+    /// The offset to origin (the homing point), in world units: from the world origin
     pub min: [f64; 3],
-    /// The printable area, the margins and the G-code origin the travel derives from
+    /// The home offset: where the logical origin (X0 Y0 Z0, the origin of the Frame Units values)
+    /// is, from the world origin (`(0, 0, 0)` in world units)
+    pub home_offset: [f64; 3],
+    /// The geometry parameters and the margin after the area (soft bounds)
     pub layout: crate::geometry::GeometryLayout,
     /// Whether the end-stop of each axis is at the maximum of its travel (Z: never)
     pub endstop_max: [bool; 3],
@@ -773,18 +786,20 @@ pub struct MachineGeometry {
 }
 
 impl MachineGeometry {
+    /// The maximum corner of the world size box, drawn from the world origin (world coordinates)
     pub fn max(&self) -> [f64; 3] {
-        [self.min[0] + self.size[0], self.min[1] + self.size[1], self.min[2] + self.size[2]]
+        self.size
     }
 
-    /// Where the end-stop of an axis is (its coordinate on that axis)
     /// Whether a parameter is compiled in this build
     pub fn has_param(&self, name: &str) -> bool {
         self.params.iter().any(|p| p == name)
     }
 
+    /// Where the end-stop of an axis is, in world coordinates (its coordinate on that axis): the
+    /// homing point, or the end of the world size box for an axis homed towards its maximum
     pub fn endstop(&self, axis: usize) -> f64 {
-        if self.endstop_max[axis] { self.min[axis] + self.size[axis] } else { self.min[axis] }
+        if self.endstop_max[axis] { self.max()[axis] } else { self.min[axis] }
     }
 
     pub fn from_resolved(r: &ResolvedSpec) -> MachineGeometry {
@@ -794,6 +809,8 @@ impl MachineGeometry {
         let size_v = r.vector(targets::WORLD_SIZE);
         let center_v = r.vector(targets::WORLD_CENTER);
         let min_v = r.vector(targets::HOMING_POINT);
+        let offset_v = r.vector(targets::HOME_OFFSET);
+        let home_offset = XYZ.map(|a| offset_v.get(a).copied().unwrap_or(0.0));
         let mut size = [0.0; 3];
         let mut size_known = [false; 3];
         for (i, axis) in XYZ.iter().enumerate() {
@@ -810,7 +827,7 @@ impl MachineGeometry {
         let mut center = [0.0; 3];
         for (i, axis) in XYZ.iter().enumerate() {
             min[i] = min_v.get(*axis).copied().unwrap_or(0.0);
-            center[i] = center_v.get(*axis).copied().unwrap_or(min[i] + size[i] / 2.0);
+            center[i] = center_v.get(*axis).copied().unwrap_or(size[i] / 2.0 - home_offset[i]);
         }
         let flag = |name: &str| r.catalog.param(name).is_some_and(|p| {
             !p.active_definitions(r.board, &r.features).is_empty()
@@ -835,6 +852,7 @@ impl MachineGeometry {
             size_known,
             center,
             min,
+            home_offset,
             layout: r.geometry_layout(),
             endstop_max,
             inverted,
@@ -1011,13 +1029,13 @@ mod tests {
 
         spec.overrides.insert("X_HOME_TO_MAX".into(), ParamValue::Scalar("true".into()));
         spec.overrides.insert(
-            "DEFAULT_WORLD_SIZE_WU".into(),
+            "DEFAULT_WORLD_SIZE_FU".into(),
             ParamValue::Vector([("x".to_string(), "300".to_string())].into_iter().collect()),
         );
         let g = MachineGeometry::from_resolved(&spec.resolve(&catalog).unwrap());
         assert_eq!(g.size[0], 300.0);
         assert_eq!(g.endstop_max, [true, false, false]);
-        assert_eq!(g.endstop(0), g.min[0] + 300.0);
+        assert_eq!(g.endstop(0), 300.0);
     }
 }
 
@@ -1079,6 +1097,36 @@ mod visibility_tests {
     fn catalog() -> crate::Catalog {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../catalog/catalog.json");
         crate::Catalog::from_json(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    /// The defaults of each purpose, on every board where they build: the asynchronous ADC, the
+    /// pressure advance and the input shaping on the FDM; the arcs on every machine but the robots;
+    /// the Trinamic drivers wherever steppers move; the EEPROM on the FDM, the CNC and the laser
+    #[test]
+    fn purpose_defaults_on_every_board_that_builds_them() {
+        let catalog = catalog();
+        let expected = |purpose: Purpose, feature: &str| match feature {
+            "adc-is-async" | "with-pressure-advance" | "with-input-shaping" => purpose == Purpose::Fdm,
+            "with-arcs" | "with-eeprom" => matches!(purpose, Purpose::Fdm | Purpose::Cnc | Purpose::Laser),
+            "with-trinamic" => purpose != Purpose::Robot,
+            _ => unreachable!(),
+        };
+        for board in catalog.boards.iter().filter(|b| !b.board_features.is_empty()) {
+            for purpose in Purpose::ALL.into_iter().filter(|p| purpose_support(&catalog, board, *p).is_supported()) {
+                let mut spec = BuildSpec::new(&board.id, &board.profiles[0].id);
+                spec.set_purpose(&catalog, purpose);
+                let r = spec.resolve(&catalog).unwrap();
+                for feature in ["adc-is-async", "with-arcs", "with-pressure-advance", "with-input-shaping", "with-trinamic", "with-eeprom"] {
+                    let builds = board_implements(&catalog, board, feature) && !board.broken_features.contains_key(feature);
+                    assert_eq!(
+                        r.has_feature(feature),
+                        builds && expected(purpose, feature),
+                        "{feature} on {} for {purpose:?}",
+                        board.id
+                    );
+                }
+            }
+        }
     }
 
     #[test]

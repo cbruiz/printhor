@@ -12,6 +12,12 @@ mod types;
 
 pub(crate) mod io;
 
+// The motion on its own core needs a second core: the STM32F410RB has one
+#[cfg(feature = "with-motion-core")]
+compile_error!("Nucleo-64 F410RB: `with-motion-core` needs a dual-core MCU and the STM32F410RB has a single core (only the SKR Pico implements it)");
+#[cfg(feature = "with-eeprom")]
+compile_error!("Nucleo-64 F410RB: the EEPROM (settings in the flash, M500) is not implemented on this board yet");
+
 #[global_allocator]
 static HEAP: embedded_alloc::LlffHeap = embedded_alloc::LlffHeap::empty();
 
@@ -85,12 +91,12 @@ impl HwiContract for Contract {
                     compile_error!("Work in progress");
                 }
                 else { // Implicitly Assume with-motion-cartessian-kinematic
-                    const DEFAULT_WORLD_SIZE_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_WORLD_SIZE_WU", x=200.0, y=200.0, z=200.0)
+                    const DEFAULT_WORLD_SIZE_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_SIZE_FU", x=220.0, y=220.0, z=220.0)
                     };
 
-                    const DEFAULT_WORLD_CENTER_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_WORLD_CENTER_WU", x=100.0, y=100.0, z=100.0)
+                    const DEFAULT_WORLD_CENTER_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_CENTER_FU", x=110.0, y=110.0, z=110.0)
                     };
 
                     /// The homing feed rates of the fixed step rates the homing takes without them
@@ -101,7 +107,7 @@ impl HwiContract for Contract {
                     };
 
                     const DEFAULT_MAX_SPEED_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=600.0, y=600.0, z=100.0, e=300.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=500.0, y=500.0, z=100.0, e=300.0)
                     };
 
                     const DEFAULT_MAX_ACCEL_PS: hwa::math::TVector<hwa::math::Real> = const {
@@ -120,9 +126,8 @@ impl HwiContract for Contract {
                         hwa::make_vector_real!(env = "DEFAULT_UNITS_PER_WU", x=50.0, y=50.0, z=10.0, e=50.0)
                     };
 
-
                     const DEFAULT_MICRO_STEPS_PER_AXIS: hwa::math::TVector<u16> = const {
-                        hwa::make_vector!(env = "DEFAULT_MICRO_STEPS_PER_AXIS", x=2, y=2, z=2, e=2)
+                        hwa::make_vector!(env = "DEFAULT_MICRO_STEPS_PER_AXIS", x=8, y=8, z=8, e=4)
                     };
 
                     #[const_env::env_item("MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY")]
@@ -474,6 +479,10 @@ impl HwiContract for Contract {
 
         cfg_if::cfg_if! {
             if #[cfg(feature = "with-spi")] {
+                embassy_stm32::bind_interrupts!(struct SpiIrqs {
+                    DMA1_STREAM4 => embassy_stm32::dma::InterruptHandler<embassy_stm32::peripherals::DMA1_CH4>;
+                    DMA1_STREAM3 => embassy_stm32::dma::InterruptHandler<embassy_stm32::peripherals::DMA1_CH3>;
+                });
                 let mut cfg = embassy_stm32::spi::Config::default();
                 cfg.frequency = embassy_stm32::time::Hertz(Self::SPI_FREQUENCY);
 
@@ -481,7 +490,7 @@ impl HwiContract for Contract {
                     "SPI2",
                     types::Spi1MutexStrategyType,
                     device::Spi::new(
-                        p.SPI2, p.PB13, p.PB15, p.PB14, p.DMA1_CH4, p.DMA1_CH3, cfg,
+                        p.SPI2, p.PB13, p.PB15, p.PB14, p.DMA1_CH4, p.DMA1_CH3, SpiIrqs, cfg,
                     )
                 );
             }

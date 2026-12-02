@@ -10,6 +10,12 @@ mod types;
 
 pub(crate) mod io;
 
+// The motion on its own core needs a second core: the STM32G0B1 has one
+#[cfg(feature = "with-motion-core")]
+compile_error!("SKR Mini E3 V3: `with-motion-core` needs a dual-core MCU and the STM32G0B1 has a single core (only the SKR Pico implements it)");
+#[cfg(feature = "with-i2c")]
+compile_error!("SKR Mini E3 V3: I2C is not implemented on this board yet (needed by `with-i2c`, `with-motion-broadcast` and the robot purposes)");
+
 #[global_allocator]
 static HEAP: embedded_alloc::LlffHeap = embedded_alloc::LlffHeap::empty();
 
@@ -88,12 +94,32 @@ impl HwiContract for Contract {
         if #[cfg(feature = "with-motion")] {
             cfg_if::cfg_if! {
                 if #[cfg(feature = "with-motion-core-xy-kinematics")] {
-                    const DEFAULT_WORLD_SIZE_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_WORLD_SIZE_WU", x=220.0, y=220.0, z=220.0)
+                    const DEFAULT_WORLD_SIZE_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_SIZE_FU", x=220.0, y=220.0, z=220.0)
                     };
 
-                    const DEFAULT_WORLD_CENTER_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_WORLD_CENTER_WU", x=105.0, y=105.0, z=105.0)
+                    /// The center of the world size box (home offset + world size / 2): only
+                    /// reported, Core-XY computes no position from it
+                    const DEFAULT_WORLD_CENTER_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_CENTER_FU", x=110.0, y=110.0, z=110.0)
+                    };
+
+                    /// Tool to probe offset of the BLTouch: the probe position relative to the
+                    /// tool, as Marlin's `NOZZLE_TO_PROBE_OFFSET`
+                    #[cfg(feature="with-probe")]
+                    const DEFAULT_PROBE_OFFSET_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_PROBE_OFFSET_FU", x=33.0, y=-4.0, z=-4.8)
+                    };
+
+                    /// The Z probe point in Frame Units: the X, Y where the probe touches the bed to home Z
+                    /// (and where `G28` leaves the head), as Marlin's `Z_SAFE_HOMING_X_POINT` /
+                    /// `Z_SAFE_HOMING_Y_POINT`: the head goes to this point minus the probe offset
+                    /// ([hwa::HwiContract::DEFAULT_PROBE_OFFSET_FU]), within the travel. An axis without a
+                    /// value: the center of its travel (none by default). Overridable at build time with
+                    /// `DEFAULT_Z_PROBE_POINT_FU_X` / `_Y` on every board.
+                    #[cfg(feature="with-probe")]
+                    const DEFAULT_Z_PROBE_POINT_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_Z_PROBE_POINT_FU", x=110.0, y=110.0)
                     };
 
                     /// The homing feed rates of the fixed step rates the homing takes without them
@@ -104,7 +130,7 @@ impl HwiContract for Contract {
                     };
 
                     const DEFAULT_MAX_SPEED_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=600.0, y=600.0, z=100.0, e=300.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=500.0, y=500.0, z=100.0, e=300.0)
                     };
 
                     /// X/Y sized to reach 600 mm/s: from rest it takes ~0.13 s and ~40 mm (smooth
@@ -125,9 +151,8 @@ impl HwiContract for Contract {
                         hwa::make_vector_real!(env = "DEFAULT_UNITS_PER_WU", x=10.0, y=10.0, z=50.0, e=50.0)
                     };
 
-
                     const DEFAULT_MICRO_STEPS_PER_AXIS: hwa::math::TVector<u16> = const {
-                        hwa::make_vector!(env = "DEFAULT_MICRO_STEPS_PER_AXIS", x=8, y=8, z=8, e=8)
+                        hwa::make_vector!(env = "DEFAULT_MICRO_STEPS_PER_AXIS", x=8, y=8, z=8, e=2)
                     };
 
                     /// 125 Hz (8 ms windows, benchmark 2026-11-27, see SKR_perf.md). The step rate ramps
@@ -168,29 +193,44 @@ impl HwiContract for Contract {
                 }
                 else {
                     // Assuming #[cfg(feature = "with-motion-cartessian-kinematics")]
-                    /// The travel of the axes from the end-stops, as the Marlin profile of the
-                    /// machine: X -17.3..220 and Y -21..202 (`X/Y_MIN_POS`..`X/Y_MAX_POS`, see
-                    /// [Self::DEFAULT_WORLD_HOMING_POINT_WU]). Z: 0..220
-                     const DEFAULT_WORLD_SIZE_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_WORLD_SIZE_WU", x=237.3, y=223.0, z=220.0)
+                    /// The travel of the axes from the end-stops (the printable area): X -17.3..202.7
+                    /// and Y -21..199 (`X/Y_MIN_POS`..`X/Y_MAX_POS`, see
+                    /// [Self::DEFAULT_WORLD_ORIGIN_WU]). Z: 0..220
+                     const DEFAULT_WORLD_SIZE_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_SIZE_FU", x=220.0, y=220.0, z=220.0)
                     };
 
-                    const DEFAULT_WORLD_CENTER_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_WORLD_CENTER_WU", x=105.0, y=105.0, z=105.0)
+                    /// The center of the bed (world size / 2, from the bed origin, not from the
+                    /// end-stops): only reported, Cartesian computes no position from it
+                    const DEFAULT_WORLD_CENTER_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_CENTER_FU", x=110.0, y=110.0, z=110.0)
                     };
 
-                    /// The position after homing, as Marlin's `X_MIN_POS`, `Y_MIN_POS` and
+                    /// The offset to origin: the frame coordinate of the travel minimum, where the
+                    /// end-stops are (the position after homing), as Marlin's `X_MIN_POS`, `Y_MIN_POS` and
                     /// `Z_MIN_POS`: the bed origin is 17.3 mm (X) and 21 mm (Y) from the end-stops,
                     /// and the Z of the bed plane is 0 (the probe triggers at Z -probe Z offset: a flat
                     /// bed probes at Z 0 with `G30`)
-                    const DEFAULT_WORLD_HOMING_POINT_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_WORLD_HOMING_POINT_WU", x=-17.3, y=-21.0, z=0.0)
+                    const DEFAULT_WORLD_ORIGIN_WU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_ORIGIN_WU", x=-17.3, y=-21.0, z=0.0)
                     };
 
                     /// Tool to probe offset of the BLTouch: the probe position relative to the
                     /// tool, as Marlin's `NOZZLE_TO_PROBE_OFFSET`
-                    const DEFAULT_PROBE_OFFSET_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_PROBE_OFFSET_WU", x=33.0, y=-4.0, z=-4.8)
+                    #[cfg(feature="with-probe")]
+                    const DEFAULT_PROBE_OFFSET_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_PROBE_OFFSET_FU", x=33.0, y=-4.0, z=-4.8)
+                    };
+
+                    /// The Z probe point in Frame Units: the X, Y where the probe touches the bed to home Z
+                    /// (and where `G28` leaves the head), as Marlin's `Z_SAFE_HOMING_X_POINT` /
+                    /// `Z_SAFE_HOMING_Y_POINT`: the head goes to this point minus the probe offset
+                    /// ([hwa::HwiContract::DEFAULT_PROBE_OFFSET_FU]), within the travel. An axis without a
+                    /// value: the center of its travel (none by default). Overridable at build time with
+                    /// `DEFAULT_Z_PROBE_POINT_FU_X` / `_Y` on every board.
+                    #[cfg(feature="with-probe")]
+                    const DEFAULT_Z_PROBE_POINT_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_Z_PROBE_POINT_FU", x=110.0, y=110.0)
                     };
 
                     /// As Marlin's `HOMING_FEEDRATE_MM_M` (51, 51 and 5 mm/s; the X/Y back-off and
@@ -204,7 +244,7 @@ impl HwiContract for Contract {
                     /// Z: lead screw (50 full steps/mm), 20 mm/s is 1000 full steps/s. E: 100 mm/s
                     /// is 40 kHz (400 steps/mm), within the 50 kHz step clock (125 mm/s)
                     const DEFAULT_MAX_SPEED_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=600.0, y=600.0, z=20.0, e=100.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=500.0, y=500.0, z=100.0, e=300.0)
                     };
 
                     /// X/Y tuned with s_plot on pen-test for smooth motion (frame vibrations) at a
@@ -251,7 +291,7 @@ impl HwiContract for Contract {
                     };
 
                     const DEFAULT_MICRO_STEPS_PER_AXIS: hwa::math::TVector<u16> = const {
-                        hwa::make_vector!(env = "DEFAULT_MICRO_STEPS_PER_AXIS", x=8, y=8, z=8, e=8)
+                        hwa::make_vector!(env = "DEFAULT_MICRO_STEPS_PER_AXIS", x=8, y=8, z=8, e=2)
                     };
 
                     /// 125 Hz (8 ms windows, benchmark 2026-11-27, see SKR_perf.md). The step rate ramps

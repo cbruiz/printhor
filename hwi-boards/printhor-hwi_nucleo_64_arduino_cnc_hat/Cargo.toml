@@ -60,7 +60,11 @@ with-motion-cartessian-kinematics = ["printhor-hwa-common/with-motion-cartessian
 with-motion-delta-kinematics = ["printhor-hwa-common/with-motion-delta-kinematics"]
 with-motion-core-xy-kinematics = ["printhor-hwa-common/with-motion-core-xy-kinematics"]
 with-motion-anthropomorphic-kinematics = ["printhor-hwa-common/with-motion-anthropomorphic-kinematics"]
-with-motion-broadcast = ["printhor-hwa-common/with-motion-broadcast"]
+# The motion on its own core: needs a second core (not on this MCU, see the compile_error! of the board)
+with-motion-core = ["printhor-hwa-common/with-motion-core"]
+# Not implemented on these boards (see the compile_error! of the board)
+with-eeprom = ["printhor-hwa-common/with-eeprom"]
+with-motion-broadcast = ["with-i2c", "printhor-hwa-common/with-motion-broadcast"]
 with-probe = ["printhor-hwa-common/with-probe"]
 with-sd-card = ["printhor-hwa-common/with-sd-card"]
 sd-card-uses-spi = []

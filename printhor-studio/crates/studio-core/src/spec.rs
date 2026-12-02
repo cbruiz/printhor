@@ -61,6 +61,25 @@ impl CargoProfile {
     }
 }
 
+/// Parameters renamed in the firmware, (old name, new name): the configurations saved before the
+/// rename read as the new name, keeping the value
+pub const RENAMED_PARAMS: &[(&str, &str)] = &[
+    ("DEFAULT_WORLD_SIZE_WU", "DEFAULT_WORLD_SIZE_FU"),
+    ("DEFAULT_WORLD_HOMING_POINT_WU", "DEFAULT_WORLD_ORIGIN_WU"),
+];
+
+/// The overrides with the renamed parameters under their new names ([RENAMED_PARAMS]). A value
+/// saved under the new name wins over one under the old
+fn renamed_overrides<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, ParamValue>, D::Error> {
+    let mut overrides = BTreeMap::<String, ParamValue>::deserialize(d)?;
+    for (old, new) in RENAMED_PARAMS {
+        if let Some(value) = overrides.remove(*old) {
+            overrides.entry(new.to_string()).or_insert(value);
+        }
+    }
+    Ok(overrides)
+}
+
 /// What the user configured. Serialized as the saved configuration (`.printhor.json`)
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct BuildSpec {
@@ -79,8 +98,9 @@ pub struct BuildSpec {
     /// Fine-grained features of the profile switched off (see [profile_features])
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_features: Vec<String>,
-    /// Build-time parameter overrides, by parameter (env) name. A vector may set some axes only
-    #[serde(default)]
+    /// Build-time parameter overrides, by parameter (env) name. A vector may set some axes only.
+    /// The names of renamed parameters are read as the new ones ([RENAMED_PARAMS])
+    #[serde(default, deserialize_with = "renamed_overrides")]
     pub overrides: BTreeMap<String, ParamValue>,
     #[serde(default)]
     pub cargo_profile: CargoProfile,
@@ -95,7 +115,7 @@ pub struct BuildSpec {
     /// board variant (see [crate::catalog::SdImageVariant]). `None`: the default of the board
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sd_image: Option<String>,
-    /// The machine geometry as edited (printable area, margins, G-code origin): the world size,
+    /// The machine geometry as edited (operating area, margins, G-code origin): the world size,
     /// homing point and center overrides derive from it (see [crate::geometry])
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geometry: Option<crate::geometry::GeometryLayout>,
@@ -967,7 +987,7 @@ pub(crate) mod tests {
                 kind: ParamKind::Vector { ty: "Real".into() },
                 group: ParamGroup::Geometry,
                 ..scalar_param(
-                    "DEFAULT_PROBE_OFFSET_WU",
+                    "DEFAULT_PROBE_OFFSET_FU",
                     "Real",
                     vec![definition(None, vector(&[("x", "33.0"), ("y", "-4.0"), ("z", "-4.8")]))],
                 )
@@ -1106,6 +1126,20 @@ pub(crate) mod tests {
         let ps = r.bin_commands(Shell::PowerShell);
         assert!(ps.contains("[byte[]]$k = 0xA3,0xBD,"), "{ps}");
         assert!(ps.ends_with("[IO.File]::WriteAllBytes(\"$PWD\\Robin_nano35.bin\", $b)"), "{ps}");
+    }
+
+    #[test]
+    fn renamed_parameters_load_under_the_new_name() {
+        let json = r#"{"board": "b", "profile": "p", "overrides": {
+            "DEFAULT_WORLD_SIZE_WU": {"x": "300"},
+            "DEFAULT_WORLD_HOMING_POINT_WU": {"x": "-5"},
+            "DEFAULT_WORLD_ORIGIN_WU": {"x": "-7"}
+        }}"#;
+        let spec = BuildSpec::from_json(json).unwrap();
+        assert_eq!(spec.overrides.keys().collect::<Vec<_>>(), ["DEFAULT_WORLD_ORIGIN_WU", "DEFAULT_WORLD_SIZE_FU"]);
+        assert_eq!(spec.overrides["DEFAULT_WORLD_SIZE_FU"], vector(&[("x", "300")]));
+        // The value under the new name wins
+        assert_eq!(spec.overrides["DEFAULT_WORLD_ORIGIN_WU"], vector(&[("x", "-7")]));
     }
 
     #[test]

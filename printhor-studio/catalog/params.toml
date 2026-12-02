@@ -64,9 +64,23 @@ min = 0
 [params.DEFAULT_MAX_JERK_PS]
 min = 0
 
-[params.DEFAULT_WORLD_HOMING_POINT_WU]
-label = "Homing point (travel minimum)"
-help = "The world coordinates of the minimum of each axis travel (Marlin's X/Y/Z_MIN_POS): where the end-stop of an axis homed towards its minimum is. An axis homed towards its maximum has its end-stop at this point plus the world size."
+[params.DEFAULT_WORLD_ORIGIN_WU]
+label = "Offset to origin"
+help = "World Units (WU): the physical distance from the point of minimum travel of each axis, the homing point (where an end-stop at the minimum is), to the world origin (0, 0, 0 in world units, the corner of the world size). Marlin's X/Y/Z_MIN_POS. An axis homed towards its maximum has its end-stop at the end of the world size."
+
+[params.DEFAULT_WORLD_SIZE_FU]
+label = "World size"
+help = "Frame Units (FU): the size of each axis, which is the operating area (printable, machinable or engravable: it depends on the tool), from the world origin (0, 0, 0 in world units, where the offset to origin leads)."
+
+[params.DEFAULT_WORLD_CENTER_FU]
+label = "World center"
+help = "Frame Units (FU): the reference point of the kinematics, as a coordinate of the frame. Robot kinematics (anthropomorphic arm, quadruped legs) take the G-code coordinates relative to it (X0 Y0 Z0 is the rest pose). Cartesian and Core-XY compute no position from it (only reported at boot); by convention it is the center of the world size box: world size / 2 - home offset."
+
+[params.DEFAULT_HOME_OFFSET_FU]
+label = "Home offset"
+unit = "mm"
+group = "geometry"
+help = "Frame Units (FU): where the logical origin of the machine (X0 Y0 Z0 of the G-code, the origin of every Frame Units value) is, from the world origin (0, 0, 0 in world units). Applied at boot and by M502, settable at runtime with M206 and stored with M500. 0 by default on every board."
 
 [params.X_HOME_TO_MAX]
 label = "X end-stop at the maximum"
@@ -102,11 +116,11 @@ help = "Largest instant change of velocity at the junction of two moves (Marlin'
 [params.CLAMP_MAX_FEED_RATE]
 help = "Limits every move to the top speed the step clock can deliver to each motor (the step clock divided by its steps per mm). Turn it off only for kinematics that limit it themselves (robots)."
 
-[params.DEFAULT_PROBE_OFFSET_WU]
+[params.DEFAULT_PROBE_OFFSET_FU]
 label = "Tool to probe offset"
 help = "Where the probe is relative to the tool tip (the nozzle, laser or spindle), as Marlin's NOZZLE_TO_PROBE_OFFSET. A negative Z is a probe that triggers below the tool tip. Also settable at runtime with M851 and stored with M500."
 
-[params.DEFAULT_Z_PROBE_POINT_WU]
+[params.DEFAULT_Z_PROBE_POINT_FU]
 label = "Z probe point"
 unit = "mm"
 group = "geometry"

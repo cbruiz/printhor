@@ -96,40 +96,40 @@ impl hwa::HwiContract for Contract {
                     #[const_env::env_item("PHYSICAL_UNIT_MAGNITUDE")]
                     const PHYSICAL_UNIT_MAGNITUDE: &'static str = "º";
 
-                    const DEFAULT_WORLD_SIZE_WU: hwa::math::TVector<hwa::math::Real> = const {
+                    const DEFAULT_WORLD_SIZE_FU: hwa::math::TVector<hwa::math::Real> = const {
                         ANTHROPOMORFIC_WORLD_SIZE_WU
                     };
 
-                    const DEFAULT_WORLD_CENTER_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        ANTHROPOMORFIC_WORLD_CENTER_WU
+                    const DEFAULT_WORLD_CENTER_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        ANTHROPOMORFIC_WORLD_CENTER_FU
                     };
 
-                    const DEFAULT_WORLD_HOMING_POINT_WU: hwa::math::TVector<hwa::math::Real> = const {
-                       hwa::make_vector_real!(env = "DEFAULT_WORLD_HOMING_POINT_WU", all = 0.0)
+                    const DEFAULT_WORLD_ORIGIN_WU: hwa::math::TVector<hwa::math::Real> = const {
+                       hwa::make_vector_real!(env = "DEFAULT_WORLD_ORIGIN_WU", all = 0.0)
                     };
 
                     fn project_to_space(&self, world_pos: &hwa::math::TVector<hwa::math::Real>) -> Result<hwa::math::TVector<hwa::math::Real>, ()> {
                         use hwa::kinematics::WorldToSpaceTransformer;
-                        let traslated_world_pos = world_pos.clone() + ANTHROPOMORFIC_WORLD_CENTER_WU;
+                        let traslated_world_pos = world_pos.clone() + ANTHROPOMORFIC_WORLD_CENTER_FU;
                         ANTHROPOMORFIC_TRANSFORMER.project_to_space(&traslated_world_pos)
                     }
 
                     fn project_to_world(&self, space_pos: &hwa::math::TVector<hwa::math::Real>) -> Result<hwa::math::TVector<hwa::math::Real>, ()> {
                         use hwa::kinematics::WorldToSpaceTransformer;
                         ANTHROPOMORFIC_TRANSFORMER.project_to_world(space_pos).and_then(|pos|
-                            Ok(pos - ANTHROPOMORFIC_WORLD_CENTER_WU)
+                            Ok(pos - ANTHROPOMORFIC_WORLD_CENTER_FU)
                         )
                     }
 
                     fn clamp_to_workspace(&self, world_pos: &hwa::math::TVector<hwa::math::Real>) -> hwa::math::TVector<hwa::math::Real> {
                         use hwa::kinematics::WorldToSpaceTransformer;
-                        let traslated_world_pos = world_pos.clone() + ANTHROPOMORFIC_WORLD_CENTER_WU;
+                        let traslated_world_pos = world_pos.clone() + ANTHROPOMORFIC_WORLD_CENTER_FU;
                         let clamped = ANTHROPOMORFIC_TRANSFORMER.clamp_to_workspace(&traslated_world_pos);
                         if clamped == traslated_world_pos {
                             // Reachable: return the input untouched ((x + c) − c ≠ x in floating point)
                             *world_pos
                         } else {
-                            clamped - ANTHROPOMORFIC_WORLD_CENTER_WU
+                            clamped - ANTHROPOMORFIC_WORLD_CENTER_FU
                         }
                     }
                     
@@ -140,7 +140,7 @@ impl hwa::HwiContract for Contract {
                     /// Default max speed in Physical Units / second
                     /// Reference: MG90S Analog Servo: 0.1s/60º @4.8Volt => 600.240096 º/seg
                     const DEFAULT_MAX_SPEED_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", all = 600.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", all = 500.0)
                     };
                     /// Default max speed in physical units by second
                     const DEFAULT_MAX_ACCEL_PS: hwa::math::TVector<hwa::math::Real> = const {
@@ -200,18 +200,18 @@ impl hwa::HwiContract for Contract {
                 }
                 else { // Implicitly Assume with-motion-cartessian-kinematic
 
-                    const DEFAULT_WORLD_SIZE_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_WORLD_SIZE_WU", x=220.0, y=220.0, z=220.0)
+                    const DEFAULT_WORLD_SIZE_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_SIZE_FU", x=220.0, y=220.0, z=220.0)
                     };
 
-                    const DEFAULT_WORLD_CENTER_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_WORLD_CENTER_WU", x=110.0, y=110.0, z=110.0)
+                    const DEFAULT_WORLD_CENTER_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_CENTER_FU", x=110.0, y=110.0, z=110.0)
                     };
 
                     /// Z and E: 250, the most the step planner clock allows them (100 kHz, one step per
                     /// tick, at 400 steps/mm). Above it they were executed slower than planned
                     const DEFAULT_MAX_SPEED_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=600.0, y=600.0, z=250.0, e=250.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=500.0, y=500.0, z=100.0, e=300.0)
                     };
 
                     const DEFAULT_MAX_ACCEL_PS: hwa::math::TVector<hwa::math::Real> = const {
@@ -962,8 +962,8 @@ cfg_if::cfg_if! {
             }
         }
 
-        const ANTHROPOMORFIC_WORLD_CENTER_WU: hwa::math::TVector<hwa::math::Real> = hwa::make_vector_real!(
-            env = "DEFAULT_WORLD_CENTER_WU",
+        const ANTHROPOMORFIC_WORLD_CENTER_FU: hwa::math::TVector<hwa::math::Real> = hwa::make_vector_real!(
+            env = "DEFAULT_WORLD_CENTER_FU",
             x=55.8614311, y=55.8614311, z=0.0,
             a=55.8614311, b=55.8614311, c=0.0,
             i=55.8614311, j=55.8614311, k=0.0,
@@ -971,7 +971,7 @@ cfg_if::cfg_if! {
         );
 
         const ANTHROPOMORFIC_WORLD_SIZE_WU: hwa::math::TVector<hwa::math::Real> = hwa::make_vector_real!(
-            env = "DEFAULT_WORLD_SIZE_WU",
+            env = "DEFAULT_WORLD_SIZE_FU",
             x=250.0, y=250.0, z=140.0,
             a=250.0, b=250.0, c=140.0,
             i=250.0, j=250.0, k=140.0,

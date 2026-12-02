@@ -151,12 +151,12 @@ impl HwiContract for Contract {
                     // pulleys (X/Y 5 full steps/mm), Z lead screw of 2 mm (100 full steps/mm)
                     // and a geared extruder (~44 full steps/mm)
 
-                    const DEFAULT_WORLD_SIZE_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_WORLD_SIZE_WU", x=120.0, y=120.0, z=120.0)
+                    const DEFAULT_WORLD_SIZE_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_SIZE_FU", x=220.0, y=220.0, z=220.0)
                     };
 
-                    const DEFAULT_WORLD_CENTER_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_WORLD_CENTER_WU", x=60.0, y=60.0, z=60.0)
+                    const DEFAULT_WORLD_CENTER_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_CENTER_FU", x=110.0, y=110.0, z=110.0)
                     };
 
                     /// As Marlin's `HOMING_FEEDRATE_MM_M` (no acceleration ramp)
@@ -165,7 +165,7 @@ impl HwiContract for Contract {
                     };
 
                     const DEFAULT_MAX_SPEED_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=300.0, y=300.0, z=15.0, e=60.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=500.0, y=500.0, z=100.0, e=300.0)
                     };
 
                     const DEFAULT_MAX_ACCEL_PS: hwa::math::TVector<hwa::math::Real> = const {
@@ -185,7 +185,7 @@ impl HwiContract for Contract {
                     };
 
                     const DEFAULT_MICRO_STEPS_PER_AXIS: hwa::math::TVector<u16> = const {
-                        hwa::make_vector!(env = "DEFAULT_MICRO_STEPS_PER_AXIS", x=16, y=16, z=16, e=16)
+                        hwa::make_vector!(env = "DEFAULT_MICRO_STEPS_PER_AXIS", x=8, y=8, z=8, e=4)
                     };
                 }
                 else {
@@ -194,12 +194,12 @@ impl HwiContract for Contract {
                     // 235x235x250, 2GT-20T pulleys (X/Y 5 full steps/mm), T8 lead screw (Z 25 full
                     // steps/mm) and the stock extruder (93 steps/mm at 16 micro-steps)
 
-                    const DEFAULT_WORLD_SIZE_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_WORLD_SIZE_WU", x=235.0, y=235.0, z=250.0)
+                    const DEFAULT_WORLD_SIZE_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_SIZE_FU", x=220.0, y=220.0, z=220.0)
                     };
 
-                    const DEFAULT_WORLD_CENTER_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_WORLD_CENTER_WU", x=117.5, y=117.5, z=125.0)
+                    const DEFAULT_WORLD_CENTER_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_CENTER_FU", x=110.0, y=110.0, z=110.0)
                     };
 
                     /// As Marlin's `HOMING_FEEDRATE_MM_M` (no acceleration ramp)
@@ -209,7 +209,7 @@ impl HwiContract for Contract {
 
                     /// Z: lead screw, 10 mm/s is 4 kHz (400 steps/mm)
                     const DEFAULT_MAX_SPEED_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=300.0, y=300.0, z=10.0, e=60.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=500.0, y=500.0, z=100.0, e=300.0)
                     };
 
                     const DEFAULT_MAX_ACCEL_PS: hwa::math::TVector<hwa::math::Real> = const {
@@ -231,7 +231,7 @@ impl HwiContract for Contract {
                     };
 
                     const DEFAULT_MICRO_STEPS_PER_AXIS: hwa::math::TVector<u16> = const {
-                        hwa::make_vector!(env = "DEFAULT_MICRO_STEPS_PER_AXIS", x=16, y=16, z=16, e=16)
+                        hwa::make_vector!(env = "DEFAULT_MICRO_STEPS_PER_AXIS", x=8, y=8, z=8, e=4)
                     };
                 }
             }

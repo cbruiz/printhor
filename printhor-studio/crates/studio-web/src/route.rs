@@ -1,4 +1,4 @@
-//! Hash routing: every part of the app has an address (`#/parameters/geometry/DEFAULT_WORLD_SIZE_WU/x`)
+//! Hash routing: every part of the app has an address (`#/parameters/geometry/DEFAULT_WORLD_SIZE_FU/x`)
 //! that opens it directly. Hash routes keep the app working from any sub-path of a static host and
 //! offline (the service worker always serves the same `index.html`).
 
@@ -193,7 +193,7 @@ mod tests {
 
     #[test]
     fn routes_round_trip() {
-        for hash in ["#/board", "#/purpose", "#/features/tools", "#/parameters/geometry/DEFAULT_WORLD_SIZE_WU/x", "#/review/checks"] {
+        for hash in ["#/board", "#/purpose", "#/features/tools", "#/parameters/geometry/DEFAULT_WORLD_SIZE_FU/x", "#/review/checks"] {
             assert_eq!(Route::parse(hash).href(), hash);
         }
     }

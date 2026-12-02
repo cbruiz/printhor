@@ -32,7 +32,7 @@ pub const RUNTIME_SETTINGS: &[RuntimeSetting] = &[
     RuntimeSetting { code: "M201", param: "DEFAULT_MAX_ACCEL_PS", feature: None, comment: "max acceleration (units/s²)" },
     RuntimeSetting { code: "M205", param: "DEFAULT_CORNER_SPEED_CHANGE_PS", feature: None, comment: "corner speed change (units/s), Marlin's classic jerk" },
     RuntimeSetting { code: "M800", param: "DEFAULT_MAX_JERK_PS", feature: None, comment: "S-curve jerk (units/s³)" },
-    RuntimeSetting { code: "M851", param: "DEFAULT_PROBE_OFFSET_WU", feature: Some("with-probe"), comment: "probe offset (units)" },
+    RuntimeSetting { code: "M851", param: "DEFAULT_PROBE_OFFSET_FU", feature: Some("with-probe"), comment: "probe offset (units)" },
     RuntimeSetting { code: "M907", param: "TRINAMIC_RUN_CURRENT_MA", feature: Some("with-trinamic"), comment: "motor run current (mA)" },
 ];
 
@@ -191,6 +191,6 @@ mod tests {
         assert_eq!(runtime_code("DEFAULT_MAX_SPEED_PS"), Some("M203"));
         assert_eq!(runtime_code("DEFAULT_MICRO_STEPS_PER_AXIS"), Some("M92"));
         assert_eq!(runtime_code("DEFAULT_MAX_JERK_PS"), Some("M800"));
-        assert_eq!(runtime_code("DEFAULT_WORLD_SIZE_WU"), None);
+        assert_eq!(runtime_code("DEFAULT_WORLD_SIZE_FU"), None);
     }
 }

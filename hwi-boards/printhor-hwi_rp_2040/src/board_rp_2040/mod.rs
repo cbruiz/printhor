@@ -9,6 +9,16 @@ use printhor_hwa_common::SerialTxWrapper;
 mod device;
 mod types;
 
+// Draft board: what is not mapped yet (the SKR Pico has them)
+#[cfg(feature = "with-eeprom")]
+compile_error!("Raspberry Pi Pico: the EEPROM (settings in the flash, M500) is not implemented on this board yet (see the SKR Pico)");
+#[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+compile_error!("Raspberry Pi Pico: the heaters (hot-end, hot-bed) are not mapped on this board yet (see the SKR Pico)");
+#[cfg(any(feature = "with-fan-layer", feature = "with-fan-extra-1"))]
+compile_error!("Raspberry Pi Pico: the fans are not mapped on this board yet (see the SKR Pico)");
+#[cfg(feature = "with-probe")]
+compile_error!("Raspberry Pi Pico: the probe is not mapped on this board yet (see the SKR Pico)");
+
 #[cfg(feature = "with-motion-core")]
 compile_error!("with-motion-core is not implemented on the Raspberry Pi Pico board (its core 1 runs the motion broadcast)");
 
@@ -90,12 +100,12 @@ impl HwiContract for Contract {
                 }
                 else {
                     // Assuming #[cfg(feature = "with-motion-cartessian-kinematics")]
-                    const DEFAULT_WORLD_SIZE_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_WORLD_SIZE_WU", x=200.0, y=200.0, z=200.0)
+                    const DEFAULT_WORLD_SIZE_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_SIZE_FU", x=220.0, y=220.0, z=220.0)
                     };
 
-                    const DEFAULT_WORLD_CENTER_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_WORLD_CENTER_WU", x=100.0, y=100.0, z=100.0)
+                    const DEFAULT_WORLD_CENTER_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_CENTER_FU", x=110.0, y=110.0, z=110.0)
                     };
 
                     /// The homing feed rates of the fixed step rates the homing takes without them
@@ -106,7 +116,7 @@ impl HwiContract for Contract {
                     };
 
                     const DEFAULT_MAX_SPEED_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=600.0, y=600.0, z=100.0, e=300.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=500.0, y=500.0, z=100.0, e=300.0)
                     };
 
                     const DEFAULT_MAX_ACCEL_PS: hwa::math::TVector<hwa::math::Real> = const {
@@ -127,7 +137,7 @@ impl HwiContract for Contract {
 
 
                     const DEFAULT_MICRO_STEPS_PER_AXIS: hwa::math::TVector<u16> = const {
-                        hwa::make_vector!(env = "DEFAULT_MICRO_STEPS_PER_AXIS", x=2, y=2, z=2, e=2)
+                        hwa::make_vector!(env = "DEFAULT_MICRO_STEPS_PER_AXIS", x=8, y=8, z=8, e=4)
                     };
 
                     #[const_env::env_item("MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY")]

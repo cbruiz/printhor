@@ -15,6 +15,7 @@ mod footprint_ui;
 mod helper;
 mod icons;
 mod pages;
+mod prebuilt;
 mod route;
 mod schematic;
 mod storage;

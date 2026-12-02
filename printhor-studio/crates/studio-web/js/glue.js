@@ -12,6 +12,15 @@ export async function fetch_text(url) {
   return await response.text();
 }
 
+// The bytes of a file of another site that allows it (CORS): the prebuilt firmwares
+export async function fetch_bytes(url) {
+  const response = await fetch(url, { cache: "no-cache" });
+  if (!response.ok) {
+    throw new Error(`${url}: HTTP ${response.status}`);
+  }
+  return new Uint8Array(await response.arrayBuffer());
+}
+
 // ---- Local helper (studio-helper on 127.0.0.1, see src/helper.rs) ----
 
 const TOKEN_HEADER = "X-Printhor-Studio-Token";

@@ -6,9 +6,10 @@ use studio_core::catalog::{FeatureGroup, ParamGroup};
 /// The group of a firmware feature. `board_features`: the features named by the curated board
 /// profiles (and the families they include)
 pub fn feature_group(name: &str, board_features: &[String]) -> FeatureGroup {
-    const DEVELOPMENT: [&str; 11] = [
+    // `pulsed`: declared, not implemented yet (its build fails on purpose)
+    const DEVELOPMENT: [&str; 12] = [
         "perf-bench", "wip-tests", "std", "arch-std", "_arch", "native", "s-plot-bin", "op-count", "mcu-bench",
-        "nightly", "default",
+        "nightly", "default", "pulsed",
     ];
     const DIAGNOSTICS: [&str; 2] = ["motion-metrics", "numerical-robusticity-check"];
     const THERMAL: [&str; 7] = [
@@ -62,7 +63,7 @@ pub fn feature_group(name: &str, board_features: &[String]) -> FeatureGroup {
     } else if name.starts_with("with-motion")
         || [
             "with-arcs", "with-beziers", "with-mesh-leveling", "with-pressure-advance", "with-input-shaping",
-            "with-joint-space-corners", "pulsed", "step-isr-in-ram",
+            "with-joint-space-corners", "step-isr-in-ram",
         ]
         .contains(&name)
     {
@@ -85,7 +86,7 @@ pub fn param_group(name: &str) -> ParamGroup {
         ParamGroup::MotionTiming
     } else if name.contains("UNIT_MAGNITUDE") {
         ParamGroup::Units
-    } else if has(&["WORLD_", "PROBE_OFFSET"]) {
+    } else if has(&["WORLD_", "PROBE_OFFSET", "HOME_OFFSET"]) {
         ParamGroup::Geometry
     } else if has(&["HOMING", "PROBE", "ENDSTOP"]) || name.starts_with("Z_AFTER") {
         ParamGroup::Homing
@@ -118,7 +119,8 @@ pub fn param_unit(name: &str) -> Option<&'static str> {
         } else {
             "mm/s"
         }
-    } else if name.ends_with("_WU") || name.ends_with("_MM") {
+    } else if name.ends_with("_WU") || name.ends_with("_FU") || name.ends_with("_MM") {
+        // World Units (a magnitude of the machine) and Frame Units (a coordinate of the frame)
         "mm"
     } else if name.ends_with("_MA") {
         "mA"
@@ -151,7 +153,7 @@ pub fn param_label(name: &str) -> String {
     const ACRONYMS: [&str; 13] =
         ["tmc", "usb", "spi", "i2c", "adc", "psu", "sd", "uart", "pa", "xy", "rx", "tx", "v"];
     let mut base = name.strip_prefix("DEFAULT_").unwrap_or(name);
-    for suffix in ["_PS", "_WU", "_MA", "_MS", "_US", "_MM", "_MV", "_OHMS", "_BYTES", "_HZ"] {
+    for suffix in ["_PS", "_WU", "_FU", "_MA", "_MS", "_US", "_MM", "_MV", "_OHMS", "_BYTES", "_HZ"] {
         if let Some(stripped) = base.strip_suffix(suffix) {
             base = stripped;
             break;
@@ -194,7 +196,7 @@ mod tests {
     #[test]
     fn labels() {
         assert_eq!(param_label("DEFAULT_MAX_SPEED_PS"), "Max speed");
-        assert_eq!(param_label("DEFAULT_WORLD_SIZE_WU"), "World size");
+        assert_eq!(param_label("DEFAULT_WORLD_SIZE_FU"), "World size");
         assert_eq!(param_label("STEP_PLANNER_CLOCK_FREQUENCY"), "Step planner clock frequency");
         assert_eq!(param_label("TMC_CHECK_PERIOD_MS"), "TMC check period");
         assert_eq!(param_label("SERIAL_USB_PACKET_SIZE"), "Serial USB packet size");
@@ -205,7 +207,9 @@ mod tests {
     #[test]
     fn groups_and_units() {
         assert_eq!(param_group("U_SEGMENT_QUEUE_SIZE"), ParamGroup::MotionTiming);
-        assert_eq!(param_group("DEFAULT_PROBE_OFFSET_WU"), ParamGroup::Geometry);
+        assert_eq!(param_group("DEFAULT_PROBE_OFFSET_FU"), ParamGroup::Geometry);
+        assert_eq!(param_group("DEFAULT_HOME_OFFSET_FU"), ParamGroup::Geometry);
+        assert_eq!(param_unit("DEFAULT_WORLD_CENTER_FU"), Some("mm"));
         assert_eq!(param_group("HOMING_FEED_RATE_PS"), ParamGroup::Homing);
         assert_eq!(param_group("DEFAULT_MICRO_STEPS_PER_AXIS"), ParamGroup::Dynamics);
         assert_eq!(param_group("INVERT_X_DIR"), ParamGroup::Drivers);

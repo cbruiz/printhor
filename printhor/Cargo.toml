@@ -53,7 +53,7 @@ with-input-shaping = []
 with-motion-stepper = ["printhor-hwi_native?/with-motion-stepper", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-motion-stepper", "printhor-hwi_skr_mini_e3?/with-motion-stepper", "printhor-hwi_mks_robin_nano?/with-motion-stepper", "printhor-hwi_rp_2040?/with-motion-stepper"]
 # The motion planning (the motion commands) and the stepping (the stepper task and its ticker) on a
 # core of their own (RP2040: core 1), the rest on the main core. Only the SKR Pico V1 provides it
-with-motion-core = ["with-motion", "printhor-hwa-common/with-motion-core", "printhor-hwi_rp_2040?/with-motion-core"]
+with-motion-core = ["with-motion", "printhor-hwa-common/with-motion-core", "printhor-hwi_rp_2040?/with-motion-core", "printhor-hwi_skr_mini_e3?/with-motion-core", "printhor-hwi_mks_robin_nano?/with-motion-core", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-motion-core"]
 with-motion-broadcast = ["printhor-hwi_native?/with-motion-broadcast", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-motion-broadcast", "printhor-hwi_skr_mini_e3?/with-motion-broadcast", "printhor-hwi_mks_robin_nano?/with-motion-broadcast", "printhor-hwi_rp_2040?/with-motion-broadcast"]
 with-motion-cartessian-kinematics = ["printhor-hwi_native?/with-motion-cartessian-kinematics", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-motion-cartessian-kinematics", "printhor-hwi_skr_mini_e3?/with-motion-cartessian-kinematics", "printhor-hwi_mks_robin_nano?/with-motion-cartessian-kinematics", "printhor-hwi_rp_2040?/with-motion-cartessian-kinematics"]
 with-motion-core-xy-kinematics = ["printhor-hwi_native?/with-motion-core-xy-kinematics", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-motion-core-xy-kinematics", "printhor-hwi_skr_mini_e3?/with-motion-core-xy-kinematics", "printhor-hwi_mks_robin_nano?/with-motion-core-xy-kinematics", "printhor-hwi_rp_2040?/with-motion-core-xy-kinematics"]
@@ -97,7 +97,7 @@ with-homing = ["with-endstops"]
 with-trinamic = ["tmc2209", "printhor-hwa-common/with-trinamic", "printhor-hwi_native?/with-trinamic", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-trinamic", "printhor-hwi_skr_mini_e3?/with-trinamic", "printhor-hwi_mks_robin_nano?/with-trinamic", "printhor-hwi_rp_2040?/with-trinamic"]
 
 # Settings persistence (M500/M501) in a non-volatile memory (EEPROM). Only for boards having one
-with-eeprom = ["printhor-hwa-common/with-eeprom", "printhor-hwi_native?/with-eeprom", "printhor-hwi_skr_mini_e3?/with-eeprom", "printhor-hwi_mks_robin_nano?/with-eeprom", "printhor-hwi_rp_2040?/with-eeprom"]
+with-eeprom = ["printhor-hwa-common/with-eeprom", "printhor-hwi_native?/with-eeprom", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-eeprom", "printhor-hwi_skr_mini_e3?/with-eeprom", "printhor-hwi_mks_robin_nano?/with-eeprom", "printhor-hwi_rp_2040?/with-eeprom"]
 
 # Links the firmware at the start of the flash, over the board's bootloader (if any). Both halves go
 # together: the linker script (build.rs: no board memory.x) and the board code (no bootloader state
@@ -464,6 +464,12 @@ skr_pico_v1 = ["printhor-hwi_rp_2040", "printhor-hwi_rp_2040/skr_pico_v1", "cort
 # Voron V0. Motion execution metrics (M800, two time reads per step tick): `motion-metrics`
 skr_pico_v1_base = [
     "skr_pico_v1",
+    "with-motion", # default
+    "with-motion-stepper", # default
+    "with-x-axis", # default
+    "with-y-axis", # default
+    "with-z-axis", # default
+    "with-e-axis", # default
     "with-motion-chaining", # default
     "with-arcs", # default
     "with-beziers", # default

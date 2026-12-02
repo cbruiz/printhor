@@ -1,23 +1,29 @@
 # Printhor Studio on GitHub Pages (see WEB_roadmap.md):
 #
-#   https://cbruiz.github.io/printhor/studio/       the stable app, built from `main`
-#   https://cbruiz.github.io/printhor/studio/beta/  the beta, built from `beta` (STUDIO_CHANNEL=beta)
+#   https://cbruiz.github.io/printhor/studio/       the stable app, from the newest release branch
+#   https://cbruiz.github.io/printhor/studio/beta/  the beta (STUDIO_CHANNEL=beta), from the newest beta branch
+#
+# The branches follow the scheme of the prebuilt firmwares (see releasing.md): a branch containing
+# `/beta/` is a beta, one containing `/release/` (and not `/beta/`) a release. The newest of each is
+# the highest version after `/beta/` or `/release/` (`cbruiz/release/0.0.10` > `cbruiz/release/0.0.9`).
+# `main` and the `/dev` branches publish nothing.
 #
 # Pages serves a single site per repository, so every deploy builds both channels and publishes them
-# together: a push to `main` or to `beta` updates the one that changed and rebuilds the other from
-# its branch. Without a `beta` branch only the stable app is published. Pull requests build and test
-# their head (no deploy). The local build helper (studio-helper) is not published here.
+# together: a push to a beta or release branch rebuilds both from the newest branch of each. Without a
+# beta branch only the stable app is published; without a release branch nothing is deployed (the
+# deploy would take the stable app out of Pages). Pull requests build and test their head (no
+# deploy). The local build helper (studio-helper) is not published here.
 #
 # Settings needed once: Settings → Pages → Source "GitHub Actions"; Settings → Environments →
-# github-pages → Deployment branches: `main` and `beta`.
+# github-pages → Deployment branches: the patterns `**/release/**` and `**/beta/**`.
 name: Studio (GitHub Pages)
 
 on:
   push:
-    branches: [ "main", "beta" ]
+    branches: [ "**/release/**", "**/beta/**" ]
     paths: [ "printhor-studio/**", ".github/workflows/studio-pages.yml" ]
   pull_request:
-    branches: [ "main", "beta" ]
+    branches: [ "main", "**/release/**", "**/beta/**" ]
     paths: [ "printhor-studio/**", ".github/workflows/studio-pages.yml" ]
   workflow_dispatch:
 
@@ -45,11 +51,24 @@ jobs:
             echo "deploy=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          matrix='{"channel":"stable","ref":"main"}'
-          if gh api "repos/${{ github.repository }}/branches/beta" --silent 2>/dev/null; then
-            matrix="$matrix,"'{"channel":"beta","ref":"beta"}'
+          # The newest branch containing `/<kind>/`: the highest version after it
+          branches=$(gh api "repos/${{ github.repository }}/branches" --paginate --jq '.[].name')
+          newest() {
+            awk -v sep="/$1/" 'index($0, sep) { print substr($0, index($0, sep) + length(sep)) "\t" $0 }' \
+              | sort -V | tail -1 | cut -f2
+          }
+          beta=$(echo "$branches" | newest beta)
+          release=$(echo "$branches" | { grep -v '/beta/' || true; } | newest release)
+          if [ -z "$release" ]; then
+            echo "::error::No release branch (a name containing /release/): deploying would take the stable app out of Pages"
+            exit 1
+          fi
+          echo "Stable from $release; beta from ${beta:-(none)}"
+          matrix="{\"channel\":\"stable\",\"ref\":\"$release\"}"
+          if [ -n "$beta" ]; then
+            matrix="$matrix,{\"channel\":\"beta\",\"ref\":\"$beta\"}"
           else
-            echo "::notice::No beta branch: only the stable app is published"
+            echo "::notice::No beta branch (a name containing /beta/): only the stable app is published"
           fi
           echo "matrix={\"include\":[$matrix]}" >> "$GITHUB_OUTPUT"
           echo "deploy=true" >> "$GITHUB_OUTPUT"

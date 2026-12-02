@@ -14,6 +14,7 @@
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use std::collections::BTreeSet;
 use std::future::Future;
 use studio_core::catalog::ParamValue;
 use studio_core::geometry::GeometryLayout;
@@ -29,6 +30,7 @@ use crate::console::{self, LineKind, request as send, send_all};
 use crate::glue;
 use crate::pages::{IndexEntry, PageHead, SectionIndex};
 use crate::route::{Route, Step};
+use crate::storage;
 
 const XYZ: [char; 3] = ['X', 'Y', 'Z'];
 /// Long commands (a homing, a 100 mm extrusion): every line of the board restarts the wait
@@ -53,6 +55,10 @@ struct Ctx {
     changed: RwSignal<bool>,
     /// The page is shown (the polls end with it)
     alive: StoredValue<bool>,
+    /// The sections the user marked done (kept in the browser, by machine)
+    done: RwSignal<BTreeSet<String>>,
+    /// The machine the progress belongs to (the name of the configuration)
+    machine: StoredValue<String>,
 }
 
 impl Ctx {
@@ -69,6 +75,50 @@ impl Ctx {
         self.homed.set(false);
         self.middle.set(false);
     }
+
+    /// The page is still shown. The background loops wake up after a sleep, maybe once the page
+    /// (and its signals) is gone: they ask this first, which never panics
+    fn alive(&self) -> bool {
+        self.alive.try_get_value().unwrap_or(false)
+    }
+
+    fn is_done(&self, section: &str) -> bool {
+        self.done.with(|d| d.contains(section))
+    }
+
+    /// Marks a section done (or not), kept in the browser
+    fn set_done(&self, section: &str, on: bool) {
+        self.done.update(|d| {
+            if on {
+                d.insert(section.to_string());
+            } else {
+                d.remove(section);
+            }
+        });
+        self.done.with_untracked(|d| storage::store_verify_done(&self.machine.get_value(), d));
+    }
+
+    /// Sends commands in the background, without a note (a section marked done turns off what it
+    /// left running: the heaters, the fan, the probe). They queue after whatever runs
+    fn quietly(&self, commands: Vec<String>) {
+        let studio = self.studio;
+        if self.stopped.get_untracked() || !studio.console.is_open() {
+            return;
+        }
+        spawn_local(async move {
+            let _ = send_all(studio, &commands, SHORT_MS).await;
+        });
+    }
+}
+
+/// The machine of the configuration, for the progress of the calibration: its name, else the board
+/// and the profile
+fn machine_key(studio: Studio) -> String {
+    studio.spec.with_untracked(|s| {
+        s.as_ref()
+            .map(|s| if s.name.is_empty() { format!("{}-{}", s.board, s.profile) } else { s.name.clone() })
+            .unwrap_or_default()
+    })
 }
 
 /// A message under an action: (ok, text)
@@ -87,12 +137,17 @@ where
     note.set(None);
     spawn_local(async move {
         let result = f().await;
-        ctx.busy.set(None);
+        // The page may be gone meanwhile (its signals with it)
+        ctx.busy.try_set(None);
         match result {
-            Ok(text) => note.set((!text.is_empty()).then_some((true, text))),
+            Ok(text) => {
+                note.try_set((!text.is_empty()).then_some((true, text)));
+            }
             // The STOP said it already
             Err(e) if e == "stopped" => {}
-            Err(e) => note.set(Some((false, explain(&e)))),
+            Err(e) => {
+                note.try_set(Some((false, explain(&e))));
+            }
         }
     });
 }
@@ -224,8 +279,8 @@ fn fmt(v: f64) -> String {
 /// runs)
 fn poll_temperatures(ctx: Ctx, on: RwSignal<bool>) {
     spawn_local(async move {
-        while ctx.alive.get_value() {
-            if on.get_untracked() && ctx.busy.get_untracked().is_none() && !ctx.stopped.get_untracked() && ctx.studio.console.is_open() {
+        while ctx.alive() {
+            if on.try_get_untracked().unwrap_or(false) && ctx.busy.get_untracked().is_none() && !ctx.stopped.get_untracked() && ctx.studio.console.is_open() {
                 let _ = send(ctx.studio, "M105", SHORT_MS).await;
             }
             glue::sleep(1000).await;
@@ -245,6 +300,8 @@ pub fn VerifyPage() -> impl IntoView {
         heated: StoredValue::new(false),
         changed: RwSignal::new(false),
         alive: StoredValue::new(true),
+        done: RwSignal::new(storage::load_verify_done(&machine_key(studio))),
+        machine: StoredValue::new(machine_key(studio)),
     };
     let stop = move || {
         if !studio.console.is_open() {
@@ -302,7 +359,10 @@ pub fn VerifyPage() -> impl IntoView {
         out
     };
     let entries = Signal::derive(move || {
-        sections().into_iter().map(|(id, label)| IndexEntry { id: id.into(), label, badge: None }).collect()
+        sections()
+            .into_iter()
+            .map(|(id, label)| IndexEntry { id: id.into(), label, badge: (id != "console" && ctx.is_done(id)).then(|| "\u{2713}".to_string()) })
+            .collect()
     });
 
     view! {
@@ -343,6 +403,35 @@ pub fn VerifyPage() -> impl IntoView {
             >
                 {t!("STOP")}
             </button>
+            // Connects when there is no connection (asks for the port), disconnects when there is
+            <button
+                class="btn btn-disconnect"
+                id="verify-disconnect"
+                class:btn-connect=move || !studio.console.is_open()
+                prop:disabled=move || studio.console.link.with(|l| matches!(l, console::Link::Opening))
+                title=move || {
+                    if studio.console.is_open() {
+                        t!("Close the connection to the board (the machine keeps its state)")
+                    } else {
+                        t!("Connect to the board (USB)")
+                    }
+                }
+                on:click=move |_| {
+                    if studio.console.is_open() {
+                        ctx.busy.set(None);
+                        ctx.forget_position();
+                        console::disconnect(studio);
+                    } else {
+                        console::connect(studio);
+                    }
+                }
+            >
+                {move || match studio.console.link.get() {
+                    console::Link::Open(_) => t!("Disconnect"),
+                    console::Link::Opening => t!("Connecting…"),
+                    _ => t!("Connect"),
+                }}
+            </button>
         </div>
         </PageHead>
         <div class="with-index">
@@ -369,12 +458,36 @@ pub fn VerifyPage() -> impl IntoView {
     }
 }
 
-/// A section of the page
-fn section(id: &'static str, number: usize, title: String, intro: String, body: impl IntoView + 'static) -> impl IntoView {
+/// A section of the page, with its "done" check: marking it done runs `on_done` (turns off what
+/// the section left running in the background)
+fn section(
+    ctx: Ctx,
+    id: &'static str,
+    number: usize,
+    title: String,
+    intro: String,
+    body: impl IntoView + 'static,
+    on_done: impl Fn() + 'static,
+) -> impl IntoView {
     view! {
-        <section class="panel verify-section" id=format!("section-{id}") data-spy>
+        <section class="panel verify-section" class:verify-section-done=move || ctx.is_done(id) id=format!("section-{id}") data-spy>
             <header class="panel-head">
                 <h2>{format!("{number}. {title}")}</h2>
+                <label class="verify-done-check" title=t!("Mark it done when you finish it: it shows what is left (and turns off what it left running)")>
+                    <input
+                        type="checkbox"
+                        id=format!("verify-done-{id}")
+                        prop:checked=move || ctx.is_done(id)
+                        on:change=move |ev| {
+                            let on = event_target_checked(&ev);
+                            ctx.set_done(id, on);
+                            if on {
+                                on_done();
+                            }
+                        }
+                    />
+                    {t!("Done")}
+                </label>
             </header>
             <div class="panel-body">
                 <p class="muted small intro">{intro}</p>
@@ -438,7 +551,8 @@ fn StartSection(ctx: Ctx) -> impl IntoView {
         }))}
         {note_view(note)}
     };
-    section("start", 0, t!("Before you start"), t!("The tests send G-codes to the running printhor and ask what you see. What they find goes to the board (and saved with M500) and, for the build settings, to the configuration: build and flash again then."), body)
+    // The power stays as the user left it
+    section(ctx, "start", 0, t!("Before you start"), t!("The tests send G-codes to the running printhor and ask what you see. What they find goes to the board (and saved with M500) and, for the build settings, to the configuration: build and flash again then."), body, || {})
 }
 
 /// Releases the motors (the head can be moved by hand): the position is no longer known
@@ -469,21 +583,21 @@ fn EndstopsSection(ctx: Ctx) -> impl IntoView {
         watching.set(true);
         responded.set([false; 3]);
         spawn_local(async move {
-            while watching.get_untracked() && ctx.alive.get_value() && !ctx.stopped.get_untracked() && studio.console.is_open() {
-                if ctx.busy.get_untracked().is_none() {
-                    if let Ok(lines) = send(studio, "M119", SHORT_MS).await {
-                        let s = parse_m119(&lines);
-                        states.set(s);
-                        responded.update(|r| {
-                            for i in 0..3 {
-                                r[i] |= s.get(i) == Some(true);
-                            }
-                        });
-                    }
+            while ctx.alive() && watching.try_get_untracked().unwrap_or(false) && !ctx.stopped.get_untracked() && studio.console.is_open() {
+                if ctx.busy.get_untracked().is_none()
+                    && let Ok(lines) = send(studio, "M119", SHORT_MS).await
+                {
+                    let s = parse_m119(&lines);
+                    states.try_set(s);
+                    responded.try_update(|r| {
+                        for (i, seen) in r.iter_mut().enumerate() {
+                            *seen |= s.get(i) == Some(true);
+                        }
+                    });
                 }
                 glue::sleep(400).await;
             }
-            watching.set(false);
+            watching.try_set(false);
         });
     };
     let chips = move || {
@@ -499,7 +613,7 @@ fn EndstopsSection(ctx: Ctx) -> impl IntoView {
                 let ok = responded.get()[i];
                 view! {
                     <span class=class>
-                        <strong>{XYZ[i].to_string()}</strong> " " {text} {ok.then(|| " \u{2713}")}
+                        <strong>{XYZ[i].to_string()}</strong> " " {text} {ok.then_some(" \u{2713}")}
                     </span>
                 }
             })
@@ -541,26 +655,50 @@ fn EndstopsSection(ctx: Ctx) -> impl IntoView {
                 .collect_view()
         })
     };
-    // Where each end-stop is (X and Y: min or max; Z homes downwards)
+    // Where each end-stop is: at the lowest or the highest coordinate of its axis (Z homes downwards)
     let side = move |axis: usize| {
         let name = ["X_HOME_TO_MAX", "Y_HOME_TO_MAX"][axis];
-        let (min, max) = match axis {
-            0 => (t!("At the left (min)"), t!("At the right (max)")),
-            _ => (t!("At the front (min)"), t!("At the back (max)")),
+        let (question, min, max) = match axis {
+            0 => (
+                t!("Push the head by hand until the X end-stop triggers. The tool is then at:"),
+                t!("The lowest X (the left end)"),
+                t!("The highest X (the right end)"),
+            ),
+            _ => (
+                t!("Push the head (or the bed) by hand until the Y end-stop triggers. The tool is then, over the bed, at:"),
+                t!("The lowest Y (the front edge of the bed)"),
+                t!("The highest Y (the back edge of the bed)"),
+            ),
         };
         let at_max = move || flag(studio, name);
         view! {
             <div class="verify-choice">
-                <span>{t!("Where does {axis} trigger?", axis = XYZ[axis].to_string())}</span>
-                <button class="btn btn-small" class:selected=move || !at_max() on:click=move |_| set_flag(ctx, name, false)>{min.clone()}</button>
-                <button class="btn btn-small" class:selected=at_max on:click=move |_| set_flag(ctx, name, true)>{max.clone()}</button>
+                <span>{question}</span>
+                <button class="btn btn-small" id=format!("verify-side-{}-min", XYZ[axis]) class:selected=move || !at_max() on:click=move |_| set_flag(ctx, name, false)>{min.clone()}</button>
+                <button class="btn btn-small" id=format!("verify-side-{}-max", XYZ[axis]) class:selected=at_max on:click=move |_| set_flag(ctx, name, true)>{max.clone()}</button>
             </div>
         }
     };
     let probe = has(studio, "with-probe");
     let probe_note = RwSignal::new(None);
+    let stow = move || {
+        act(ctx, t!("Stowing the probe"), probe_note, move || async move {
+            send_all(studio, &["M402".into()], SHORT_MS).await.map(|_| t!("Stowed: did the pin go back?"))
+        })
+    };
+    // The steps are numbered after the probe one, when there is a probe (step 0 is the probe)
+    let n = move |i: usize| ["1", "2", "3", "4", "5"][i + probe as usize - 1];
     let body = view! {
-        {step("1", t!("Release the motors and watch the end-stops: the state of each one shows here, live."), view! {
+        {probe.then(|| step(n(0), t!("The probe is the Z end-stop: deploy it (the pin comes out) to test it while watching, and stow it when done. Did the pin come out and go back?"), view! {
+            <div class="row-actions">
+                <button class="btn" id="verify-probe-deploy" prop:disabled=move || !ctx.idle() on:click=move |_| act(ctx, t!("Deploying the probe"), probe_note, move || async move {
+                    send_all(studio, &["M401".into()], SHORT_MS).await.map(|_| t!("Deployed: did the pin come out?"))
+                })>{t!("Deploy (M401)")}</button>
+                <button class="btn" id="verify-probe-stow" prop:disabled=move || !ctx.idle() on:click=move |_| stow()>{t!("Stow (M402)")}</button>
+            </div>
+            {note_view(probe_note)}
+        }))}
+        {step(n(1), t!("Release the motors and watch the end-stops: the state of each one shows here, live."), view! {
             <div class="row-actions">
                 {release_button(ctx, note)}
                 <button class="btn btn-primary" id="verify-watch" prop:disabled=move || !studio.console.is_open() || ctx.stopped.get() on:click=watch>
@@ -569,31 +707,31 @@ fn EndstopsSection(ctx: Ctx) -> impl IntoView {
             </div>
             <div class="verify-chips">{chips}</div>
         })}
-        {step("2", t!("Move every head away from its end-stop, then check: every end-stop must read open."), view! {
+        {step(n(2), t!("Move every head away from its end-stop, then check: every end-stop must read open."), view! {
             <div class="row-actions">
                 <button class="btn" id="verify-rest" prop:disabled=move || !ctx.idle() on:click=check_rest>{t!("Check at rest")}</button>
             </div>
             {rest_result}
         })}
-        {step("3", t!("Press each end-stop with a finger (or push the head against it, gently): it must read TRIGGERED (\u{2713} once seen). One that never triggers is unplugged or broken."), view! { <span></span> })}
-        {step("4", t!("Tell where each end-stop is: the homing goes towards it. Z always homes downwards."), view! {
+        {step(n(3), if probe {
+            t!("Press each end-stop with a finger (or push the head against it, gently), and push the pin of the deployed probe up: it must read TRIGGERED (\u{2713} once seen). One that never triggers is unplugged or broken.")
+        } else {
+            t!("Press each end-stop with a finger (or push the head against it, gently): it must read TRIGGERED (\u{2713} once seen). One that never triggers is unplugged or broken.")
+        }, view! { <span></span> })}
+        {step(n(4), t!("Tell where each end-stop is: the homing goes towards it. Z always homes downwards."), view! {
             {move || axes()[0].then(|| side(0))}
             {move || axes()[1].then(|| side(1))}
         })}
-        {probe.then(|| step("5", t!("The probe: deploy it (the pin comes out), push the pin up with a finger (the probe must trigger), then stow it."), view! {
-            <div class="row-actions">
-                <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| act(ctx, t!("Deploying the probe"), probe_note, move || async move {
-                    send_all(studio, &["M401".into()], SHORT_MS).await.map(|_| t!("Deployed: did the pin come out?"))
-                })>{t!("Deploy (M401)")}</button>
-                <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| act(ctx, t!("Stowing the probe"), probe_note, move || async move {
-                    send_all(studio, &["M402".into()], SHORT_MS).await.map(|_| t!("Stowed: did the pin go back?"))
-                })>{t!("Stow (M402)")}</button>
-            </div>
-            {note_view(probe_note)}
-        }))}
         {note_view(note)}
     };
-    section("endstops", 1, t!("End-stops"), t!("Whether each end-stop responds, reads open at rest (else its signal is inverted) and where it is: the minimum or the maximum of its axis."), body)
+    // Done: no more watching, and the probe stowed
+    let on_done = move || {
+        watching.set(false);
+        if probe {
+            ctx.quietly(vec!["M402".into()]);
+        }
+    };
+    section(ctx, "endstops", 1, t!("End-stops"), t!("Whether each end-stop responds, reads open at rest (else its signal is inverted) and where it is: at the lowest or the highest position of its axis."), body, on_done)
 }
 
 #[component]
@@ -676,7 +814,7 @@ fn DirectionSection(ctx: Ctx) -> impl IntoView {
         })}
         {note_view(note)}
     };
-    section("direction", 2, t!("Directions"), t!("Each motor must move its axis the positive way. Done before any homing: a motor turning the wrong way would drive the head into the frame."), body)
+    section(ctx, "direction", 2, t!("Directions"), t!("Each motor must move its axis the positive way. Done before any homing: a motor turning the wrong way would drive the head into the frame."), body, || {})
 }
 
 #[component]
@@ -772,7 +910,12 @@ fn ExtrusionSection(ctx: Ctx) -> impl IntoView {
         })}
         {note_view(note)}
     };
-    section("extrusion", 3, t!("Extrusion"), t!("The extruder pushes the filament the right way, and as much as asked."), body)
+    // Done: the hot-end off, no more polling
+    let on_done = move || {
+        polling.set(false);
+        ctx.quietly(vec!["M104 S0".into()]);
+    };
+    section(ctx, "extrusion", 3, t!("Extrusion"), t!("The extruder pushes the filament the right way, and as much as asked."), body, on_done)
 }
 
 #[component]
@@ -842,10 +985,10 @@ fn PositioningSection(ctx: Ctx) -> impl IntoView {
             let z = p[2].ok_or_else(|| t!("M114 reported no Z"))?;
             send_all(studio, &["G1 Z5 F300".into(), "M400".into(), "M211 S1".into()], LONG_MS).await?;
             if probe {
-                let old = axis_value(studio, "DEFAULT_PROBE_OFFSET_WU", "z").unwrap_or(0.0);
+                let old = axis_value(studio, "DEFAULT_PROBE_OFFSET_FU", "z").unwrap_or(0.0);
                 let new = probe_z_after_paper(old, z);
                 send_all(studio, &[format!("M851 Z{}", gcode_number(new)), "M500".into()], SHORT_MS).await?;
-                set_axis(ctx, "DEFAULT_PROBE_OFFSET_WU", "z", new);
+                set_axis(ctx, "DEFAULT_PROBE_OFFSET_FU", "z", new);
                 Ok(t!("The nozzle touched at Z {z}: probe Z offset {old} \u{2192} {new} mm, applied, saved (M851, M500) and set in the configuration. Home again to use it.", z = fmt(z), old = fmt(old), new = fmt(new)))
             } else {
                 let layout = layout(studio).ok_or_else(|| t!("No geometry"))?;
@@ -860,7 +1003,7 @@ fn PositioningSection(ctx: Ctx) -> impl IntoView {
         act(ctx, t!("Going to X0 Y0"), corner_note, move || async move {
             send_all(studio, &powered(studio, vec!["G90".into(), "G1 Z5 F300".into(), "G1 X0 Y0 F3000".into(), "M400".into()]), LONG_MS).await?;
             pos.set(position(studio).await?);
-            Ok(t!("Move the nozzle with the buttons right over the corner (the G-code origin) of the printable area."))
+            Ok(t!("Move the nozzle with the buttons right over where X0 Y0 must be (the G-code origin: the front left corner of the bed, as the slicers expect)."))
         })
     };
     let corner_here = move |_| {
@@ -869,7 +1012,7 @@ fn PositioningSection(ctx: Ctx) -> impl IntoView {
             let (x, y) = (p[0].unwrap_or(0.0), p[1].unwrap_or(0.0));
             let layout = layout(studio).ok_or_else(|| t!("No geometry"))?;
             set_layout(ctx, shift_origin(&shift_origin(&layout, 0, x), 1, y));
-            Ok(t!("The origin is at X {x} Y {y}: the margins of the geometry moved by it in the configuration (build and flash to use it).", x = fmt(x), y = fmt(y)))
+            Ok(t!("The origin is at X {x} Y {y}: the offset to origin of the geometry moved by it in the configuration (build and flash to use it).", x = fmt(x), y = fmt(y)))
         })
     };
     let tram_note = RwSignal::new(None);
@@ -912,7 +1055,7 @@ fn PositioningSection(ctx: Ctx) -> impl IntoView {
             </div>
             {note_view(paper_note)}
         })}
-        {step(if probe { "4" } else { "3" }, t!("The origin: the nozzle at X0 Y0 must be right over the corner of the printable area (the G-code origin). Move it there with the buttons; the geometry follows."), view! {
+        {step(if probe { "4" } else { "3" }, t!("The origin: the nozzle at X0 Y0 must be right over the G-code origin (the front left corner of the bed, as the slicers expect). Move it there with the buttons; the offset to origin follows."), view! {
             <div class="row-actions">
                 <button class="btn" prop:disabled=move || !ctx.idle() || !homed() on:click=to_corner>{t!("Go to X0 Y0")}</button>
                 {jog_btn('X', -1.0, "X \u{2212}1")}
@@ -931,13 +1074,20 @@ fn PositioningSection(ctx: Ctx) -> impl IntoView {
             <div class="row-actions">
                 <span class="small">{t!("Corner")}</span>
                 {corner_go(0)}{corner_go(1)}{corner_go(2)}{corner_go(3)}
+                <button class="btn btn-small" id="verify-tram-lift" title=t!("The tool presses the bed too hard: move it 10 mm up before turning the knob") prop:disabled=move || !ctx.can_move() on:click=move |_| act(ctx, t!("Raising Z"), tram_note, move || async move {
+                    let mut commands = jog('Z', 10.0, JOG_FEED_Z);
+                    commands.push("M400".into());
+                    send_all(studio, &powered(studio, commands), LONG_MS).await?;
+                    pos.set(position(studio).await?);
+                    Ok(t!("Z raised 10 mm."))
+                })>{t!("Raise Z 10 mm")}</button>
             </div>
             {note_view(tram_note)}
         })}
         {note_view(note)}
         <p class="small muted">{t!("The tool to probe offset in X and Y: measure it with a ruler (from the nozzle to the probe pin) and set it in the parameters (Tool to probe offset).")}</p>
     };
-    section("positioning", 4, t!("Positioning"), t!("The homing, the probe and the offsets: Z0 is the bed, X0 Y0 its corner."), body)
+    section(ctx, "positioning", 4, t!("Positioning"), t!("The homing, the probe and the offsets: Z0 is the bed, X0 Y0 its corner."), body, || {})
 }
 
 #[component]
@@ -1051,7 +1201,33 @@ fn HeatersSection(ctx: Ctx) -> impl IntoView {
         </div>
         {note_view(note)}
     };
-    section("heaters", 5, t!("Heaters"), t!("The thermistors read right, and the heaters hold their temperature (PID)."), body)
+    // Done: the heaters and the fan off, no more polling
+    let on_done = move || {
+        polling.set(false);
+        let mut commands: Vec<String> = Vec::new();
+        if hot_end {
+            commands.push("M104 S0".into());
+        }
+        if bed {
+            commands.push("M140 S0".into());
+        }
+        if fan {
+            commands.push("M107".into());
+        }
+        ctx.quietly(commands);
+    };
+    section(ctx, "heaters", 5, t!("Heaters"), t!("The thermistors read right, and the heaters hold their temperature (PID)."), body, on_done)
+}
+
+/// The dynamics the speed test can try (X and Y): the parameter, its runtime command, the label
+const DYNAMICS: [(&str, &str); 3] = [("DEFAULT_MAX_SPEED_PS", "M203"), ("DEFAULT_MAX_ACCEL_PS", "M201"), ("DEFAULT_MAX_JERK_PS", "M800")];
+
+/// The lower of the X and Y values of a vector parameter in this build
+fn xy_value(studio: Studio, param: &str) -> Option<f64> {
+    match (axis_value(studio, param, "x"), axis_value(studio, param, "y")) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, y) => x.or(y),
+    }
 }
 
 #[component]
@@ -1059,15 +1235,53 @@ fn SpeedSection(ctx: Ctx) -> impl IntoView {
     let studio = ctx.studio;
     let note = RwSignal::new(None);
     let answer = RwSignal::new(None::<u8>);
+    // Other speed, acceleration and jerk for the test (X and Y), from the configuration
+    let custom = RwSignal::new(false);
+    let values: [RwSignal<f64>; 3] = std::array::from_fn(|i| RwSignal::new(xy_value(studio, DYNAMICS[i].0).unwrap_or([100.0, 1000.0, 10000.0][i])));
+    let reset_values = move || {
+        for (i, v) in values.iter().enumerate() {
+            if let Some(x) = xy_value(studio, DYNAMICS[i].0) {
+                v.set(x);
+            }
+        }
+    };
+    let home = move |_| {
+        act(ctx, t!("Homing"), note, move || async move {
+            send_all(studio, &powered(studio, vec!["G28".into(), "M400".into()]), LONG_MS).await?;
+            ctx.homed.set(true);
+            ctx.middle.set(false);
+            Ok(t!("Homed."))
+        })
+    };
     let run = move |factor: f64| {
         answer.set(None);
+        let tried = custom.get_untracked().then(|| values.map(|v| v.get_untracked()));
         act(ctx, t!("Speed test"), note, move || async move {
             let layout = layout(studio).ok_or_else(|| t!("No geometry"))?;
-            let half = (layout.printable[0].min(layout.printable[1]) / 4.0).max(10.0);
+            let half = (layout.world_size[0].min(layout.world_size[1]) / 4.0).max(10.0);
             let square = speed_square(&layout, half);
-            let speed = axis_value(studio, "DEFAULT_MAX_SPEED_PS", "x").unwrap_or(100.0).min(axis_value(studio, "DEFAULT_MAX_SPEED_PS", "y").unwrap_or(100.0));
+            let speed = match tried {
+                Some(v) => v[0],
+                None => xy_value(studio, "DEFAULT_MAX_SPEED_PS").unwrap_or(100.0),
+            };
+            // Other limits for the test: the ones of the board now, to put back after it
+            let mut restore: Vec<String> = Vec::new();
+            if let Some(tried) = tried {
+                let report = studio_core::console::parse_report(&send(studio, "M503", SHORT_MS).await?);
+                let mut set = Vec::new();
+                for (i, (param, code)) in DYNAMICS.iter().enumerate() {
+                    let now = |axis: char| {
+                        report.get(*code).and_then(|w| w.get(&axis).copied()).or_else(|| axis_value(studio, param, &axis.to_ascii_lowercase().to_string()))
+                    };
+                    if let (Some(x), Some(y)) = (now('X'), now('Y')) {
+                        restore.push(format!("{code} X{} Y{}", gcode_number(x), gcode_number(y)));
+                    }
+                    set.push(format!("{code} X{v} Y{v}", v = gcode_number(tried[i])));
+                }
+                send_all(studio, &set, SHORT_MS).await?;
+            }
             let f = gcode_number(speed * 60.0 * factor);
-            let c = layout.world_center();
+            let c = layout.travel_center();
             let mut commands = vec!["G90".into(), "G1 Z10 F300".into(), format!("G1 X{} Y{} F3000", gcode_number(c[0]), gcode_number(c[1]))];
             for _ in 0..3 {
                 for p in square.iter().chain(std::iter::once(&square[0])) {
@@ -1079,7 +1293,12 @@ fn SpeedSection(ctx: Ctx) -> impl IntoView {
             }
             commands.push(format!("G1 X{} Y{} F3000", gcode_number(c[0]), gcode_number(c[1])));
             commands.push("M400".into());
-            send_all(studio, &powered(studio, commands), LONG_MS).await?;
+            let result = send_all(studio, &powered(studio, commands), LONG_MS).await;
+            // The limits of the board back, whatever happened (not after a STOP: nothing runs then)
+            if !restore.is_empty() && !ctx.stopped.get_untracked() {
+                let _ = send_all(studio, &restore, SHORT_MS).await;
+            }
+            result?;
             Ok(t!("Back at the center: is the nozzle exactly over the mark you made?"))
         })
     };
@@ -1094,14 +1313,88 @@ fn SpeedSection(ctx: Ctx) -> impl IntoView {
                 }
             }
             send_all(studio, &[format!("{code} {}", words.join(" ")), "M500".into()], SHORT_MS).await?;
+            reset_values();
             Ok(t!("{code} {words}: applied, saved (M500) and set in the configuration. Run the test again.", code = code, words = words.join(" ")))
         })
     };
+    // A value tried, as the maximum of X and Y: on the board (saved) and in the configuration
+    let set_max = move |i: usize| {
+        let (param, code) = DYNAMICS[i];
+        let v = values[i].get_untracked();
+        act(ctx, t!("Setting the maximum"), note, move || async move {
+            if v.is_nan() || v <= 0.0 {
+                return Err(t!("The value must be above 0."));
+            }
+            send_all(studio, &[format!("{code} X{v} Y{v}", v = gcode_number(v)), "M500".into()], SHORT_MS).await?;
+            set_axis(ctx, param, "x", v);
+            set_axis(ctx, param, "y", v);
+            Ok(t!("{code} X{v} Y{v}: applied, saved (M500) and set in the configuration.", code = code, v = gcode_number(v)))
+        })
+    };
+    // The speed tried, as the default travel speed: a build setting (no runtime command)
+    let set_travel = move |_| {
+        let v = values[0].get_untracked();
+        if v.is_nan() || v <= 0.0 {
+            note.set(Some((false, t!("The value must be above 0."))));
+            return;
+        }
+        ctx.studio.update_spec(|s| {
+            s.overrides.insert("DEFAULT_TRAVEL_SPEED_PS".into(), ParamValue::Scalar(gcode_number(v)));
+        });
+        ctx.changed.set(true);
+        note.set(Some((true, t!("Travel speed {v} mm/s set in the configuration: build and flash to use it.", v = gcode_number(v)))));
+    };
+    let has_travel = studio.with_resolved(|r| r.params().iter().any(|p| p.name == "DEFAULT_TRAVEL_SPEED_PS")).unwrap_or(false);
+    let input = move |i: usize, unit: &'static str| {
+        let label = [t!("Speed"), t!("Acceleration"), t!("Jerk")][i].clone();
+        view! {
+            <div class="verify-axis">
+                <span class="small verify-dyn-label">{label}</span>
+                <input
+                    class="verify-number"
+                    type="number"
+                    min="0"
+                    id=format!("verify-dyn-{i}")
+                    prop:value=move || fmt(values[i].get())
+                    on:change=move |ev| {
+                        if let Ok(v) = event_target_value(&ev).parse::<f64>() {
+                            values[i].set(v);
+                        }
+                    }
+                />
+                <span class="small">{unit}</span>
+                <button class="btn btn-small" prop:disabled=move || !ctx.idle() on:click=move |_| set_max(i)>
+                    {t!("Set as the maximum ({code})", code = DYNAMICS[i].1)}
+                </button>
+                {(i == 0 && has_travel).then(|| view! {
+                    <button class="btn btn-small" on:click=set_travel>{t!("Set as the travel speed")}</button>
+                })}
+            </div>
+        }
+    };
     let body = view! {
         {step("1", t!("Home, then put a small mark (a piece of tape) on the bed right under the nozzle at the center."), view! {
-            <p class="small muted">{t!("Home in Positioning first.")}</p>
+            <div class="row-actions">
+                <button class="btn btn-primary" id="verify-speed-home" prop:disabled=move || !ctx.idle() on:click=home>{t!("Home (G28)")}</button>
+                {move || ctx.homed.get().then(|| view! { <span class="ok small">{t!("Homed \u{2713}")}</span> })}
+            </div>
         })}
         {step("2", t!("Run the test: three squares and their diagonals around the center, at half and then at full speed. Watch and listen."), view! {
+            <label class="verify-check">
+                <input type="checkbox" id="verify-speed-custom" prop:checked=move || custom.get() on:change=move |ev| {
+                    let on = event_target_checked(&ev);
+                    if on {
+                        reset_values();
+                    }
+                    custom.set(on);
+                } />
+                {t!("Try other speed, acceleration and jerk (X and Y): only for the test, unless set as the maximum")}
+            </label>
+            <Show when=move || custom.get()>
+                {input(0, "mm/s")}
+                {input(1, "mm/s\u{b2}")}
+                {input(2, "mm/s\u{b3}")}
+            </Show>
             <div class="row-actions">
                 <button class="btn" id="verify-speed-50" prop:disabled=move || !ctx.can_move() || !ctx.homed.get() on:click=move |_| run(0.5)>{t!("Run at 50%")}</button>
                 <button class="btn btn-primary" prop:disabled=move || !ctx.can_move() || !ctx.homed.get() on:click=move |_| run(1.0)>{t!("Run at 100%")}</button>
@@ -1128,13 +1421,48 @@ fn SpeedSection(ctx: Ctx) -> impl IntoView {
         })}
         {note_view(note)}
     };
-    section("speed", 6, t!("Speed and acceleration"), t!("The machine moves smoothly at its top speed and acceleration, without losing steps."), body)
+    section(ctx, "speed", 6, t!("Speed and acceleration"), t!("The machine moves smoothly at its top speed and acceleration, without losing steps."), body, || {})
+}
+
+/// Copies a text to the clipboard, saying how it went
+fn copy_text(studio: Studio, text: String) {
+    spawn_local(async move {
+        match glue::copy(&text).await {
+            Ok(()) => studio.notify(t!("Copied to the clipboard")),
+            Err(error) => studio.notify(t!("Copy failed: {error}", error = error)),
+        }
+    });
 }
 
 #[component]
 fn FinishSection(ctx: Ctx) -> impl IntoView {
     let studio = ctx.studio;
     let note = RwSignal::new(None);
+    // The parameters as they are now: the configuration (every value, see
+    // BuildSpec::to_json_with_all_values), its runtime settings script, and what the board has
+    let spec_json = move || {
+        let catalog = studio.catalog.get_untracked();
+        studio.spec.with_untracked(|s| match (s.as_ref(), catalog.as_ref()) {
+            (Some(s), Some(catalog)) => s.to_json_with_all_values(catalog),
+            (Some(s), None) => s.to_json(),
+            _ => String::new(),
+        })
+    };
+    let settings = move || studio.with_resolved(|r| studio_core::settings::settings_gcode(r, studio_core::settings::SettingsScope::All)).unwrap_or_default();
+    let stem = move || ctx.machine.get_value().replace(' ', "-");
+    // The settings of the board (`M503`): the ones found at runtime (the PID) are only there
+    let board_settings = move |download: bool| {
+        act(ctx, t!("Reading the settings of the board"), note, move || async move {
+            let lines = send(studio, "M503", SHORT_MS).await?;
+            let text = lines.iter().filter(|l| !l.trim().eq_ignore_ascii_case("ok")).cloned().collect::<Vec<_>>().join("\n") + "\n";
+            if download {
+                glue::download_text(&format!("{}.board.gcode", stem()), &text);
+            } else {
+                glue::copy(&text).await?;
+            }
+            Ok(if download { t!("Downloaded.") } else { t!("Copied to the clipboard") })
+        })
+    };
     let body = view! {
         <div class="row-actions">
             <button class="btn btn-primary" prop:disabled=move || !ctx.idle() on:click=move |_| act(ctx, t!("Saving"), note, move || async move {
@@ -1144,6 +1472,18 @@ fn FinishSection(ctx: Ctx) -> impl IntoView {
                 ctx.forget_position();
                 send_all(studio, &["M104 S0".into(), "M140 S0".into(), "M84".into()], SHORT_MS).await.map(|_| t!("Heaters off, motors released."))
             })>{t!("Finish: heaters off, motors released")}</button>
+        </div>
+        <p class="small muted">{t!("Keep the parameters as they are now:")}</p>
+        <div class="verify-export">
+            <span class="small">{t!("Configuration (.printhor.json, every parameter)")}</span>
+            <button class="btn btn-small" id="verify-copy-config" on:click=move |_| copy_text(studio, spec_json())>{t!("Copy")}</button>
+            <button class="btn btn-small" id="verify-download-config" on:click=move |_| glue::download_text(&format!("{}.printhor.json", stem()), &spec_json())>{t!("Download")}</button>
+            <span class="small">{t!("Runtime settings of the configuration (settings.gcode)")}</span>
+            <button class="btn btn-small" on:click=move |_| copy_text(studio, settings())>{t!("Copy")}</button>
+            <button class="btn btn-small" on:click=move |_| glue::download_text(&format!("{}.settings.gcode", stem()), &settings())>{t!("Download")}</button>
+            <span class="small">{t!("Settings of the board now (M503, with the PID found)")}</span>
+            <button class="btn btn-small" prop:disabled=move || !ctx.idle() on:click=move |_| board_settings(false)>{t!("Copy")}</button>
+            <button class="btn btn-small" prop:disabled=move || !ctx.idle() on:click=move |_| board_settings(true)>{t!("Download")}</button>
         </div>
         {move || ctx.changed.get().then(|| view! {
             <p class="warn-text small">
@@ -1157,5 +1497,5 @@ fn FinishSection(ctx: Ctx) -> impl IntoView {
         })}
         {note_view(note)}
     };
-    section("finish", 7, t!("Save"), t!("The settings found at runtime are saved on the board (M500); the build settings are in the configuration."), body)
+    section(ctx, "finish", 7, t!("Save"), t!("The settings found at runtime are saved on the board (M500); the build settings are in the configuration."), body, || {})
 }

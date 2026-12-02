@@ -150,7 +150,7 @@ fn unreachable_message(address: &str, error: &str) -> String {
     t!("Nothing answers at {address} ({error}). Is the helper running?", address = address, error = error)
 }
 
-/// How to get a checkout for the helper (the hosted app follows `main`)
+/// How to get a checkout for the helper (the hosted app follows the newest release branch)
 const CLONE_COMMAND: &str = "git clone --recursive https://github.com/cbruiz/printhor";
 
 /// What to say when nothing answers, for a hosted page whose browser may block the local network

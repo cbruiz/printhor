@@ -1,21 +1,28 @@
-//! The machine geometry as the user thinks of it: a **printable area**, the **margins** the axes
-//! travel beyond it (to the end-stops, the parking, the clips...) and where the **G-code origin**
-//! (`X0 Y0 Z0`) sits in the printable area. The firmware parameters are derived from it:
+//! The machine geometry, edited as the firmware parameters themselves. The postfix of a name is its
+//! units: `_WU` World Units, a magnitude of the machine not tied to any point; `_FU` Frame Units, a
+//! coordinate relative to the logical origin (X0 Y0 Z0 of the G-code):
 //!
-//! - `DEFAULT_WORLD_SIZE_WU` = printable + min margin + max margin (the travel of each axis)
-//! - `DEFAULT_WORLD_HOMING_POINT_WU` = −(min margin + origin): the G-code coordinate of the travel
-//!   minimum, where an end-stop at the minimum sits (an end-stop at the maximum: plus the size)
-//! - `DEFAULT_WORLD_CENTER_WU` = printable / 2 − origin: the center of the printable area
+//! - `DEFAULT_WORLD_SIZE_FU` (world size): the operating area (printable, machinable or engravable: it depends on the tool), from the
+//!   world origin `(0, 0, 0)` in world units
+//! - `DEFAULT_WORLD_ORIGIN_WU` (offset to origin): the physical distance from the point of
+//!   minimum travel, the homing point (where the end-stops at the minimum are), to the world origin
+//! - `DEFAULT_HOME_OFFSET_FU` (home offset, `M206`): where the logical origin of the machine is
+//!   (X0 Y0 Z0, the origin of every Frame Units value), from the world origin
+//! - `DEFAULT_WORLD_CENTER_FU` (world center): computed, not edited: the center of the world size
+//!   box, from the logical origin (`size / 2 - home offset`). The robot kinematics take the G-code
+//!   coordinates relative to it; Cartesian and Core-XY only report it
+//!
+//! So, in world coordinates: the homing point is at the offset to origin, the world size box goes
+//! from the world origin to the world size, the navigable world from the homing point to the world
+//! size plus the margin after the area, and the logical origin is at the home offset.
+//!
+//! Plus one value of the studio only, kept in the configuration ([crate::BuildSpec::geometry]): the
+//! **margin after the area**, how far an axis may travel towards a coordinate beyond the world size
+//! (the soft bounds, not used by the firmware yet).
 //!
 //! Coordinates are ENU (East, North, Up), right-handed, seen from the front of the machine: X+ to
-//! the right, Y+ away (to the back), Z+ up. So the min margins are the left (X), front (Y) and bottom
-//! (Z) ones, the max margins the right, back and top ones.
-//!
-//! Margins and origin cannot be told apart from the three parameters alone (a margin at the minimum
-//! and an origin shifted by the same amount give the same homing point), so the layout is kept in
-//! the configuration ([crate::BuildSpec::geometry]). Without one (or when the parameters were
-//! changed elsewhere), it is reconstructed: the origin at the printable minimum corner, the min
-//! margin from the homing point, no max margin.
+//! the right, Y+ away (to the back), Z+ up. So the travel minimum is on the left (X), at the front
+//! (Y) and at the bottom (Z).
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -23,19 +30,17 @@ use std::collections::BTreeMap;
 use crate::catalog::ParamValue;
 use crate::spec::{BuildSpec, ResolvedSpec};
 
-pub const WORLD_SIZE: &str = "DEFAULT_WORLD_SIZE_WU";
-pub const HOMING_POINT: &str = "DEFAULT_WORLD_HOMING_POINT_WU";
-pub const WORLD_CENTER: &str = "DEFAULT_WORLD_CENTER_WU";
-/// The parameters derived from the layout
-pub const DERIVED: [&str; 3] = [WORLD_SIZE, HOMING_POINT, WORLD_CENTER];
+pub const WORLD_SIZE: &str = "DEFAULT_WORLD_SIZE_FU";
+pub const HOMING_POINT: &str = "DEFAULT_WORLD_ORIGIN_WU";
+pub const WORLD_CENTER: &str = "DEFAULT_WORLD_CENTER_FU";
+pub const HOME_OFFSET: &str = "DEFAULT_HOME_OFFSET_FU";
+/// The firmware parameters the geometry editor sets
+pub const PARAMS: [&str; 4] = [WORLD_SIZE, HOMING_POINT, HOME_OFFSET, WORLD_CENTER];
 
-/// The inputs of the geometry editor (their element ids and schematic links): not firmware
-/// parameters
-pub const PRINTABLE: &str = "GEOMETRY_PRINTABLE_AREA";
-pub const MARGIN_MIN: &str = "GEOMETRY_MARGIN_MIN";
+/// The input of the geometry editor that is not a firmware parameter (its element id and
+/// schematic link): the margin after the area (soft bounds)
 pub const MARGIN_MAX: &str = "GEOMETRY_MARGIN_MAX";
-pub const ORIGIN: &str = "GEOMETRY_GCODE_ORIGIN";
-pub const INPUTS: [&str; 4] = [PRINTABLE, MARGIN_MIN, MARGIN_MAX, ORIGIN];
+pub const INPUTS: [&str; 1] = [MARGIN_MAX];
 
 const XYZ: [&str; 3] = ["x", "y", "z"];
 
@@ -43,56 +48,71 @@ const XYZ: [&str; 3] = ["x", "y", "z"];
 const EPS: f64 = 1e-6;
 
 /// The geometry of X, Y and Z, in mm
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
 pub struct GeometryLayout {
-    /// The printable (machinable, engravable) area: what the tool can work on
-    pub printable: [f64; 3],
-    /// The travel beyond the printable area on the minimum side: left (X), front (Y), bottom (Z)
-    pub margin_min: [f64; 3],
-    /// The travel beyond the printable area on the maximum side: right (X), back (Y), top (Z)
+    /// `DEFAULT_WORLD_SIZE_FU`: the travel of each axis, the operating area
+    pub world_size: [f64; 3],
+    /// `DEFAULT_WORLD_ORIGIN_WU`: the offset to origin, the frame coordinate of the travel
+    /// minimum
+    pub homing_point: [f64; 3],
+    /// `DEFAULT_WORLD_CENTER_FU`: the world center, a frame coordinate
+    pub world_center: [f64; 3],
+    /// `DEFAULT_HOME_OFFSET_FU`: the logical origin (X0 Y0 Z0) from the world origin
+    pub home_offset: [f64; 3],
+    /// How far each axis may travel beyond the world size, on the maximum side: right (X), back
+    /// (Y), top (Z). The soft bounds: not a firmware parameter (not used yet)
     pub margin_max: [f64; 3],
-    /// Where `X0 Y0 Z0` is, from the minimum corner of the printable area (0, 0, 0: that corner)
-    pub origin: [f64; 3],
 }
 
 impl GeometryLayout {
-    /// The travel of each axis (`DEFAULT_WORLD_SIZE_WU`)
-    pub fn world_size(&self) -> [f64; 3] {
-        std::array::from_fn(|i| self.printable[i] + self.margin_min[i] + self.margin_max[i])
+    /// The frame coordinate of the travel minimum (the minimum corner of the operating area)
+    pub fn travel_min(&self) -> [f64; 3] {
+        self.homing_point
     }
 
-    /// The G-code coordinate of the travel minimum (`DEFAULT_WORLD_HOMING_POINT_WU`)
-    pub fn homing_point(&self) -> [f64; 3] {
-        std::array::from_fn(|i| -(self.margin_min[i] + self.origin[i]))
+    /// The frame coordinate of the travel maximum (the maximum corner of the operating area)
+    pub fn travel_max(&self) -> [f64; 3] {
+        std::array::from_fn(|i| self.homing_point[i] + self.world_size[i])
     }
 
-    /// The center of the printable area (`DEFAULT_WORLD_CENTER_WU`)
-    pub fn world_center(&self) -> [f64; 3] {
-        std::array::from_fn(|i| self.printable[i] / 2.0 - self.origin[i])
+    /// The center of the bounding box of the frame (the travel): where the world center is by
+    /// convention on Cartesian and Core-XY machines
+    pub fn travel_center(&self) -> [f64; 3] {
+        std::array::from_fn(|i| self.homing_point[i] + self.world_size[i] / 2.0)
     }
 
-    /// The G-code coordinates of the minimum corner of the printable area
-    pub fn printable_min(&self) -> [f64; 3] {
-        std::array::from_fn(|i| -self.origin[i])
+    /// The frame coordinate up to which an axis may travel beyond the world size (soft bounds)
+    pub fn soft_max(&self) -> [f64; 3] {
+        std::array::from_fn(|i| self.travel_max()[i] + self.margin_max[i])
     }
 
-    /// The layout of the parameters, with the origin at the printable minimum corner, the min
-    /// margin from the homing point and no max margin (axes without a value: 0)
-    pub fn from_params(size: [f64; 3], homing: [f64; 3]) -> GeometryLayout {
-        let margin_min: [f64; 3] = std::array::from_fn(|i| (-homing[i]).max(0.0));
-        GeometryLayout {
-            printable: std::array::from_fn(|i| (size[i] - margin_min[i]).max(0.0)),
-            margin_min,
-            margin_max: [0.0; 3],
-            // A positive homing point: the origin before the printable area
-            origin: std::array::from_fn(|i| -homing[i] - margin_min[i]),
+    /// The minimum corner of the world size box, as Frame Units (from the logical origin): the
+    /// world origin minus the home offset
+    pub fn box_min(&self) -> [f64; 3] {
+        std::array::from_fn(|i| -self.home_offset[i])
+    }
+
+    /// The maximum corner of the world size box, as Frame Units
+    pub fn box_max(&self) -> [f64; 3] {
+        std::array::from_fn(|i| self.world_size[i] - self.home_offset[i])
+    }
+
+    /// The center of the world size box, as Frame Units: where the world center is by convention
+    /// on Cartesian and Core-XY machines
+    pub fn box_center(&self) -> [f64; 3] {
+        std::array::from_fn(|i| self.world_size[i] / 2.0 - self.home_offset[i])
+    }
+
+    /// The value of a firmware parameter of the layout
+    pub fn param(&self, name: &str) -> Option<[f64; 3]> {
+        match name {
+            WORLD_SIZE => Some(self.world_size),
+            HOMING_POINT => Some(self.homing_point),
+            WORLD_CENTER => Some(self.world_center),
+            HOME_OFFSET => Some(self.home_offset),
+            _ => None,
         }
-    }
-
-    /// Whether it gives these parameters (the axes the build has)
-    pub fn matches(&self, size: [f64; 3], homing: [f64; 3], axes: [bool; 3]) -> bool {
-        let (s, h) = (self.world_size(), self.homing_point());
-        (0..3).all(|i| !axes[i] || ((s[i] - size[i]).abs() < EPS && (h[i] - homing[i]).abs() < EPS))
     }
 
     /// The problems of the values (the axes the build has): empty when valid
@@ -100,14 +120,14 @@ impl GeometryLayout {
         let mut out = Vec::new();
         for i in (0..3).filter(|i| axes[*i]) {
             let axis = XYZ[i].to_uppercase();
-            if !(self.printable[i] > 0.0) {
-                out.push(crate::t!("The printable area of {axis} must be greater than 0", axis = axis.clone()));
+            if !(self.world_size[i] > 0.0) {
+                out.push(crate::t!("The world size of {axis} must be greater than 0", axis = axis.clone()));
             }
-            if !(self.margin_min[i] >= 0.0) || !(self.margin_max[i] >= 0.0) {
-                out.push(crate::t!("The margins of {axis} cannot be negative", axis = axis.clone()));
+            if !(self.margin_max[i] >= 0.0) {
+                out.push(crate::t!("The margin after the area of {axis} cannot be negative", axis = axis.clone()));
             }
-            if !self.origin[i].is_finite() {
-                out.push(crate::t!("The G-code origin of {axis} must be a number", axis = axis));
+            if !self.homing_point[i].is_finite() || !self.world_center[i].is_finite() || !self.home_offset[i].is_finite() {
+                out.push(crate::t!("The offset to origin, the home offset and the world center of {axis} must be numbers", axis = axis));
             }
         }
         out
@@ -140,37 +160,43 @@ impl ResolvedSpec<'_> {
         XYZ.map(|a| values.get(a).copied().unwrap_or(0.0))
     }
 
-    /// The geometry layout of this build: the saved one when it still gives the parameters, else
-    /// reconstructed from them
-    pub fn geometry_layout(&self) -> GeometryLayout {
-        let (size, homing) = (self.xyz_values(WORLD_SIZE, false), self.xyz_values(HOMING_POINT, false));
-        match self.spec.geometry {
-            Some(layout) if layout.matches(size, homing, self.xyz()) => layout,
-            _ => GeometryLayout::from_params(size, homing),
+    fn layout_of(&self, defaults: bool, margin_max: [f64; 3]) -> GeometryLayout {
+        GeometryLayout {
+            world_size: self.xyz_values(WORLD_SIZE, defaults),
+            homing_point: self.xyz_values(HOMING_POINT, defaults),
+            world_center: self.xyz_values(WORLD_CENTER, defaults),
+            home_offset: self.xyz_values(HOME_OFFSET, defaults),
+            margin_max,
         }
     }
 
-    /// The layout of the board defaults (no override)
+    /// The geometry of this build: the parameters, plus the margin after the area of the
+    /// configuration (none by default)
+    pub fn geometry_layout(&self) -> GeometryLayout {
+        self.layout_of(false, self.spec.geometry.map(|g| g.margin_max).unwrap_or_default())
+    }
+
+    /// The geometry of the board defaults (no override, no margin after the area)
     pub fn default_geometry_layout(&self) -> GeometryLayout {
-        GeometryLayout::from_params(self.xyz_values(WORLD_SIZE, true), self.xyz_values(HOMING_POINT, true))
+        self.layout_of(true, [0.0; 3])
     }
 
     /// Whether the build compiles the geometry parameters (the motion of a machine)
     pub fn has_geometry(&self) -> bool {
-        DERIVED.iter().all(|n| self.params().iter().any(|p| p.name == *n))
+        [WORLD_SIZE, HOMING_POINT, WORLD_CENTER].iter().all(|n| self.params().iter().any(|p| p.name == *n))
     }
 }
 
-/// The X, Y where the probe touches the bed to home Z (`DEFAULT_Z_PROBE_POINT_WU`)
-pub const Z_PROBE_POINT: &str = "DEFAULT_Z_PROBE_POINT_WU";
+/// The X, Y where the probe touches the bed to home Z (`DEFAULT_Z_PROBE_POINT_FU`)
+pub const Z_PROBE_POINT: &str = "DEFAULT_Z_PROBE_POINT_FU";
 
 impl ResolvedSpec<'_> {
     /// What the firmware takes for an axis of the Z probe point without a value: the center of its
-    /// travel (homing point + world size / 2), as text, for X and Y
+    /// travel (offset to origin + world size / 2), as text, for X and Y
     pub fn z_probe_point_default(&self) -> BTreeMap<String, String> {
-        let (size, homing) = (self.xyz_values(WORLD_SIZE, false), self.xyz_values(HOMING_POINT, false));
+        let center = self.geometry_layout().travel_center();
         let axes = self.xyz();
-        (0..2).filter(|i| axes[*i]).map(|i| (XYZ[i].to_string(), number(homing[i] + size[i] / 2.0))).collect()
+        (0..2).filter(|i| axes[*i]).map(|i| (XYZ[i].to_string(), number(center[i]))).collect()
     }
 
     /// The Z probe point of this build (X, Y): the override, else the center of the travel
@@ -188,12 +214,15 @@ impl ResolvedSpec<'_> {
 }
 
 impl BuildSpec {
-    /// Sets the geometry layout: keeps it, and sets the derived parameters (the axes the build has,
-    /// overridden only where they differ from the board defaults; the other axes are kept)
+    /// Sets the geometry: its parameters (the axes the build has, overridden only where they differ
+    /// from the board defaults; the other axes are kept), and keeps the margin after the area (only
+    /// when there is one)
     pub fn set_geometry(&mut self, r: &ResolvedSpec, layout: GeometryLayout) {
+        // The world center is not edited: always the center of the world size box
+        let layout = GeometryLayout { world_center: layout.box_center(), ..layout };
         let axes = r.xyz();
-        let derived = [(WORLD_SIZE, layout.world_size()), (HOMING_POINT, layout.homing_point()), (WORLD_CENTER, layout.world_center())];
-        for (name, values) in derived {
+        for name in PARAMS.into_iter().filter(|n| r.params().iter().any(|p| p.name == *n)) {
+            let values = layout.param(name).expect("a parameter of the layout");
             let defaults = r.xyz_values(name, true);
             let has_default = |axis: &str| matches!(r.catalog.param(name).and_then(|p| r.default_value(p)), Some(ParamValue::Vector(v)) if v.contains_key(axis));
             let mut over = match self.overrides.remove(name) {
@@ -211,13 +240,13 @@ impl BuildSpec {
                 self.overrides.insert(name.to_string(), ParamValue::Vector(over));
             }
         }
-        self.geometry = Some(layout);
+        self.geometry = layout.margin_max.iter().any(|m| m.abs() > EPS).then_some(GeometryLayout { margin_max: layout.margin_max, ..Default::default() });
     }
 
-    /// Back to the board defaults: the layout and the derived parameters
+    /// Back to the board defaults: the parameters and the margin after the area
     pub fn reset_geometry(&mut self) {
         self.geometry = None;
-        for name in DERIVED {
+        for name in PARAMS {
             self.overrides.remove(name);
         }
     }
@@ -234,65 +263,72 @@ mod tests {
     }
 
     #[test]
-    fn derives_the_parameters() {
-        // An Ender-3: 220 × 220 × 250, the end-stops 17.3 mm left and 21 mm in front of the bed
-        let layout = GeometryLayout { printable: [220.0, 220.0, 250.0], margin_min: [17.3, 21.0, 0.0], margin_max: [5.0, 0.0, 10.0], origin: [0.0; 3] };
-        assert_eq!(layout.world_size(), [242.3, 241.0, 260.0]);
-        assert_eq!(layout.homing_point(), [-17.3, -21.0, 0.0]);
-        assert_eq!(layout.world_center(), [110.0, 110.0, 125.0]);
-        // The origin at the center of the bed (a CNC): X0 Y0 there
-        let centered = GeometryLayout { origin: [110.0, 110.0, 0.0], ..layout };
-        assert_eq!(centered.homing_point(), [-127.3, -131.0, 0.0]);
-        assert_eq!(centered.world_center(), [0.0, 0.0, 125.0]);
-        assert_eq!(centered.printable_min(), [-110.0, -110.0, 0.0]);
+    fn travel_and_center() {
+        // An Ender-3: the travel starts 17.3 mm left and 21 mm in front of X0 Y0
+        let layout = GeometryLayout { world_size: [237.3, 241.0, 220.0], homing_point: [-17.3, -21.0, 0.0], world_center: [0.0; 3], home_offset: [0.0; 3], margin_max: [5.0, 0.0, 10.0] };
+        assert_eq!(layout.travel_min(), [-17.3, -21.0, 0.0]);
+        assert_eq!(layout.travel_max(), [220.0, 220.0, 220.0]);
+        let c = layout.travel_center();
+        assert!((c[0] - 101.35).abs() < 1e-9 && c[1] == 99.5 && c[2] == 110.0);
+        assert_eq!(layout.soft_max(), [225.0, 220.0, 230.0]);
+        assert_eq!(layout.param(WORLD_CENTER), Some([0.0; 3]));
+        assert_eq!(layout.param(MARGIN_MAX), None);
+        // The world size box as Frame Units: from the logical origin, at the home offset
+        let shifted = GeometryLayout { home_offset: [5.0, 0.0, 0.0], ..layout };
+        assert_eq!((shifted.box_min(), shifted.box_max()), ([-5.0, 0.0, 0.0], [232.3, 241.0, 220.0]));
+        assert_eq!(shifted.box_center(), [113.65, 120.5, 110.0]);
     }
 
     #[test]
-    fn reconstructs_a_layout_from_the_parameters() {
-        let layout = GeometryLayout::from_params([237.3, 223.0, 220.0], [-17.3, -21.0, 0.0]);
-        assert_eq!(layout.margin_min, [17.3, 21.0, 0.0]);
-        assert!((layout.printable[0] - 220.0).abs() < 1e-9 && (layout.printable[1] - 202.0).abs() < 1e-9);
-        assert_eq!(layout.origin, [0.0; 3]);
-        assert!(layout.matches([237.3, 223.0, 220.0], [-17.3, -21.0, 0.0], [true; 3]));
-        // A positive homing point: the origin before the printable area, no margin
-        let layout = GeometryLayout::from_params([200.0; 3], [10.0, 0.0, 0.0]);
-        assert_eq!((layout.margin_min[0], layout.origin[0]), (0.0, -10.0));
-        assert_eq!(layout.homing_point()[0], 10.0);
-    }
-
-    #[test]
-    fn sets_the_derived_parameters_and_keeps_the_layout() {
+    fn sets_the_parameters_and_keeps_the_margin_after_the_area() {
         let catalog = real_catalog();
         let mut spec = BuildSpec::new("skr_mini_e3_v3", "skr_mini_e3_v3");
         spec.set_purpose(&catalog, crate::machine::Purpose::Fdm);
         let r = spec.clone();
         let r = r.resolve(&catalog).unwrap();
-        // The board defaults: X -17.3..220, Y -21..202, Z 0..220
+        // The board defaults: the parameters themselves, no margin after the area
         let default = r.default_geometry_layout();
         assert_eq!(r.geometry_layout(), default);
-        assert_eq!(default.margin_min, [17.3, 21.0, 0.0]);
-        // A top margin: only the Z size and center change
-        let layout = GeometryLayout { margin_max: [0.0, 0.0, 15.0], ..default };
+        assert_eq!(default.homing_point, [-17.3, -21.0, 0.0]);
+        assert_eq!(default.margin_max, [0.0; 3]);
+        // The center of the world size box by convention
+        assert_eq!(default.world_center, default.box_center());
+        assert_eq!(default.home_offset, [0.0; 3]);
+        // A taller Z: only the Z size is overridden
+        let layout = GeometryLayout { world_size: [default.world_size[0], default.world_size[1], 235.0], ..default };
         spec.set_geometry(&r, layout);
         assert_eq!(spec.overrides[WORLD_SIZE], ParamValue::Vector([("z".to_string(), "235".to_string())].into()));
         assert!(!spec.overrides.contains_key(HOMING_POINT));
+        // The world center follows: the Z center of the box
+        assert_eq!(spec.overrides[WORLD_CENTER], ParamValue::Vector([("z".to_string(), "117.5".to_string())].into()));
+        assert!(spec.geometry.is_none());
         let r = spec.resolve(&catalog).unwrap();
+        let layout = GeometryLayout { world_center: layout.box_center(), ..layout };
         assert_eq!(r.geometry_layout(), layout);
         assert_eq!(r.vector(WORLD_SIZE)["z"], 235.0);
-        // Margins and origin moved together give the same parameters: the saved layout tells them apart
-        let shifted = GeometryLayout { margin_min: [7.3, 21.0, 0.0], origin: [10.0, 0.0, 0.0], ..layout };
+        // The offset to origin, the world center and the margin after the area
+        // (any world center given is replaced by the computed one)
+        let layout = GeometryLayout { homing_point: [-20.0, -21.0, 0.0], world_center: [0.0, 0.0, 0.0], home_offset: [0.0, 3.0, 0.0], margin_max: [0.0, 0.0, 15.0], ..layout };
         let mut spec2 = spec.clone();
-        spec2.set_geometry(&r, shifted);
+        spec2.set_geometry(&r, layout);
         let r2 = spec2.resolve(&catalog).unwrap();
-        assert_eq!(r2.vector(HOMING_POINT)["x"], -17.3);
-        assert_eq!(r2.geometry_layout(), shifted);
-        // The parameters changed elsewhere: the layout is reconstructed from them
-        spec2.overrides.insert(HOMING_POINT.into(), ParamValue::Vector([("x".to_string(), "-5".to_string())].into()));
-        let r2 = spec2.resolve(&catalog).unwrap();
-        assert_eq!(r2.geometry_layout().margin_min[0], 5.0);
+        assert_eq!(r2.vector(HOMING_POINT)["x"], -20.0);
+        assert_eq!(r2.vector(HOME_OFFSET)["y"], 3.0);
+        // The world center: the center of the world size box, from the logical origin
+        assert_eq!(r2.vector(WORLD_CENTER)["y"], default.world_size[1] / 2.0 - 3.0);
+        assert_eq!(r2.geometry_layout(), GeometryLayout { world_center: layout.box_center(), ..layout });
+        assert_eq!(spec2.geometry.map(|g| g.margin_max), Some([0.0, 0.0, 15.0]));
         // Back to the defaults
-        spec.reset_geometry();
-        assert!(spec.geometry.is_none() && !spec.overrides.contains_key(WORLD_SIZE));
+        spec2.reset_geometry();
+        assert!(spec2.geometry.is_none() && !spec2.overrides.contains_key(WORLD_SIZE) && !spec2.overrides.contains_key(HOMING_POINT));
+    }
+
+    #[test]
+    fn an_old_saved_layout_keeps_its_margin_after_the_area() {
+        // The layout of the configurations saved before: printable area, margins and origin
+        let old = r#"{"printable":[220,220,250],"margin_min":[17.3,21,0],"margin_max":[5,0,0],"origin":[0,0,0]}"#;
+        let layout: GeometryLayout = serde_json::from_str(old).unwrap();
+        assert_eq!(layout.margin_max, [5.0, 0.0, 0.0]);
     }
 
     #[test]
@@ -302,12 +338,17 @@ mod tests {
         spec.set_purpose(&catalog, crate::machine::Purpose::Fdm);
         let r = spec.resolve(&catalog).unwrap();
         assert!(r.has_feature("with-probe") && r.params().iter().any(|p| p.name == Z_PROBE_POINT));
-        // X -17.3 .. 220 and Y -21 .. 202: centers 101.35 and 90.5
-        assert_eq!(r.z_probe_point_default(), [("x".to_string(), "101.35".to_string()), ("y".to_string(), "90.5".to_string())].into());
-        assert_eq!(r.z_probe_point(), [101.35, 90.5]);
-        spec.overrides.insert(Z_PROBE_POINT.into(), ParamValue::Vector([("x".to_string(), "110".to_string())].into()));
+        // The fallback of an axis without a value, the center of the travel: X -17.3 .. 202.7 and
+        // Y -21 .. 199 (220 x 220 from the homing point), centers 92.7 and 89
+        let layout = r.geometry_layout();
+        assert_eq!(layout.travel_center()[..2], [92.7, 89.0]);
+        assert_eq!(r.z_probe_point_default(), [("x".to_string(), "92.7".to_string()), ("y".to_string(), "89".to_string())].into());
+        // The board sets its own point (110, 110): it wins over the fallback
+        assert_eq!(r.z_probe_point(), [110.0, 110.0]);
+        // An override wins over the board, axis by axis
+        spec.overrides.insert(Z_PROBE_POINT.into(), ParamValue::Vector([("x".to_string(), "100".to_string())].into()));
         let r = spec.resolve(&catalog).unwrap();
-        assert_eq!(r.z_probe_point(), [110.0, 90.5]);
+        assert_eq!(r.z_probe_point(), [100.0, 110.0]);
         // Without a probe the parameter is not compiled
         spec.set_feature(&catalog, "with-probe", false);
         let r = spec.resolve(&catalog).unwrap();
@@ -316,7 +357,7 @@ mod tests {
 
     #[test]
     fn problems() {
-        let bad = GeometryLayout { printable: [0.0, 200.0, 200.0], margin_min: [0.0, -1.0, 0.0], margin_max: [0.0; 3], origin: [0.0; 3] };
+        let bad = GeometryLayout { world_size: [0.0, 200.0, 200.0], margin_max: [0.0, -1.0, 0.0], ..Default::default() };
         assert_eq!(bad.problems([true; 3]).len(), 2);
         assert!(bad.problems([false, false, true]).is_empty());
     }

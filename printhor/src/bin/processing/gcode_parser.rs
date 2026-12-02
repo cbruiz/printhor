@@ -615,6 +615,7 @@ fn update_current(
             }
             _ => {}
         },
+        #[cfg(feature = "with-motion")]
         GCodeValue::G0(coord) => match (ch, frx) {
             ('f', Some(val)) => {
                 coord.f.replace(helpers::to_fixed(val));

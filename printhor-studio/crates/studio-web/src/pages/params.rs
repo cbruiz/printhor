@@ -73,7 +73,7 @@ struct PanelView {
     rows: Vec<RowView>,
     scalars: Vec<Info>,
     names: Vec<String>,
-    /// The geometry panel of a machine: the printable area, margins and origin editor instead of
+    /// The geometry panel of a machine: the operating area, margins and origin editor instead of
     /// the derived parameters (a robot keeps them: joint space)
     geometry_editor: bool,
 }

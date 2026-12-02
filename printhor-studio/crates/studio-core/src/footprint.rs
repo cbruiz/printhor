@@ -132,9 +132,57 @@ impl Footprint {
         self.base(profile)
     }
 
+    /// The features of the motion stack a profile lacks ([machine::STEPPER_MOTION]): measured
+    /// together, as the studio always sets them
+    fn missing_stack(catalog: &Catalog, profile: &str) -> Vec<String> {
+        let Some(board) = catalog.board_of_profile(profile) else { return vec![] };
+        let locked = board.profile(profile).and_then(|p| features::resolve(&catalog.crates, FIRMWARE_CRATE, &p.features).ok());
+        let mut out: Vec<String> = machine::STEPPER_MOTION
+            .iter()
+            .filter(|f| !locked.as_ref().is_some_and(|l| l.has(FIRMWARE_CRATE, f)))
+            .map(|f| f.to_string())
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// The cost of a feature of the motion stack: the whole stack the profile lacks, measured
+    /// together, counted once (on its first feature; the others cost nothing on their own)
+    fn stack_cost(&self, catalog: &Catalog, profile: &str, feature: &str) -> Option<Cost> {
+        for (rank, p) in related_profiles(catalog, profile).iter().enumerate() {
+            let missing = Self::missing_stack(catalog, p);
+            if !missing.iter().any(|f| f == feature) {
+                continue;
+            }
+            let with: Vec<String> = missing.iter().filter(|f| *f != feature).cloned().collect();
+            let names: Vec<&str> = missing.iter().map(String::as_str).collect();
+            let Some(m) = self.find(p, &names, &BTreeMap::new()) else { continue };
+            if let Some(error) = &m.error {
+                if rank == 0 {
+                    return Some(Cost { flash: 0, ram: 0, approximate: false, error: Some(error.clone()), measured_on: p.clone(), with });
+                }
+                continue;
+            }
+            let (Some(size), Some(base)) = (m.size, self.base(p)) else { continue };
+            let first = missing.first().is_some_and(|f| f == feature);
+            return Some(Cost {
+                flash: if first { size.flash as i64 - base.flash as i64 } else { 0 },
+                ram: if first { size.ram as i64 - base.ram as i64 } else { 0 },
+                approximate: rank > 0,
+                error: None,
+                measured_on: p.clone(),
+                with,
+            });
+        }
+        None
+    }
+
     /// The cost of adding a feature to a profile, measured on it (`approximate: false`) or on a
     /// related profile: same board, then same target
     pub fn feature_cost(&self, catalog: &Catalog, profile: &str, feature: &str) -> Option<Cost> {
+        if machine::STEPPER_MOTION.contains(&feature) {
+            return self.stack_cost(catalog, profile, feature);
+        }
         let candidates = related_profiles(catalog, profile);
         for (rank, p) in candidates.iter().enumerate() {
             let required = needs(catalog, p, feature);
@@ -211,9 +259,9 @@ fn needs(catalog: &Catalog, profile: &str, feature: &str) -> Vec<String> {
     let Some(board) = catalog.board_of_profile(profile) else { return vec![] };
     let locked = board.profile(profile).and_then(|p| features::resolve(&catalog.crates, FIRMWARE_CRATE, &p.features).ok());
     let mut required: Vec<&str> = REQUIREMENTS.iter().find(|(f, _)| *f == feature).map(|(_, r)| r.to_vec()).unwrap_or_default();
-    if !machine::STEPPER_MOTION.contains(&feature) {
-        required.extend(machine::STEPPER_MOTION);
-    }
+    // The motion stack only builds as a whole (no motion without an axis, no axis without the
+    // motion): a feature of it needs the rest of it
+    required.extend(machine::STEPPER_MOTION);
     let bus = board.sd_card_bus.features();
     if matches!(feature, "with-sd-card" | "with-print-job") {
         required.extend(bus);
@@ -599,6 +647,10 @@ pub fn plan(catalog: &Catalog, profile_id: &str) -> Vec<Job> {
         if !(measured_group(feature.group) || robot) || locked.has(FIRMWARE_CRATE, &feature.name) {
             continue;
         }
+        // The motion stack is measured as a whole (below), never a feature of it alone
+        if machine::STEPPER_MOTION.contains(&feature.name.as_str()) {
+            continue;
+        }
         let mut all = profile.features.clone();
         all.push(feature.name.clone());
         let Ok(resolved) = features::resolve(&catalog.crates, FIRMWARE_CRATE, &all) else { continue };
@@ -615,6 +667,11 @@ pub fn plan(catalog: &Catalog, profile_id: &str) -> Vec<Job> {
             with.push(feature.name.clone());
             jobs.push(job(Measurement::new(profile_id, &with)));
         }
+    }
+    // The motion stack the profile lacks, as a whole
+    let stack = Footprint::missing_stack(catalog, profile_id);
+    if !stack.is_empty() && !jobs.iter().any(|j| j.measurement.features == Measurement::new(profile_id, &stack).features) {
+        jobs.push(job(Measurement::new(profile_id, &stack)));
     }
     // Purposes and kinematics, as combinations
     let mut seen: BTreeSet<Vec<String>> = jobs.iter().map(|j| j.measurement.features.clone()).collect();
@@ -799,8 +856,8 @@ mod tests {
         assert!(needs(&catalog, "skr_mini_e3_v3", "sd-card-uses-spi").contains(&"with-sd-card".to_string()));
         // A motion profile (the MKS Robin Nano has X and Y): only what it lacks (Z)
         assert_eq!(needs(&catalog, "mks_robin_nano", "with-arcs"), ["with-z-axis"]);
-        // A motion feature itself is measured as before
-        assert!(needs(&catalog, "skr_mini_e3_v3", "with-x-axis").is_empty());
+        // A motion feature itself needs the rest of the stack: it only builds as a whole
+        assert_eq!(needs(&catalog, "skr_mini_e3_v3", "with-x-axis"), ["with-motion", "with-motion-stepper", "with-y-axis", "with-z-axis"]);
     }
 
     #[test]
@@ -827,6 +884,34 @@ mod tests {
         let bare = BuildSpec::new("skr_mini_e3_v3", "skr_mini_e3_v3");
         let e = estimate(&footprint, &bare.resolve(&catalog).unwrap()).unwrap();
         assert!(!e.failure_applies(&cost));
+    }
+
+    #[test]
+    fn the_motion_stack_is_measured_and_counted_as_a_whole() {
+        // The measurements of the older plan: each feature of the stack alone on the bare SKR
+        // Mini E3 (none builds alone); the stack together builds
+        let catalog = real_catalog();
+        let mut ms = vec![measured("skr_mini_e3_v3", &[], 200_000, 20_000)];
+        for f in machine::STEPPER_MOTION {
+            let mut alone = Measurement::new("skr_mini_e3_v3", &[f.to_string()]);
+            alone.error = Some("error[E0432]: unresolved import `hwa::controllers::MultiTimer`".into());
+            ms.push(alone);
+        }
+        let stack: Vec<String> = machine::STEPPER_MOTION.iter().map(|s| s.to_string()).collect();
+        let stack: Vec<&str> = stack.iter().map(String::as_str).collect();
+        ms.push(measured("skr_mini_e3_v3", &stack, 260_000, 24_000));
+        let footprint = Footprint { source: SourceInfo::default(), cargo_profile: "release-opt".into(), measurements: ms };
+        // Counted once, on its first feature
+        let costs: Vec<i64> = machine::STEPPER_MOTION.iter().map(|f| footprint.feature_cost(&catalog, "skr_mini_e3_v3", f).unwrap().flash).collect();
+        assert_eq!(costs.iter().sum::<i64>(), 60_000);
+        let mut spec = BuildSpec::new("skr_mini_e3_v3", "skr_mini_e3_v3");
+        spec.set_purpose(&catalog, crate::machine::Purpose::Fdm);
+        let e = estimate(&footprint, &spec.resolve(&catalog).unwrap()).unwrap();
+        assert!(e.failing.is_empty(), "{:?}", e.failing);
+        // The plan measures the stack as a whole, never a feature of it alone
+        let jobs = plan(&catalog, "skr_mini_e3_v3");
+        assert!(jobs.iter().any(|j| j.measurement.features.len() == machine::STEPPER_MOTION.len() && machine::STEPPER_MOTION.iter().all(|f| j.measurement.features.iter().any(|g| g == f))));
+        assert!(!jobs.iter().any(|j| j.measurement.features.len() == 1 && machine::STEPPER_MOTION.contains(&j.measurement.features[0].as_str())));
     }
 
     #[test]
@@ -911,5 +996,40 @@ mod tests {
         for j in &jobs {
             assert!(j.measurement.spec(&catalog).unwrap().resolve(&catalog).is_ok(), "{:?}", j.measurement);
         }
+    }
+}
+
+#[cfg(test)]
+mod real_measurements {
+    use super::*;
+    use crate::machine::Purpose;
+
+    /// Every supported purpose of every board, with the measurements of the checkout: no feature of
+    /// its default configuration is reported as failed to build
+    #[test]
+    fn no_false_build_failures_on_the_default_machines() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../catalog/");
+        let catalog = Catalog::from_json(&std::fs::read_to_string(format!("{dir}catalog.json")).unwrap()).unwrap();
+        let Ok(json) = std::fs::read_to_string(format!("{dir}footprint.json")) else { return };
+        let footprint = Footprint::from_json(&json).unwrap();
+        let mut failures = Vec::new();
+        for board in &catalog.boards {
+            for profile in &board.profiles {
+                for purpose in Purpose::ALL {
+                    if !machine::purpose_support(&catalog, board, purpose).is_supported() {
+                        continue;
+                    }
+                    let mut spec = BuildSpec::new(&board.id, &profile.id);
+                    spec.set_purpose(&catalog, purpose);
+                    let Ok(r) = spec.resolve(&catalog) else { continue };
+                    if let Some(e) = estimate(&footprint, &r) {
+                        for (feature, error) in e.failing {
+                            failures.push(format!("{} {:?}: {feature}: {error}", profile.id, purpose));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }

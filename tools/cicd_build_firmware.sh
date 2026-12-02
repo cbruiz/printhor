@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# Builds a firmware image from a build description (firmwares/*.conf) and writes, in the output
+# directory (default: dist/), with NAME = <FRAME>-<BOARD>-<VERSION>[-beta|-dev]:
+#
+#   NAME.bin    the binary image (to copy to the SD card / flash)
+#   NAME.elf    the ELF without symbols nor debug info: what Printhor Studio loads to flash
+#   NAME.txt    what was built: version, channel, target, features and parameters (Studio reads it)
+#   NAME.json   the same metadata for the index of published builds
+#
+# Usage: tools/cicd_build_firmware.sh firmwares/<name>.conf [output dir]
+#
+# VERSION is the version of the printhor crate. The channel (suffix) follows the git branch:
+# a branch containing `/beta/` → `-beta`, one containing `/release/` → final (no suffix), one
+# containing `/dev` → `-dev` (checked in this order). Any other branch (`main` included) builds as
+# `-dev`, but the workflow publishes nothing from it. The branch is FIRMWARE_BRANCH, else the one
+# GitHub Actions builds, else the checked out one. CHANNEL=final|beta|dev forces the channel.
+#
+# The .conf file holds one KEY=VALUE per line (no quotes, `#` comments). FRAME, BOARD (the board id
+# of Printhor Studio), TARGET, PROFILE (default release-opt) and FEATURES describe the build; every
+# other key is a build-time parameter, passed to cargo in the environment. Each parameter must be
+# read somewhere in the sources (a typo would otherwise be ignored silently and the default kept):
+# the build fails if it is not.
+#
+# The images are extracted with rust-objcopy (cargo-binutils) when installed, or else with the
+# llvm-objcopy of the llvm-tools component (`rustup component add llvm-tools`).
+set -euo pipefail
+
+conf=${1:?usage: $0 firmwares/<name>.conf [output dir]}
+out_dir=${2:-dist}
+root=$(cd "$(dirname "$0")/.." && pwd)
+[ -f "$conf" ] || { echo "error: $conf not found" >&2; exit 1; }
+
+FRAME= BOARD= TARGET= PROFILE=release-opt FEATURES=
+params=()
+while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%%#*}
+    line=$(echo "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    [ -z "$line" ] && continue
+    if ! [[ $line =~ ^[A-Z][A-Z0-9_]*=.*$ ]]; then
+        echo "error: $conf: invalid line: $line" >&2
+        exit 1
+    fi
+    key=${line%%=*}
+    value=${line#*=}
+    case $key in
+        FRAME) FRAME=$value ;;
+        BOARD) BOARD=$value ;;
+        TARGET) TARGET=$value ;;
+        PROFILE) PROFILE=$value ;;
+        FEATURES) FEATURES=$value ;;
+        *) params+=("$key=$value") ;;
+    esac
+done < "$conf"
+
+for required in FRAME BOARD TARGET FEATURES; do
+    [ -n "${!required}" ] || { echo "error: $conf: $required is missing" >&2; exit 1; }
+done
+
+# Every parameter must be read by the firmware: `"KEY"` in the sources, or for a per-axis value
+# (KEY = PREFIX_<AXIS>) the `env = "PREFIX"` of a vector macro
+sources=(printhor printhor-hwa-common printhor-hwa-common-macros printhor-hwa-utils hwi-boards)
+unknown=0
+for p in ${params[@]+"${params[@]}"}; do
+    key=${p%%=*}
+    if ! grep -rqF --include='*.rs' "\"$key\"" "${sources[@]/#/$root/}" \
+        && ! grep -rqF --include='*.rs' "\"${key%_*}\"" "${sources[@]/#/$root/}"; then
+        echo "error: $conf: the parameter $key is not read anywhere in the sources" >&2
+        unknown=1
+    fi
+done
+[ $unknown -eq 0 ] || exit 1
+
+cd "$root"
+
+# Version and channel
+version=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' printhor/Cargo.toml | head -1)
+[ -n "$version" ] || { echo "error: no version in printhor/Cargo.toml" >&2; exit 1; }
+branch=${FIRMWARE_BRANCH:-${GITHUB_HEAD_REF:-}}
+if [ -z "$branch" ] && [ "${GITHUB_REF_TYPE:-}" = branch ]; then
+    branch=${GITHUB_REF_NAME:-}
+fi
+[ -n "$branch" ] || branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)
+if [ -z "${CHANNEL:-}" ]; then
+    case $branch in
+        */beta/*) CHANNEL=beta ;;
+        */release/*) CHANNEL=final ;;
+        *) CHANNEL=dev ;;
+    esac
+fi
+case $CHANNEL in
+    final) suffix= ;;
+    beta | dev) suffix=-$CHANNEL ;;
+    *) echo "error: unknown channel $CHANNEL (final, beta, dev)" >&2; exit 1 ;;
+esac
+commit=$(git rev-parse HEAD 2>/dev/null || echo unknown)
+revision=$(git describe --tags --always --dirty 2>/dev/null || echo unknown)
+built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+rustup target add "$TARGET" >/dev/null 2>&1 || true
+
+# The parameters are read at build time by const_env and the vector macros, which cargo does not
+# always track: hwa-common is touched so that a local build does not reuse objects built with other
+# values (a fresh CI checkout does not need it)
+touch printhor-hwa-common/src/contract.rs
+
+name="$FRAME-$BOARD-$version$suffix"
+echo "Building $name ($TARGET, $PROFILE, branch $branch)"
+env ${params[@]+"${params[@]}"} cargo build --profile "$PROFILE" --no-default-features \
+    --features "$FEATURES" --target "$TARGET" --bin printhor
+
+cargo_dir=$PROFILE
+[ "$PROFILE" = dev ] && cargo_dir=debug
+elf="target/$TARGET/$cargo_dir/printhor"
+mkdir -p "$out_dir"
+out="$out_dir/$name"
+
+if command -v rust-objcopy >/dev/null 2>&1; then
+    objcopy=rust-objcopy
+else
+    objcopy=$(find "$(rustc --print sysroot)/lib/rustlib" -name llvm-objcopy -type f | head -1)
+    [ -n "$objcopy" ] || { echo "error: no objcopy: rustup component add llvm-tools" >&2; exit 1; }
+fi
+"$objcopy" -O binary "$elf" "$out.bin"
+# Only the loadable segments matter to flash it: no symbols, no debug info
+"$objcopy" --strip-all "$elf" "$out.elf"
+
+size=$(wc -c < "$out.bin" | tr -d ' ')
+sha256=$( (sha256sum "$out.bin" 2>/dev/null || shasum -a 256 "$out.bin") | cut -d' ' -f1)
+
+# Read by Printhor Studio (studio-core `prebuilt`): `Key: value` lines, then the sections, their
+# items indented
+{
+    echo "Printhor firmware: $name"
+    echo
+    echo "Frame:       $FRAME"
+    echo "Board:       $BOARD"
+    echo "Version:     $version"
+    echo "Channel:     $CHANNEL"
+    echo "Target:      $TARGET"
+    echo "Profile:     $PROFILE"
+    echo "Branch:      $branch"
+    echo "Revision:    $revision"
+    echo "Commit:      $commit"
+    echo "Built:       $built"
+    echo "Toolchain:   $(rustc --version)"
+    echo "Size:        $size bytes"
+    echo "SHA-256:     $sha256"
+    echo "Description: $(basename "$conf")"
+    echo
+    echo "Features:"
+    tr ',' '\n' <<< "$FEATURES" | sed 's/^/  /'
+    echo
+    echo "Build-time parameters:"
+    if [ ${#params[@]} -eq 0 ]; then
+        echo "  (none: board defaults)"
+    else
+        printf '  %s\n' "${params[@]}"
+    fi
+    echo
+    echo "Command line:"
+    echo "  ${params[*]+${params[*]}} cargo build --profile $PROFILE --no-default-features --features $FEATURES --target $TARGET --bin printhor"
+    echo "  $objcopy -O binary $elf $name.bin"
+} > "$out.txt"
+
+# The entry of the index of published builds (the files go to <channel>/<version>/ there)
+cat > "$out.json" <<EOF
+{
+  "name": "$name",
+  "frame": "$FRAME",
+  "board": "$BOARD",
+  "version": "$version",
+  "channel": "$CHANNEL",
+  "dir": "$CHANNEL/$version",
+  "target": "$TARGET",
+  "branch": "$branch",
+  "revision": "$revision",
+  "commit": "$commit",
+  "built": "$built",
+  "size": $size,
+  "sha256": "$sha256"
+}
+EOF
+
+echo "Wrote $out.bin, $out.elf, $out.txt and $out.json"

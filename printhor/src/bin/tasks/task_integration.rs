@@ -1698,7 +1698,7 @@ pub async fn task_integration(
         // Virtual homing (the simulator has no real end-stops)
         {
             let pos = hwa::controllers::Position::new_with_world_projection(
-                &hwa::Contract::DEFAULT_WORLD_HOMING_POINT_WU,
+                &hwa::Contract::DEFAULT_WORLD_ORIGIN_WU,
             );
             status.update_last_planned_position(0, &pos);
             status.update_current_position(0, &pos);
@@ -1780,7 +1780,7 @@ pub async fn task_integration(
         {
             let status = processor.motion_planner.motion_status().clone();
             let pos = hwa::controllers::Position::new_with_world_projection(
-                &hwa::Contract::DEFAULT_WORLD_HOMING_POINT_WU,
+                &hwa::Contract::DEFAULT_WORLD_ORIGIN_WU,
             );
             status.update_last_planned_position(0, &pos);
             status.update_current_position(0, &pos);
@@ -1864,7 +1864,7 @@ pub async fn task_integration(
         {
             let status = processor.motion_planner.motion_status().clone();
             let pos = hwa::controllers::Position::new_with_world_projection(
-                &hwa::Contract::DEFAULT_WORLD_HOMING_POINT_WU,
+                &hwa::Contract::DEFAULT_WORLD_ORIGIN_WU,
             );
             status.update_last_planned_position(0, &pos);
             status.update_current_position(0, &pos);
@@ -3037,7 +3037,7 @@ pub async fn task_integration(
         let out = serial_until("G28\n", "ok", Duration::from_secs(30)).await;
         ensure!(out.lines().any(|l| l.starts_with("ok")), "G28 failed", out);
         let expected = processor.motion_planner.motion_config().get_logical_homing_point();
-        let homing_z = hwa::Contract::DEFAULT_WORLD_HOMING_POINT_WU.z.unwrap_or(math::ZERO);
+        let homing_z = hwa::Contract::DEFAULT_WORLD_ORIGIN_WU.z.unwrap_or(math::ZERO);
         // The homing ends this high above the homing point (the bed plane), as Marlin
         let clearance = hwa::drivers::motion_driver::homing_z_clearance().to_f64();
         ensure!(
@@ -4109,7 +4109,7 @@ pub async fn task_integration(
         let config = processor.motion_planner.motion_config();
         let spm = config.get_steps_per_space_unit_as_vector();
         let spm_xy = [spm.x.map(|v| v.to_f64()).unwrap_or(1.0), spm.y.map(|v| v.to_f64()).unwrap_or(1.0)];
-        let home = hwa::Contract::DEFAULT_WORLD_HOMING_POINT_WU;
+        let home = hwa::Contract::DEFAULT_WORLD_ORIGIN_WU;
         let home_xy = [home.x.map(|v| v.to_f64()).unwrap_or(0.0), home.y.map(|v| v.to_f64()).unwrap_or(0.0)];
 
         #[cfg(feature = "with-ps-on")]
@@ -5606,11 +5606,176 @@ pub async fn task_integration(
         {
             let status = processor.motion_planner.motion_status().clone();
             let pos = hwa::controllers::Position::new_with_world_projection(
-                &hwa::Contract::DEFAULT_WORLD_HOMING_POINT_WU,
+                &hwa::Contract::DEFAULT_WORLD_ORIGIN_WU,
             );
             status.update_last_planned_position(0, &pos);
             status.update_current_position(0, &pos);
         }
+        end_test(test_name);
+    }
+
+    // Separator
+    hwa::info!("##");
+
+    // T44: no drift along a print job. A calibration cube (perimeters, arcs, diagonal infill of
+    // short segments, retractions and z-hops), with input shaping and pressure advance when built:
+    // after every layer the head goes back to the same point and the motors are at the same steps
+    // (the position is the anchor plus the whole steps executed, see `motion::MotorPosition`: a
+    // rounding error per segment would add up along the job), and M114 reports that point
+    #[cfg(all(
+        test,
+        feature = "native",
+        feature = "with-serial-port-1",
+        feature = "with-motion",
+        feature = "with-e-axis",
+        feature = "with-x-axis",
+        feature = "with-y-axis",
+        feature = "with-z-axis",
+        not(feature = "with-motion-delta-kinematics"),
+        not(feature = "with-motion-anthropomorphic-kinematics")
+    ))]
+    {
+        let test_name = "T44 [No drift along a print job]";
+        begin_test(test_name);
+        use alloc::string::String;
+        use embassy_time::Duration;
+        use hwa::controllers::step_trace;
+        use printhor_hwi_native::simulation;
+        macro_rules! ensure {
+            ($cond:expr, $what:expr, $out:expr) => {
+                if !$cond {
+                    hwa::error!("{}: {}: {:?}", test_name, $what, $out);
+                    finish_task(Err(test_name));
+                    return;
+                }
+            };
+        }
+        macro_rules! run {
+            ($lines:expr) => {{
+                let lines: &str = $lines;
+                let n = lines.lines().count();
+                let out = serial_oks(lines, n, Duration::from_secs(300)).await;
+                ensure!(out.lines().filter(|l| l.starts_with("ok")).count() == n, "not completed", (lines.len(), out));
+            }};
+        }
+        // The logical X, Y of M114
+        fn logical_xy(out: &str) -> Option<(f64, f64)> {
+            let value = |axis: &str| {
+                out.split_whitespace()
+                    .find_map(|w| w.strip_prefix(axis))
+                    .and_then(|v| v.parse::<f64>().ok())
+            };
+            Some((value("X:")?, value("Y:")?))
+        }
+        #[cfg(feature = "with-ps-on")]
+        let _ = serial_until("M80\n", "ok", Duration::from_secs(5)).await;
+        let out = serial_until("G28\n", "ok", Duration::from_secs(30)).await;
+        ensure!(out.lines().any(|l| l.starts_with("ok")), "G28 failed", out);
+        #[cfg(feature = "with-hot-end")]
+        run!("M302 P1\n");
+        run!("M83\nM221 S100\nG90\n");
+        #[cfg(feature = "with-pressure-advance")]
+        run!("M900 K0.05\n");
+        // The reference point, away from the cube
+        const REF: &str = "G1 X30.0 Y30.0 F12000\nM400\n";
+        run!(REF);
+        let head0 = simulation::head_position();
+        let trace0 = step_trace::current();
+        let m114 = serial_until("M114\n", "ok", Duration::from_secs(5)).await;
+        ensure!(logical_xy(&m114).is_some_and(|(x, y)| (x - 30.0).abs() < 1e-3 && (y - 30.0).abs() < 1e-3), "M114 at the reference", m114);
+        let (x0, y0, side, line_w) = (50.0f64, 50.0f64, 20.0f64, 0.4f64);
+        // A few layers: each one about 25 s of simulated motion (25 layers checked by hand)
+        let layers = 3;
+        let mut worst = [0i64; 2];
+        let mut size_err = [0i64; 2];
+        let spm = {
+            let v = processor.motion_planner.motion_config().get_steps_per_space_unit_as_vector();
+            [v.x.map_or(0.0, |v| v.to_f64()), v.y.map_or(0.0, |v| v.to_f64())]
+        };
+        for layer in 0..layers {
+            let z = 0.2 * (layer + 1) as f64;
+            let mut g = String::new();
+            g.push_str(alloc::format!("G1 Z{:.2} F600\n", z + 0.4).as_str());
+            g.push_str(alloc::format!("G1 X{:.3} Y{:.3} F12000\n", x0, y0).as_str());
+            g.push_str(alloc::format!("G1 Z{:.2} F600\nG1 E0.8 F2400\nM400\n", z).as_str());
+            run!(g.as_str());
+            // The perimeters, recorded: the extent of the outer one is the size of the cube
+            g.clear();
+            step_trace::start();
+            // Three perimeters, outside in; the inner one with rounded corners (arcs) when built
+            for p in 0..3 {
+                let o = p as f64 * line_w;
+                let (a, b) = (x0 + o, x0 + side - o);
+                let (c, d) = (y0 + o, y0 + side - o);
+                let e = (side - 2.0 * o) * 0.0333;
+                #[cfg(feature = "with-arcs")]
+                if p == 2 {
+                    let r = 2.0;
+                    g.push_str(alloc::format!("G1 X{:.3} Y{:.3} F3000\n", a, c + r).as_str());
+                    g.push_str(alloc::format!("G1 X{:.3} Y{:.3} E{:.5}\n", a, d - r, e).as_str());
+                    g.push_str(alloc::format!("G2 X{:.3} Y{:.3} I{:.3} J0 E0.1\n", a + r, d, r).as_str());
+                    g.push_str(alloc::format!("G1 X{:.3} Y{:.3} E{:.5}\n", b - r, d, e).as_str());
+                    g.push_str(alloc::format!("G2 X{:.3} Y{:.3} I0 J{:.3} E0.1\n", b, d - r, -r).as_str());
+                    g.push_str(alloc::format!("G1 X{:.3} Y{:.3} E{:.5}\n", b, c + r, e).as_str());
+                    g.push_str(alloc::format!("G2 X{:.3} Y{:.3} I{:.3} J0 E0.1\n", b - r, c, -r).as_str());
+                    g.push_str(alloc::format!("G1 X{:.3} Y{:.3} E{:.5}\n", a + r, c, e).as_str());
+                    g.push_str(alloc::format!("G2 X{:.3} Y{:.3} I0 J{:.3} E0.1\n", a, c + r, r).as_str());
+                    continue;
+                }
+                g.push_str(alloc::format!("G1 X{:.3} Y{:.3} F3000\n", a, c).as_str());
+                g.push_str(alloc::format!("G1 X{:.3} Y{:.3} E{:.5}\n", a, d, e).as_str());
+                g.push_str(alloc::format!("G1 X{:.3} Y{:.3} E{:.5}\n", b, d, e).as_str());
+                g.push_str(alloc::format!("G1 X{:.3} Y{:.3} E{:.5}\n", b, c, e).as_str());
+                g.push_str(alloc::format!("G1 X{:.3} Y{:.3} E{:.5}\n", a, c, e).as_str());
+            }
+            g.push_str("M400\n");
+            run!(g.as_str());
+            let path = step_trace::stop();
+            g.clear();
+            let extent = |i: usize| {
+                let (lo, hi) = path.iter().fold((i64::MAX, i64::MIN), |(lo, hi), p| (lo.min(p[i]), hi.max(p[i])));
+                hi - lo
+            };
+            let size = [extent(0), extent(1)];
+            let nominal = [(side * spm[0]).round() as i64, (side * spm[1]).round() as i64];
+            if size != nominal {
+                hwa::info!("{}: layer {}: cube size {:?} steps, nominal {:?}", test_name, layer, size, nominal);
+            }
+            size_err = [size_err[0].max((size[0] - nominal[0]).abs()), size_err[1].max((size[1] - nominal[1]).abs())];
+            // Diagonal infill (45° one layer, 135° the next): short zig-zag segments
+            let (lo, hi) = (x0 + 1.2 + line_w / 2.0, x0 + side - 1.2 - line_w / 2.0);
+            let span = hi - lo;
+            let step = 0.45f64;
+            let n = (2.0 * span / step) as usize;
+            g.push_str(alloc::format!("G1 X{:.3} Y{:.3} F6000\n", lo, lo).as_str());
+            for k in 1..=n {
+                let t = k as f64 * step;
+                // Along the diagonal of the inner square, alternating sides
+                let (u, v) = if t <= span { (t, 0.0) } else { (span, t - span) };
+                let (px, py) = if k % 2 == 1 { (lo + u, lo + v) } else { (lo + v, lo + u) };
+                let (px, py) = if layer % 2 == 1 { (x0 + side - (px - x0), py) } else { (px, py) };
+                g.push_str(alloc::format!("G1 X{:.3} Y{:.3} E0.01500\n", px, py).as_str());
+            }
+            g.push_str("G1 E-0.8 F2400\n");
+            g.push_str(REF);
+            run!(g.as_str());
+            let head = simulation::head_position();
+            let d = [head[0] - head0[0], head[1] - head0[1]];
+            worst = [worst[0].max(d[0].abs()), worst[1].max(d[1].abs())];
+            hwa::info!("{}: layer {} Z{:.2}: X/Y steps from the reference {:?}", test_name, layer, z, d);
+        }
+        let head = simulation::head_position();
+        let trace = step_trace::current();
+        let m114 = serial_until("M114\n", "ok", Duration::from_secs(5)).await;
+        hwa::info!("{}: worst X/Y drift {:?} steps, worst cube size error {:?} steps ({:?} per mm); M114 {}", test_name, worst, size_err, spm, m114.lines().next().unwrap_or(""));
+        ensure!(size_err == [0, 0], "the cube is not of its size (worst X/Y error, steps)", size_err);
+        ensure!(worst == [0, 0], "the head did not come back to the same steps (worst X/Y)", worst);
+        // The simulated motors follow the commanded steps (none lost)
+        let lost: [i64; 3] = core::array::from_fn(|i| (head[i] - trace[i]) - (head0[i] - trace0[i]));
+        ensure!(lost[0] == 0 && lost[1] == 0, "steps commanded and executed apart", lost);
+        ensure!(logical_xy(&m114).is_some_and(|(x, y)| (x - 30.0).abs() < 1e-3 && (y - 30.0).abs() < 1e-3), "M114 at the reference", m114);
+        #[cfg(feature = "with-hot-end")]
+        run!("M302 P0\n");
         end_test(test_name);
     }
 

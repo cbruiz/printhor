@@ -339,7 +339,7 @@ recoverable with `M999`.
 | M203 | `with-motion` | Max feed rate per axis | DONE |
 | M204 | `with-motion` | Starting acceleration (`P` print, `R` retract: the extruder-only moves, `G10`/`G11` included; `T` travel; `S` print and travel), as Marlin. Without `R`, the extruder-only moves take `P`. In `M503`/`M500`, reset by `M502` | DONE |
 | M205 | * | Jerk settings: accepted but ignored (Marlin semantics differ from the S-curve jerk) | Accepted, no effect |
-| M206 | `with-motion` | Home offsets (applied on the next homing, as Marlin) | DONE |
+| M206 | `with-motion` | Home offsets (applied on the next homing, as Marlin). Default: the board's `DEFAULT_HOME_OFFSET_FU` (0) | DONE |
 | M207 / M208 | `with-motion + with-e-axis` | Firmware retraction / recover settings | DONE |
 | M211 | * | Soft end-stops: `S1`/`S0` enables/disables clipping the moves to the travel of the axes (on by default). Reports the state and the bounds in the Marlin format | DONE |
 | M220 | `with-motion` | Feed rate percentage (`S`, 10-255 %), applied to the moves planned from then on (G0/G1, arcs, splines). `B` backs up the current one, `R` restores it (Marlin order: `R`, then `B`, then `S`). Without words, reports `FR:<n>%` | DONE |

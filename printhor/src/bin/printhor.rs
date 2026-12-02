@@ -8,6 +8,7 @@ extern crate alloc;
 extern crate core;
 pub mod helpers;
 pub mod hwa;
+#[cfg(feature = "with-motion")]
 pub mod motion;
 pub mod processing;
 pub mod tasks;
@@ -564,7 +565,7 @@ async fn init_controllers_and_spawn_tasks(
             {
                 hwa::warn!("Virtually homing");
                 let pos = hwa::controllers::Position::new_with_world_projection(
-                    &Contract::DEFAULT_WORLD_HOMING_POINT_WU
+                    &Contract::DEFAULT_WORLD_ORIGIN_WU
                 );
                 motion_status.update_last_planned_position(0, &pos);
                 motion_status.update_current_position(0, &pos);

@@ -189,7 +189,7 @@ impl MotionI2c {
             }; 16],
         };
 
-        let world_center = crate::Contract::DEFAULT_WORLD_HOMING_POINT_WU;
+        let world_center = crate::Contract::DEFAULT_WORLD_ORIGIN_WU;
         hwa::info!("[MotionI2c] I2C: Proyecting {:?}", world_center);
         let space_center = crate::Contract.project_to_space(&world_center).unwrap();
         hwa::info!("[MotionI2c] I2C: Got {:?}", space_center);

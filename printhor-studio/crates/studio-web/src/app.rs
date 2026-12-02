@@ -20,6 +20,7 @@ use crate::pages::{
 use crate::route::{Need, Route, Step};
 use crate::console::Console;
 use crate::helper::{self, Helper};
+use crate::prebuilt::{LoadedPrebuilt, PrebuiltButton};
 use crate::schematic::Schematic;
 use crate::{glue, storage, version};
 
@@ -61,6 +62,8 @@ pub struct Studio {
     /// the screen (`--schematic-h` of the stylesheet)
     pub schematic_h: RwSignal<Option<f64>>,
     pub firmware: RwSignal<Option<LoadedFile>>,
+    /// The prebuilt firmware loaded (see `crate::prebuilt`): a build of the configuration
+    pub prebuilt: RwSignal<Option<LoadedPrebuilt>>,
     pub notice: RwSignal<Option<String>>,
     /// The local build helper: connection, builds, log
     pub helper: Helper,
@@ -193,6 +196,7 @@ impl Studio {
     pub fn start_over(&self) {
         self.spec.set(None);
         self.firmware.set(None);
+        self.prebuilt.set(None);
         self.helper.build.set(None);
         self.helper.log.set(Vec::new());
         self.helper.refusal.set(None);
@@ -242,6 +246,7 @@ pub fn App() -> impl IntoView {
             Some(glue::local_number(&storage::key(SCHEMATIC_H_KEY))).filter(|h| h.is_finite() && *h > glue::root_px("--schematic-h")),
         ),
         firmware: RwSignal::new(None),
+        prebuilt: RwSignal::new(None),
         notice: RwSignal::new(None),
         helper: Helper::new(),
         console: Console::new(),
@@ -506,6 +511,7 @@ fn Header() -> impl IntoView {
                 </div>
                 <div class="start-over-row">
                     <StartOver />
+                    <PrebuiltButton />
                 </div>
                 <nav class="stepper" aria-label=t!("Steps")>
                     <span class="stepper-preamble">{t!("First:")}</span>
@@ -681,6 +687,9 @@ fn Summary() -> impl IntoView {
                         chips.push(chip(t!("Building\u{2026}"), Route::section(Step::Review, "build"), "chip-building"));
                     }
                     Some(b) if b.state == BuildState::Succeeded && b.fingerprint == spec.fingerprint() => {
+                        chips.push(chip(t!("Firmware ready"), Route::step(Step::Flash), "chip-ready"));
+                    }
+                    _ if studio.prebuilt.get().is_some_and(|p| p.is_current(studio)) => {
                         chips.push(chip(t!("Firmware ready"), Route::step(Step::Flash), "chip-ready"));
                     }
                     _ => {}

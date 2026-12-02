@@ -22,10 +22,10 @@ use hwa::math::{CoordSel, Real, TVector};
 /// * `default_travel_speed` - The default travel speed in `space_units`/s.
 /// * `units_per_space_magnitude` - A `TVector` representing the scale of `space_unit` by `space_magnitude`, not considering micro-stepping.
 /// * `micro_steps_per_axis` - A `TVector` representing the micro-stepping scale for each axis.
-/// * `world_center_wu` - A `TVector` representing the machine's world center.
+/// * `world_center_fu` - A `TVector` representing the machine's world center.
 /// * `world_size_wu` - A `TVector` representing the machine's world size.
 /// * `tool_offset_wu` - The tool tip (nozzle, laser, spindle) offset in world units respect to homing end-stops or logical 0
-/// * `probe_offset_wu` - The tool to probe offset in world units: the probe position relative to the tool tip (M851)
+/// * `probe_offset_fu` - The tool to probe offset in world units: the probe position relative to the tool tip (M851)
 /// * `flow_rate` - The flow rate for the motion, represented as a percentage.
 /// * `speed_rate` - The speed rate for the motion, represented as a percentage.
 /// # Example
@@ -131,7 +131,7 @@ impl MotionConfig {
 
     pub fn set_world_center(&self, center: TVector<Real>) {
         self.cfg.apply_mut(|m| {
-            m.world_center_wu = center;
+            m.world_center_fu = center;
         });
         hwa::info!(
             "[MotionConfig:MachineConf] World center (reference zero) set to [{:?}] {}",
@@ -167,7 +167,7 @@ impl MotionConfig {
 
     /// The tool to probe offset (M851): the probe position relative to the tool tip (world units)
     pub fn get_probe_offset(&self) -> TVector<Real> {
-        self.cfg.apply(|m| m.probe_offset_wu)
+        self.cfg.apply(|m| m.probe_offset_fu)
     }
 
     /// Sets the probe offset (M851) of the given axis
@@ -175,14 +175,14 @@ impl MotionConfig {
         let mut offset = *offset;
         offset.set_coord(CoordSel::motion_relevant_axis().complement(), None);
         self.cfg.apply_mut(|m| {
-            m.probe_offset_wu
+            m.probe_offset_fu
                 .assign_if_set(CoordSel::motion_relevant_axis(), &offset);
         });
     }
 
     pub fn set_probe_offset(&self, mut offset: TVector<Real>) {
         offset.set_coord(CoordSel::motion_relevant_axis().complement(), None);
-        self.cfg.apply_mut(|m| m.probe_offset_wu = offset);
+        self.cfg.apply_mut(|m| m.probe_offset_fu = offset);
         hwa::info!(
             "[MotionConfig:MachineConf] Tool to probe offset updated to world: [{:?}] {}",
             offset,
@@ -195,21 +195,21 @@ impl MotionConfig {
         let mut offset = *offset;
         offset.set_coord(CoordSel::motion_relevant_axis().complement(), None);
         self.cfg.apply_mut(|m| {
-            m.home_offset_wu
+            m.home_offset_fu
                 .assign_if_set(CoordSel::motion_relevant_axis(), &offset);
         });
     }
 
     /// The home offsets (M206) in world units
     pub fn get_home_offset(&self) -> TVector<Real> {
-        self.cfg.apply(|m| m.home_offset_wu)
+        self.cfg.apply(|m| m.home_offset_fu)
     }
 
     /// The logical position of the machine right after homing: the homing point shifted by the
     /// home offsets (M206)
     pub fn get_logical_homing_point(&self) -> TVector<Real> {
         let offset = self.get_home_offset();
-        let mut point = Contract::DEFAULT_WORLD_HOMING_POINT_WU;
+        let mut point = Contract::DEFAULT_WORLD_ORIGIN_WU;
         point.apply_values(|coord, v| Some(*v + offset.get_coord(coord).unwrap_or(hwa::math::ZERO)));
         point
     }
@@ -220,7 +220,7 @@ impl MotionConfig {
     /// bounds for the ones homed towards their maximum ([HwiContract::HOMING_TO_MAX])
     pub fn get_native_endstop_position(&self) -> TVector<Real> {
         #[allow(unused_mut)]
-        let mut point = Contract::DEFAULT_WORLD_HOMING_POINT_WU;
+        let mut point = Contract::DEFAULT_WORLD_ORIGIN_WU;
         #[allow(unused)]
         let bounds = self.get_machine_bounds();
         #[cfg(any(feature = "with-x-axis", feature = "with-y-axis"))]
@@ -234,7 +234,7 @@ impl MotionConfig {
 
     /// The native (machine) position right after the homing (`G28`), as Marlin with
     /// `Z_SAFE_HOMING`: X and Y at the safe homing point (the Z probe point
-    /// [Contract::DEFAULT_Z_PROBE_POINT_WU], by default the center of the travel, minus the probe
+    /// [Contract::DEFAULT_Z_PROBE_POINT_FU], by default the center of the travel, minus the probe
     /// XY offset so that the probe is over it, within the machine bounds), and Z
     /// [homing_z_clearance](hwa::drivers::motion_driver::homing_z_clearance) above the plane where
     /// the Z end-stop (or the probe) triggered. With the probe the nozzle is `-probe_offset.z`
@@ -242,7 +242,7 @@ impl MotionConfig {
     /// so the bed plane is at the Z of the homing point (Z0 when it is 0, Marlin's `Z_MIN_POS`).
     pub fn get_native_post_homing_position(&self) -> TVector<Real> {
         #[allow(unused_mut)]
-        let mut point = Contract::DEFAULT_WORLD_HOMING_POINT_WU;
+        let mut point = Contract::DEFAULT_WORLD_ORIGIN_WU;
         #[allow(unused)]
         let bounds = self.get_machine_bounds();
         #[allow(unused)]
@@ -267,7 +267,7 @@ impl MotionConfig {
                 // Where the probe goes, from the start of the travel: the Z probe point, or the
                 // center of the travel
                 #[cfg(feature = "with-probe")]
-                let target = Contract::DEFAULT_Z_PROBE_POINT_WU
+                let target = Contract::DEFAULT_Z_PROBE_POINT_FU
                     .get_coord(coord)
                     .map(|p| p - home)
                     .unwrap_or(size * hwa::math::HALF);
@@ -295,7 +295,7 @@ impl MotionConfig {
         let offset = self.get_home_offset();
         let size = self.get_machine_bounds();
         let (mut min, mut max) = (TVector::new(), TVector::new());
-        Contract::DEFAULT_WORLD_HOMING_POINT_WU.foreach_values(|coord, home| {
+        Contract::DEFAULT_WORLD_ORIGIN_WU.foreach_values(|coord, home| {
             if let Some(len) = size.get_coord(coord) {
                 let low = *home + offset.get_coord(coord).unwrap_or(hwa::math::ZERO);
                 min.set_coord(coord, Some(low));
@@ -565,13 +565,14 @@ impl MotionConfig {
         self.set_corner_speed_change(Contract::DEFAULT_CORNER_SPEED_CHANGE_PS);
         self.set_space_units_per_world_unit(Contract::DEFAULT_UNITS_PER_WU);
         self.set_micro_steps_per_axis(Contract::DEFAULT_MICRO_STEPS_PER_AXIS);
-        self.set_world_center(Contract::DEFAULT_WORLD_CENTER_WU);
-        self.set_world_size(Contract::DEFAULT_WORLD_SIZE_WU);
+        self.set_world_center(Contract::DEFAULT_WORLD_CENTER_FU);
+        self.set_world_size(Contract::DEFAULT_WORLD_SIZE_FU);
         self.set_tool_offset(TVector::new_with_const_value(hwa::math::ZERO));
-        self.set_probe_offset(Contract::DEFAULT_PROBE_OFFSET_WU);
+        self.set_probe_offset(Contract::DEFAULT_PROBE_OFFSET_FU);
         self.cfg.apply_mut(|m| {
-            m.home_offset_wu = TVector::new_with_coord(CoordSel::motion_relevant_axis(), Some(hwa::math::ZERO))
+            m.home_offset_fu = TVector::new_with_coord(CoordSel::motion_relevant_axis(), Some(hwa::math::ZERO))
         });
+        self.update_home_offset(&Contract::DEFAULT_HOME_OFFSET_FU);
         self.set_flow_rate(100);
         self.set_speed_rate(100);
         self.set_print_accel(None);
@@ -706,10 +707,10 @@ impl Clone for MotionConfig {
 /// * `default_travel_speed` - The default travel speed in `space_units`/s.
 /// * `units_per_space_magnitude` - A `TVector` representing the scale of `space_unit` by `space_magnitude`, not considering micro-stepping.
 /// * `micro_steps_per_axis` - A `TVector` representing the micro-stepping scale for each axis.
-/// * `world_center_wu` - A `TVector` representing the machine's world center.
+/// * `world_center_fu` - A `TVector` representing the machine's world center.
 /// * `world_size_wu` - A `TVector` representing the machine's world size.
 /// * `tool_offset_wu` - The tool tip (nozzle, laser, spindle) offset in world units respect to homing end-stops or logical 0
-/// * `probe_offset_wu` - The tool to probe offset in world units: the probe position relative to the tool tip (M851)
+/// * `probe_offset_fu` - The tool to probe offset in world units: the probe position relative to the tool tip (M851)
 /// * `flow_rate` - The flow rate for the motion, represented as a percentage.
 /// * `speed_rate` - The speed rate for the motion, represented as a percentage.
 pub struct MotionConfigContent {
@@ -739,16 +740,16 @@ pub struct MotionConfigContent {
     micro_steps_per_axis: TVector<u16>,
 
     /// The machine's world center
-    world_center_wu: TVector<Real>,
+    world_center_fu: TVector<Real>,
     /// the machine's world size
     world_size_wu: TVector<Real>,
 
     /// The tool tip (nozzle, laser, spindle) offset respect to homing end-stops or logical 0
     tool_offset_wu: TVector<Real>,
     /// The tool to probe offset (M851): the probe position relative to the tool tip
-    probe_offset_wu: TVector<Real>,
+    probe_offset_fu: TVector<Real>,
     /// The home offsets (M206): logical position = native position + offset
-    home_offset_wu: TVector<Real>,
+    home_offset_fu: TVector<Real>,
 
     /// The flow rate for the motion, represented as a percentage.
     flow_rate: u8,
@@ -944,12 +945,12 @@ impl MotionConfigContent {
             corner_speed_change_su_s: hwa::math::ZERO,
             units_per_space_magnitude: TVector::new_with_const_value(hwa::math::ONE),
             micro_steps_per_axis: TVector::new_with_const_value(1),
-            world_center_wu: TVector::new_with_const_value(hwa::math::ZERO),
+            world_center_fu: TVector::new_with_const_value(hwa::math::ZERO),
             world_size_wu: TVector::new_with_const_value(hwa::math::ONE),
 
             tool_offset_wu: TVector::new_with_const_value(hwa::math::ZERO),
-            probe_offset_wu: TVector::new_with_const_value(hwa::math::ZERO),
-            home_offset_wu: TVector::new_with_coord(CoordSel::motion_relevant_axis(), Some(hwa::math::ZERO)),
+            probe_offset_fu: TVector::new_with_const_value(hwa::math::ZERO),
+            home_offset_fu: TVector::new_with_coord(CoordSel::motion_relevant_axis(), Some(hwa::math::ZERO)),
 
             flow_rate: 100,
             speed_rate: 100,

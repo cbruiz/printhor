@@ -106,12 +106,13 @@ pub const PANELS: &[Panel] = &[
     Panel {
         id: "geometry",
         title: crate::n!("Machine geometry"),
-        intro: crate::n!("The printable area, how far the axes travel beyond it (the margins, up to the end-stops) and where the G-code origin X0 Y0 Z0 is. The world size, homing point and center of the firmware are computed from them."),
+        intro: crate::n!("The offset to origin (from the homing point to the world origin), the world size (the operating area, from the world origin), the home offset (the logical origin X0 Y0 Z0, from the world origin), the world center and the margin after the area (soft bounds). _WU values are World Units (magnitudes of the machine); _FU values are Frame Units (coordinates relative to the logical origin)."),
         columns: Columns::Axes,
         rows: &[
-            Row::Vector("DEFAULT_WORLD_SIZE_WU"),
-            Row::Vector("DEFAULT_WORLD_HOMING_POINT_WU"),
-            Row::Vector("DEFAULT_WORLD_CENTER_WU"),
+            Row::Vector("DEFAULT_WORLD_ORIGIN_WU"),
+            Row::Vector("DEFAULT_WORLD_SIZE_FU"),
+            Row::Vector("DEFAULT_HOME_OFFSET_FU"),
+            Row::Vector("DEFAULT_WORLD_CENTER_FU"),
         ],
         scalars: &[],
     },
@@ -147,10 +148,10 @@ pub const PANELS: &[Panel] = &[
     },
     Panel {
         id: "offsets",
-        title: crate::n!("Tool to probe offset"),
-        intro: crate::n!("Where the probe is relative to the tool tip (the nozzle, laser or spindle): Marlin's NOZZLE_TO_PROBE_OFFSET, settable at runtime with M851 and stored with M500. And the Z probe point: where the probe touches the bed to home Z."),
+        title: crate::n!("Offsets"),
+        intro: crate::n!("Frame Units (FU): coordinates and displacements relative to the frame. The tool to probe offset is where the probe is relative to the tool tip (the nozzle, laser or spindle): Marlin's NOZZLE_TO_PROBE_OFFSET, settable at runtime with M851 and stored with M500. And the Z probe point: where the probe touches the bed to home Z."),
         columns: Columns::Axes,
-        rows: &[Row::Vector("DEFAULT_PROBE_OFFSET_WU"), Row::Vector("DEFAULT_Z_PROBE_POINT_WU")],
+        rows: &[Row::Vector("DEFAULT_PROBE_OFFSET_FU"), Row::Vector("DEFAULT_Z_PROBE_POINT_FU")],
         scalars: &["PROBE_DEPLOY_CLEARANCE_MM"],
     },
     Panel {
@@ -347,7 +348,7 @@ pub fn panel(id: &str) -> Option<&'static Panel> {
 
 /// The panel showing a parameter ([OTHER] if none lists it)
 pub fn panel_of(param: &str) -> &'static Panel {
-    // The inputs of the geometry editor (printable area, margins, G-code origin)
+    // The inputs of the geometry editor that are not parameters (the margin after the area)
     if crate::geometry::INPUTS.contains(&param) {
         return panel("geometry").expect("the geometry panel");
     }
@@ -446,7 +447,7 @@ mod tests {
         let ids: BTreeSet<&str> = PANELS.iter().map(|p| p.id).collect();
         assert_eq!(ids.len(), PANELS.len());
         assert_eq!(PANELS.last().unwrap().id, OTHER);
-        assert_eq!(panel_of("DEFAULT_WORLD_SIZE_WU").id, "geometry");
+        assert_eq!(panel_of("DEFAULT_WORLD_SIZE_FU").id, "geometry");
         assert_eq!(panel_of("X_HOME_TO_MAX").id, "homing");
         assert_eq!(panel_of("NOT_A_PARAM").id, OTHER);
     }

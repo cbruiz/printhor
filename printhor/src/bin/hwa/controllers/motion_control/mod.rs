@@ -26,7 +26,6 @@ mod motion_step_actuator;
 pub mod motion_metrics;
 
 /// The tool actions (fans, laser/spindle, coolant) queued with the motion.
-mod tool_actions;
 
 /// The plane of the arcs (G17/G18/G19) and the geometry of an arc (G2/G3).
 mod arc;
@@ -39,7 +38,7 @@ pub use motion_status::*;
 pub use motion_step_actuator::*;
 pub use motion_step_plan::*;
 pub use motion_step_plan_executor::*;
-pub use tool_actions::*;
+pub use super::tool_actions::*;
 pub use arc::*;
 
 pub(in crate::hwa) use motion_ring_buffer::RingBuffer;

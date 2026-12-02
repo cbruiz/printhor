@@ -41,7 +41,7 @@ with-serial-port-1 = ["embedded-io-async", "printhor-hwa-common/with-serial-port
 with-serial-port-2 = ["embedded-io-async", "printhor-hwa-common/with-serial-port-2"]
 
 with-spi = ["printhor-hwa-common/with-spi"]
-with-i2c = []
+with-i2c = ["printhor-hwa-common/with-i2c"]
 with-hot-end = ["printhor-hwa-common/with-hot-end"]
 with-hot-bed = ["printhor-hwa-common/with-hot-bed"]
 with-motion = ["printhor-hwa-common/with-motion"]
@@ -49,7 +49,9 @@ with-motion-cartessian-kinematics = ["printhor-hwa-common/with-motion-cartessian
 with-motion-anthropomorphic-kinematics = ["printhor-hwa-common/with-motion-anthropomorphic-kinematics"]
 with-motion-delta-kinematics = ["printhor-hwa-common/with-motion-delta-kinematics"]
 with-motion-core-xy-kinematics = ["printhor-hwa-common/with-motion-core-xy-kinematics"]
-with-motion-broadcast = ["printhor-hwa-common/with-motion-broadcast"]
+# The motion on its own core: needs a second core (not on this MCU, see the compile_error! of the board)
+with-motion-core = ["printhor-hwa-common/with-motion-core"]
+with-motion-broadcast = ["with-i2c", "printhor-hwa-common/with-motion-broadcast"]
 with-motion-stepper = []
 with-probe = ["printhor-hwa-common/with-probe"]
 with-sd-card = ["printhor-hwa-common/with-sd-card"]

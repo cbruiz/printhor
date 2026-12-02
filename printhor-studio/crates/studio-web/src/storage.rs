@@ -105,3 +105,38 @@ pub fn store_helper(address: &str, token: &str) {
         set(HELPER, &json);
     }
 }
+
+const VERIFY_DONE: &str = "printhor-studio.verify-done";
+
+/// The sections of Verify and calibrate marked done, by machine (the name of its configuration)
+pub fn load_verify_done(machine: &str) -> std::collections::BTreeSet<String> {
+    let all: BTreeMap<String, std::collections::BTreeSet<String>> =
+        get(VERIFY_DONE).and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
+    all.get(machine).cloned().unwrap_or_default()
+}
+
+pub fn store_verify_done(machine: &str, done: &std::collections::BTreeSet<String>) {
+    let mut all: BTreeMap<String, std::collections::BTreeSet<String>> =
+        get(VERIFY_DONE).and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
+    if done.is_empty() {
+        all.remove(machine);
+    } else {
+        all.insert(machine.to_string(), done.clone());
+    }
+    if let Ok(json) = serde_json::to_string(&all) {
+        set(VERIFY_DONE, &json);
+    }
+}
+
+const PREBUILT_URL: &str = "printhor-studio.prebuilt-url";
+
+/// Where the prebuilt firmwares are read from (ends with `/`): the `firmware-builds` branch of the
+/// repository, or another address kept under `printhor-studio.prebuilt-url` (a fork, a local
+/// server to try a publication)
+pub fn prebuilt_base_url() -> String {
+    match get(PREBUILT_URL).map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
+        Some(url) if url.ends_with('/') => url,
+        Some(url) => format!("{url}/"),
+        None => studio_core::prebuilt::PUBLISH_BASE_URL.to_string(),
+    }
+}

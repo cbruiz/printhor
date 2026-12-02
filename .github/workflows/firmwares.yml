@@ -1,0 +1,122 @@
+# Compiled firmwares: one job per build description in firmwares/*.conf (see firmwares/README.md).
+#
+# Each job builds <FRAME>-<BOARD>-<VERSION>[-beta|-dev] (.bin, .elf, .txt, .json) and leaves them as
+# an artifact of the run. The channel follows the branch: one containing `/beta/` → beta, one
+# containing `/release/` → final (no suffix), one containing `/dev` → dev.
+#
+# Only those branches publish: on a push to one (or a manual run on one), the files are also published to the
+# `firmware-builds` branch, under <channel>/<version>/, with an `index.json` of every build there.
+# Printhor Studio reads it through raw.githubusercontent.com ("Use a prebuilt firmware"). A newer
+# build of the same frame, board, version and channel replaces the older one. The branch keeps a
+# single commit (force-pushed), so that old images do not pile up in the repository history.
+#
+# Any other branch, `main` included, publishes nothing. Pull requests never publish: they only build
+# (a check), to `main` or to a publishing branch; their firmwares are published by the push of the
+# merge into the publishing branch.
+name: Firmwares
+
+on:
+  push:
+    branches: [ "**/beta/**", "**/release/**", "**/dev**" ]
+    paths-ignore: [ "printhor-studio/**", "doc/**", "**.md" ]
+  pull_request:
+    branches: [ "main", "**/beta/**", "**/release/**", "**/dev**" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  PUBLISH_BRANCH: firmware-builds
+
+jobs:
+  list:
+    runs-on: ubuntu-26.04
+    outputs:
+      confs: ${{ steps.list.outputs.confs }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: list
+        run: echo "confs=$(ls firmwares/*.conf | jq -R -s -c 'split("\n") | map(select(length > 0))')" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: list
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        conf: ${{ fromJSON(needs.list.outputs.confs) }}
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 0 # git describe (the revision written in the .txt) needs the tags
+      - name: Install the Rust toolchain of rust-toolchain.toml and llvm-tools (llvm-objcopy)
+        run: |
+          cargo --version
+          rustup component add llvm-tools
+      - name: Build
+        run: tools/cicd_build_firmware.sh "${{ matrix.conf }}" dist
+      - name: Artifact name
+        id: name
+        run: echo "name=$(basename "${{ matrix.conf }}" .conf)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.name.outputs.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref_type == 'branch' &&
+      (contains(github.ref_name, '/beta/') || contains(github.ref_name, '/release/') || contains(github.ref_name, '/dev'))
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    # One publication at a time: each one rewrites the branch
+    concurrency:
+      group: firmware-builds
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish to the firmware-builds branch
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          remote="https://x-access-token:${TOKEN}@github.com/${REPO}.git"
+          # What is published so far (the branch may not exist yet)
+          if git clone --quiet --depth 1 --branch "$PUBLISH_BRANCH" "$remote" site; then
+            rm -rf site/.git
+          else
+            mkdir -p site
+          fi
+          for meta in dist/*.json; do
+            name=$(jq -r .name "$meta")
+            dir=site/$(jq -r .dir "$meta")
+            mkdir -p "$dir"
+            cp "dist/$name.bin" "dist/$name.elf" "dist/$name.txt" "$meta" "$dir/"
+          done
+          # The index: every build published, newest first
+          find site -mindepth 3 -name '*.json' -print0 | xargs -0 jq -s \
+            '{schema: 1, updated: (now | todate), builds: (sort_by(.built) | reverse)}' > site/index.json
+          cat > site/README.md <<'EOF'
+          # Printhor firmware builds
+
+          Published by `.github/workflows/firmwares.yml`: `<channel>/<version>/<frame>-<board>-<version>[-beta|-dev].{bin,elf,txt,json}`
+          and `index.json`. Printhor Studio reads them ("Use a prebuilt firmware"). Do not edit by hand.
+          EOF
+          cd site
+          git init --quiet --initial-branch "$PUBLISH_BRANCH"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit --quiet -m "Firmware builds (${GITHUB_REF_NAME} @ ${GITHUB_SHA::8})"
+          git push --quiet --force "$remote" "HEAD:$PUBLISH_BRANCH"
+          jq -r '.builds[] | "\(.dir)/\(.name)"' index.json

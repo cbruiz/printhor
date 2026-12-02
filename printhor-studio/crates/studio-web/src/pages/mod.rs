@@ -82,11 +82,34 @@ pub fn Issues(issues: Vec<Issue>, #[prop(optional)] show_info: bool) -> impl Int
                 Severity::Warning => ("issue issue-warn", t!("Warning")),
                 Severity::Info => ("issue issue-info", t!("Note")),
             };
-            // Errors and warnings say "fix it"; a note only points at what it is about
-            let fix = catalog.as_ref().and_then(|c| issue_route(c, &issue)).map(|route| {
-                let text = if issue.severity == Severity::Info { t!("Go to it \u{2192}") } else { t!("Fix it \u{2192}") };
-                view! { <RouteLink route=route class="issue-fix">{text}</RouteLink> }
+            // An override of a parameter the catalog no longer has (renamed or removed): there is
+            // nowhere to fix it, only to drop it
+            let discard = (issue.code == "unknown-param").then(|| issue.param.clone()).flatten().map(|name| {
+                view! {
+                    <button
+                        type="button"
+                        class="btn btn-small issue-discard"
+                        data-param=name.clone()
+                        on:click=move |_| {
+                            let name = name.clone();
+                            studio.update_spec(move |spec| {
+                                spec.overrides.remove(&name);
+                            });
+                        }
+                    >
+                        {t!("Discard")}
+                    </button>
+                }
             });
+            // Errors and warnings say "fix it"; a note only points at what it is about
+            let fix = if discard.is_some() {
+                None
+            } else {
+                catalog.as_ref().and_then(|c| issue_route(c, &issue)).map(|route| {
+                    let text = if issue.severity == Severity::Info { t!("Go to it \u{2192}") } else { t!("Fix it \u{2192}") };
+                    view! { <RouteLink route=route class="issue-fix">{text}</RouteLink> }
+                })
+            };
             let link = issue.url.clone().map(|url| {
                 view! {
                     <a class="issue-doc" href=url target="_blank" rel="noopener noreferrer">
@@ -101,6 +124,7 @@ pub fn Issues(issues: Vec<Issue>, #[prop(optional)] show_info: bool) -> impl Int
                     {issue.message}
                     {link.map(|l| view! { " " {l} })}
                     {fix.map(|f| view! { " " {f} })}
+                    {discard.map(|d| view! { " " {d} })}
                 </li>
             }
         })

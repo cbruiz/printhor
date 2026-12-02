@@ -12,6 +12,12 @@ mod types;
 
 pub(crate) mod io;
 
+// The motion on its own core needs a second core: the STM32L476RG has one
+#[cfg(feature = "with-motion-core")]
+compile_error!("Nucleo-64 L476RG: `with-motion-core` needs a dual-core MCU and the STM32L476RG has a single core (only the SKR Pico implements it)");
+#[cfg(feature = "with-eeprom")]
+compile_error!("Nucleo-64 L476RG: the EEPROM (settings in the flash, M500) is not implemented on this board yet");
+
 #[global_allocator]
 static HEAP: embedded_alloc::LlffHeap = embedded_alloc::LlffHeap::empty();
 
@@ -85,28 +91,28 @@ impl HwiContract for Contract {
                     #[const_env::env_item("PHYSICAL_UNIT_MAGNITUDE")]
                     const PHYSICAL_UNIT_MAGNITUDE: &'static str = "º";
 
-                    const DEFAULT_WORLD_SIZE_WU: hwa::math::TVector<hwa::math::Real> = const {
+                    const DEFAULT_WORLD_SIZE_FU: hwa::math::TVector<hwa::math::Real> = const {
                         ANTHROPOMORFIC_WORLD_SIZE_WU
                     };
 
-                    const DEFAULT_WORLD_CENTER_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        ANTHROPOMORFIC_WORLD_CENTER_WU
+                    const DEFAULT_WORLD_CENTER_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        ANTHROPOMORFIC_WORLD_CENTER_FU
                     };
 
-                    const DEFAULT_WORLD_HOMING_POINT_WU: hwa::math::TVector<hwa::math::Real> = const {
-                       hwa::make_vector_real!(env = "DEFAULT_WORLD_HOMING_POINT_WU", all = 0.0)
+                    const DEFAULT_WORLD_ORIGIN_WU: hwa::math::TVector<hwa::math::Real> = const {
+                       hwa::make_vector_real!(env = "DEFAULT_WORLD_ORIGIN_WU", all = 0.0)
                     };
 
                     fn project_to_space(&self, world_pos: &hwa::math::TVector<hwa::math::Real>) -> Result<hwa::math::TVector<hwa::math::Real>, ()> {
                         use hwa::kinematics::WorldToSpaceTransformer;
-                        let traslated_world_pos = world_pos.clone() + ANTHROPOMORFIC_WORLD_CENTER_WU;
+                        let traslated_world_pos = world_pos.clone() + ANTHROPOMORFIC_WORLD_CENTER_FU;
                         ANTHROPOMORFIC_TRANSFORMER.project_to_space(&(traslated_world_pos))
                     }
 
                     fn project_to_world(&self, space_pos: &hwa::math::TVector<hwa::math::Real>) -> Result<hwa::math::TVector<hwa::math::Real>, ()> {
                         use hwa::kinematics::WorldToSpaceTransformer;
                         ANTHROPOMORFIC_TRANSFORMER.project_to_world(&(*space_pos)).and_then(|pos|
-                            Ok(pos - ANTHROPOMORFIC_WORLD_CENTER_WU)
+                            Ok(pos - ANTHROPOMORFIC_WORLD_CENTER_FU)
                         )
                     }
 
@@ -178,12 +184,12 @@ impl HwiContract for Contract {
                 else { // Implicitly Assume with-motion-cartessian-kinematic
 
 
-                    const DEFAULT_WORLD_SIZE_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_WORLD_SIZE_WU", x=200.0, y=200.0, z=200.0, a=200.0, b=200.0, c=200.0)
+                    const DEFAULT_WORLD_SIZE_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_SIZE_FU", x=220.0, y=220.0, z=220.0, a=220.0, b=220.0, c=220.0)
                     };
 
-                    const DEFAULT_WORLD_CENTER_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_WORLD_CENTER_WU", x=100.0, y=100.0, z=100.0, a=100.0, b=100.0, c=100.0)
+                    const DEFAULT_WORLD_CENTER_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_CENTER_FU", x=110.0, y=110.0, z=110.0, a=110.0, b=110.0, c=110.0)
                     };
 
                     /// The homing feed rates of the fixed step rates the homing takes without them
@@ -194,11 +200,11 @@ impl HwiContract for Contract {
                     };
 
                     const DEFAULT_MAX_SPEED_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=600.0, y=600.0, z=100.0, e=300.0, a=1200.0, b=1200.0, c=1200.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=600.0, y=600.0, z=600.0, e=600.0, a=600.0, b=600.0, c=600.0)
                     };
 
                     const DEFAULT_MAX_ACCEL_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_MAX_ACCEL_PS", x=9800.0, y=9800.0, z=4800.0, e=9800.0, a=9800.0, b=9800.0, c=9800.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_ACCEL_PS", x=9800.0, y=9800.0, z=9800.0, e=9800.0, a=9800.0, b=9800.0, c=9800.0)
                     };
 
                     const DEFAULT_MAX_JERK_PS: hwa::math::TVector<hwa::math::Real> = const {
@@ -210,12 +216,12 @@ impl HwiContract for Contract {
                     };
 
                     const DEFAULT_UNITS_PER_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_UNITS_PER_WU", x=50.0, y=50.0, z=10.0, e=50.0, a=1.0, b=1.0, c=1.0)
+                        hwa::make_vector_real!(env = "DEFAULT_UNITS_PER_WU", x=50.0, y=50.0, z=50.0, e=50.0, a=50.0, b=50.0, c=50.0)
                     };
 
 
                     const DEFAULT_MICRO_STEPS_PER_AXIS: hwa::math::TVector<u16> = const {
-                        hwa::make_vector!(env = "DEFAULT_MICRO_STEPS_PER_AXIS", x=2, y=2, z=2, e=2, a=10, b=10, c=10)
+                        hwa::make_vector!(env = "DEFAULT_MICRO_STEPS_PER_AXIS", x=8, y=8, z=8, e=4, a=8, b=8, c=8)
                     };
 
                     #[const_env::env_item("MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY")]
@@ -617,6 +623,10 @@ impl HwiContract for Contract {
 
         cfg_if::cfg_if! {
             if #[cfg(feature = "with-spi")] {
+                embassy_stm32::bind_interrupts!(struct SpiIrqs {
+                    DMA2_CHANNEL2 => embassy_stm32::dma::InterruptHandler<embassy_stm32::peripherals::DMA2_CH2>;
+                    DMA2_CHANNEL1 => embassy_stm32::dma::InterruptHandler<embassy_stm32::peripherals::DMA2_CH1>;
+                });
                 let mut cfg = embassy_stm32::spi::Config::default();
                 cfg.frequency = embassy_stm32::time::Hertz(Self::SPI_FREQUENCY);
 
@@ -624,7 +634,7 @@ impl HwiContract for Contract {
                     "SPI3",
                     types::Spi1MutexStrategyType,
                     device::Spi::new(
-                        p.SPI3, p.PC10, p.PC12, p.PC11, p.DMA2_CH2, p.DMA2_CH1, cfg,
+                        p.SPI3, p.PC10, p.PC12, p.PC11, p.DMA2_CH2, p.DMA2_CH1, SpiIrqs, cfg,
                     )
                 );
                 hwa::debug!("SPI done");
@@ -1109,8 +1119,8 @@ cfg_if::cfg_if! {
             }
         }
 
-        const ANTHROPOMORFIC_WORLD_CENTER_WU: hwa::math::TVector<hwa::math::Real> = hwa::make_vector_real!(
-            env = "DEFAULT_WORLD_CENTER_WU",
+        const ANTHROPOMORFIC_WORLD_CENTER_FU: hwa::math::TVector<hwa::math::Real> = hwa::make_vector_real!(
+            env = "DEFAULT_WORLD_CENTER_FU",
             x=55.8614311, y=55.8614311, z=0.0,
             a=55.8614311, b=55.8614311, c=0.0,
             i=55.8614311, j=55.8614311, k=0.0,
@@ -1135,7 +1145,7 @@ cfg_if::cfg_if! {
         );
 
         const ANTHROPOMORFIC_WORLD_SIZE_WU: hwa::math::TVector<hwa::math::Real> = hwa::make_vector_real!(
-            env = "DEFAULT_WORLD_SIZE_WU",
+            env = "DEFAULT_WORLD_SIZE_FU",
             x=250.0, y=250.0, z=140.0,
             a=250.0, b=250.0, c=140.0,
             i=250.0, j=250.0, k=140.0,

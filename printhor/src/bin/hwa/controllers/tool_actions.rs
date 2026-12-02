@@ -7,7 +7,7 @@
 //! `RingBuffer::post_tools`), so it neither shortens the look-ahead nor breaks the motion
 //! chaining. When that entry has been executed, the step executor (ISR) applies the actions
 //! between its last step window and the first window of the next motion (see
-//! [super::StepPlan::marker]): no time is added between both, and the switch happens within one
+//! [super::motion_control::StepPlan::marker]): no time is added between both, and the switch happens within one
 //! tick of the motion reaching the junction.
 #[allow(unused_imports)]
 use crate::hwa;

@@ -197,6 +197,8 @@ pre {
 /* Start over: under the brand, before the steps */
 .start-over-row {
   display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 /* Steps */
@@ -818,10 +820,28 @@ pre {
 }
 .sx-homing line {
   stroke: var(--muted);
-  stroke-dasharray: 2 3;
 }
+.sx-homing .sx-head,
 .sx-homing circle {
   fill: var(--muted);
+}
+.sx-logical-origin line {
+  stroke: #e0b25a;
+  stroke-width: 1.6px;
+}
+.sx-logical-origin line.dashed {
+  stroke-dasharray: 2 3;
+}
+.sx-logical-origin .sx-head,
+.sx-logical-origin circle {
+  fill: #e0b25a;
+}
+.sx-logical-origin circle {
+  stroke: #0c121b;
+  stroke-width: 1.2px;
+}
+.sx-logical-origin text {
+  fill: #e0b25a;
 }
 .sx-legs line {
   stroke: #a9bad6;
@@ -2426,7 +2446,8 @@ input.value.invalid {
 /* Header: forget the configuration and start again, beside the chips (outside their scrolling,
    fading strip) */
 /* Start over: under the brand */
-.start-over-row .start-over {
+.start-over-row .start-over,
+.start-over-row .prebuilt-open {
   flex: 0 0 auto;
   height: 26px;
   padding: 0 10px;
@@ -2648,4 +2669,117 @@ button.info-btn::before {
   content: "";
   position: absolute;
   inset: -4px;
+}
+
+/* Verify: the "done" check of each section, and the exports of Save */
+.verify-section .panel-head {
+  justify-content: space-between;
+  gap: 12px;
+}
+.verify-done-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.85rem;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.verify-section-done .panel-head h2 {
+  color: var(--accent-strong);
+}
+.verify-section-done .panel-head h2::after {
+  content: "  \2713";
+}
+.verify-section-done .panel-body {
+  opacity: 0.7;
+}
+.verify-dyn-label {
+  min-width: 6.5rem;
+}
+.verify-export {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 6px 8px;
+  margin: 4px 0 8px;
+}
+.btn.btn-disconnect {
+  flex-shrink: 0;
+  min-height: 44px;
+}
+
+/* Checks: dropping an override of a parameter that no longer exists */
+.issue-discard {
+  margin-left: 4px;
+  vertical-align: middle;
+}
+
+/* Verify and calibrate: the head button connects when there is no connection */
+.btn.btn-disconnect.btn-connect {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+.btn.btn-disconnect.btn-connect:hover:not(:disabled) {
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
+}
+
+/* The prebuilt firmwares dialog */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(4, 7, 12, 0.72);
+  backdrop-filter: blur(3px);
+}
+.modal {
+  width: min(560px, 100%);
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
+  margin: 0;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.5);
+}
+.modal .modal-head {
+  position: static;
+}
+.modal-head h2 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+.prebuilt-form {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin: 10px 0 12px;
+}
+.prebuilt-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.82rem;
+  color: var(--faint);
+}
+.prebuilt-form select {
+  width: 100%;
+}
+.prebuilt-facts {
+  margin-bottom: 12px;
+}
+.modal-actions {
+  justify-content: flex-end;
+  margin-top: 12px;
+}
+.prebuilt-notes {
+  margin: 6px 0;
+  padding-left: 18px;
+}
+@media (max-width: 560px) {
+  .prebuilt-form {
+    grid-template-columns: 1fr;
+  }
 }

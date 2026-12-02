@@ -1,0 +1,507 @@
+//! Prebuilt firmwares: the builds that the `Firmwares` workflow of the repository publishes to its
+//! `firmware-builds` branch (see `tools/cicd_build_firmware.sh` and `.github/workflows/firmwares.yml`).
+//!
+//! - [PrebuiltIndex]: `index.json`, the builds published (frame, board, version, channel);
+//! - [BuildInfo]: the `.txt` of a build, what it was built with (features and parameters);
+//! - [spec_from_info]: the configuration of the studio that builds the same firmware, so that every
+//!   step shows the settings of the prebuilt firmware.
+
+use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::catalog::{AXES, Catalog, FIRMWARE_CRATE, ParamKind, ParamValue};
+use crate::features;
+use crate::machine::{Purpose, profile_for};
+use crate::spec::{AUTOMATIC_FEATURES, BuildSpec, CargoProfile, parse_number, profile_features};
+
+/// Where the builds are published: the `firmware-builds` branch, as raw files (served with CORS)
+pub const PUBLISH_BASE_URL: &str = "https://raw.githubusercontent.com/cbruiz/printhor/firmware-builds/";
+
+/// The release channel of a build, from the branch it was built from: a branch with `/beta/` →
+/// beta, one with `/release/` → final, one with `/dev` → dev
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    Final,
+    Beta,
+    Dev,
+}
+
+impl Channel {
+    pub const ALL: [Channel; 3] = [Channel::Final, Channel::Beta, Channel::Dev];
+
+    /// As written in the files (`final`, `beta`, `dev`)
+    pub fn code(&self) -> &'static str {
+        match self {
+            Channel::Final => "final",
+            Channel::Beta => "beta",
+            Channel::Dev => "dev",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Channel> {
+        Channel::ALL.into_iter().find(|c| c.code() == code.trim())
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Channel::Final => crate::t!("Final"),
+            Channel::Beta => crate::t!("Beta"),
+            Channel::Dev => crate::t!("Development"),
+        }
+    }
+}
+
+/// A build published (an entry of `index.json`, the `.json` the build script writes)
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PrebuiltEntry {
+    /// `<frame>-<board>-<version>[-beta|-dev]`: the name of its files
+    pub name: String,
+    pub frame: String,
+    /// The board id of the studio
+    pub board: String,
+    pub version: String,
+    pub channel: Channel,
+    /// The folder of its files in the published branch (`<channel>/<version>`)
+    pub dir: String,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default)]
+    pub commit: String,
+    /// When it was built (UTC, ISO 8601)
+    #[serde(default)]
+    pub built: String,
+    /// The size of the binary image
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub sha256: String,
+}
+
+impl PrebuiltEntry {
+    /// The address of one of its files (`bin`, `elf`, `txt`) under `base` (ends with `/`)
+    pub fn url(&self, base: &str, extension: &str) -> String {
+        format!("{}{}/{}.{}", base, self.dir, self.name, extension)
+    }
+
+    /// The machine it is for: `<frame> · <board>`
+    pub fn artifact(&self) -> String {
+        format!("{}-{}", self.frame, self.board)
+    }
+}
+
+/// `index.json` of the published builds
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct PrebuiltIndex {
+    #[serde(default)]
+    pub schema: u32,
+    #[serde(default)]
+    pub updated: String,
+    #[serde(default)]
+    pub builds: Vec<PrebuiltEntry>,
+}
+
+impl PrebuiltIndex {
+    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(json)
+    }
+
+    /// The versions published, newest first
+    pub fn versions(&self) -> Vec<String> {
+        let mut versions: Vec<String> = self.builds.iter().map(|b| b.version.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+        versions.sort_by(|a, b| compare_versions(b, a));
+        versions
+    }
+
+    /// The channels published for a version
+    pub fn channels(&self, version: &str) -> Vec<Channel> {
+        self.builds.iter().filter(|b| b.version == version).map(|b| b.channel).collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
+    /// The builds of a version and channel, by artifact (frame, board)
+    pub fn builds(&self, version: &str, channel: Channel) -> Vec<&PrebuiltEntry> {
+        let mut builds: Vec<&PrebuiltEntry> = self.builds.iter().filter(|b| b.version == version && b.channel == channel).collect();
+        builds.sort_by(|a, b| a.artifact().cmp(&b.artifact()));
+        builds
+    }
+
+    pub fn find(&self, name: &str, channel: Channel, version: &str) -> Option<&PrebuiltEntry> {
+        self.builds.iter().find(|b| b.name == name && b.channel == channel && b.version == version)
+    }
+}
+
+/// Compares two versions numerically by their dot separated parts (`0.0.10` > `0.0.9`); a part
+/// that is not a number compares as text
+pub fn compare_versions(a: &str, b: &str) -> Ordering {
+    let parts = |v: &str| v.split(['.', '-']).map(|p| p.to_string()).collect::<Vec<_>>();
+    let (a, b) = (parts(a), parts(b));
+    for (x, y) in a.iter().zip(b.iter()) {
+        let order = match (x.parse::<u64>(), y.parse::<u64>()) {
+            (Ok(x), Ok(y)) => x.cmp(&y),
+            _ => x.cmp(y),
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// What a prebuilt firmware was built with: its `.txt`
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BuildInfo {
+    pub frame: String,
+    pub board: String,
+    pub version: String,
+    pub channel: Option<Channel>,
+    pub target: String,
+    /// The cargo profile (`release-opt`...)
+    pub profile: String,
+    pub commit: String,
+    pub revision: String,
+    pub built: String,
+    /// The `--features` list
+    pub features: Vec<String>,
+    /// The build-time parameters, `NAME` → value, as in the environment of the build
+    pub params: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum PrebuiltError {
+    #[error("{0}")]
+    Format(String),
+    #[error("{0}")]
+    Unsupported(String),
+}
+
+/// Reads the `.txt` of a build: `Key: value` lines, and the `Features:` and `Build-time
+/// parameters:` sections with one item per indented line. Other keys and sections are ignored
+pub fn parse_info(text: &str) -> Result<BuildInfo, PrebuiltError> {
+    let mut info = BuildInfo::default();
+    let mut section = "";
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let indented = line.starts_with(' ') || line.starts_with('\t');
+        let line_t = line.trim();
+        if !indented {
+            if let Some(name) = line_t.strip_suffix(':') {
+                section = match name {
+                    "Features" => "features",
+                    "Build-time parameters" => "params",
+                    _ => "other",
+                };
+                continue;
+            }
+            section = "";
+            let Some((key, value)) = line_t.split_once(':') else { continue };
+            let value = value.trim().to_string();
+            match key.trim() {
+                "Frame" => info.frame = value,
+                "Board" => info.board = value,
+                "Version" => info.version = value,
+                "Channel" => info.channel = Channel::from_code(&value),
+                "Target" => info.target = value,
+                "Profile" => info.profile = value,
+                "Commit" => info.commit = value,
+                "Revision" => info.revision = value,
+                "Built" => info.built = value,
+                _ => {}
+            }
+            continue;
+        }
+        match section {
+            "features" => info.features.extend(line_t.split(',').map(str::trim).filter(|f| !f.is_empty()).map(String::from)),
+            "params" => {
+                if let Some((key, value)) = line_t.split_once('=') {
+                    info.params.insert(key.trim().to_string(), value.trim().to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    if info.board.is_empty() {
+        return Err(PrebuiltError::Format(crate::t!("The build description names no board.")));
+    }
+    if info.features.is_empty() {
+        return Err(PrebuiltError::Format(crate::t!("The build description lists no features.")));
+    }
+    Ok(info)
+}
+
+/// The configuration that builds a prebuilt firmware, and what could not be carried over
+#[derive(Clone, Debug)]
+pub struct Imported {
+    pub spec: BuildSpec,
+    /// Parameters of the build this catalog does not know (ignored)
+    pub unknown_params: Vec<String>,
+    /// Parameters whose value in the configuration is not the one of the build
+    pub differing_params: Vec<String>,
+    /// Whether the features of the configuration are not exactly those of the build
+    pub features_differ: bool,
+}
+
+/// The configuration of the studio that builds the same firmware as a prebuilt one: its board, the
+/// profile and purpose that its features match (the fewest features added or switched off), those
+/// features, the cargo profile and its parameters as overrides (only those that differ from the
+/// defaults of the build, as an imported configuration)
+pub fn spec_from_info(catalog: &Catalog, info: &BuildInfo) -> Result<Imported, PrebuiltError> {
+    let board = catalog.board(&info.board).ok_or_else(|| {
+        PrebuiltError::Unsupported(crate::t!("The board `{board}` is not in the catalog of this studio.", board = info.board))
+    })?;
+    let requested: Vec<String> = info.features.iter().filter(|f| !AUTOMATIC_FEATURES.contains(&f.as_str())).cloned().collect();
+    let wanted = features::resolve(&catalog.crates, FIRMWARE_CRATE, &info.features)
+        .map_err(|e| PrebuiltError::Unsupported(crate::t!("The features of the build do not match this studio: {error}", error = e)))?;
+    let purpose = Purpose::infer(&wanted);
+
+    // The profile of the purpose first (the one the purpose step picks), then the others
+    let mut profiles: Vec<&crate::catalog::Profile> = Vec::new();
+    if let Some(purpose) = purpose {
+        profiles.push(profile_for(catalog, board, purpose));
+    }
+    for p in &board.profiles {
+        if !profiles.iter().any(|q| q.id == p.id) {
+            profiles.push(p);
+        }
+    }
+    let fine = !board.board_features.is_empty();
+    let mut best: Option<(bool, usize, BuildSpec)> = None;
+    for profile in profiles {
+        let mut spec = BuildSpec::new(&board.id, &profile.id);
+        if fine {
+            let defaults = profile_features(catalog, board, profile);
+            spec.extra_features = requested
+                .iter()
+                .filter(|f| !board.board_features.contains(f) && !defaults.contains(f))
+                .cloned()
+                .collect();
+            spec.removed_features = defaults.iter().filter(|f| !requested.contains(f)).cloned().collect();
+        } else {
+            spec.extra_features = requested.iter().filter(|f| !profile.features.contains(f)).cloned().collect();
+        }
+        let Ok(resolved) = spec.resolve(catalog) else { continue };
+        let same = resolved.features.of(FIRMWARE_CRATE) == wanted.of(FIRMWARE_CRATE);
+        let changes = spec.extra_features.len() + spec.removed_features.len();
+        let better = match &best {
+            None => true,
+            Some((best_same, best_changes, _)) => (same && !best_same) || (same == *best_same && changes < *best_changes),
+        };
+        if better {
+            best = Some((same, changes, spec));
+        }
+    }
+    let Some((same, _, mut spec)) = best else {
+        return Err(PrebuiltError::Unsupported(crate::t!(
+            "No profile of the board `{board}` builds these features.",
+            board = info.board
+        )));
+    };
+    spec.purpose = purpose;
+    if let Some(profile) = CargoProfile::ALL.into_iter().find(|p| p.name() == info.profile) {
+        spec.cargo_profile = profile;
+    }
+
+    // The parameters: scalars by name, vectors by `<NAME>_<AXIS>`
+    let mut unknown_params = Vec::new();
+    for (key, value) in &info.params {
+        if key == "DEFMT_LOG" {
+            spec.defmt_log = Some(value.clone());
+            continue;
+        }
+        if let Some(param) = catalog.param(key)
+            && matches!(param.kind, ParamKind::Scalar { .. })
+        {
+            spec.overrides.insert(key.clone(), ParamValue::Scalar(value.clone()));
+            continue;
+        }
+        let vector = key.rsplit_once('_').and_then(|(name, axis)| {
+            let axis = axis.to_ascii_lowercase();
+            let param = catalog.param(name)?;
+            (AXES.contains(&axis.as_str()) && matches!(param.kind, ParamKind::Vector { .. })).then(|| (name.to_string(), axis))
+        });
+        match vector {
+            Some((name, axis)) => {
+                if let ParamValue::Vector(values) =
+                    spec.overrides.entry(name).or_insert_with(|| ParamValue::Vector(BTreeMap::new()))
+                {
+                    values.insert(axis, value.clone());
+                }
+            }
+            None => unknown_params.push(key.clone()),
+        }
+    }
+    spec.drop_default_overrides(catalog);
+
+    // What the configuration builds with, against the build
+    let env = spec.resolve(catalog).ok().and_then(|r| r.env().ok()).unwrap_or_default();
+    let same_value = |a: &str, b: &str| match (parse_number(a), parse_number(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => a.trim() == b.trim(),
+    };
+    let differing_params = info
+        .params
+        .iter()
+        .filter(|(k, _)| k.as_str() != "DEFMT_LOG" && !unknown_params.contains(k))
+        .filter(|(k, v)| !env.get(*k).is_some_and(|e| same_value(e, v)))
+        .map(|(k, _)| k.clone())
+        .collect();
+    Ok(Imported { spec, unknown_params, differing_params, features_differ: !same })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn real_catalog() -> Catalog {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../catalog/catalog.json");
+        Catalog::from_json(&std::fs::read_to_string(path).expect("catalog.json")).expect("a valid catalog")
+    }
+
+    /// The description of a build, as `tools/cicd_build_firmware.sh` writes it
+    const TXT: &str = "\
+Printhor firmware: P3Steel-skr_mini_e3_v3-0.0.5-beta
+
+Frame:       P3Steel
+Board:       skr_mini_e3_v3
+Version:     0.0.5
+Channel:     beta
+Target:      thumbv6m-none-eabi
+Profile:     release-opt
+Commit:      bb810f87567be38c3322b3a9e1dbe4c6920c00fe
+Built:       2026-12-02T19:06:41Z
+Size:        253268 bytes
+
+Features:
+  skr_mini_e3_v3
+  with-serial-usb
+  with-serial-port-2
+  float-point-f32-impl
+  with-motion
+  with-motion-stepper
+  with-x-axis
+  with-y-axis
+  with-z-axis
+  with-e-axis
+  with-hot-end
+  with-motion-chaining
+  with-ps-on
+  with-probe
+  with-homing
+  with-endstops
+  with-hot-bed
+  with-fan-layer
+  marlin-compat
+  with-print-job
+  with-sd-card
+  with-motion-cartessian-kinematics
+  with-pressure-advance
+  with-input-shaping
+  with-trinamic
+  with-eeprom
+  with-spi
+  sd-card-uses-spi
+
+Build-time parameters:
+  DEFAULT_MAX_ACCEL_PS_X=3000.0
+  DEFAULT_MAX_ACCEL_PS_Z=500.0
+  DEFAULT_WORLD_ORIGIN_WU_X=-18.2
+  DEFAULT_WORLD_ORIGIN_WU_Z=-20
+  DEFAULT_PROBE_OFFSET_FU_X=33.0
+  TRINAMIC_RUN_CURRENT_MA_E=800
+  MACHINE_TYPE=P3Steel
+  Y_HOME_TO_MAX=true
+  SEGMENT_QUEUE_SIZE=40
+  NOT_A_PARAMETER=1
+
+Command line:
+  DEFAULT_MAX_ACCEL_PS_X=3000.0 cargo build ...
+";
+
+    #[test]
+    fn parses_the_description() {
+        let info = parse_info(TXT).unwrap();
+        assert_eq!(info.frame, "P3Steel");
+        assert_eq!(info.board, "skr_mini_e3_v3");
+        assert_eq!(info.version, "0.0.5");
+        assert_eq!(info.channel, Some(Channel::Beta));
+        assert_eq!(info.profile, "release-opt");
+        assert_eq!(info.features.len(), 28);
+        assert_eq!(info.features[0], "skr_mini_e3_v3");
+        assert_eq!(info.params.get("DEFAULT_WORLD_ORIGIN_WU_X").map(String::as_str), Some("-18.2"));
+        assert_eq!(info.params.len(), 10);
+        assert!(parse_info("Frame: x\n").is_err());
+    }
+
+    #[test]
+    fn rebuilds_the_configuration() {
+        let catalog = real_catalog();
+        let info = parse_info(TXT).unwrap();
+        let imported = spec_from_info(&catalog, &info).unwrap();
+        let spec = &imported.spec;
+        assert_eq!(spec.board, "skr_mini_e3_v3");
+        assert_eq!(spec.purpose, Some(Purpose::Fdm));
+        assert!(!imported.features_differ, "{spec:?}");
+        assert_eq!(imported.unknown_params, vec!["NOT_A_PARAMETER".to_string()]);
+        assert!(imported.differing_params.is_empty(), "{:?}", imported.differing_params);
+        // The same features and the same values as the build
+        let r = spec.resolve(&catalog).unwrap();
+        let wanted = features::resolve(&catalog.crates, FIRMWARE_CRATE, &info.features).unwrap();
+        assert_eq!(r.features.of(FIRMWARE_CRATE), wanted.of(FIRMWARE_CRATE));
+        let env = r.env().unwrap();
+        assert_eq!(env.get("DEFAULT_WORLD_ORIGIN_WU_X").map(String::as_str), Some("-18.2"));
+        assert_eq!(env.get("MACHINE_TYPE").map(String::as_str), Some("P3Steel"));
+        assert_eq!(env.get("Y_HOME_TO_MAX").map(String::as_str), Some("true"));
+        assert_eq!(env.get("TRINAMIC_RUN_CURRENT_MA_E").map(String::as_str), Some("800"));
+    }
+
+    #[test]
+    fn unknown_board() {
+        let catalog = real_catalog();
+        let mut info = parse_info(TXT).unwrap();
+        info.board = "nope".into();
+        assert!(spec_from_info(&catalog, &info).is_err());
+    }
+
+    #[test]
+    fn the_index() {
+        let entry = |name: &str, version: &str, channel: Channel| PrebuiltEntry {
+            name: name.into(),
+            frame: "P3Steel".into(),
+            board: "skr_mini_e3_v3".into(),
+            version: version.into(),
+            channel,
+            dir: format!("{}/{}", channel.code(), version),
+            target: String::new(),
+            branch: String::new(),
+            revision: String::new(),
+            commit: String::new(),
+            built: String::new(),
+            size: 0,
+            sha256: String::new(),
+        };
+        let index = PrebuiltIndex {
+            schema: 1,
+            updated: String::new(),
+            builds: vec![
+                entry("a-0.0.9", "0.0.9", Channel::Final),
+                entry("a-0.0.10-beta", "0.0.10", Channel::Beta),
+                entry("a-0.0.10-dev", "0.0.10", Channel::Dev),
+            ],
+        };
+        assert_eq!(index.versions(), vec!["0.0.10", "0.0.9"]);
+        assert_eq!(index.channels("0.0.10"), vec![Channel::Beta, Channel::Dev]);
+        assert_eq!(index.builds("0.0.9", Channel::Final).len(), 1);
+        assert_eq!(
+            index.builds[1].url(PUBLISH_BASE_URL, "elf"),
+            "https://raw.githubusercontent.com/cbruiz/printhor/firmware-builds/beta/0.0.10/a-0.0.10-beta.elf"
+        );
+        let json = r#"{"schema":1,"builds":[{"name":"n","frame":"f","board":"b","version":"1.0","channel":"dev","dir":"dev/1.0","size":3}]}"#;
+        assert_eq!(PrebuiltIndex::from_json(json).unwrap().builds[0].channel, Channel::Dev);
+    }
+}

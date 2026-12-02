@@ -14,6 +14,10 @@ use printhor_hwa_common as hwa;
 pub(crate) mod comm;
 pub(crate) mod device;
 pub(crate) mod io;
+
+// The motion on its own core needs a second core: the STM32F103 has one
+#[cfg(feature = "with-motion-core")]
+compile_error!("MKS Robin Nano V1.2: `with-motion-core` needs a dual-core MCU and the STM32F103 has a single core (only the SKR Pico implements it)");
 pub(crate) mod types;
 
 #[cfg(feature = "with-serial-usb")]
@@ -107,19 +111,19 @@ impl HwiContract for Contract {
     cfg_if::cfg_if! {
         if #[cfg(feature = "with-motion")] {
             // Cartesian or Core-XY (the others stop the build above): the same mechanics
-                    const DEFAULT_WORLD_SIZE_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_WORLD_SIZE_WU", x=200.0, y=200.0, z=200.0)
+                    const DEFAULT_WORLD_SIZE_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_SIZE_FU", x=220.0, y=220.0, z=220.0)
                     };
 
-                    const DEFAULT_WORLD_CENTER_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_WORLD_CENTER_WU", x=100.0, y=100.0, z=100.0)
+                    const DEFAULT_WORLD_CENTER_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_CENTER_FU", x=100.0, y=100.0, z=100.0)
                     };
 
                     /// Tool to probe offset (`M851`): the probe (BLTouch) position relative to the
                     /// tool, as Marlin's `NOZZLE_TO_PROBE_OFFSET`. Zero by default (it depends on
                     /// the probe mount): measure it and set it at build time or with `M851` + `M500`
-                    const DEFAULT_PROBE_OFFSET_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_PROBE_OFFSET_WU", x=0.0, y=0.0, z=0.0)
+                    const DEFAULT_PROBE_OFFSET_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_PROBE_OFFSET_FU", x=0.0, y=0.0, z=0.0)
                     };
 
                     /// The homing feed rates of the fixed step rates the homing takes without them
@@ -132,7 +136,7 @@ impl HwiContract for Contract {
                     /// 40 kHz step clock: X/Y 300 mm/s is 24 kHz at 80 steps/mm, Z 10 mm/s is 4 kHz at
                     /// 400 steps/mm, E 50 mm/s is 4.7 kHz at 93 steps/mm
                     const DEFAULT_MAX_SPEED_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=300.0, y=300.0, z=10.0, e=50.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=500.0, y=500.0, z=100.0, e=300.0)
                     };
 
                     const DEFAULT_MAX_ACCEL_PS: hwa::math::TVector<hwa::math::Real> = const {
@@ -155,7 +159,7 @@ impl HwiContract for Contract {
                     };
 
                     const DEFAULT_MICRO_STEPS_PER_AXIS: hwa::math::TVector<u16> = const {
-                        hwa::make_vector!(env = "DEFAULT_MICRO_STEPS_PER_AXIS", x=16, y=16, z=16, e=16)
+                        hwa::make_vector!(env = "DEFAULT_MICRO_STEPS_PER_AXIS", x=8, y=8, z=8, e=4)
                     };
 
                     // The F103 has no FPU: the motion math is soft-float, as on the SKR Mini E3 (Cortex-M0+

@@ -2058,7 +2058,7 @@ impl MotionPlanner {
             .native_from_logical(&last.world_pos)
             .selecting(known);
         #[allow(unused)]
-        let homing_point = Contract::DEFAULT_WORLD_HOMING_POINT_WU;
+        let homing_point = Contract::DEFAULT_WORLD_ORIGIN_WU;
         let xy = homing_axes.intersection(CoordSel::X.union(CoordSel::Y));
         #[allow(unused_mut)]
         let mut end = start;

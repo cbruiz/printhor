@@ -37,8 +37,8 @@ fn skr_mini_e3_v3_fdm_printer_defaults() {
     assert_eq!(get("U_SEGMENT_QUEUE_SIZE"), Some(ParamValue::Scalar("16".into())));
     // The cartesian branch (the usual kinematics of a printer)
     let Some(ParamValue::Vector(speed)) = get("DEFAULT_MAX_SPEED_PS") else { panic!("a vector default") };
-    assert_eq!(speed.get("x").map(String::as_str), Some("600.0"));
-    assert_eq!(speed.get("z").map(String::as_str), Some("20.0"));
+    assert_eq!(speed.get("x").map(String::as_str), Some("500.0"));
+    assert_eq!(speed.get("z").map(String::as_str), Some("100.0"));
     // `[env]` of the checkout wins over the source default (4700 in the SKR code)
     assert_eq!(get("HOT_END_THERM_PULL_UP_RESISTANCE"), Some(ParamValue::Scalar("4685.0".into())));
 }

@@ -199,27 +199,56 @@ pub trait HwiContract: Sized {
             #[const_env::env_item("PHYSICAL_UNIT_MAGNITUDE")]
             const PHYSICAL_UNIT_MAGNITUDE: &'static str = "mm";
 
-            /// World size to apply bounds restriction in World Units ([hwa::HwiContract::WORLD_UNIT_MAGNITUDE])
-            ///
-            /// See [hwa::HwiContract::DEFAULT_WORLD_CENTER_WU] for constraints clarification
-            const DEFAULT_WORLD_SIZE_WU: hwa::math::TVector<hwa::math::Real>;
+            // Units convention of the geometry parameters (the postfix of their names):
+            //
+            // - `_WU` (World Units): a magnitude of the machine itself, not tied to any reference
+            //   point: the world size, the physical distance from the homing point to the world
+            //   origin.
+            // - `_FU` (Frame Units): a coordinate (or a displacement) relative to the logical origin
+            //   `(0, 0, 0, ...)` (what `G0 X0 Y0 Z0` addresses), which the home offset places from the
+            //   world origin. Same magnitude ([hwa::HwiContract::WORLD_UNIT_MAGNITUDE]).
+            //
+            // See `doc/COORDINATE_SYSTEM.md`.
 
-            /// World center in World Units ([hwa::HwiContract::WORLD_UNIT_MAGNITUDE])
-            ///
-            /// Makes world coordinates bounded to: [- [hwa::HwiContract::DEFAULT_WORLD_SIZE_WU] /2, [hwa::HwiContract::DEFAULT_WORLD_SIZE_WU] /2]
-            const DEFAULT_WORLD_CENTER_WU: hwa::math::TVector<hwa::math::Real>;
+            /// World size in Frame Units ([hwa::HwiContract::WORLD_UNIT_MAGNITUDE]): the travel of
+            /// each axis, from its minimum to its maximum, which is the printable (machinable,
+            /// engravable) area. The soft end-stops bound the frame coordinates to
+            /// `[DEFAULT_WORLD_ORIGIN_WU, DEFAULT_WORLD_ORIGIN_WU + DEFAULT_WORLD_SIZE_FU]`
+            /// (shifted by the home offset, [hwa::HwiContract::DEFAULT_HOME_OFFSET_FU]).
+            const DEFAULT_WORLD_SIZE_FU: hwa::math::TVector<hwa::math::Real>;
 
-            /// Homing offset in World Units ([hwa::HwiContract::WORLD_UNIT_MAGNITUDE])
+            /// World center in Frame Units ([hwa::HwiContract::WORLD_UNIT_MAGNITUDE]): the reference
+            /// point of the kinematics, as a coordinate of the frame.
             ///
-            /// The world point of the end-stops (the minimum of the travel of each axis): where
-            /// the homing finds them. For an axis homed towards its maximum (see
+            /// - Robot kinematics (anthropomorphic, the legs of a quadruped): the frame coordinates
+            ///   are relative to it, the kinematics receives `frame + center` (`G0 X0 Y0 Z0` is the
+            ///   tool at the center, the rest pose).
+            /// - Cartesian and Core-XY: no position is computed from it (it is only reported at
+            ///   boot). By convention it is the center of the world size box, from the logical origin:
+            ///   `DEFAULT_WORLD_SIZE_FU / 2 - DEFAULT_HOME_OFFSET_FU`.
+            const DEFAULT_WORLD_CENTER_FU: hwa::math::TVector<hwa::math::Real>;
+
+            /// Offset to origin in World Units ([hwa::HwiContract::WORLD_UNIT_MAGNITUDE]): the
+            /// physical distance from the point of minimum travel of each axis, the homing point, to
+            /// the world origin `(0, 0, 0, ...)`: the world (native) coordinate of the homing point.
+            /// An end-stop at
+            /// the minimum is there; for an axis homed towards its maximum (see
             /// [hwa::HwiContract::HOMING_TO_MAX]) it is still the minimum of its travel, and its
-            /// end-stop is at this point plus the world size ([hwa::HwiContract::DEFAULT_WORLD_SIZE_WU]).
+            /// end-stop is at this point plus the world size ([hwa::HwiContract::DEFAULT_WORLD_SIZE_FU]).
             ///
             /// By default, 0 on every motion axis (all but E), overridable at build time with
-            /// `DEFAULT_WORLD_HOMING_POINT_WU_<AXIS>` on every board.
-            const DEFAULT_WORLD_HOMING_POINT_WU: hwa::math::TVector<hwa::math::Real> = const {
-                hwa::make_vector_real!(env = "DEFAULT_WORLD_HOMING_POINT_WU", x=0.0, y=0.0, z=0.0, a=0.0, b=0.0, c=0.0, i=0.0, j=0.0, k=0.0, u=0.0, v=0.0, w=0.0)
+            /// `DEFAULT_WORLD_ORIGIN_WU_<AXIS>` on every board.
+            const DEFAULT_WORLD_ORIGIN_WU: hwa::math::TVector<hwa::math::Real> = const {
+                hwa::make_vector_real!(env = "DEFAULT_WORLD_ORIGIN_WU", all=0.0)
+            };
+
+            /// Default home offset (`M206`) in Frame Units: where the logical origin of the machine
+            /// (X0 Y0 Z0, the origin of every Frame Units value) is, from the world origin. Applied as
+            /// Marlin's `M206`: logical coordinate = world (native) coordinate + offset. Applied at boot
+            /// and by `M502`; `M500` persists a changed one. By default, 0 on every motion axis (all
+            /// but E), overridable at build time with `DEFAULT_HOME_OFFSET_FU_<AXIS>` on every board.
+            const DEFAULT_HOME_OFFSET_FU: hwa::math::TVector<hwa::math::Real> = const {
+                hwa::make_vector_real!(env = "DEFAULT_HOME_OFFSET_FU", all=0.0)
             };
 
             /// The world axes whose end-stop is at the maximum of their travel, homed towards it
@@ -252,24 +281,24 @@ pub trait HwiContract: Sized {
             /// presses it is inverted.
             const ENDSTOP_INVERTED: hwa::CoordSel = ENDSTOP_INVERTED_FROM_ENV;
 
-            /// Default tool to probe offset (`M851`) in World Units: the probe position relative to
+            /// Default tool to probe offset (`M851`) in Frame Units: the probe position relative to
             /// the tool tip (the nozzle, laser or spindle), as Marlin's `NOZZLE_TO_PROBE_OFFSET` (a
             /// negative Z is a probe that triggers below the tool tip). Applied at boot and by
             /// `M502`; `M500` persists a changed one. By default, 0 on every motion axis (all but E),
-            /// overridable at build time with `DEFAULT_PROBE_OFFSET_WU_<AXIS>` on every board.
-            const DEFAULT_PROBE_OFFSET_WU: hwa::math::TVector<hwa::math::Real> = const {
-                hwa::make_vector_real!(env = "DEFAULT_PROBE_OFFSET_WU", x=0.0, y=0.0, z=0.0, a=0.0, b=0.0, c=0.0, i=0.0, j=0.0, k=0.0, u=0.0, v=0.0, w=0.0)
+            /// overridable at build time with `DEFAULT_PROBE_OFFSET_FU_<AXIS>` on every board.
+            const DEFAULT_PROBE_OFFSET_FU: hwa::math::TVector<hwa::math::Real> = const {
+                hwa::make_vector_real!(env = "DEFAULT_PROBE_OFFSET_FU", all=0.0)
             };
 
-            /// The Z probe point in World Units: the X, Y where the probe touches the bed to home Z
+            /// The Z probe point in Frame Units: the X, Y where the probe touches the bed to home Z
             /// (and where `G28` leaves the head), as Marlin's `Z_SAFE_HOMING_X_POINT` /
             /// `Z_SAFE_HOMING_Y_POINT`: the head goes to this point minus the probe offset
-            /// ([hwa::HwiContract::DEFAULT_PROBE_OFFSET_WU]), within the travel. An axis without a
+            /// ([hwa::HwiContract::DEFAULT_PROBE_OFFSET_FU]), within the travel. An axis without a
             /// value: the center of its travel (none by default). Overridable at build time with
-            /// `DEFAULT_Z_PROBE_POINT_WU_X` / `_Y` on every board.
+            /// `DEFAULT_Z_PROBE_POINT_FU_X` / `_Y` on every board.
             #[cfg(feature = "with-probe")]
-            const DEFAULT_Z_PROBE_POINT_WU: hwa::math::TVector<hwa::math::Real> = const {
-                hwa::make_vector_real!(env = "DEFAULT_Z_PROBE_POINT_WU")
+            const DEFAULT_Z_PROBE_POINT_FU: hwa::math::TVector<hwa::math::Real> = const {
+                hwa::make_vector_real!(env = "DEFAULT_Z_PROBE_POINT_FU", all=0.0)
             };
 
             /// Homing feed rate of each axis (World Units / second), as Marlin's

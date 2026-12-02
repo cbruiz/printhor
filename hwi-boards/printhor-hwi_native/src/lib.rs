@@ -127,12 +127,12 @@ mod build_time_overrides_test {
 
     #[test]
     fn vector_and_real_constants_take_the_build_time_overrides() {
-        // Real vector (make_vector_real!): 600 in every kinematics of this board
+        // Real vector (make_vector_real!): 500 in every kinematics of this board
         let max_speed_x = Contract::DEFAULT_MAX_SPEED_PS.get_coord(CoordSel::X).unwrap().to_f64();
-        assert_eq!(max_speed_x, expected(option_env!("DEFAULT_MAX_SPEED_PS_X"), 600.0));
+        assert_eq!(max_speed_x, expected(option_env!("DEFAULT_MAX_SPEED_PS_X"), 500.0));
         // Real (make_real!)
         let travel_speed = Contract::DEFAULT_TRAVEL_SPEED_PS.to_f64();
-        assert_eq!(travel_speed, expected(option_env!("DEFAULT_TRAVEL_SPEED_PS"), 600.0));
+        assert_eq!(travel_speed, expected(option_env!("DEFAULT_TRAVEL_SPEED_PS"), 300.0));
         // Integer vector (make_vector!): 10 micro-steps in the anthropomorphic kinematics, 8 otherwise
         let micro_steps_x = Contract::DEFAULT_MICRO_STEPS_PER_AXIS.get_coord(CoordSel::X).unwrap();
         let micro_steps_default =

@@ -245,16 +245,11 @@ pub fn probe_z_after_paper(offset_z: f64, touch_z: f64) -> f64 {
 }
 
 /// The geometry after measuring where the true origin is: the head reports `measured` (G-code
-/// coordinate) where `X0 Y0` (or `Z0`) should be. The travel minimum (the homing point) moves by
-/// `-measured`: the margin before the area grows by it, and when it would be negative the rest goes
-/// to the G-code origin
+/// coordinate) where `X0 Y0` (or `Z0`) should be. The offset to origin (the frame coordinate of the
+/// travel minimum) moves by `-measured`; the world size and the world center stay
 pub fn shift_origin(layout: &GeometryLayout, axis: usize, measured: f64) -> GeometryLayout {
     let mut out = *layout;
-    out.margin_min[axis] += measured;
-    if out.margin_min[axis] < 0.0 {
-        out.origin[axis] += out.margin_min[axis];
-        out.margin_min[axis] = 0.0;
-    }
+    out.homing_point[axis] -= measured;
     out
 }
 
@@ -266,21 +261,19 @@ pub fn jog(axis: char, mm: f64, feed: f64) -> Vec<String> {
 /// The middle of the travel of each axis (G-code coordinates): where `G92` puts the head the user
 /// placed in the middle by hand, before the direction test
 pub fn middle_of_travel(layout: &GeometryLayout) -> [f64; 3] {
-    let (size, home) = (layout.world_size(), layout.homing_point());
-    std::array::from_fn(|i| home[i] + size[i] / 2.0)
+    layout.travel_center()
 }
 
-/// The square of the speed test: around the center of the printable area, `half` mm each side, at
-/// `z` (the corners of the path)
+/// The square of the speed test: around the center of the operating area (the travel), `half` mm
+/// each side (the corners of the path)
 pub fn speed_square(layout: &GeometryLayout, half: f64) -> [[f64; 2]; 4] {
-    let c = layout.world_center();
+    let c = layout.travel_center();
     [[c[0] - half, c[1] - half], [c[0] + half, c[1] - half], [c[0] + half, c[1] + half], [c[0] - half, c[1] + half]]
 }
 
-/// The corners for the bed tramming (leveling screws), `inset` mm inside the printable area
+/// The corners for the bed tramming (leveling screws), `inset` mm inside the operating area
 pub fn tramming_corners(layout: &GeometryLayout, inset: f64) -> [[f64; 2]; 4] {
-    let lo = layout.printable_min();
-    let hi = [lo[0] + layout.printable[0], lo[1] + layout.printable[1]];
+    let (lo, hi) = (layout.travel_min(), layout.travel_max());
     [[lo[0] + inset, lo[1] + inset], [hi[0] - inset, lo[1] + inset], [hi[0] - inset, hi[1] - inset], [lo[0] + inset, hi[1] - inset]]
 }
 
@@ -376,27 +369,27 @@ mod tests {
 
     #[test]
     fn the_origin_moves_with_the_measured_corner() {
-        let layout = GeometryLayout { printable: [220.0; 3], margin_min: [17.3, 21.0, 0.0], margin_max: [0.0; 3], origin: [0.0; 3] };
+        let layout = GeometryLayout { world_size: [237.3, 241.0, 220.0], homing_point: [-17.3, -21.0, 0.0], world_center: [101.35, 99.5, 110.0], ..Default::default() };
         // The true corner is at X 2.5: the end-stop is 2.5 mm farther
         let l = shift_origin(&layout, 0, 2.5);
-        assert!((l.margin_min[0] - 19.8).abs() < 1e-9);
-        assert!((l.homing_point()[0] - (layout.homing_point()[0] - 2.5)).abs() < 1e-9);
-        // Z touches at -0.4 with no margin below: the G-code origin moves instead
+        assert!((l.homing_point[0] - -19.8).abs() < 1e-9);
+        assert_eq!((l.world_size, l.world_center), (layout.world_size, layout.world_center));
+        // Z touches at -0.4: the travel minimum is 0.4 above Z0
         let l = shift_origin(&layout, 2, -0.4);
-        assert_eq!(l.margin_min[2], 0.0);
-        assert!((l.origin[2] - -0.4).abs() < 1e-9);
-        assert!((l.homing_point()[2] - 0.4).abs() < 1e-9);
+        assert!((l.homing_point[2] - 0.4).abs() < 1e-9);
     }
 
     #[test]
     fn moves_and_points() {
         assert_eq!(jog('X', 10.0, 600.0), ["G91", "G1 X10 F600", "G90"]);
         assert_eq!(jog('Z', -0.05, 300.0)[1], "G1 Z-0.05 F300");
-        let layout = GeometryLayout { printable: [220.0, 220.0, 250.0], margin_min: [17.3, 21.0, 0.0], margin_max: [0.0; 3], origin: [0.0; 3] };
+        let layout = GeometryLayout { world_size: [220.0, 220.0, 250.0], ..Default::default() };
         let m = middle_of_travel(&layout);
-        assert!((m[0] - 101.35).abs() < 1e-9 && (m[2] - 125.0).abs() < 1e-9);
+        assert!((m[0] - 110.0).abs() < 1e-9 && (m[2] - 125.0).abs() < 1e-9);
         assert_eq!(speed_square(&layout, 50.0)[0], [60.0, 60.0]);
         assert_eq!(tramming_corners(&layout, 30.0)[2], [190.0, 190.0]);
+        let shifted = GeometryLayout { homing_point: [-17.3, -21.0, 0.0], ..layout };
+        assert_eq!(tramming_corners(&shifted, 30.0)[0], [12.7, 9.0]);
         assert!((spread(&[0.11, 0.12, 0.10]).unwrap() - 0.02).abs() < 1e-9);
         assert_eq!(parse_probe_z(&["Bed X: 110.00 Y: 110.00 Z: 0.12"]), Some(0.12));
     }

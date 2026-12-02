@@ -6,6 +6,8 @@ use wasm_bindgen::prelude::*;
 extern "C" {
     #[wasm_bindgen(catch)]
     async fn fetch_text(url: &str) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch, js_name = fetch_bytes)]
+    async fn fetch_bytes_js(url: &str) -> Result<JsValue, JsValue>;
     pub fn supports_folder_access() -> bool;
     #[wasm_bindgen(catch)]
     async fn write_to_folder(file_name: &str, bytes: &js_sys::Uint8Array) -> Result<JsValue, JsValue>;
@@ -102,6 +104,12 @@ fn message(error: JsValue) -> String {
 
 pub async fn fetch(url: &str) -> Result<String, String> {
     fetch_text(url).await.map(|v| v.as_string().unwrap_or_default()).map_err(message)
+}
+
+/// The bytes of a file (of this site, or of another one that allows it)
+pub async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let value = fetch_bytes_js(url).await.map_err(message)?;
+    Ok(js_sys::Uint8Array::new(&value).to_vec())
 }
 
 /// What writing into a folder found

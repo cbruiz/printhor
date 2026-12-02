@@ -43,6 +43,10 @@ and the status of each feature are in the [root README](../README.md).
 
 ## The motion and the heaters
 
+* [Coordinate system](COORDINATE_SYSTEM.md): the axes, the logical, native and motor frames, how
+  the homing ties the G-code coordinates to the end-stops (offset to origin, world size, `M206`,
+  `M851`), the units convention of the parameters (`_WU` World Units, `_FU` Frame Units), the
+  world center and the soft end-stops, with a worked example.
 * [Hybrid motion profile](MOTION_PROFILE.md): the jerk-limited double S-curve and the polynomial
   blend every move is executed along, and how the look-ahead chains them.
 * [Input shaping](INPUT_SHAPING.md): `M593`, feature `with-input-shaping`.

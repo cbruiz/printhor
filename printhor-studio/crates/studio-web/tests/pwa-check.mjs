@@ -315,6 +315,14 @@ try {
   await waitFor("document.querySelectorAll('.feature').length > 0");
   console.log("     feature groups:", await evaluate("[...document.querySelectorAll('.sections .panel-head h2')].map(h => h.textContent).join(' | ')"));
   expect("purpose features locked", await evaluate("document.querySelector('#feature-with-hot-end input')?.disabled"), await evaluate("document.querySelector('#feature-with-hot-end input')?.disabled === true"));
+  // The FDM defaults: on by the purpose where the board builds them
+  for (const f of ["with-input-shaping", "with-pressure-advance", "adc-is-async", "with-arcs", "with-trinamic", "with-eeprom"]) {
+    expect(`${f} on by default (FDM)`, await evaluate(`document.querySelector('#feature-${f} input')?.checked`), await evaluate(`document.querySelector('#feature-${f} input')?.checked === true`));
+  }
+  // Switched off and on again by hand
+  await click("document.querySelector('#feature-with-input-shaping input')");
+  await sleep(250);
+  expect("input shaping off", await evaluate("document.querySelector('#feature-with-input-shaping input')?.checked"), await evaluate("document.querySelector('#feature-with-input-shaping input')?.checked === false"));
   await click("document.querySelector('#feature-with-input-shaping input')");
   await sleep(250);
   expect("input shaping on", await evaluate("document.querySelector('#feature-with-input-shaping input')?.checked"), await evaluate("document.querySelector('#feature-with-input-shaping input')?.checked === true"));
@@ -333,21 +341,27 @@ try {
   const columns = await evaluate("[...document.querySelectorAll('#section-geometry .mx-header .mx-col')].map(c => c.textContent).join(' ')");
   expect("geometry columns in order", columns, columns.startsWith("X Y Z"));
   const dimBefore = await evaluate("[...document.querySelectorAll('.sx-dimension text')].map(t => t.textContent).join(' / ')");
-  // The geometry editor: printable area, margins and G-code origin; the world size, homing point and
-  // center derive from them (read-only)
+  // The geometry editor: the world size (printable area), the offset to origin and the world center
+  // are the parameters themselves; the margin after the area (soft bounds) is of the studio only
   expect("ENU convention explained", await evaluate("document.querySelector('#section-geometry .geometry-enu')?.textContent || ''"), (await evaluate("document.querySelector('#section-geometry .geometry-enu')?.textContent || ''")).includes("ENU"));
-  expect("derived parameters read-only", await evaluate("document.querySelector('#param-DEFAULT_WORLD_SIZE_WU-x input') === null && document.getElementById('param-DEFAULT_WORLD_SIZE_WU-x') !== null"), await evaluate("document.querySelector('#param-DEFAULT_WORLD_SIZE_WU-x input') === null && document.getElementById('param-DEFAULT_WORLD_SIZE_WU-x') !== null"));
-  await setValue("document.getElementById('param-GEOMETRY_PRINTABLE_AREA-x')", "280");
+  expect("WU/FU convention explained", await evaluate("[...document.querySelectorAll('#section-geometry .geometry-enu')].map(e => e.textContent).join(' ')"), (await evaluate("[...document.querySelectorAll('#section-geometry .geometry-enu')].map(e => e.textContent).join(' ')")).includes("_FU"));
+  expect("parameters editable", await evaluate("document.getElementById('param-DEFAULT_WORLD_SIZE_FU-x')?.tagName"), (await evaluate("document.getElementById('param-DEFAULT_WORLD_SIZE_FU-x')?.tagName")) === "INPUT" && (await evaluate("document.getElementById('param-DEFAULT_HOME_OFFSET_FU-x')?.tagName")) === "INPUT");
+  await setValue("document.getElementById('param-DEFAULT_WORLD_SIZE_FU-x')", "280");
   await setValue("document.getElementById('param-GEOMETRY_MARGIN_MAX-x')", "20");
   await sleep(300);
-  expect("world size = printable + margins", await evaluate("document.getElementById('param-DEFAULT_WORLD_SIZE_WU-x')?.textContent"), (await evaluate("document.getElementById('param-DEFAULT_WORLD_SIZE_WU-x')?.textContent")) === "300");
   expect("margin arrow drawn", await evaluate("[...document.querySelectorAll('.sx-margin text')].map(t => t.textContent).join(' / ')"), (await evaluate("[...document.querySelectorAll('.sx-margin text')].map(t => t.textContent).join(' / ')")).includes("20"));
-  await setValue("document.getElementById('param-GEOMETRY_MARGIN_MIN-y')", "-5");
+  await setValue("document.getElementById('param-GEOMETRY_MARGIN_MAX-y')", "-5");
   await sleep(200);
   expect("negative margin rejected", await evaluate("document.querySelector('#section-geometry .p-error')?.textContent || ''"), (await evaluate("document.querySelector('#section-geometry .p-error')?.textContent || ''")).length > 0);
-  await setValue("document.getElementById('param-GEOMETRY_PRINTABLE_AREA-x')", "300");
+  await setValue("document.getElementById('param-DEFAULT_WORLD_SIZE_FU-x')", "300");
   await setValue("document.getElementById('param-GEOMETRY_MARGIN_MAX-x')", "0");
-  await setValue("document.getElementById('param-GEOMETRY_MARGIN_MIN-y')", "0");
+  await setValue("document.getElementById('param-GEOMETRY_MARGIN_MAX-y')", "0");
+  // The world center: computed (read-only), the center of the world size box from the home offset
+  expect("world center read-only", await evaluate("document.getElementById('param-DEFAULT_WORLD_CENTER_FU-x')?.tagName"), (await evaluate("document.getElementById('param-DEFAULT_WORLD_CENTER_FU-x')?.tagName")) === "DIV");
+  await setValue("document.getElementById('param-DEFAULT_HOME_OFFSET_FU-x')", "50");
+  await sleep(300);
+  expect("world center follows the home offset", await evaluate("document.getElementById('param-DEFAULT_WORLD_CENTER_FU-x')?.textContent"), (await evaluate("document.getElementById('param-DEFAULT_WORLD_CENTER_FU-x')?.textContent")) === "100");
+  await setValue("document.getElementById('param-DEFAULT_HOME_OFFSET_FU-x')", "0");
   await click("document.querySelector('#param-X_HOME_TO_MAX button:nth-child(2)')");
   await setValue("document.getElementById('param-STEP_PLANNER_CLOCK_FREQUENCY-input')", "30000");
   await setValue("document.getElementById('param-U_SEGMENT_QUEUE_SIZE-input')", "64");
@@ -379,9 +393,9 @@ try {
   // one (every board has the default of the contract, overridable by the board), else to the
   // offsets panel. Then the X end-stop and the X dimension, to their inputs
   if (hasProbe) {
-    const probeParam = await evaluate("!!document.getElementById('param-DEFAULT_PROBE_OFFSET_WU')");
-    const probeHash = probeParam ? "#/parameters/offsets/DEFAULT_PROBE_OFFSET_WU" : "#/parameters/offsets";
-    const probeTarget = probeParam ? "param-DEFAULT_PROBE_OFFSET_WU" : "section-offsets";
+    const probeParam = await evaluate("!!document.getElementById('param-DEFAULT_PROBE_OFFSET_FU')");
+    const probeHash = probeParam ? "#/parameters/offsets/DEFAULT_PROBE_OFFSET_FU" : "#/parameters/offsets";
+    const probeTarget = probeParam ? "param-DEFAULT_PROBE_OFFSET_FU" : "section-offsets";
     await mouseClick("document.querySelector('.schematic-svg .sx-probe polygon')");
     await waitFor(`location.hash === '${probeHash}'`);
     // The smooth scroll ends when the target stops moving (slower under load)
@@ -402,9 +416,9 @@ try {
   expect("end-stop row under the heads", stopTop, stopTop !== null && stopTop > 90 && stopTop < 220);
   expect("end-stop switch focused", await evaluate("document.activeElement?.closest('[id]')?.id"), (await evaluate("document.activeElement?.closest('[id]')?.id")) === "param-X_HOME_TO_MAX");
   await mouseClick("[...document.querySelectorAll('.schematic-svg .sx-dimension text')].find(t => t.textContent.startsWith('X '))");
-  await waitFor("location.hash.endsWith('GEOMETRY_PRINTABLE_AREA/x')");
+  await waitFor("location.hash.endsWith('DEFAULT_WORLD_SIZE_FU/x')");
   await sleep(700);
-  expect("X dimension → the X input", await evaluate("document.activeElement?.id"), (await evaluate("document.activeElement?.id")) === "param-GEOMETRY_PRINTABLE_AREA-x");
+  expect("X dimension → the X input", await evaluate("document.activeElement?.id"), (await evaluate("document.activeElement?.id")) === "param-DEFAULT_WORLD_SIZE_FU-x");
   await shot("07-schematic-link");
 
   // The back button returns to the end-stop route
@@ -420,14 +434,18 @@ try {
   const homingTop = await topInScroller("param-X_HOME_TO_MAX");
   expect("deep link after a reload lands on the input", homingTop, homingTop !== null && homingTop > 40 && homingTop < 200);
   expect("restored overrides", await evaluate(`Object.keys(JSON.parse(localStorage.getItem('${CURRENT_KEY}')||'{}').overrides||{}).join(',')`), (await evaluate(`Object.keys(JSON.parse(localStorage.getItem('${CURRENT_KEY}')||'{}').overrides||{}).length`)) === 5);
-  expect("restored geometry layout", await evaluate(`JSON.stringify(JSON.parse(localStorage.getItem('${CURRENT_KEY}')||'{}').geometry?.printable)`), (await evaluate(`JSON.parse(localStorage.getItem('${CURRENT_KEY}')||'{}').geometry?.printable?.[0]`)) === 300);
+  // The geometry restored: the world size as its parameter (X 300), and no layout kept (no margin
+  // after the area left: the parameters say everything)
+  expect("restored geometry", await evaluate(`JSON.stringify(JSON.parse(localStorage.getItem('${CURRENT_KEY}')||'{}').overrides?.DEFAULT_WORLD_SIZE_FU)`),
+    (await evaluate(`JSON.parse(localStorage.getItem('${CURRENT_KEY}')||'{}').overrides?.DEFAULT_WORLD_SIZE_FU?.x`)) === "300"
+      && (await evaluate(`JSON.parse(localStorage.getItem('${CURRENT_KEY}')||'{}').geometry === undefined`)));
 
   // 6. Review
   await goStep("Review");
   await waitFor("document.querySelectorAll('.code-block').length > 0");
   // The build command (the review shows the toolchain setup of the host above it)
   const command = await evaluate("[...document.querySelectorAll('.code-block')].find(b => b.querySelector('.code-head span')?.textContent === 'Command line')?.querySelector('pre')?.textContent || ''");
-  expect("command line", command, command.includes("DEFAULT_WORLD_SIZE_WU_X=300") && command.includes("X_HOME_TO_MAX=true") && command.includes("with-motion-core-xy-kinematics") && command.includes("float-point-f64-impl"));
+  expect("command line", command, command.includes("DEFAULT_WORLD_SIZE_FU_X=300") && command.includes("X_HOME_TO_MAX=true") && command.includes("with-motion-core-xy-kinematics") && command.includes("float-point-f64-impl"));
   expect("footprint breakdown", await evaluate("[...document.querySelectorAll('#section-footprint tbody tr')].map(r => r.textContent).join(' / ')"), (await evaluate("document.querySelectorAll('#section-footprint tbody tr').length")) >= 2);
   await shot("08-review");
 
@@ -627,7 +645,12 @@ try {
     await waitFor("document.querySelectorAll('.chip.endstop').length >= 3 && [...document.querySelectorAll('.chip.endstop')].every(c => !c.textContent.includes('?'))", 10000);
     expect("end-stops watched (M119)", await evaluate("[...document.querySelectorAll('.chip.endstop')].map(c => c.textContent).join(' | ')"),
       await evaluate("[...document.querySelectorAll('.chip.endstop')].every(c => /open|TRIGGERED/.test(c.textContent))"));
-    await click("document.getElementById('verify-watch')");
+    // Marked done: the watching stops (the background poll), the index shows it
+    await click("document.getElementById('verify-done-endstops')");
+    await waitFor("document.getElementById('verify-watch')?.textContent.includes('Watch the end-stops')", 3000);
+    expect("end-stops done: no more watching, \u2713 in the index", await evaluate("document.getElementById('verify-watch')?.textContent"),
+      await evaluate("document.getElementById('verify-watch')?.textContent.includes('Watch the end-stops') && [...document.querySelectorAll('.section-index .count')].some(c => c.textContent.includes('\u2713'))"));
+    await click("document.getElementById('verify-done-endstops')");
     await sleep(600);
     await click("document.getElementById('verify-rest')");
     await waitFor("document.querySelector('#section-endstops .ok, #section-endstops .verify-finding')", 10000);
@@ -652,6 +675,18 @@ try {
     expect("thermistors read (M802)", await evaluate("document.querySelector('.verify-table tbody')?.textContent"),
       /\d+ \u03a9/.test(await evaluate("document.querySelector('.verify-table tbody')?.textContent || ''")));
     await shot("09d-verify");
+    // The speed test with another speed: set for the test, the limits of the board back after it
+    await waitFor(idle, 10000);
+    await click("document.getElementById('verify-speed-custom')");
+    await waitFor("!!document.getElementById('verify-dyn-0')", 3000);
+    await setValue("document.getElementById('verify-dyn-0')", "200");
+    await click("document.getElementById('verify-speed-50')");
+    await waitFor("!!document.querySelector('.verify-running')", 5000);
+    await waitFor(idle, 120000);
+    const tried = (await consoleText()).split("M503").pop();
+    expect("speed test with the values tried, then the board limits back", tried.split("\n").filter(l => /M203|M201|M800/.test(l)).join(" / "),
+      /M203 X200 Y200/.test(tried) && /G1 X[\d.]+ Y[\d.]+ F6000/.test(tried) && /M203 X(?!200 )[\d.]+ Y[\d.]+[\s\S]*$/.test(tried.split("M400").pop()));
+    await click("document.getElementById('verify-speed-custom')");
     // STOP while the speed test runs: everything halts at once, then resume and the queue is in step
     await waitFor(idle, 10000);
     await click("document.getElementById('verify-speed-50')");
@@ -674,7 +709,18 @@ try {
     await waitFor(idle, 10000);
     await sleep(300);
     expect("after resume the replies are in step", `${before} -> ${await m802()}`, (await m802()) > before && !(await evaluate("!!document.querySelector('#section-heaters .field-error.verify-note')")));
-    await click("document.getElementById('console-disconnect')");
+    // Disconnect, beside the STOP
+    expect("the head button disconnects while connected", await evaluate("document.getElementById('verify-disconnect').textContent"), await evaluate("document.getElementById('verify-disconnect').textContent.trim() === 'Disconnect'"));
+    await click("document.getElementById('verify-disconnect')");
+    await waitFor("document.getElementById('verify-stop').disabled && !document.getElementById('verify-disconnect').disabled", 5000);
+    expect("disconnected from the head, the button connects", await evaluate("document.getElementById('verify-disconnect').textContent"),
+      await evaluate("document.getElementById('verify-stop').disabled && document.getElementById('verify-disconnect').textContent.trim() === 'Connect'"));
+    // And connects again from the head
+    await click("document.getElementById('verify-disconnect')");
+    await waitFor("!document.getElementById('verify-stop').disabled", 15000);
+    await waitFor(idle, 15000);
+    expect("connected again from the head", await evaluate("document.getElementById('verify-disconnect').textContent"), await evaluate("document.getElementById('verify-disconnect').textContent.trim() === 'Disconnect'"));
+    await click("document.getElementById('verify-disconnect')");
     await waitFor("document.getElementById('verify-stop').disabled", 5000);
   }
 
@@ -834,8 +880,18 @@ try {
     await evaluate("!!document.getElementById('precision-warning')"));
   await evaluate("location.hash = '#/review/checks'");
   await waitFor("document.querySelector('#section-checks .issue')", 10000);
-  const fixes = await evaluate("[...document.querySelectorAll('#section-checks .issue-warn, #section-checks .issue-error')].map(i => !!i.querySelector('.issue-fix'))");
+  const fixes = await evaluate("[...document.querySelectorAll('#section-checks .issue-warn, #section-checks .issue-error')].map(i => !!i.querySelector('.issue-fix, .issue-discard'))");
   expect("every check error and warning links to its fix", JSON.stringify(fixes), fixes.length > 0 && fixes.every(Boolean));
+  // An override of a parameter that no longer exists (renamed): the error discards it
+  await evaluate(`(() => { const s = JSON.parse(localStorage.getItem('${CURRENT_KEY}')); s.overrides = { ...(s.overrides ?? {}), DEFAULT_PROBE_OFFSET_WU: { x: "1" } }; localStorage.setItem('${CURRENT_KEY}', JSON.stringify(s)); })()`);
+  await send("Page.reload", {});
+  await waitFor("document.querySelector('#section-checks .issue-discard')", 10000);
+  expect("unknown parameter: discard instead of fix", await evaluate("document.querySelector('.issue-error[data-code=\"unknown-param\"] .issue-discard')?.dataset.param"),
+    await evaluate("document.querySelector('.issue-error[data-code=\"unknown-param\"] .issue-discard')?.dataset.param === 'DEFAULT_PROBE_OFFSET_WU'"));
+  await click("document.querySelector('.issue-discard')");
+  await sleep(500);
+  const staleLeft = await evaluate(`!!document.querySelector('[data-code="unknown-param"]') || 'DEFAULT_PROBE_OFFSET_WU' in (JSON.parse(localStorage.getItem('${CURRENT_KEY}')).overrides ?? {})`);
+  expect("unknown parameter: discarded and saved", staleLeft, staleLeft === false);
   await click("document.querySelector('#section-checks .issue-warn .issue-fix, #section-checks .issue-error .issue-fix')");
   await sleep(500);
   expect("the fix link leads to the setting", await evaluate("location.hash"), (await evaluate("location.hash")) !== "#/review/checks");

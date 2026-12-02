@@ -1,7 +1,7 @@
-//! The editor of the machine geometry (the "Machine geometry" panel of the parameters): the
-//! printable area, the margins the axes travel beyond it and the G-code origin in it. The world
-//! size, homing point and center of the firmware are derived from them (see
-//! `studio_core::geometry`) and shown read-only below.
+//! The editor of the machine geometry (the "Machine geometry" panel of the parameters): the home
+//! offset (where the world origin is in the frame), the world size (the operating area), the
+//! offset to origin, the world center and the margin after the area (soft bounds, studio only). The
+//! first four are the firmware parameters themselves (see `studio_core::geometry`).
 
 use leptos::prelude::*;
 use studio_core::geometry::{self, GeometryLayout};
@@ -14,64 +14,98 @@ const XYZ: [&str; 3] = ["x", "y", "z"];
 /// An editable row: which field of the layout, its input name and texts
 #[derive(Clone, Copy, PartialEq)]
 enum Field {
-    Printable,
-    MarginMin,
+    HomeOffset,
+    WorldSize,
+    OffsetToOrigin,
+    WorldCenter,
     MarginMax,
-    Origin,
 }
 
 impl Field {
+    // The offset to origin, then the world size from it and the margin after it, then the
+    // home offset and the world center that follows from them
+    const ALL: [Field; 5] = [Field::OffsetToOrigin, Field::WorldSize, Field::MarginMax, Field::HomeOffset, Field::WorldCenter];
+
+    /// The parameter (or the studio input) it sets: the element ids and the schematic links
     fn input(&self) -> &'static str {
         match self {
-            Field::Printable => geometry::PRINTABLE,
-            Field::MarginMin => geometry::MARGIN_MIN,
+            Field::HomeOffset => geometry::HOME_OFFSET,
+            Field::WorldSize => geometry::WORLD_SIZE,
+            Field::OffsetToOrigin => geometry::HOMING_POINT,
+            Field::WorldCenter => geometry::WORLD_CENTER,
             Field::MarginMax => geometry::MARGIN_MAX,
-            Field::Origin => geometry::ORIGIN,
         }
+    }
+
+    /// Whether it is a firmware parameter (else a value of the studio only)
+    fn is_param(&self) -> bool {
+        *self != Field::MarginMax
     }
 
     fn label(&self) -> String {
         match self {
-            Field::Printable => t!("Printable area"),
-            Field::MarginMin => t!("Margin before the area"),
+            Field::HomeOffset => t!("Home offset"),
+            Field::WorldSize => t!("World size (operating area)"),
+            Field::OffsetToOrigin => t!("Offset to origin"),
+            Field::WorldCenter => t!("World center"),
             Field::MarginMax => t!("Margin after the area"),
-            Field::Origin => t!("G-code origin (X0 Y0 Z0)"),
         }
     }
 
-    fn help(&self) -> String {
+    fn help(&self) -> Vec<String> {
         match self {
-            Field::Printable => t!("What the tool can work on: the bed of a printer (typically 220 × 220 × 220 mm), the table of a CNC, the area of a laser. Drawn as the solid frame of the schematic."),
-            Field::MarginMin => t!("How far the axis travels before the printable area, up to the end-stop at the minimum: to the left (X), to the front (Y), below (Z). Drawn as an arrow from the area to the end of the travel."),
-            Field::MarginMax => t!("How far the axis travels after the printable area: to the right (X), to the back (Y), above (Z). Drawn as an arrow from the area to the end of the travel."),
-            Field::Origin => t!("Where X0 Y0 Z0 of the G-code is, from the minimum corner of the printable area (left, front, bottom). 0, 0, 0: that corner, as the slicers expect; the center of the bed for a CNC working from the center."),
+            Field::HomeOffset => vec![
+                t!("Where the logical origin of the machine is, the point X0 Y0 Z0 of the G-code: its x, y, z from the world origin (the point the offset to origin leads to). Every Frame Units (FU) value is relative to it: the world center, the Z probe point. Drawn as a second x, y, z locator (x' y' z'), on the world origin when it is 0."),
+                t!("0: the logical origin is the world origin, the corner of the world size box. Applied at boot and by M502, settable at runtime with M206 and stored with M500."),
+            ],
+            Field::WorldSize => vec![
+                t!("The size of each axis in Frame Units (FU): the operating area, what the tool can work on (the bed of a printer, typically 220 × 220 × 220 mm, the table of a CNC, the area of a laser). Drawn as the solid frame of the schematic, from the world origin; the dashed box is the whole navigable world, from the homing point to the margin after the area."),
+            ],
+            Field::OffsetToOrigin => vec![
+                t!("The physical distance from the point of minimum travel of each axis (left, front, bottom), the homing point, where an end-stop at the minimum is, to the world origin (0, 0, 0 in world units, the corner of the world size box), in World Units. Drawn as a vector from the homing point to the x, y, z locator of the world origin."),
+                t!("0: the homing point is the world origin. Negative: the end-stop is before the world size box (an end-stop 17.3 mm to the left of the bed: -17.3)."),
+            ],
+            Field::WorldCenter => vec![
+                t!("Computed, read-only: the center of the bounding box of the operating area (the world size box), from the position of the home offset, the logical origin: half the world size minus the home offset. In Frame Units (FU)."),
+                t!("Used by the robot kinematics (anthropomorphic arm, the legs of a quadruped): the G-code coordinates are relative to it, so X0 Y0 Z0 is the tool at the center (the rest pose). Cartesian and Core-XY machines do not compute any position from it: the firmware only reports it at boot."),
+            ],
+            Field::MarginMax => vec![
+                t!("How far each axis may travel towards a coordinate beyond the world size: to the right (X), to the back (Y), above (Z). It will define the soft bounds; the firmware does not use it yet (the studio keeps it in the configuration). Drawn as an arrow from the area to the end of the travel."),
+            ],
         }
     }
 
     /// The side of each axis the field is on
     fn sides(&self) -> [Option<String>; 3] {
         match self {
-            Field::MarginMin => [Some(t!("left")), Some(t!("front")), Some(t!("bottom"))],
             Field::MarginMax => [Some(t!("right")), Some(t!("back")), Some(t!("top"))],
             _ => [None, None, None],
         }
     }
 
+    /// Computed, not edited (shown read-only)
+    fn read_only(&self) -> bool {
+        *self == Field::WorldCenter
+    }
+
     fn get(&self, l: &GeometryLayout) -> [f64; 3] {
         match self {
-            Field::Printable => l.printable,
-            Field::MarginMin => l.margin_min,
+            Field::HomeOffset => l.home_offset,
+            Field::WorldSize => l.world_size,
+            Field::OffsetToOrigin => l.homing_point,
+            // The center of the world size box, from the logical origin
+            Field::WorldCenter => l.box_center(),
             Field::MarginMax => l.margin_max,
-            Field::Origin => l.origin,
         }
     }
 
     fn set(&self, l: &mut GeometryLayout, axis: usize, v: f64) {
         match self {
-            Field::Printable => l.printable[axis] = v,
-            Field::MarginMin => l.margin_min[axis] = v,
+            Field::HomeOffset => l.home_offset[axis] = v,
+            Field::WorldSize => l.world_size[axis] = v,
+            Field::OffsetToOrigin => l.homing_point[axis] = v,
+            Field::WorldCenter => l.world_center[axis] = v,
             Field::MarginMax => l.margin_max[axis] = v,
-            Field::Origin => l.origin[axis] = v,
         }
     }
 }
@@ -87,14 +121,13 @@ fn layouts(studio: Studio) -> Option<(GeometryLayout, GeometryLayout, [bool; 3])
     studio.with_resolved(|r| (r.geometry_layout(), r.default_geometry_layout(), r.xyz()))
 }
 
-/// Applies a value: the layout with it, if valid (else the problems)
-fn apply(studio: Studio, field: Field, axis: usize, text: &str) -> Result<(), String> {
-    let value = parse_number(text.trim()).ok_or_else(|| t!("Not a number"))?;
+/// Applies a change of the layout, if valid (else the problems)
+fn update(studio: Studio, change: impl FnOnce(&mut GeometryLayout)) -> Result<(), String> {
     let (Some(catalog), Some(spec)) = (studio.catalog.get_untracked(), studio.spec.get_untracked()) else { return Ok(()) };
     let updated = {
         let r = spec.resolve(&catalog).map_err(|e| e.to_string())?;
         let mut layout = r.geometry_layout();
-        field.set(&mut layout, axis, value);
+        change(&mut layout);
         let problems = layout.problems(r.xyz());
         if !problems.is_empty() {
             return Err(problems.join(". "));
@@ -107,6 +140,12 @@ fn apply(studio: Studio, field: Field, axis: usize, text: &str) -> Result<(), St
     Ok(())
 }
 
+/// Applies a value
+fn apply(studio: Studio, field: Field, axis: usize, text: &str) -> Result<(), String> {
+    let value = parse_number(text.trim()).ok_or_else(|| t!("Not a number"))?;
+    update(studio, |l| field.set(l, axis, value))
+}
+
 #[component]
 pub fn GeometryEditor() -> impl IntoView {
     let studio = use_studio();
@@ -117,23 +156,19 @@ pub fn GeometryEditor() -> impl IntoView {
         .iter()
         .map(|i| view! { <div class=format!("mx-col col-{}", XYZ[*i])>{XYZ[*i].to_uppercase()}</div> })
         .collect_view();
-    let rows = [Field::Printable, Field::MarginMin, Field::MarginMax, Field::Origin]
-        .into_iter()
-        .map(|field| view! { <FieldRow field=field columns=columns.clone() /> })
-        .collect_view();
-    let derived = [
-        (geometry::WORLD_SIZE, t!("World size (travel)"), 0usize),
-        (geometry::HOMING_POINT, t!("Homing point (travel minimum)"), 1),
-        (geometry::WORLD_CENTER, t!("World center"), 2),
-    ]
-    .into_iter()
-    .map(|(name, label, which)| view! { <DerivedGeometryRow name=name label=label which=which columns=columns.clone() /> })
-    .collect_view();
+    // The home offset only when the build compiles it
+    let has_home_offset = studio.with_resolved(|r| r.params().iter().any(|p| p.name == geometry::HOME_OFFSET)).unwrap_or(false);
+    let rows = Field::ALL.into_iter().filter(|f| *f != Field::HomeOffset || has_home_offset).map(|field| view! { <FieldRow field=field columns=columns.clone() /> }).collect_view();
     view! {
         <div class="geometry-enu">
             <strong>{t!("Coordinates: ENU")}</strong>
             " "
-            {t!("(East, North, Up; right-handed), seen from the front of the machine: X+ to the right (east), Y+ away from you to the back (north), Z+ up. So the margins before the area are on the left (X), at the front (Y) and below (Z), the ones after it on the right, at the back and above. The end-stops are where the travel ends: at its minimum (left, front, bottom) unless X or Y homes towards the maximum (End-stops and homing).")}
+            {t!("(East, North, Up; right-handed), seen from the front of the machine: X+ to the right (east), Y+ away from you to the back (north), Z+ up. So the travel minimum is on the left (X), at the front (Y) and below (Z), and the margin after the area on the right, at the back and above. The end-stops are where the travel ends: at its minimum (left, front, bottom) unless X or Y homes towards the maximum (End-stops and homing).")}
+        </div>
+        <div class="geometry-enu">
+            <strong>{t!("Units: WU and FU")}</strong>
+            " "
+            {t!("A name ending in _WU is in World Units: a magnitude of the machine, not tied to any point (the world size, the offset to origin). One ending in _FU is in Frame Units: a coordinate relative to the logical origin X0 Y0 Z0, which the home offset places from the world origin (the world center, the probe offset, the Z probe point). Both in mm.")}
         </div>
         <div class="matrix-wrap">
             <div class="matrix" style=format!("--mx-n: {n}")>
@@ -143,7 +178,6 @@ pub fn GeometryEditor() -> impl IntoView {
                     <div></div>
                 </div>
                 {rows}
-                {derived}
             </div>
         </div>
     }
@@ -172,6 +206,14 @@ fn FieldRow(field: Field, columns: Vec<usize>) -> impl IntoView {
             let cell_changed = move || current().is_some_and(|(l, d, _)| (field.get(&l)[i] - field.get(&d)[i]).abs() > 1e-9);
             let side = sides[i].clone();
             let title = move || t!("{axis}: default {default} mm", axis = XYZ[i].to_uppercase(), default = default());
+            if field.read_only() {
+                return view! {
+                    <div class=format!("mx-cell mx-derived col-{}", XYZ[i]) id=format!("param-{name}-{}", XYZ[i]) title=t!("Computed: the center of the world size box, from the home offset")>
+                        {value}
+                    </div>
+                }
+                .into_any();
+            }
             view! {
                 <div class=format!("mx-cell col-{}", XYZ[i]) class:changed=cell_changed class:invalid=move || error.get().is_some()>
                     <input
@@ -192,8 +234,17 @@ fn FieldRow(field: Field, columns: Vec<usize>) -> impl IntoView {
                     {side.map(|s| view! { <span class="mx-side">{s}</span> })}
                 </div>
             }
+            .into_any()
         })
         .collect_view();
+    let badge = if !field.is_param() {
+        Some(view! { <span class="badge">{t!("studio only")}</span> }.into_any())
+    } else if field.read_only() {
+        Some(view! { <span class="badge">{t!("computed")}</span> }.into_any())
+    } else {
+        None
+    };
+    let env = field.is_param().then(|| view! { <code class="p-env">{name}</code> });
     view! {
         <div
             class="mx-row"
@@ -209,6 +260,7 @@ fn FieldRow(field: Field, columns: Vec<usize>) -> impl IntoView {
                     <span class="p-title">
                         <span class="p-name">{field.label()}</span>
                         <span class="unit-chip">"mm"</span>
+                        {badge}
                         <button
                             class="info-btn"
                             title=t!("Explain")
@@ -218,57 +270,13 @@ fn FieldRow(field: Field, columns: Vec<usize>) -> impl IntoView {
                             "i"
                         </button>
                     </span>
+                    {env}
                 </div>
             </div>
             {cells}
             <div></div>
         </div>
         {move || error.get().map(|e| view! { <div class="p-help p-error">{e}</div> })}
-        {move || open.get().then(|| view! { <div class="p-help"><p>{field.help()}</p></div> })}
-    }
-}
-
-/// A derived firmware parameter, read-only
-#[component]
-fn DerivedGeometryRow(name: &'static str, label: String, which: usize, columns: Vec<usize>) -> impl IntoView {
-    let studio = use_studio();
-    let values = move || {
-        layouts(studio).map(|(l, _, _)| match which {
-            0 => l.world_size(),
-            1 => l.homing_point(),
-            _ => l.world_center(),
-        })
-    };
-    let enter = move || studio.hot.set(Some(name.to_string()));
-    let leave = move || {
-        if studio.hot.with_untracked(|h| h.as_deref() == Some(name)) {
-            studio.hot.set(None);
-        }
-    };
-    let cells = columns
-        .iter()
-        .map(|&i| {
-            view! {
-                <div class=format!("mx-cell mx-derived col-{}", XYZ[i]) id=format!("param-{name}-{}", XYZ[i])>
-                    {move || values().map(|v| fmt(v[i])).unwrap_or_default()}
-                </div>
-            }
-        })
-        .collect_view();
-    view! {
-        <div class="mx-row mx-derived-row" id=format!("param-{name}") on:mouseenter=move |_| enter() on:mouseleave=move |_| leave()>
-            <div class="mx-label">
-                <div class="p-label">
-                    <span class="p-title">
-                        <span class="p-name">{label}</span>
-                        <span class="unit-chip">"mm"</span>
-                        <span class="badge">{t!("derived")}</span>
-                    </span>
-                    <code class="p-env">{name}</code>
-                </div>
-            </div>
-            {cells}
-            <div></div>
-        </div>
+        {move || open.get().then(|| view! { <div class="p-help">{field.help().into_iter().map(|p| view! { <p>{p}</p> }).collect_view()}</div> })}
     }
 }

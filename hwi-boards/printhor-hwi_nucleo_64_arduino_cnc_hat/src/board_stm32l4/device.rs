@@ -20,7 +20,7 @@ cfg_if::cfg_if! {
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "with-spi")] {
-        pub type Spi = embassy_stm32::spi::Spi<'static, embassy_stm32::mode::Async>;
+        pub type Spi = embassy_stm32::spi::Spi<'static, embassy_stm32::mode::Async, embassy_stm32::spi::mode::Master>;
     }
 }
 

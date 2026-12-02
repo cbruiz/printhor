@@ -10,6 +10,7 @@ use crate::app::{CodeBlock, use_studio};
 use crate::footprint_ui::FootprintBreakdown;
 use crate::{glue, storage};
 use crate::helper::{BuildRun, HelperCard};
+use crate::prebuilt::PrebuiltResult;
 use crate::pages::flash::SdImagePicker;
 use crate::pages::setup::BuildSetupGuide;
 use studio_core::spec::Shell;
@@ -141,6 +142,7 @@ pub fn ReviewPage() -> impl IntoView {
                     </select>
                 </label>
             </div>
+            <PrebuiltResult />
             <HelperCard />
             <BuildRun />
             <div class="backends">

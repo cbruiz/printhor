@@ -41,10 +41,12 @@ the constant:
 
   | Constant                        | Unit                       | Boards                             |
   |---------------------------------|----------------------------|------------------------------------|
-  | `DEFAULT_WORLD_SIZE_WU`         | world units (mm)           | all                                |
-  | `DEFAULT_WORLD_CENTER_WU`       | world units (mm)           | all                                |
-  | `DEFAULT_WORLD_HOMING_POINT_WU` | world units (mm)           | all (0 by default; SKR Mini E3 cartesian, anthropomorphic) |
-  | `DEFAULT_PROBE_OFFSET_WU`       | world units (mm)           | all (0 by default; SKR Mini E3 cartesian) |
+  | `DEFAULT_WORLD_SIZE_FU`         | world units (mm): the travel, the printable area | all             |
+  | `DEFAULT_WORLD_ORIGIN_WU` | world units (mm): the offset to origin, from the world origin to the homing point | all (0 by default; SKR Mini E3 cartesian, anthropomorphic) |
+  | `DEFAULT_WORLD_CENTER_FU`       | frame units (mm): the world center, by convention home offset + size / 2 | all |
+  | `DEFAULT_HOME_OFFSET_FU`        | frame units (mm): the default `M206`, where the world origin is in the frame | all (0 by default)          |
+  | `DEFAULT_PROBE_OFFSET_FU`       | frame units (mm): the default `M851` | all (0 by default; SKR Mini E3 cartesian) |
+  | `DEFAULT_Z_PROBE_POINT_FU`      | frame units (mm): where the probe homes Z | all with a probe (center of the travel by default) |
   | `HOMING_FEED_RATE_PS`           | units/s                    | all (none by default; SKR Mini E3 cartesian, SKR Pico) |
   | `DEFAULT_MAX_SPEED_PS`          | units/s                    | all                                |
   | `DEFAULT_MAX_ACCEL_PS`          | units/s²                   | all                                |
@@ -53,6 +55,11 @@ the constant:
   | `DEFAULT_MICRO_STEPS_PER_AXIS`  | micro-steps (integer)      | all                                |
   | `TRINAMIC_RUN_CURRENT_MA`       | mA RMS (integer)           | SKR Mini E3, SKR Pico              |
   | `SERVO_DIRECTION`               | ±1                         | anthropomorphic (native, Nucleo L476) |
+
+  The postfix of the geometry constants is their units: `_WU` (World Units) a magnitude of the
+  machine, not tied to any point; `_FU` (Frame Units) a coordinate relative to the frame origin
+  `X0 Y0 Z0` or its center. Both in the world unit magnitude (mm). See
+  [the coordinate system](../doc/COORDINATE_SYSTEM.md).
 
 - **Reals** (`hwa::make_real!(env = "NAME", ...)`): the variable `NAME`. E.g.
   `DEFAULT_TRAVEL_SPEED_PS` and `DEFAULT_CORNER_SPEED_CHANGE_PS` (all boards: 5 by default, 7 on the SKR Mini E3).

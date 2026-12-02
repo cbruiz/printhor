@@ -44,8 +44,13 @@ HOT_BED_THERM_BETA = "3950.0"
 # end-stops are head axes, also on Core-XY. Z is always homed downwards (end-stop or probe)
 #X_HOME_TO_MAX = "false"
 #Y_HOME_TO_MAX = "false"
-# The probe offset (M851 X Y Z) defaults to the board's DEFAULT_PROBE_OFFSET_WU, can be changed at
-# runtime and is stored with M500. The homing feed rates are the board's HOMING_FEED_RATE_PS
+# The probe offset (M851 X Y Z) defaults to the board's DEFAULT_PROBE_OFFSET_FU and the home offset
+# (M206 X Y Z) to DEFAULT_HOME_OFFSET_FU (0 by default, DEFAULT_HOME_OFFSET_FU_X...): both can be
+# changed at runtime and are stored with M500. The homing feed rates are the board's HOMING_FEED_RATE_PS
+# Units: _WU names are World Units (magnitudes of the machine: DEFAULT_WORLD_SIZE_FU, the travel, and
+# DEFAULT_WORLD_ORIGIN_WU, the offset to origin); _FU names are Frame Units (coordinates relative
+# to the frame origin X0 Y0 Z0: DEFAULT_WORLD_CENTER_FU, DEFAULT_HOME_OFFSET_FU, DEFAULT_PROBE_OFFSET_FU,
+# DEFAULT_Z_PROBE_POINT_FU). See doc/COORDINATE_SYSTEM.md
 
 ## Motor directions (INVERT_X_DIR...), on top of what the board does ##
 # Motors, not world axes: on Core-XY X is the motor A (X + Y) and Y the motor B (X - Y), see

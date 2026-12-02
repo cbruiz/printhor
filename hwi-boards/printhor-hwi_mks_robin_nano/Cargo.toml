@@ -44,6 +44,8 @@ with-i2c = ["printhor-hwa-common/with-i2c"]
 with-hot-end = ["printhor-hwa-common/with-hot-end"]
 with-hot-bed = ["printhor-hwa-common/with-hot-bed"]
 with-motion = ["printhor-hwa-common/with-motion"]
+# The motion on its own core: needs a second core (not on this MCU, see the compile_error! of the board)
+with-motion-core = ["printhor-hwa-common/with-motion-core"]
 with-motion-broadcast = ["printhor-hwa-common/with-motion-broadcast"]
 with-motion-stepper = []
 with-motion-cartessian-kinematics = ["printhor-hwa-common/with-motion-cartessian-kinematics"]

@@ -97,6 +97,21 @@ fn text(at: P3, text: impl Into<String>, anchor: &'static str) -> Shape {
     Shape::Text { at, text: text.into(), anchor, dy: 0.35 }
 }
 
+/// The 12 edges of a box, split: the 9 on a face of the minimum side (x, y or z at the minimum),
+/// and the 3 that meet at the maximum corner
+fn box_edges_split(min: P3, max: P3, is_dashed: bool) -> (Vec<Shape>, Vec<Shape>) {
+    let c = |i: usize| [if i & 1 == 0 { min[0] } else { max[0] }, if i & 2 == 0 { min[1] } else { max[1] }, if i & 4 == 0 { min[2] } else { max[2] }];
+    let pairs = [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)];
+    let (mut lo, mut hi) = (Vec::new(), Vec::new());
+    for (a, b) in pairs {
+        // The axes the edge does not run along, and whether it sits at their maximum
+        let fixed = !(a ^ b) & 7;
+        let edge = Shape::Line { a: c(a), b: c(b), dashed: is_dashed };
+        if a & fixed == fixed { hi.push(edge) } else { lo.push(edge) }
+    }
+    (lo, hi)
+}
+
 /// The 12 edges of a box
 fn box_edges(min: P3, max: P3, is_dashed: bool) -> Vec<Shape> {
     let c = |i: usize| [if i & 1 == 0 { min[0] } else { max[0] }, if i & 2 == 0 { min[1] } else { max[1] }, if i & 4 == 0 { min[2] } else { max[2] }];
@@ -165,9 +180,18 @@ struct Scene {
 /// Every part of the drawing of a machine
 fn scene(g: &MachineGeometry) -> Scene {
     let mut items = Vec::new();
-    let min = g.min;
-    let max = g.max();
     let size = g.size;
+    // World coordinates: the world origin, (0, 0, 0) in world units, where the offset to origin
+    // points to. The world size box (the operating area) is drawn from it, the homing point (the
+    // end-stops at the minimum) is at the offset to origin, and the logical origin (X0 Y0 Z0 of the
+    // G-code, the origin of every Frame Units value) at the home offset
+    let world_origin: P3 = [0.0; 3];
+    let logical_origin = g.home_offset;
+    let fu = |p: P3| -> P3 { std::array::from_fn(|i| logical_origin[i] + p[i]) };
+    let min = world_origin;
+    let max = g.max();
+    let homing: P3 = std::array::from_fn(|i| world_origin[i] + g.min[i]);
+    let endstop = |axis: usize| g.endstop(axis);
     let robot = g.kinematics == Kinematics::Anthropomorphic;
     let purpose = g.purpose.unwrap_or(Purpose::Fdm);
     let l = size[0].max(size[1]).max(size[2]).max(1.0);
@@ -183,24 +207,20 @@ fn scene(g: &MachineGeometry) -> Scene {
     };
     let offsets_panel = || Route::section(Step::Parameters, "offsets");
     let geometry_panel = || Route::section(Step::Parameters, "geometry");
-    // The printable area inside the travel (a machine with a known size; a robot works in joint
-    // space): the bed, a solid frame, and the margins up to the end of the travel
+    // The operating area is the world size box, from the world origin, of a machine with a known
+    // size (a robot works in joint space): the bed, a solid frame, and the margins after it (the
+    // soft bounds)
     let layout = g.layout;
     let show_layout = !robot && !delta && (0..3).all(|i| !g.axes[i] || g.size_known[i]);
-    let (pmin, pmax) = if show_layout {
-        let lo = layout.printable_min();
-        (lo, [lo[0] + layout.printable[0], lo[1] + layout.printable[1], lo[2] + layout.printable[2]])
-    } else {
-        (min, max)
-    };
+    let (pmin, pmax) = (min, max);
     let pmid = [(pmin[0] + pmax[0]) / 2.0, (pmin[1] + pmax[1]) / 2.0];
-    let printable_target = || if show_layout { Some(Target::param(geometry::PRINTABLE, None)) } else { Some(Target::param(targets::WORLD_SIZE, None)) };
+    let printable_target = || Some(Target::param(targets::WORLD_SIZE, None));
 
     // --- The bed (or the ground of a robot), with its grid
     let size_target = Some(Target::param(targets::WORLD_SIZE, None));
     let (bed_class, bed_title) = match (robot, purpose) {
         (true, _) => ("sx-ground", t!("Ground: the walking area")),
-        (_, Purpose::Fdm) => ("sx-bed sx-bed-heated", t!("Heated bed: the printable area (world size X × Y)")),
+        (_, Purpose::Fdm) => ("sx-bed sx-bed-heated", t!("Heated bed: the operating area (world size X × Y)")),
         (_, Purpose::Cnc) => ("sx-bed sx-bed-spoil", t!("Work table: the machinable area (world size X × Y)")),
         (_, Purpose::Laser) => ("sx-bed sx-bed-honeycomb", t!("Honeycomb bed: the engraving area (world size X × Y)")),
         (_, Purpose::Robot) => ("sx-ground", t!("Ground")),
@@ -215,15 +235,18 @@ fn scene(g: &MachineGeometry) -> Scene {
             points: vec![[lo[0], lo[1], lo[2]], [hi[0], lo[1], lo[2]], [hi[0], hi[1], lo[2]], [lo[0], hi[1], lo[2]]],
             class: "sx-fill",
         });
+        // The grid of the plate starts at the world origin (the home offset): its lines are at
+        // whole steps of world coordinates, whatever the home offset
         let step = grid_step((hi[0] - lo[0]).max(hi[1] - lo[1]));
-        let mut x = (lo[0] / step).ceil() * step;
+        let grid_origin = logical_origin;
+        let mut x = grid_origin[0] + ((lo[0] - grid_origin[0]) / step).ceil() * step;
         while x < hi[0] - 1e-6 {
             if x > lo[0] + 1e-6 {
                 bed.shapes.push(Shape::Line { a: [x, lo[1], lo[2]], b: [x, hi[1], lo[2]], dashed: false });
             }
             x += step;
         }
-        let mut y = (lo[1] / step).ceil() * step;
+        let mut y = grid_origin[1] + ((lo[1] - grid_origin[1]) / step).ceil() * step;
         while y < hi[1] - 1e-6 {
             if y > lo[1] + 1e-6 {
                 bed.shapes.push(Shape::Line { a: [lo[0], y, lo[2]], b: [hi[0], y, lo[2]], dashed: false });
@@ -233,11 +256,20 @@ fn scene(g: &MachineGeometry) -> Scene {
     }
     items.push(bed);
 
-    // --- The working volume
+    // --- The navigable world: the operating area plus the margins, from the homing point (the
+    // minimum of x, y, z) to the world size plus the margin after the area. Dashed; its edges on
+    // the minimum side lead to the offset to origin, the others to the margin after the area
+    let soft_max: P3 = if show_layout { std::array::from_fn(|i| max[i] + layout.margin_max[i].max(0.0)) } else { max };
+    let travel_min: P3 = std::array::from_fn(|i| homing[i].min(min[i]));
     let mut volume = Item::new(
         "sx-volume",
-        t!("Travel of the axes: {x} × {y} × {z} mm (world size: printable area plus margins)", x = fmt_mm(size[0]), y = fmt_mm(size[1]), z = fmt_mm(size[2])),
-        size_target.clone(),
+        t!("Navigable world, from the homing point: the world size {x} × {y} × {z} mm (the operating area) plus the margins. This side: the offset to origin", x = fmt_mm(size[0]), y = fmt_mm(size[1]), z = fmt_mm(size[2])),
+        Some(param_or(targets::HOMING_POINT, None, geometry_panel())),
+    );
+    let mut volume_max = Item::new(
+        "sx-volume",
+        t!("Navigable world, up to the world size plus the margin after the area (soft bounds). This side: the margin after the area"),
+        Some(Target::param(geometry::MARGIN_MAX, None)),
     );
     if delta {
         let top = circle_points([mid[0], mid[1], max[2]], bed_r, 48);
@@ -250,16 +282,19 @@ fn scene(g: &MachineGeometry) -> Scene {
             volume.shapes.push(dashed([p[0], p[1], min[2]], [p[0], p[1], max[2]]));
         }
     } else if g.axes[2] && size[2] > 0.0 {
-        volume.shapes.extend(box_edges(min, max, true));
+        let (lo, hi) = box_edges_split(travel_min, soft_max, true);
+        volume.shapes.extend(lo);
+        volume_max.shapes.extend(hi);
     }
     items.push(volume);
+    items.push(volume_max);
 
     if show_layout {
-        // --- The printable area: a solid frame
-        let p = layout.printable;
+        // --- The operating area (the travel): a solid frame
+        let p = size;
         let mut frame = Item::new(
             "sx-printable",
-            t!("Printable area: {x} × {y} × {z} mm", x = fmt_mm(p[0]), y = fmt_mm(p[1]), z = fmt_mm(p[2])),
+            t!("Operating area: {x} × {y} × {z} mm", x = fmt_mm(p[0]), y = fmt_mm(p[1]), z = fmt_mm(p[2])),
             printable_target(),
         );
         if g.axes[2] && p[2] > 0.0 {
@@ -269,33 +304,30 @@ fn scene(g: &MachineGeometry) -> Scene {
         }
         items.push(frame);
 
-        // --- The margins: an arrow from the printable area to the end of the travel, away from the
-        // origin, the axes, the end-stops and the dimensions: X across the back face at mid height,
-        // Y along the top right edge, Z on the back right post
-        let sides_min = [t!("left"), t!("front"), t!("bottom")];
+        // --- The margins after the area (soft bounds): an arrow from the operating area to the end
+        // of the soft travel, away from the origin, the axes, the end-stops and the dimensions: X
+        // across the back face at mid height, Y along the top right edge, Z on the back right post
         let sides_max = [t!("right"), t!("back"), t!("top")];
         for axis in (0..3).filter(|i| g.axes[*i]) {
-            for (is_max, value) in [(false, layout.margin_min[axis]), (true, layout.margin_max[axis])] {
-                if value <= 1e-9 {
-                    continue;
-                }
-                let mut at = match axis {
-                    0 => [0.0, pmax[1], (pmin[2] + pmax[2]) / 2.0],
-                    1 => [pmax[0], 0.0, pmax[2]],
-                    _ => [pmax[0], pmax[1], 0.0],
-                };
-                let mut from = at;
-                from[axis] = if is_max { pmax[axis] } else { pmin[axis] };
-                at[axis] = if is_max { max[axis] } else { min[axis] };
-                let side = if is_max { sides_max[axis].clone() } else { sides_min[axis].clone() };
-                let input = if is_max { geometry::MARGIN_MAX } else { geometry::MARGIN_MIN };
-                let title = t!("{axis} margin ({side}): {value} mm beyond the printable area", axis = XYZ[axis].to_uppercase(), side = side.clone(), value = fmt_mm(value));
-                let label_at = [(from[0] + at[0]) / 2.0, (from[1] + at[1]) / 2.0, (from[2] + at[2]) / 2.0 + 0.025 * l];
-                items.push(
-                    Item::new("sx-margin", title, Some(Target::param(input, Some(XYZ[axis]))))
-                        .with([Shape::Arrow { a: from, b: at }, text(label_at, format!("{side} {}", fmt_mm(value)), "middle")]),
-                );
+            let value = layout.margin_max[axis];
+            if value <= 1e-9 {
+                continue;
             }
+            let mut at = match axis {
+                0 => [pmin[0], pmax[1], (pmin[2] + pmax[2]) / 2.0],
+                1 => [pmax[0], pmin[1], pmax[2]],
+                _ => [pmax[0], pmax[1], pmin[2]],
+            };
+            let mut from = at;
+            from[axis] = pmax[axis];
+            at[axis] = pmax[axis] + value;
+            let side = sides_max[axis].clone();
+            let title = t!("{axis} margin after the area ({side}): {value} mm beyond the world size (soft bounds, not used by the firmware yet)", axis = XYZ[axis].to_uppercase(), side = side.clone(), value = fmt_mm(value));
+            let label_at = [(from[0] + at[0]) / 2.0, (from[1] + at[1]) / 2.0, (from[2] + at[2]) / 2.0 + 0.025 * l];
+            items.push(
+                Item::new("sx-margin", title, Some(Target::param(geometry::MARGIN_MAX, Some(XYZ[axis]))))
+                    .with([Shape::Arrow { a: from, b: at }, text(label_at, format!("{side} {}", fmt_mm(value)), "middle")]),
+            );
         }
     }
 
@@ -474,6 +506,24 @@ fn scene(g: &MachineGeometry) -> Scene {
     if let (Some(o), false) = (g.probe_offset, robot) {
         let p = add(tip, o);
         let s = l;
+        // The offsets first: the probe drawn over them takes the clicks on its body
+        let corner_x = [p[0], tip[1], tip[2]];
+        let corner_y = [p[0], p[1], tip[2]];
+        for (axis, a, b, value) in [(0, tip, corner_x, o[0]), (1, corner_x, corner_y, o[1]), (2, corner_y, p, o[2])] {
+            if value.abs() < 1e-9 {
+                continue;
+            }
+            let title = t!("Tool to probe offset {axis}: {value} mm", axis = XYZ[axis].to_uppercase(), value = fmt_mm(value));
+            let target = Some(param_or(targets::PROBE_OFFSET, Some(XYZ[axis]), offsets_panel()));
+            items.push(Item::new("sx-offset", title.clone(), target.clone()).with([dashed(a, b)]));
+            // Its value, once zoomed in enough to read it
+            let label_at = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0];
+            items.push(
+                Item::new("sx-offset", title, target)
+                    .with([text(label_at, format!("\u{394}{} {}", XYZ[axis], fmt_mm(value)), "start")])
+                    .shown_from_zoom(2.0),
+            );
+        }
         items.push(
             Item::new(
                 "sx-probe",
@@ -493,28 +543,11 @@ fn scene(g: &MachineGeometry) -> Scene {
                 .with([text([p[0] + 0.03 * s, p[1], p[2] + 0.05 * s], t!("probe {x} / {y} / {z}", x = fmt_mm(o[0]), y = fmt_mm(o[1]), z = fmt_mm(o[2])), "start")])
                 .hidden_from_zoom(2.0),
         );
-        let corner_x = [p[0], tip[1], tip[2]];
-        let corner_y = [p[0], p[1], tip[2]];
-        for (axis, a, b, value) in [(0, tip, corner_x, o[0]), (1, corner_x, corner_y, o[1]), (2, corner_y, p, o[2])] {
-            if value.abs() < 1e-9 {
-                continue;
-            }
-            let title = t!("Tool to probe offset {axis}: {value} mm", axis = XYZ[axis].to_uppercase(), value = fmt_mm(value));
-            let target = Some(param_or(targets::PROBE_OFFSET, Some(XYZ[axis]), offsets_panel()));
-            items.push(Item::new("sx-offset", title.clone(), target.clone()).with([dashed(a, b)]));
-            // Its value, once zoomed in enough to read it
-            let label_at = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0];
-            items.push(
-                Item::new("sx-offset", title, target)
-                    .with([text(label_at, format!("\u{394}{} {}", XYZ[axis], fmt_mm(value)), "start")])
-                    .shown_from_zoom(2.0),
-            );
-        }
     }
 
     // --- The Z probe point: where the probe touches the bed to home Z
     if let (Some(zp), false) = (g.z_probe_point, robot) {
-        let at = [zp[0], zp[1], pmin[2]];
+        let at = fu([zp[0], zp[1], pmin[2] - logical_origin[2]]);
         let r = 0.03 * l;
         items.push(
             Item::new(
@@ -538,7 +571,7 @@ fn scene(g: &MachineGeometry) -> Scene {
         let top = if g.axes[2] && size[2] > 0.0 { max[2] } else { min[2] };
         let out = |is_max: bool| if is_max { e * 0.6 } else { -e * 0.6 };
         if g.axes[0] {
-            let at = [g.endstop(0) + out(g.endstop_max[0]), max[1], top];
+            let at = [endstop(0) + out(g.endstop_max[0]), max[1], top];
             let word = if g.endstop_max[0] { "max" } else { "min" };
             items.push(
                 Item::new("sx-endstop", if g.endstop_max[0] { t!("X end-stop at the maximum (click to switch)") } else { t!("X end-stop at the minimum (click to switch)") }, Some(param_or(targets::X_HOME_TO_MAX, Some("x"), Route::section(Step::Parameters, "homing"))))
@@ -547,7 +580,7 @@ fn scene(g: &MachineGeometry) -> Scene {
             );
         }
         if g.axes[1] {
-            let at = [min[0], g.endstop(1) + out(g.endstop_max[1]), top];
+            let at = [min[0], endstop(1) + out(g.endstop_max[1]), top];
             let word = if g.endstop_max[1] { "max" } else { "min" };
             items.push(
                 Item::new("sx-endstop", if g.endstop_max[1] { t!("Y end-stop at the maximum (click to switch)") } else { t!("Y end-stop at the minimum (click to switch)") }, Some(param_or(targets::Y_HOME_TO_MAX, Some("y"), Route::section(Step::Parameters, "homing"))))
@@ -556,7 +589,7 @@ fn scene(g: &MachineGeometry) -> Scene {
             );
         }
         if g.axes[2] {
-            let at = [min[0] - e * 0.6, max[1] + e * 0.6, min[2] + e * 0.6];
+            let at = [min[0] - e * 0.6, max[1] + e * 0.6, homing[2] + e * 0.6];
             let title = if g.probe_offset.is_some() {
                 t!("Z end-stop: the probe, at the minimum (homing and probing)")
             } else {
@@ -570,38 +603,67 @@ fn scene(g: &MachineGeometry) -> Scene {
         }
     }
 
-    // --- The homing point (travel minimum) when it is not the origin
-    let origin = [0.0, 0.0, 0.0];
-    if min.iter().any(|v| v.abs() > 1e-9) {
+    // --- The logical origin (X0 Y0 Z0 of the G-code): a locator x, y, z at the home offset, from
+    // the world origin (on it when the home offset is 0)
+    let origin = world_origin;
+    let home_offset = g.home_offset;
+    {
+        let len = 0.12 * l;
+        let mut locator = Item::new(
+            "sx-logical-origin",
+            t!("Logical origin (X0 Y0 Z0 of the G-code, the origin of the Frame Units values), placed by the home offset from the world origin: X {x} Y {y} Z {z}", x = fmt_mm(home_offset[0]), y = fmt_mm(home_offset[1]), z = fmt_mm(home_offset[2])),
+            Some(param_or(targets::HOME_OFFSET, None, geometry_panel())),
+        );
+        for i in (0..3).filter(|i| g.axes[*i]) {
+            let mut tip = logical_origin;
+            tip[i] += len;
+            locator.shapes.push(Shape::Arrow { a: logical_origin, b: tip });
+            let mut label = logical_origin;
+            label[i] += len * 1.25;
+            locator.shapes.push(text(label, format!("{}'", XYZ[i]), "middle"));
+        }
+        locator.shapes.push(Shape::Dot { at: logical_origin, radius: 0.26 });
+        if home_offset.iter().any(|v| v.abs() > 1e-9) {
+            locator.shapes.push(dashed(origin, logical_origin));
+        }
+        items.push(locator);
+    }
+
+    // --- The offset to origin: a vector from the homing point to the world origin
+    if g.min.iter().any(|v| v.abs() > 1e-9) {
         items.push(
             Item::new(
                 "sx-homing",
-                t!("Travel minimum (homing point, where the end-stops at the minimum are): X {x} Y {y} Z {z}", x = fmt_mm(min[0]), y = fmt_mm(min[1]), z = fmt_mm(min[2])),
+                t!("Offset to origin, from the homing point (where the end-stops at the minimum are) to the world origin: X {x} Y {y} Z {z}", x = fmt_mm(g.min[0]), y = fmt_mm(g.min[1]), z = fmt_mm(g.min[2])),
                 Some(param_or(targets::HOMING_POINT, None, geometry_panel())),
             )
-            .with([dashed(origin, min), Shape::Dot { at: min, radius: 0.25 }]),
+            .with([Shape::Arrow { a: homing, b: world_origin }, Shape::Dot { at: homing, radius: 0.25 }]),
         );
     }
 
-    // --- The world center
-    let center = [g.center[0], g.center[1], min[2]];
+    // --- The world center: a frame coordinate (by convention, the center of the world size box);
+    // an axis the build does not have, at the middle of the box
+    // (computed on a machine with a operating area: the center of the world size box)
+    let center_fu: P3 = if show_layout { layout.box_center() } else { g.center };
+    let center: P3 = std::array::from_fn(|i| if g.axes[i] { logical_origin[i] + center_fu[i] } else { min[i] + size[i] / 2.0 });
     let c = 0.035 * l;
     items.push(
         Item::new(
             "sx-center",
-            t!("World center: X {x} Y {y} Z {z}", x = fmt_mm(g.center[0]), y = fmt_mm(g.center[1]), z = fmt_mm(g.center[2])),
+            t!("World center: X {x} Y {y} Z {z}", x = fmt_mm(center_fu[0]), y = fmt_mm(center_fu[1]), z = fmt_mm(center_fu[2])),
             Some(param_or(targets::WORLD_CENTER, None, geometry_panel())),
         )
         .with([
             line(add(center, [-c, 0.0, 0.0]), add(center, [c, 0.0, 0.0])),
             line(add(center, [0.0, -c, 0.0]), add(center, [0.0, c, 0.0])),
+            line(add(center, [0.0, 0.0, -c]), add(center, [0.0, 0.0, c])),
             Shape::Dot { at: center, radius: 0.18 },
         ]),
     );
 
     // --- Dimensions
     if !robot {
-        // The printable area (the travel of a machine without one)
+        // The operating area (the travel of a machine without one)
         let (lo, hi) = (pmin, pmax);
         let dim = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
         let dims: [(usize, P3, P3, P3, &str); 3] = [
@@ -623,11 +685,11 @@ fn scene(g: &MachineGeometry) -> Scene {
                 Item::new(
                     "sx-dimension",
                     if show_layout {
-                        t!("{axis} printable area: {value}", axis = XYZ[axis].to_uppercase(), value = value)
+                        t!("{axis} operating area: {value}", axis = XYZ[axis].to_uppercase(), value = value)
                     } else {
                         t!("{axis} travel (world size): {value}", axis = XYZ[axis].to_uppercase(), value = value)
                     },
-                    Some(if show_layout { Target::param(geometry::PRINTABLE, Some(XYZ[axis])) } else { Target::param(targets::WORLD_SIZE, Some(XYZ[axis])) }),
+                    Some(Target::param(targets::WORLD_SIZE, Some(XYZ[axis]))),
                 )
                 .with([line(a, b), tick(a), tick(b), text(label_at, format!("{} {value}", XYZ[axis].to_uppercase()), anchor)]),
             );
@@ -664,8 +726,8 @@ fn scene(g: &MachineGeometry) -> Scene {
     items.push(
         Item::new(
             "sx-origin",
-            t!("G-code origin (X0 Y0 Z0). ENU: X+ right, Y+ back, Z+ up, seen from the front"),
-            Some(if show_layout { Target::param(geometry::ORIGIN, None) } else { param_or(targets::HOMING_POINT, None, geometry_panel()) }),
+            t!("World origin (0, 0, 0 in world units), where the offset to origin points to. ENU: X+ right, Y+ back, Z+ up, seen from the front"),
+            Some(param_or(targets::HOMING_POINT, None, geometry_panel())),
         )
             .with([Shape::Dot { at: origin, radius: 0.32 }, Shape::Text { at: origin, text: "0".into(), anchor: "end", dy: 1.3 }]),
     );
