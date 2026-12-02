@@ -5732,9 +5732,19 @@ pub async fn task_integration(
             run!(g.as_str());
             let path = step_trace::stop();
             g.clear();
+            // The trace has the steps of the motors. The size of the cube is measured on the head:
+            // on Core-XY the motors are A = X + Y and B = X - Y, so the head is doubled there
+            // (2X = A + B, 2Y = A - B, see `simulation::head_position`)
+            #[cfg(feature = "with-motion-core-xy-kinematics")]
+            let (path, scale) = (
+                path.iter().map(|p| [p[0] + p[1], p[0] - p[1], p[2]]).collect::<std::vec::Vec<_>>(),
+                2,
+            );
+            #[cfg(not(feature = "with-motion-core-xy-kinematics"))]
+            let scale = 1;
             let extent = |i: usize| {
                 let (lo, hi) = path.iter().fold((i64::MAX, i64::MIN), |(lo, hi), p| (lo.min(p[i]), hi.max(p[i])));
-                hi - lo
+                (hi - lo) / scale
             };
             let size = [extent(0), extent(1)];
             let nominal = [(side * spm[0]).round() as i64, (side * spm[1]).round() as i64];

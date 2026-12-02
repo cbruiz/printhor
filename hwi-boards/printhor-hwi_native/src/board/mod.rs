@@ -152,7 +152,7 @@ impl hwa::HwiContract for Contract {
                     };
                     /// Default max speed in physical units by second
                     const DEFAULT_TRAVEL_SPEED_PS: hwa::math::Real = const {
-                        hwa::make_real!(env = "DEFAULT_TRAVEL_SPEED_PS", 600.0)
+                        hwa::make_real!(env = "DEFAULT_TRAVEL_SPEED_PS", 300.0)
                     };
 
                     /// Default units per workspace unit
@@ -223,7 +223,7 @@ impl hwa::HwiContract for Contract {
                     };
                     /// Default max speed in physical units by second
                     const DEFAULT_TRAVEL_SPEED_PS: hwa::math::Real = const {
-                        hwa::make_real!(env = "DEFAULT_TRAVEL_SPEED_PS", 600.0)
+                        hwa::make_real!(env = "DEFAULT_TRAVEL_SPEED_PS", 300.0)
                     };
 
                     const DEFAULT_UNITS_PER_WU: hwa::math::TVector<hwa::math::Real> = const {
