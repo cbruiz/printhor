@@ -8,12 +8,18 @@
 #   NAME.json   the same metadata for the index of published builds
 #
 # Usage: tools/cicd_build_firmware.sh firmwares/<name>.conf [output dir]
+#        tools/cicd_build_firmware.sh --channel <branch>   prints the channel of a branch, or `none`
 #
-# VERSION is the version of the printhor crate. The channel (suffix) follows the git branch:
-# a branch containing `/beta/` → `-beta`, one containing `/release/` → final (no suffix), one
-# containing `/dev` → `-dev` (checked in this order). Any other branch (`main` included) builds as
-# `-dev`, but the workflow publishes nothing from it. The branch is FIRMWARE_BRANCH, else the one
-# GitHub Actions builds, else the checked out one. CHANNEL=final|beta|dev forces the channel.
+# VERSION is the version of the printhor crate. The channel (suffix) follows the git branch, by a
+# segment of its name (checked in this order):
+#
+#   `beta`          (`beta/0.0.6`, `cbruiz/beta/0.0.6`)        → beta, `-beta`
+#   `release`       (`release/0.0.6`, `cbruiz/release/0.0.6`)  → final, no suffix
+#   `dev`, `dev-…`  (`dev/0.0.5`, `cbruiz/dev`, `x/dev-motion`) → dev, `-dev`
+#
+# Only those branches publish (the workflows ask `--channel`). Any other branch (`main` included)
+# builds as `-dev`, unpublished. The branch is FIRMWARE_BRANCH, else the one GitHub Actions builds,
+# else the checked out one. CHANNEL=final|beta|dev forces the channel.
 #
 # The .conf file holds one KEY=VALUE per line (no quotes, `#` comments). FRAME, BOARD (the board id
 # of Printhor Studio), TARGET, PROFILE (default release-opt) and FEATURES describe the build; every
@@ -24,6 +30,23 @@
 # The images are extracted with rust-objcopy (cargo-binutils) when installed, or else with the
 # llvm-objcopy of the llvm-tools component (`rustup component add llvm-tools`).
 set -euo pipefail
+
+# The channel of a branch: final, beta, dev, or none (a branch that publishes nothing)
+channel_of() {
+    if [[ $1 =~ (^|/)beta(/|$) ]]; then
+        echo beta
+    elif [[ $1 =~ (^|/)release(/|$) ]]; then
+        echo final
+    elif [[ $1 =~ (^|/)dev(/|-|$) ]]; then
+        echo dev
+    else
+        echo none
+    fi
+}
+if [ "${1:-}" = --channel ]; then
+    channel_of "${2:?usage: $0 --channel <branch>}"
+    exit 0
+fi
 
 conf=${1:?usage: $0 firmwares/<name>.conf [output dir]}
 out_dir=${2:-dist}
@@ -81,11 +104,9 @@ if [ -z "$branch" ] && [ "${GITHUB_REF_TYPE:-}" = branch ]; then
 fi
 [ -n "$branch" ] || branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)
 if [ -z "${CHANNEL:-}" ]; then
-    case $branch in
-        */beta/*) CHANNEL=beta ;;
-        */release/*) CHANNEL=final ;;
-        *) CHANNEL=dev ;;
-    esac
+    CHANNEL=$(channel_of "$branch")
+    # Not a publishing branch: a development build (the workflows publish nothing from it)
+    [ "$CHANNEL" = none ] && CHANNEL=dev
 fi
 case $CHANNEL in
     final) suffix= ;;

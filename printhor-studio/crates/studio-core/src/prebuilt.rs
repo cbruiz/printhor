@@ -18,8 +18,8 @@ use crate::spec::{AUTOMATIC_FEATURES, BuildSpec, CargoProfile, parse_number, pro
 /// Where the builds are published: the `firmware-builds` branch, as raw files (served with CORS)
 pub const PUBLISH_BASE_URL: &str = "https://raw.githubusercontent.com/cbruiz/printhor/firmware-builds/";
 
-/// The release channel of a build, from the branch it was built from: a branch with `/beta/` →
-/// beta, one with `/release/` → final, one with `/dev` → dev
+/// The release channel of a build, from a segment of the branch it was built from: `beta` → beta,
+/// `release` → final, `dev` or `dev-…` → dev (`tools/cicd_build_firmware.sh --channel`)
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum Channel {

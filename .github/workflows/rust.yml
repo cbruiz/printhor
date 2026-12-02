@@ -1,10 +1,12 @@
 name: CI
 
+# `main` and the publishing branches (dev, beta, release: see releasing.md), on a push and as the
+# base of a pull request. The globs cover a segment of the name (`dev/0.0.5`, `cbruiz/beta/0.0.6`)
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "dev", "dev/**", "dev-**", "**/dev", "**/dev/**", "**/dev-**", "beta", "beta/**", "**/beta", "**/beta/**", "release", "release/**", "**/release", "**/release/**" ]
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main", "dev", "dev/**", "dev-**", "**/dev", "**/dev/**", "**/dev-**", "beta", "beta/**", "**/beta", "**/beta/**", "release", "release/**", "**/release", "**/release/**" ]
   # Allows running the workflow manually from the Actions tab
   workflow_dispatch:
 

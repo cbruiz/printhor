@@ -10,8 +10,9 @@ Each `*.conf` file here describes one compiled firmware. The
   parameters and the full command line that reproduces it (Studio rebuilds its configuration from it);
 - `.json`: its entry in the index of published builds.
 
-The channel follows the branch (`/beta/` → beta, `/release/` → final, `/dev` → dev; no other branch,
-`main` included, publishes), and the builds are
+The channel follows a segment of the branch name (`beta/0.0.6` → beta, `release/0.0.6` → final,
+`dev/0.0.5` → dev; no other branch, `main` included, publishes; the rule:
+`tools/cicd_build_firmware.sh --channel <branch>`), and the builds are
 published to the `firmware-builds` branch, where Printhor Studio finds them ("Use a prebuilt
 firmware"). The whole process: [releasing.md](../releasing.md).
 

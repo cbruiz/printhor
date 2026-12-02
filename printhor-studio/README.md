@@ -23,13 +23,13 @@ The plan, the decisions and the progress are tracked in `../assistant_plan.md` (
 
 | Channel | Address | Built from |
 |---------|---------|------------|
-| Stable | <https://cbruiz.github.io/printhor/studio/> | the newest release branch (`…/release/<version>`) |
-| Beta | <https://cbruiz.github.io/printhor/studio/beta/> | the newest beta branch (`…/beta/<version>`) |
+| Stable | <https://cbruiz.github.io/printhor/studio/> | the newest release branch (`release/<version>`) |
+| Beta | <https://cbruiz.github.io/printhor/studio/beta/> | the newest beta branch (`beta/<version>`) |
 
 Both are published to GitHub Pages by `.github/workflows/studio-pages.yml` on every change of the
 studio in a release or beta branch, with the same branch scheme as the prebuilt firmwares (see
 [releasing.md](../releasing.md)): the newest branch of each is the highest version in its name.
-`main` and the `…/dev` branches publish nothing. Nothing else is hosted: there is no server of ours and no analytics.
+`main` and the dev branches publish nothing. Nothing else is hosted: there is no server of ours and no analytics.
 Configurations stay in the browser, and the firmware is built on your own computer by the local
 helper (below), which the hosted app reaches at `http://127.0.0.1:7878`. The helper allows the hosted
 app by default; it still needs its token.
@@ -221,8 +221,8 @@ git clone --recursive https://github.com/cbruiz/printhor
 cd printhor/printhor-studio
 ```
 
-Keep it up to date with `git pull` (the hosted stable app follows the newest `…/release/<version>`
-branch, the beta the newest `…/beta/<version>`: `git checkout` the one matching the app in use). If the app and the helper speak different protocols, the app says which one
+Keep it up to date with `git pull` (the hosted stable app follows the newest `release/<version>`
+branch, the beta the newest `beta/<version>`: `git checkout` the one matching the app in use). If the app and the helper speak different protocols, the app says which one
 to update.
 
 Start it from this directory, then paste the token it prints in "Review & build → Local helper":

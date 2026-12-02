@@ -1,8 +1,9 @@
 # Compiled firmwares: one job per build description in firmwares/*.conf (see firmwares/README.md).
 #
 # Each job builds <FRAME>-<BOARD>-<VERSION>[-beta|-dev] (.bin, .elf, .txt, .json) and leaves them as
-# an artifact of the run. The channel follows the branch: one containing `/beta/` → beta, one
-# containing `/release/` → final (no suffix), one containing `/dev` → dev.
+# an artifact of the run. The channel follows a segment of the branch name (`tools/cicd_build_firmware.sh
+# --channel`, the single rule): `beta` → beta, `release` → final (no suffix), `dev` or `dev-…` → dev
+# (`beta/0.0.6`, `cbruiz/release/0.0.6`, `dev/0.0.5`, `cbruiz/dev-motion`).
 #
 # Only those branches publish: on a push to one (or a manual run on one), the files are also published to the
 # `firmware-builds` branch, under <channel>/<version>/, with an `index.json` of every build there.
@@ -16,11 +17,12 @@
 name: Firmwares
 
 on:
+  # The branch filters (globs) are broad: the `list` job decides with the rule of the script
   push:
-    branches: [ "**/beta/**", "**/release/**", "**/dev**" ]
+    branches: [ "dev", "dev/**", "dev-**", "**/dev", "**/dev/**", "**/dev-**", "beta", "beta/**", "**/beta", "**/beta/**", "release", "release/**", "**/release", "**/release/**" ]
     paths-ignore: [ "printhor-studio/**", "doc/**", "**.md" ]
   pull_request:
-    branches: [ "main", "**/beta/**", "**/release/**", "**/dev**" ]
+    branches: [ "main", "dev", "dev/**", "dev-**", "**/dev", "**/dev/**", "**/dev-**", "beta", "beta/**", "**/beta", "**/beta/**", "release", "release/**", "**/release", "**/release/**" ]
   workflow_dispatch:
 
 permissions:
@@ -35,13 +37,34 @@ jobs:
     runs-on: ubuntu-26.04
     outputs:
       confs: ${{ steps.list.outputs.confs }}
+      build: ${{ steps.channel.outputs.build }}
+      publish: ${{ steps.channel.outputs.publish }}
     steps:
       - uses: actions/checkout@v7
       - id: list
         run: echo "confs=$(ls firmwares/*.conf | jq -R -s -c 'split("\n") | map(select(length > 0))')" >> "$GITHUB_OUTPUT"
+      # Pull requests build (a check) and never publish; a push or a manual run publishes when its
+      # branch has a channel (a push to another branch matched by the broad filters does nothing)
+      - id: channel
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          channel=none
+          [ "$REF_TYPE" = branch ] && channel=$(tools/cicd_build_firmware.sh --channel "$BRANCH")
+          build=true publish=false
+          case $EVENT in
+            pull_request) ;;
+            push) [ "$channel" = none ] && build=false || publish=true ;;
+            *) [ "$channel" = none ] || publish=true ;;
+          esac
+          echo "Event $EVENT on $BRANCH: channel $channel, build $build, publish $publish"
+          { echo "build=$build"; echo "publish=$publish"; } >> "$GITHUB_OUTPUT"
 
   build:
     needs: list
+    if: needs.list.outputs.build == 'true'
     runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
@@ -69,10 +92,8 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: build
-    if: >-
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref_type == 'branch' &&
-      (contains(github.ref_name, '/beta/') || contains(github.ref_name, '/release/') || contains(github.ref_name, '/dev'))
+    needs: [ list, build ]
+    if: needs.list.outputs.publish == 'true'
     runs-on: ubuntu-26.04
     permissions:
       contents: write
