@@ -584,7 +584,7 @@ try {
     await click("document.getElementById('console-connect')");
     const identified = await waitFor("document.getElementById('console-firmware')", 15000);
     const firmware = await evaluate("document.getElementById('console-firmware')?.textContent");
-    expect("identified (M115)", firmware, identified && firmware.includes("PrinThor 0.0.5") && firmware.includes("PC"));
+    expect("identified (M115)", firmware, identified && firmware.includes("PrinThor 0.1.0") && firmware.includes("PC"));
     expect("the picker asked for printhor's USB device", await evaluate("JSON.stringify(navigator.serial.requested)"),
       await evaluate("navigator.serial.requested[0]?.filters?.[0]?.usbVendorId === 0xc0de"));
     const fitText = await evaluate("document.querySelector('.console-fit')?.textContent");

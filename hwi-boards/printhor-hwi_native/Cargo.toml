@@ -1,6 +1,6 @@
 [package]
 name = "printhor-hwi_native"
-version = "0.0.5"
+version = "0.1.0"
 edition = "2024"
 authors = ["Carlos Barrales Ruiz <cbruiz@gmail.com>"]
 description = "Printhor Hardware Abstraction native std for debugging/playgrounding/analysis"
@@ -88,8 +88,8 @@ embassy-time = { version = "0.5.1", features = ["std", "generic-queue-64"] }
 smol = { version = "2.0.2", optional = true }
 sysinfo = { version = "0.40.1", default-features = false, features = ["default"]}
 env_logger = { version = "0.11.11", optional = true }
-printhor-hwa-common = { version = "0.0.5", default-features = false, features = ["std"], path = "../../printhor-hwa-common"}
-printhor-hwa-utils = { version = "0.0.5", default-features = false, features = ["std"], path = "../../printhor-hwa-utils"}
+printhor-hwa-common = { version = "0.1.0", default-features = false, features = ["std"], path = "../../printhor-hwa-common"}
+printhor-hwa-utils = { version = "0.1.0", default-features = false, features = ["std"], path = "../../printhor-hwa-utils"}
 async-gcode = { package = "printhor-async-gcode", version = "0.5.0", path = "../../libs/async-gcode", default-features = false, features=["parse-checksum", "parse-trailing-comment", "optional-value", "string-value", "std"] }
 embedded-hal-1 = { package = "embedded-hal", version = "1.0.0", default-features = false, optional = true }
 embedded-hal-0 = { package = "embedded-hal", version = "0.2.7", features = ["unproven" ], optional = true }

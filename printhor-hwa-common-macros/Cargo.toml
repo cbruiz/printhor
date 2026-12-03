@@ -1,6 +1,6 @@
 [package]
 name = "printhor-hwa-common-macros"
-version = "0.0.5"
+version = "0.1.0"
 edition = "2024"
 authors = ["Carlos Barrales Ruiz <cbruiz@gmail.com>"]
 description = "Printhor hardware abstraction layer: procedural macros"

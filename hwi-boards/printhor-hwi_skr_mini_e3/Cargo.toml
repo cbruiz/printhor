@@ -1,6 +1,6 @@
 [package]
 name = "printhor-hwi_skr_mini_e3"
-version = "0.0.5"
+version = "0.1.0"
 edition = "2024"
 authors = ["Carlos Barrales Ruiz <cbruiz@gmail.com>"]
 description = "Printhor Hardware Abstraction for SKR Mini E3 V3.0 board"
@@ -96,8 +96,8 @@ fixed-point-128-impl = ["printhor-hwa-common/fixed-point-128-impl", "rust_decima
 [dependencies]
 defmt = { version = "1.2.0", optional = true, default-features = false, features = [] }
 
-printhor-hwa-common = { version = "0.0.5", default-features = false, features = [], path = "../../printhor-hwa-common"}
-printhor-hwa-utils = { version = "0.0.5", default-features = false, features = [], path = "../../printhor-hwa-utils"}
+printhor-hwa-common = { version = "0.1.0", default-features = false, features = [], path = "../../printhor-hwa-common"}
+printhor-hwa-utils = { version = "0.1.0", default-features = false, features = [], path = "../../printhor-hwa-utils"}
 
 embassy-stm32 = { version = "0.6.0", default-features = false, features = ["rt", "unstable-pac"] }
 embassy-executor = { version = "0.10.0", default-features = false, features = ["executor-thread", "platform-cortex-m", "executor-interrupt"] }

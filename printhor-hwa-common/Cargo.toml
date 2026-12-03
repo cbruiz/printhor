@@ -1,6 +1,6 @@
 [package]
 name = "printhor-hwa-common"
-version = "0.0.5"
+version = "0.1.0"
 edition = "2024"
 authors = ["Carlos Barrales Ruiz <cbruiz@gmail.com>"]
 description = "Printhor hardware abstraction layer: common contract and machinery"
@@ -92,8 +92,8 @@ with-v-axis = []
 with-w-axis = []
 
 [dependencies]
-printhor-hwa-common-macros = { version = "0.0.5", default-features = false, path = "../printhor-hwa-common-macros" }
-printhor-hwa-utils = { version = "0.0.5",  default-features = false, path = "../printhor-hwa-utils", features = [] }
+printhor-hwa-common-macros = { version = "0.1.0", default-features = false, path = "../printhor-hwa-common-macros" }
+printhor-hwa-utils = { version = "0.1.0",  default-features = false, path = "../printhor-hwa-utils", features = [] }
 const_env = { version = "0.1.5"}
 
 embassy-sync = { version = "0.8.0", features = [] }
