@@ -52,7 +52,8 @@ cfg_if::cfg_if! {
 
 cfg_if::cfg_if! {
     if #[cfg(any(feature = "with-probe", feature = "with-hot-end",feature = "with-hot-bed",
-        feature = "with-laser", feature = "with-fan-layer", feature = "with-fan-extra-1"))] {
+        feature = "with-laser-or-spindle", feature = "with-fan-layer", feature = "with-fan-extra-1",
+        feature = "with-coolant"))] {
         /// A critical section mutex: the fans and the laser are also switched by the step
         /// executor (the ticker thread), when it reaches the tool actions queued with the motion
         pub type Pwm1LockType = hwa::SyncCsMutexType;
@@ -121,7 +122,8 @@ cfg_if::cfg_if! {
 
 cfg_if::cfg_if! {
     if #[cfg(any(feature = "with-probe", feature = "with-hot-end",feature = "with-hot-bed",
-        feature = "with-laser", feature = "with-fan-layer", feature = "with-fan-extra-1"))] {
+        feature = "with-laser-or-spindle", feature = "with-fan-layer", feature = "with-fan-extra-1",
+        feature = "with-coolant"))] {
         pub type Pwm1MutexStrategy = hwa::SyncStandardStrategy<Pwm1LockType, super::device::Pwm1>;
     }
 }
@@ -178,7 +180,7 @@ cfg_if::cfg_if! {
 }
 
 cfg_if::cfg_if! {
-    if #[cfg(feature = "with-laser")] {
+    if #[cfg(feature = "with-laser-or-spindle")] {
         pub type LaserPwmMutexStrategy = Pwm1MutexStrategy;
     }
 }
@@ -186,6 +188,12 @@ cfg_if::cfg_if! {
 cfg_if::cfg_if! {
     if #[cfg(feature = "with-fan-extra-1")] {
         pub type FanExtra1PwmMutexStrategy = Pwm1MutexStrategy;
+    }
+}
+
+cfg_if::cfg_if! {
+    if #[cfg(feature = "with-coolant")] {
+        pub type CoolantPwmMutexStrategy = Pwm1MutexStrategy;
     }
 }
 

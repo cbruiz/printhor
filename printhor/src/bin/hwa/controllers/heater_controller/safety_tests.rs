@@ -265,14 +265,52 @@ async fn heating_watch_detects_a_heater_that_does_not_heat() {
         h.check_safety(25.0 + cfg.watch_increase, Instant::now() + watch_period),
         None
     );
-    let (deadline, watch_temp) = h.watch.expect("the watch is re-armed");
-    assert!(deadline > Instant::now());
-    assert_eq!(watch_temp, 25.0 + 2.0 * cfg.watch_increase);
+    let watch = h.watch.expect("the watch is re-armed");
+    assert!(watch.deadline > Instant::now());
+    assert_eq!(watch.lowest, 25.0 + cfg.watch_increase);
 
     // Close to the target, no watch is armed (it would fire while approaching it slowly)
     let (mut h, _, _) = heater(0);
     heat(&mut h, 200.0 - cfg.protection_hysteresis, 200.0).await;
     assert!(h.watch.is_none());
+}
+
+/// A heater turned on again while it cools down (e.g. after `M112` and `M999`) goes on cooling for
+/// a while at full power: the thermistor lags behind the cartridge. The increase is counted from
+/// the lowest temperature, not from the one when the watch was armed.
+#[futures_test::test]
+async fn heating_watch_counts_the_increase_from_the_lowest_temperature() {
+    let cfg = config();
+    let t0 = Instant::now();
+    let deadline = t0 + Duration::from_secs(cfg.watch_period_s as u64 + 1);
+    let (mut h, _, _) = heater(0);
+    heat(&mut h, 190.0, 220.0).await;
+    // The dip: 5 ºC below the temperature when armed
+    for temp in [189.0, 187.0, 185.0, 186.0] {
+        assert_eq!(h.check_safety(temp, t0), None);
+    }
+    // By the deadline it rose the increase above the lowest (185), not above 190: no fault, and the
+    // watch is armed again from there
+    h.set_current_temp(185.0 + cfg.watch_increase);
+    assert_eq!(h.check_safety(185.0 + cfg.watch_increase, deadline), None);
+    assert_eq!(h.watch.expect("the watch is re-armed").lowest, 185.0 + cfg.watch_increase);
+
+    // Still below the increase above the lowest by the deadline: heating failed
+    let (mut h, _, _) = heater(0);
+    heat(&mut h, 190.0, 220.0).await;
+    assert_eq!(h.check_safety(185.0, t0), None);
+    assert_eq!(
+        h.check_safety(185.0 + cfg.watch_increase - 0.1, deadline),
+        Some(HeaterFault::HeatingFailed)
+    );
+
+    // A heater that does not heat goes on cooling: the lowest follows it, so it still faults
+    let (mut h, _, _) = heater(0);
+    heat(&mut h, 190.0, 220.0).await;
+    for temp in [188.0, 185.0, 181.0] {
+        assert_eq!(h.check_safety(temp, t0), None);
+    }
+    assert_eq!(h.check_safety(178.0, deadline), Some(HeaterFault::HeatingFailed));
 }
 
 #[futures_test::test]

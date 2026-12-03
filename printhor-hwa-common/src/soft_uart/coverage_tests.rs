@@ -185,6 +185,26 @@ fn read_times_out_on_an_idle_line() {
         let t0 = embassy_time::Instant::now();
         assert_eq!(serial.read().await, Err(SerialError::Timeout));
         assert!(t0.elapsed() >= timeout);
-        assert!(serial.rxtx.samples > 1, "the line is polled while waiting");
+        // How many times the line is sampled before the timeout depends on the scheduler: on a busy
+        // machine the first wait alone may outlast it. Repeated polling is checked without a clock
+        // in `read_waits_for_the_start_bit_polling_the_idle_line`
+        assert!(serial.rxtx.samples >= 1, "the line is sampled before giving up");
+    });
+}
+
+#[test]
+fn read_waits_for_the_start_bit_polling_the_idle_line() {
+    block_on(async {
+        const IDLE: usize = 40;
+        let mut levels = std::vec![true; IDLE];
+        levels.push(false); // start bit
+        levels.extend((0..8).map(|bit| (0x5Au8 >> bit) & 1 == 1));
+        levels.push(true); // stop bit
+        let mut serial = HalfDuplexSerial::new(ScriptedPin::new(&levels), 9600);
+        // Far longer than the idle time: only the polling decides when the frame is read
+        serial.set_timeout(Some(Duration::from_secs(5)));
+        assert_eq!(serial.read().await, Ok(0x5A));
+        // Every idle sample, then the start bit, the 8 data bits and the stop bit
+        assert_eq!(serial.rxtx.samples, IDLE + 10);
     });
 }

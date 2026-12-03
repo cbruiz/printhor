@@ -17,13 +17,13 @@ This board is quite functional:
 The `firmware.bin` file, ready to be copied to the SD card, can be produced with the following command line:
 
 ```shell
-DEFMT_LOG=info cargo objcopy --release --no-default-features --features skr_mini_e3_v3 --target thumbv6m-none-eabi --bin printhor -- -O binary firmware.bin
+DEFMT_LOG=info cargo objcopy --release --no-default-features --features skr_mini_e3_v3_base --target thumbv6m-none-eabi --bin printhor -- -O binary firmware.bin
 ```
 
 The firmware size is about 242kB as of now with these settings (the `skr_mini_e3_v3_fdm` profile,
 about 294kB).
 
-### FDM printer (stock Creality Ender-3)
+### FDM printer
 
 The `skr_mini_e3_v3_fdm` profile enables the hot-end, the hot-bed and the layer fan:
 
@@ -41,6 +41,8 @@ Add `with-fan-extra-1` to also drive FAN1. Wiring (from the board schematic):
 | Hot-bed heater (BED) | PC9 | TIM3_CH4 (100 Hz)  |
 | Layer fan (FAN0)     | PC6 | TIM3_CH1 (100 Hz)  |
 | Extra fan (FAN1)     | PC7 | TIM3_CH2 (100 Hz)  |
+| Coolant (FAN2, `with-coolant`) | PB15 | TIM15_CH2 (100 Hz), on/off: `M7`/`M8` on, `M9` off |
+| Laser TTL (Neopixel1 header, `with-laser-or-spindle`) | PA8 | TIM1_CH1 (5 kHz): `M3`/`M4`/`M5` |
 
 Thermistors: 100K NTC B3950 with a 4.7K pull-up (`HOT_END_THERM_*`/`HOT_BED_THERM_*`, overridable
 in `.cargo/config.toml`). Tune the PID constants with `M303` before printing.
@@ -53,10 +55,16 @@ The motion defaults (`board_stm32g0/mod.rs`):
 | Driver run current          | X/Y/Z 580 mA, E 800 mA RMS, hold ×0.5 (R_sense 0.11 Ω)      | `*_CURRENT`, `HOLD_MULTIPLIER` |
 | Probe offset (`M851`)       | X 33, Y -4, Z -4.8                                          | `NOZZLE_TO_PROBE_OFFSET`       |
 | Position after homing       | X -17.3, Y -21, Z 0 (bed plane); travel to X 220, Y 202     | `*_MIN_POS`, `X/Y_MAX_POS`     |
-| Homing feed rate            | 51, 51, 5 mm/s (slow approach: 25.5, 25.5, 1.25 mm/s)       | `HOMING_FEEDRATE_MM_M`         |
+| Homing feed rate            | 51, 51, 5 mm/s (X/Y back-off and slow approach 12.75, Z slow approach 1.25 mm/s) | `HOMING_FEEDRATE_MM_M`, `HOMING_BUMP_DIVISOR` |
+| Micro-step interpolation    | All the drivers, the extruder included (none with `TMC_INTERPOLATE_ALL_AXES=false` at build time) | `*_INTERPOLATE`         |
+| Step ticker / sampling      | 40 kHz (500 mm/s at 80 steps/mm) / 125 Hz, 16 windows of step queue (Core-XY: 50 kHz) | `STEP_TIMER` rate       |
 
 Steps per mm are full steps per mm times the micro-steps (`M92` changes them). The settings stored
 in the EEPROM (`M500`) are restored at boot instead: `M502` and `M500` apply these defaults.
+
+The step ticker and sampling frequencies were chosen by measuring the board: see
+[SKR_perf.md](SKR_perf.md). On this 64 MHz Cortex-M0+ the CPU is the limit: `motion-metrics` is
+off in the `skr_mini_e3_v3_fdm` profile (add it to the features to diagnose with `M800`).
 
 ### Settings persistence (EEPROM)
 
@@ -76,7 +84,7 @@ jerk, `M204`, home offsets (`M206`), firmware retraction (`M207`/`M208`), the PI
 ### Minimal-size binary image production
 
 ```shell
-DEFMT_LOG=off RUST_BACKTRACE=0 cargo objcopy --profile release-opt --no-default-features --features skr_mini_e3_v3 --target thumbv6m-none-eabi --bin printhor -- -O binary firmware.bin
+DEFMT_LOG=off RUST_BACKTRACE=0 cargo objcopy --profile release-opt --no-default-features --features skr_mini_e3_v3_base --target thumbv6m-none-eabi --bin printhor -- -O binary firmware.bin
 ```
 
 The firmware size is about 194kB as of now with these settings.
@@ -84,6 +92,6 @@ The firmware size is about 194kB as of now with these settings.
 ### Run with a J-Link/SWD probe
 
 ```shell
-DEFMT_LOG=info RUST_BACKTRACE=1 RUSTFLAGS='--cfg board="skr_mini_e3_v3"' cargo run --release --no-default-features --features skr_mini_e3_v3 --target thumbv6m-none-eabi --bin printhor
+DEFMT_LOG=info RUST_BACKTRACE=1 RUSTFLAGS='--cfg board="skr_mini_e3_v3"' cargo run --release --no-default-features --features skr_mini_e3_v3_base --target thumbv6m-none-eabi --bin printhor
 ```
 

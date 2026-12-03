@@ -91,6 +91,9 @@
 //! - **Sensor error**: The measurement is not a number.
 //! - **Heating failed** (watch): While heating, the temperature did not increase the configured
 //!   amount in the configured period (heater cartridge or thermistor out of the block, broken heater...).
+//!   The increase is counted from the lowest temperature seen in the period: a heater turned on
+//!   again while it cools down (e.g. after `M112` and `M999`) goes on cooling for a while at full
+//!   power (the thermistor lags behind the cartridge), and must not fault for it.
 //! - **Thermal runaway**: Once the target was reached, the temperature fell below
 //!   `target - hysteresis` for longer than the configured period.
 //!
@@ -315,6 +318,17 @@ enum ProtectionState {
     Stable,
 }
 
+/// The heating watch: by the deadline, the temperature must be the configured increase above the
+/// lowest one seen since it was armed. Not above the temperature when armed: the thermistor lags
+/// behind the cartridge, so a heater turned on again while cooling down goes on cooling for a while
+/// at full power. A heater that does not heat is still detected: the lowest temperature follows a
+/// falling or flat one, which never gets the increase above it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HeatingWatch {
+    deadline: embassy_time::Instant,
+    lowest: f32,
+}
+
 /// A controller struct for managing a heater device.
 ///
 /// This controller interacts with both an ADC (Analog-Digital Converter)
@@ -360,8 +374,8 @@ where
     last_update: Option<embassy_time::Instant>,
     fault: Option<HeaterFault>,
     protection: ProtectionState,
-    /// Heating watch: (deadline, temperature to reach)
-    watch: Option<(embassy_time::Instant, f32)>,
+    /// Heating watch (see [HeatingWatch])
+    watch: Option<HeatingWatch>,
     /// Thermal runaway deadline
     runaway_deadline: Option<embassy_time::Instant>,
     autotune: Option<AutotuneRun>,
@@ -674,11 +688,11 @@ where
         let threshold = self.target_temp
             - (self.config.watch_increase + self.config.protection_hysteresis + 1.0);
         self.watch = if current < threshold {
-            Some((
-                embassy_time::Instant::now()
+            Some(HeatingWatch {
+                deadline: embassy_time::Instant::now()
                     + embassy_time::Duration::from_secs(self.config.watch_period_s as u64),
-                current + self.config.watch_increase,
-            ))
+                lowest: current,
+            })
         } else {
             None
         };
@@ -697,6 +711,12 @@ where
     // Gets the latest measured resistance in Ohms
     pub fn get_current_resistance(&mut self) -> f32 {
         self.current_resistance
+    }
+
+    /// The thermistor model: (nominal resistance at 25 °C, beta, pull-up resistance), in Ohms
+    /// (`M802`)
+    pub fn thermistor_model(&self) -> (f32, f32, f32) {
+        (self.r_nominal, self.beta, self.r_pull_up)
     }
 
     // Sets the applied power in scale between 0 and 100
@@ -818,9 +838,10 @@ where
                     self.protection = ProtectionState::Stable;
                     self.watch = None;
                     self.runaway_deadline = None;
-                } else if let Some((deadline, watch_temp)) = self.watch {
-                    if now >= deadline {
-                        if temp < watch_temp {
+                } else if let Some(watch) = self.watch.as_mut() {
+                    watch.lowest = watch.lowest.min(temp);
+                    if now >= watch.deadline {
+                        if temp < watch.lowest + self.config.watch_increase {
                             return Some(HeaterFault::HeatingFailed);
                         }
                         self.arm_watch();

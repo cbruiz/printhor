@@ -80,6 +80,11 @@ pub struct Segment {
     /// relative to it. Zero for the moves without a programmed cutting speed (`G0` rapids), where
     /// the laser is off (`M3` and `M4`).
     pub speed_programmed_su_s: Real,
+    /// The pressure advance factor (seconds) of the move: the one in effect when it was planned
+    /// (`M900 K`, `M572 S`), so that a change applies from the next move in G-code order and not
+    /// to the moves already queued (see `motion::pressure_advance`)
+    #[cfg(feature = "with-pressure-advance")]
+    pub pressure_advance_k: Real,
     /// Motion constraints applicable to the segment.
     pub constraints: crate::motion::Constraints, // Should remove this?
 }
@@ -160,6 +165,8 @@ mod tests {
             dest_world_pos: TVector::one() * math::ONE_HUNDRED,
             tool_power: hwa::make_real!(5.0),
             speed_programmed_su_s: hwa::make_real!(0.0),
+            #[cfg(feature = "with-pressure-advance")]
+            pressure_advance_k: Default::default(),
             constraints: Constraints {
                 v_max: math::ONE_HUNDRED,
                 a_max: math::ONE_THOUSAND,
@@ -221,6 +228,8 @@ mod tests {
             dest_world_pos: hwa::make_vector_real!(x = 0.0, y = 1.0),
             tool_power: hwa::make_real!(0.0),
             speed_programmed_su_s: hwa::make_real!(0.0),
+            #[cfg(feature = "with-pressure-advance")]
+            pressure_advance_k: Default::default(),
             constraints: Constraints {
                 v_max: math::ONE_HUNDRED,
                 a_max: math::ONE_THOUSAND,
@@ -271,6 +280,8 @@ mod tests {
                 dest_world_pos: raw,
                 tool_power: math::ZERO,
                 speed_programmed_su_s: math::ZERO,
+                #[cfg(feature = "with-pressure-advance")]
+                pressure_advance_k: Default::default(),
                 constraints: Constraints {
                     v_max: math::ONE_HUNDRED,
                     a_max: math::ONE_THOUSAND,

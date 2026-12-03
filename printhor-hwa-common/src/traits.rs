@@ -66,6 +66,9 @@ cfg_if::cfg_if! {
             fn step_toggle(&mut self, _channels: hwa::CoordSel);
             fn step_high(&mut self, _channels: hwa::CoordSel);
             fn step_low(&mut self, _channels: hwa::CoordSel);
+            /// Whether the end-stop of any of the axes is triggered (only with end-stops: the boards
+            /// neither take nor read their pins without them)
+            #[cfg(feature = "with-endstops")]
             fn endstop_triggered(&mut self, _channels: hwa::CoordSel) -> bool;
         }
     }
@@ -95,8 +98,8 @@ cfg_if::cfg_if! {
 cfg_if::cfg_if! {
     if #[cfg(any(
         feature = "with-hot-end", feature = "with-hot-bed",
-        feature = "with-fan-layer", feature="with-fan-extra-1",
-        feature = "with-laser", feature = "with-probe"
+        feature = "with-fan-layer", feature="with-fan-extra-1", feature = "with-coolant",
+        feature = "with-laser-or-spindle", feature = "with-probe"
     ))] {
         pub use embedded_hal_0::Pwm;
     }
@@ -125,6 +128,8 @@ cfg_if::cfg_if! {
 cfg_if::cfg_if! {
     if #[cfg(feature = "with-sd-card")] {
         pub use embedded_sdmmc::BlockDevice as SDBlockDevice;
+        /// The types of a block device (for the board crates implementing one, e.g. over SDIO)
+        pub use embedded_sdmmc::{Block, BlockCount, BlockIdx};
 
         pub trait AsyncSDBlockDevice: embedded_sdmmc::BlockDevice {
             /// What [Self::do_lock] yields and [Self::do_hold] keeps (e.g. the guard of the SPI bus)

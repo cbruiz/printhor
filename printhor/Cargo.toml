@@ -2,7 +2,7 @@
 authors = ["Carlos Barrales Ruiz <cbruiz@gmail.com>"]
 edition = "2024"
 name = "prinThor"
-version = "0.0.4"
+version = "0.0.5"
 repository = "https://github.com/cbruiz/printhor"
 # A binary crate: docs.rs does not document it
 documentation = "https://github.com/cbruiz/printhor/tree/main/doc"
@@ -51,6 +51,9 @@ with-pressure-advance = []
 # motion::input_shaping
 with-input-shaping = []
 with-motion-stepper = ["printhor-hwi_native?/with-motion-stepper", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-motion-stepper", "printhor-hwi_skr_mini_e3?/with-motion-stepper", "printhor-hwi_mks_robin_nano?/with-motion-stepper", "printhor-hwi_rp_2040?/with-motion-stepper"]
+# The motion planning (the motion commands) and the stepping (the stepper task and its ticker) on a
+# core of their own (RP2040: core 1), the rest on the main core. Only the SKR Pico V1 provides it
+with-motion-core = ["with-motion", "printhor-hwa-common/with-motion-core", "printhor-hwi_rp_2040?/with-motion-core", "printhor-hwi_skr_mini_e3?/with-motion-core", "printhor-hwi_mks_robin_nano?/with-motion-core", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-motion-core"]
 with-motion-broadcast = ["printhor-hwi_native?/with-motion-broadcast", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-motion-broadcast", "printhor-hwi_skr_mini_e3?/with-motion-broadcast", "printhor-hwi_mks_robin_nano?/with-motion-broadcast", "printhor-hwi_rp_2040?/with-motion-broadcast"]
 with-motion-cartessian-kinematics = ["printhor-hwi_native?/with-motion-cartessian-kinematics", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-motion-cartessian-kinematics", "printhor-hwi_skr_mini_e3?/with-motion-cartessian-kinematics", "printhor-hwi_mks_robin_nano?/with-motion-cartessian-kinematics", "printhor-hwi_rp_2040?/with-motion-cartessian-kinematics"]
 with-motion-core-xy-kinematics = ["printhor-hwi_native?/with-motion-core-xy-kinematics", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-motion-core-xy-kinematics", "printhor-hwi_skr_mini_e3?/with-motion-core-xy-kinematics", "printhor-hwi_mks_robin_nano?/with-motion-core-xy-kinematics", "printhor-hwi_rp_2040?/with-motion-core-xy-kinematics"]
@@ -69,32 +72,47 @@ with-i2c = ["printhor-hwi_native?/with-i2c", "printhor-hwi_nucleo_64_arduino_cnc
 with-motion = ["printhor-hwi_native?/with-motion", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-motion", "printhor-hwi_skr_mini_e3?/with-motion", "printhor-hwi_mks_robin_nano?/with-motion", "printhor-hwi_rp_2040?/with-motion"]
 with-ps-on = ["printhor-hwi_native?/with-ps-on", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-ps-on", "printhor-hwi_skr_mini_e3?/with-ps-on", "printhor-hwi_mks_robin_nano?/with-ps-on", "printhor-hwi_rp_2040?/with-ps-on"]
 
-with-probe = ["embedded-hal-0", "printhor-hwi_native?/with-probe", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-probe", "printhor-hwi_skr_mini_e3?/with-probe", "printhor-hwi_mks_robin_nano?/with-probe", "printhor-hwi_rp_2040?/with-probe"]
-with-laser = ["printhor-hwi_native?/with-laser", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-laser", "printhor-hwi_skr_mini_e3?/with-laser", "printhor-hwi_mks_robin_nano?/with-laser", "printhor-hwi_rp_2040?/with-laser"]
+with-probe = ["embedded-hal-0", "with-homing", "printhor-hwi_native?/with-probe", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-probe", "printhor-hwi_skr_mini_e3?/with-probe", "printhor-hwi_mks_robin_nano?/with-probe", "printhor-hwi_rp_2040?/with-probe"]
+with-laser-or-spindle = ["printhor-hwi_native?/with-laser-or-spindle", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-laser-or-spindle", "printhor-hwi_skr_mini_e3?/with-laser-or-spindle", "printhor-hwi_mks_robin_nano?/with-laser-or-spindle", "printhor-hwi_rp_2040?/with-laser-or-spindle"]
 with-fan-layer = ["printhor-hwi_native?/with-fan-layer", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-fan-layer", "printhor-hwi_skr_mini_e3?/with-fan-layer", "printhor-hwi_mks_robin_nano?/with-fan-layer", "printhor-hwi_rp_2040?/with-fan-layer"]
 with-fan-extra-1 = ["printhor-hwi_native?/with-fan-extra-1", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-fan-extra-1", "printhor-hwi_skr_mini_e3?/with-fan-extra-1", "printhor-hwi_mks_robin_nano?/with-fan-extra-1", "printhor-hwi_rp_2040?/with-fan-extra-1"]
+# The coolant output (M7 mist / M8 flood: on, M9: off), switched with the motion by the step
+# executor. Off by default: SKR Mini E3 V3 FAN2 (PB15), SKR Pico FAN3 (GPIO20), MKS Robin Nano V3.1
+# HE1 (PB0), Nucleo-64 + CNC shield coolant enable (A3: PB0), see the README of each board
+with-coolant = ["printhor-hwa-common/with-coolant", "printhor-hwi_native?/with-coolant", "printhor-hwi_skr_mini_e3?/with-coolant", "printhor-hwi_mks_robin_nano?/with-coolant", "printhor-hwi_rp_2040?/with-coolant", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-coolant"]
 
 with-hot-end = ["dep:micromath", "printhor-hwi_native?/with-hot-end", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-hot-end", "printhor-hwi_skr_mini_e3?/with-hot-end", "printhor-hwi_mks_robin_nano?/with-hot-end", "printhor-hwi_rp_2040?/with-hot-end"]
 with-hot-bed = ["dep:micromath", "printhor-hwi_native?/with-hot-bed", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-hot-bed", "printhor-hwi_skr_mini_e3?/with-hot-bed", "printhor-hwi_mks_robin_nano?/with-hot-bed", "printhor-hwi_rp_2040?/with-hot-bed"]
 
+# The SD card (FAT volumes): the board selects its bus with `sd-card-uses-spi` or `sd-card-uses-sdio`
 with-sd-card = ["embedded-sdmmc", "printhor-hwi_native?/with-sd-card", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-sd-card", "printhor-hwi_skr_mini_e3?/with-sd-card", "printhor-hwi_mks_robin_nano?/with-sd-card", "printhor-hwi_rp_2040?/with-sd-card"]
-with-print-job = ["printhor-hwi_native?/with-print-job", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-print-job", "printhor-hwi_skr_mini_e3?/with-print-job", "printhor-hwi_mks_robin_nano?/with-print-job", "printhor-hwi_rp_2040?/with-print-job"]
+with-print-job = ["with-sd-card", "printhor-hwi_native?/with-print-job", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-print-job", "printhor-hwi_skr_mini_e3?/with-print-job", "printhor-hwi_mks_robin_nano?/with-print-job", "printhor-hwi_rp_2040?/with-print-job"]
 
-with-endstops = []
-with-trinamic = ["tmc2209", "printhor-hwa-common/with-trinamic", "printhor-hwi_native?/with-trinamic", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-trinamic", "printhor-hwi_skr_mini_e3?/with-trinamic", "printhor-hwi_mks_robin_nano?/with-trinamic"]
+# The end-stop inputs (M119, and the homing): without it the boards neither take nor read their pins
+with-endstops = ["printhor-hwa-common/with-endstops", "printhor-hwi_native?/with-endstops", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-endstops", "printhor-hwi_skr_mini_e3?/with-endstops", "printhor-hwi_mks_robin_nano?/with-endstops", "printhor-hwi_rp_2040?/with-endstops"]
+# The homing (G28): it finds the end-stops
+with-homing = ["with-endstops"]
+# Trinamic stepper drivers configured over their UART (run current with M907, microsteps): currently
+# the only driver supported is the TMC2209
+with-trinamic = ["tmc2209", "printhor-hwa-common/with-trinamic", "printhor-hwi_native?/with-trinamic", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-trinamic", "printhor-hwi_skr_mini_e3?/with-trinamic", "printhor-hwi_mks_robin_nano?/with-trinamic", "printhor-hwi_rp_2040?/with-trinamic"]
 
 # Settings persistence (M500/M501) in a non-volatile memory (EEPROM). Only for boards having one
-with-eeprom = ["printhor-hwa-common/with-eeprom", "printhor-hwi_native?/with-eeprom", "printhor-hwi_skr_mini_e3?/with-eeprom", "printhor-hwi_mks_robin_nano?/with-eeprom"]
+with-eeprom = ["printhor-hwa-common/with-eeprom", "printhor-hwi_native?/with-eeprom", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-eeprom", "printhor-hwi_skr_mini_e3?/with-eeprom", "printhor-hwi_mks_robin_nano?/with-eeprom", "printhor-hwi_rp_2040?/with-eeprom"]
 
-without-bootloader = []
+# Links the firmware at the start of the flash, over the board's bootloader (if any). Both halves go
+# together: the linker script (build.rs: no board memory.x) and the board code (no bootloader state
+# reset). One without the other links at one address and vectors the interrupts to another
+without-bootloader = ["printhor-hwi_mks_robin_nano?/without-bootloader", "printhor-hwi_skr_mini_e3?/without-bootloader"]
 
-
-# Incomplete
+# Pulsed step signals: a full pulse per step (STEP high, the pulse width, STEP low) instead of one
+# toggle of the STEP pin per step with the driver counting both edges (TMC2209 `dedge`, the
+# default). For drivers that only step on one edge. Not implemented yet: the build fails
 pulsed = []
 # Tests which are not yet working or completed :-/
 wip-tests = []
 
-grbl-compat = []
+# GRBL host compatibility: the `?` status and the `$` system commands (`$I`: build info)
+grbl-compat = ["async-gcode/parse-grbl-commands"]
 
 with-x-axis = ["printhor-hwi_native?/with-x-axis", "printhor-hwi_skr_mini_e3?/with-x-axis", "printhor-hwi_mks_robin_nano?/with-x-axis", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-x-axis", "printhor-hwi_rp_2040?/with-x-axis"]
 with-y-axis = ["printhor-hwi_native?/with-y-axis", "printhor-hwi_skr_mini_e3?/with-y-axis", "printhor-hwi_mks_robin_nano?/with-y-axis", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-y-axis", "printhor-hwi_rp_2040?/with-y-axis"]
@@ -133,6 +151,12 @@ motion-metrics = []
 # On-target micro-benchmarks of the motion hot paths, run by M801 (a measuring tool: ~8 KB of flash
 # on the SKR Mini E3, the double precision soft-float routines it measures included)
 mcu-bench = []
+# The step interrupt runs from RAM: the functions it calls are placed in `.data.ram_func` (the
+# section embassy-rp uses for its own RAM code), which cortex-m-rt copies to RAM at start-up with
+# `.data`. For the RP2040 boards, whose code in flash runs through a 16 KB XIP cache: the rest of
+# the firmware evicts the interrupt between two ticks (see hwi-boards/printhor-hwi_rp_2040/README.md).
+# Off elsewhere: the STM32 boards run from their own flash, with no such cache misses
+step-isr-in-ram = []
 # Soft-float operation counters (host measuring aid, see `math::op_count`)
 op-count = ["printhor-hwa-common/op-count"]
 debug-motion-displacement = []
@@ -145,17 +169,27 @@ assert-motion = []
 # Timmins instrumentation
 verbose-timings = ["printhor-hwi_native?/verbose-timings", "printhor-hwi_skr_mini_e3?/verbose-timings", "printhor-hwi_mks_robin_nano?/verbose-timings", "printhor-hwi_nucleo_64_arduino_cnc_hat?/verbose-timings", "printhor-hwi_rp_2040?/verbose-timings"]
 
-sd-card-uses-spi = ["printhor-hwa-common/sd-card-spi", "printhor-hwi_skr_mini_e3?/sd-card-uses-spi", "printhor-hwi_mks_robin_nano?/sd-card-uses-spi"]
+# The SD card on an SPI bus (most boards)
+sd-card-uses-spi = ["with-spi", "printhor-hwa-common/sd-card-spi", "printhor-hwi_skr_mini_e3?/sd-card-uses-spi", "printhor-hwi_mks_robin_nano?/sd-card-uses-spi"]
+# The SD card on the SDIO bus of the MCU (MKS Robin Nano V1.2)
+sd-card-uses-sdio = ["with-sdio", "printhor-hwa-common/sd-card-sdio", "printhor-hwi_mks_robin_nano?/sd-card-uses-sdio"]
+# The SDIO bus of the MCU (the SD card of the MKS Robin Nano V1.2), as `with-spi` is the SPI one
+with-sdio = ["printhor-hwi_mks_robin_nano?/with-sdio"]
 adc-is-async = []
 enable_vrefint-with-delay = []
 without-vref-int = []
 bypass-hotend = []
 bypass-hotbed = []
 
-ili9341_parallel = []
-ili9341_spi = []
-
 s-plot-bin = ["printhor-hwi_native?/s-plot-bin", "gnuplot"]
+# laser_plot: simulates a laser engraving through the motion pipeline and plots the power emitted
+# and the energy per mm along the path (see src/bin/laser_plot.rs). With the look-ahead chaining, as
+# a laser engraver runs: without it every move stops at its end
+laser-plot-bin = ["s-plot-bin", "with-motion-chaining", "with-laser-or-spindle"]
+# milling_plot: simulates a milling job through the motion pipeline and plots the spindle speed and
+# the chip load along the path (see src/bin/milling_plot.rs). The cutter output of `with-laser-or-spindle` is
+# the spindle (M3/M4/M5)
+milling-plot-bin = ["s-plot-bin", "with-motion-chaining", "with-laser-or-spindle"]
 # Host micro-benchmarks, compiled as tests (see motion/perf_bench.rs and processing/gcode_parser.rs)
 perf-bench = []
 integration-test = [
@@ -199,372 +233,266 @@ std = []
 arch-std = []
 _arch = []
 
-####################
-#### BOARDS ########
-#|||################
+####################################################################################################
+#### MACHINES, BOARDS AND PROFILES
+#
+# Three layers of features, each one a list:
+#
+# - Machine profiles: what a kind of machine is made of (`cartessian-fdm`, `cartessian-cnc`,
+#   `core-xy-fdm`, `core-xy-cnc`, `anthropomorphic-quad-robot`).
+# - Boards: the board alone, its hardware (board crate, MCU variant, runtime) and nothing else
+#   (`native`, `mks_robin_nano`, `nucleo64-l476rg`, `nucleo64-f410rb`, `skr_mini_e3_v3`, `rp-2040`,
+#   `skr_pico_v1`).
+# - Board profiles: a board with the options it usually runs (`<board>_base`), or as a machine
+#   (`<board>_fdm`).
+#
+# In every list, an entry is either:
+#
+# - mandatory: a plain entry. The board or the profile does not make sense (or does not build)
+#   without it;
+# - a recommended default: an entry followed by the comment `# default` on its line. Cargo enables
+#   it like any other entry; Printhor Studio switches it on by default and lets the user switch it
+#   off.
+#
+# Options off by default are not listed (the features above are the catalog). A feature that needs
+# others enables them (`with-print-job` the SD card, the SD card SPI), so a list names the top one.
+# Printhor Studio builds with the board plus explicit features, never with a profile feature.
+####################################################################################################
 
-#|||################
-#||||> NATIVE ######
-#|||################
+#### MACHINE PROFILES ##############################################################################
 
+# An FDM printer, cartesian
 cartessian-fdm = [
-    "with-arcs",
-    "with-beziers",
-    "with-motion",
-    #"with-motion-cartessian-kinematics", # Is a default
-    "with-motion-stepper",
-    "with-e-axis",
-    "with-x-axis", "with-y-axis", "with-z-axis",
+    "with-motion", "with-motion-stepper", "with-motion-cartessian-kinematics",
+    "with-homing", # default
+    "with-x-axis", "with-y-axis", "with-z-axis", "with-e-axis",
     "with-hot-end",
-    "with-hot-bed",
-    "with-fan-layer",
+    "with-hot-bed", # default
+    "with-fan-layer", # default
 ]
 
-cartessian-fdm-wip = [
-    "with-arcs",
-    "with-beziers",
-    "with-motion",
-    #"with-motion-cartessian-kinematics", # Is a default
-    "with-motion-stepper",
-    "with-e-axis",
-    "with-x-axis", "with-y-axis", "with-z-axis",
-    #"with-hot-end", # TODO: few boards still pending to have it
-    #"with-hot-bed", # TODO: few boards still pending to have it
-    #"with-fan-layer", # TODO: few boards still pending to have it
-]
-
+# A CNC mill or router (or a laser), cartesian: the tool output drives the spindle or the laser
 cartessian-cnc = [
-    "with-arcs",
-    "with-beziers",
-    "with-motion",
-    #"with-motion-cartessian-kinematics", # Is a default
-    "with-motion-stepper",
+    "with-motion", "with-motion-stepper", "with-motion-cartessian-kinematics",
+    "with-homing", # default
     "with-x-axis", "with-y-axis", "with-z-axis",
-    "with-laser",
+    "with-laser-or-spindle",
 ]
 
-cartessian-cnc-wip = [
-    "with-motion", "with-motion-chaining",
-    #"with-motion-cartessian-kinematics", # Is a default
-    "with-motion-stepper",
-    "with-x-axis", "with-y-axis", "with-z-axis",
-    #"with-laser", # TODO: few boards still pending to have it
-]
-
+# An FDM printer, Core-XY
 core-xy-fdm = [
-    "with-arcs",
-    "with-beziers",
-    "with-motion",
-    "with-motion-core-xy-kinematics",
-    "with-motion-stepper",
-    "with-e-axis",
-    "with-x-axis", "with-y-axis", "with-z-axis",
+    "with-motion", "with-motion-stepper", "with-motion-core-xy-kinematics",
+    "with-homing", # default
+    "with-x-axis", "with-y-axis", "with-z-axis", "with-e-axis",
     "with-hot-end",
-    "with-hot-bed",
-    "with-fan-layer",
+    "with-hot-bed", # default
+    "with-fan-layer", # default
 ]
 
-core-xy-fdm-wip = [
-    "with-arcs",
-    "with-beziers",
-    "with-motion",
-    "with-motion-core-xy-kinematics",
-    "with-motion-stepper",
-    "with-e-axis",
+# A CNC mill or router (or a laser), Core-XY
+core-xy-cnc = [
+    "with-motion", "with-motion-stepper", "with-motion-core-xy-kinematics",
+    "with-homing", # default
     "with-x-axis", "with-y-axis", "with-z-axis",
-    "with-hot-end",
-    "with-hot-bed",
-    #"with-fan-layer", # TODO: few boards still pending to have it
+    "with-laser-or-spindle",
 ]
 
-corexy-cnc = [
-    "with-motion",
-    "with-motion-core-xy-kinematics",
-    "with-motion-stepper",
-    "with-x-axis", "with-y-axis", "with-z-axis",
-    #"with-laser", # TODO: few boards still pending to have it
-]
-
+# A quadruped robot: four legs of three joints (servos over I2C, the only way to broadcast the motion
+# to them as of now)
 anthropomorphic-quad-robot = [
-    "with-i2c", # As of now, it's the only one mechanism to broadcast...
-    "with-motion",
-    "with-motion-broadcast",
-    "with-motion-anthropomorphic-kinematics",
+    "with-i2c",
+    "with-motion", "with-motion-broadcast", "with-motion-anthropomorphic-kinematics",
     "with-x-axis", "with-y-axis", "with-z-axis",
     "with-a-axis", "with-b-axis", "with-c-axis",
     "with-i-axis", "with-j-axis", "with-k-axis",
     "with-u-axis", "with-v-axis", "with-w-axis",
 ]
 
+#### NATIVE (simulator) ############################################################################
+
+# The native simulator (the machine profile is chosen apart: `default`, or `--features
+# native,cartessian-fdm`)
 native = [
-    "with-log",
-
-    #"debug-position",
-    #"debug-position-deviation",
-    #"debug-motion-displacement",
-    #"debug-motion-planning",
-    #"debug-motion",
-    #"debug-motion-broadcast",
-    #"debug-gcode",
-    #"verbose-timings",
-    "assert-motion",
-    #"trace-commands",
-
-    "with-motion-chaining",
-
-    # Machine profile is selected in `default` (or explicitly in the command line)
-    #"cartessian-cnc",
-    #"cartessian-fdm",
-    #"core-xy-fdm",
-    #"corexy-cnc"
-    #"anthropomorphic-quad-robot"
-
-    "float-point-f32-impl",
-    #"float-point-f64-impl",
-    #"fixed-point-128-impl",
-
-    "with-serial-usb",
-    "with-serial-port-1",
-    "with-serial-port-2",
-    "with-spi",
-    "with-i2c",
-    "with-motion",
-    "with-ps-on",
-    "with-probe",
-
-    "with-sd-card",
-    "with-print-job",
-    "with-fan-extra-1",
-    "with-eeprom",
-    #"with-trinamic",
-
     "printhor-hwi_native",
     "embassy-executor/platform-std", "embassy-sync/std", "embassy-time/std",
+    "with-log", # default
+    "assert-motion", # default
+    "with-motion-chaining", # default
+    "with-homing", # default
+    "float-point-f32-impl", # default
+    "with-serial-usb", # default
+    "with-serial-port-1", # default
+    "with-serial-port-2", # default
+    "with-i2c", # default
+    "with-ps-on", # default
+    "with-probe", # default
+    "with-print-job", # default
+    "sd-card-uses-spi", # default: the bus of its SD card
+    "with-fan-extra-1", # default
+    "with-eeprom", # default
 ]
 
-#|||################
-#||||> MKS #########
-#|||################
+#### MKS ROBIN NANO V3.1 ###########################################################################
 
-mks_robin_nano = [
-    #"nightly",
-    "with-motion-chaining",
-    "without-bootloader",
-    # "printhor-hwi_mks_robin_nano/without-bootloader", # SHOULD NOT
-    "with-defmt",
-    "with-trinamic",
-    "cartessian-fdm-wip",
+# The board alone. Behind the MKS bootloader (app at 0x0800C000): updatable from the SD card and
+# flashable with an ST-Link without erasing the bootloader (add `without-bootloader` to link at
+# 0x08000000)
+mks_robin_nano_v3_1 = ["mks_robin_nano", "printhor-hwi_mks_robin_nano/mks_robin_nano_v3_1"]
+# The board family (the firmware selects its board crate with it): with one of the boards
+mks_robin_nano = ["printhor-hwi_mks_robin_nano", "cortex-m-rt"]
 
-    "with-serial-usb",
-    "with-serial-port-1",
-    "with-serial-port-2",
-    "with-spi",
-    "with-sd-card", "sd-card-uses-spi",
-    "with-print-job",
-    #"with-eeprom",
-    #"with-probe",
-    #"with-hot-end",
-    #"with-hot-bed",
-    #"with-fan-layer",
-    #"with-laser",
-    "with-ps-on",
-
-    "float-point-f32-impl",
-    #"float-point-f64-impl",
-    #"fixed-point-128-impl",
-
-    "printhor-hwi_mks_robin_nano", "embassy-executor/executor-thread", "cortex-m-rt",
+# The board with its usual options
+mks_robin_nano_base = [
+    "mks_robin_nano_v3_1",
+    "with-motion", # default
+    "with-motion-stepper", # default
+    "with-motion-chaining", # default
+    "with-x-axis", # default
+    "with-y-axis", # default
+    "with-arcs", # default
+    "with-beziers", # default
+    "with-trinamic", # default
+    "with-serial-usb", # default
+    "with-serial-port-1", # default
+    "with-serial-port-2", # default
+    "with-print-job", # default
+    "sd-card-uses-spi", # default: the bus of its SD card
+    "float-point-f32-impl", # default
 ]
 
-# MKS Robin Nano V3.1 as a FDM printer: hot-end, hot-bed, layer fan (FAN2) and extra fan (FAN1)
+# MKS Robin Nano V3.1 as an FDM printer: hot-end, hot-bed, layer fan (FAN2) and extra fan (FAN1)
 mks_robin_nano_fdm = [
-    "mks_robin_nano",
-    "with-hot-end",
-    "with-hot-bed",
-    "with-fan-layer",
-    "with-fan-extra-1",
-]
-
-####################
-####  NUCLEO64 #####
-####################
-
-nucleo64-l476rg = [
-    #"nightly",
-    "with-defmt",
-
-    #"debug-position",
-    #"debug-motion",
-    #"debug-motion-broadcast",
-    #"verbose-timings",
-    #"assert-motion",
-    #"trace-commands",
-    #"debug-gcode",
-
-    "with-motion-chaining",
-
-    "cartessian-fdm-wip",
-    #"anthropomorphic-quad-robot",
-
-    #"with-serial-usb", # Useless Nucleo64 attachs USART2 # Not working either
-    "with-serial-port-1",
-    #"with-serial-port-2", # Not implemented
-    #"with-spi",
-    #"with-sd-card", "sd-card-uses-spi",
-    #"with-print-job",
-    #"with-probe",
-    #"with-hot-end", # CNC Hat does not have it
-    #"with-hot-bed", # CNC Hat does not have it
-    #"with-fan-layer",
-    #"with-laser",
-    "with-ps-on",
-
-    #"enable_vrefint-with-delay",
-
-    "float-point-f32-impl",
-    #"float-point-f64-impl",
-    #"fixed-point-128-impl",
-
-    "printhor-hwi_nucleo_64_arduino_cnc_hat/nucleo64-l476rg",
-]
-nucleo64-f410rb = [
-    #"with-defmt",
-    #"debug-position",
-    #"debug-motion",
-    #"debug-motion-broadcast",
-    #"verbose-timings",
-    #"assert-motion",
-    #"trace-commands",
-
-    "with-motion-chaining",
-
-    "cartessian-cnc",
-
-    #"with-serial-usb", # NOT SUPPORTED
-    "with-serial-port-1",
-    #"with-serial-port-2", # TODO
-    #"with-spi",
-    #"with-i2c",
-    #"with-sd-card", "sd-card-uses-spi", # TODO
-    #"with-print-job", # TODO
-    #"with-probe", # TODO
-    #"with-hot-end", # CNC Hat does not have it
-    #"with-hot-bed", # CNC Hat does not have it
-    #"with-laser",
-    #"with-ps-on",
-
-    "float-point-f32-impl",
-    #"float-point-f64-impl", # TAKES TOO MUCH SPACE
-    #"fixed-point-128-impl",
-
-    "printhor-hwi_nucleo_64_arduino_cnc_hat/nucleo64-f410rb",
-]
-nucleo_64_arduino_cnc_hat = [
-    "printhor-hwi_nucleo_64_arduino_cnc_hat",
-    "embassy-executor/executor-thread",
-    "cortex-m-rt",
-]
-
-#################
-####        #####
-#################
-
-skr_mini_e3_v3 = [
-    #"nightly",
-    "with-defmt",
-    #"trace-commands",
-    #"debug-position",
-    #"debug-motion",
-    #"with-motion-stepper",
-    #"debug-motion-broadcast",
-    #"debug-gcode",
-    #"verbose-timings",
-    "with-serial-usb",
-
-    # The motion stack of the board (X, Y, Z and E, cartesian, without the heaters): the probe,
-    # the Trinamic drivers, the print job and the arcs need it. `skr_mini_e3_v3_fdm` adds the
-    # heaters and the layer fan (`cartessian-fdm`)
-    "cartessian-fdm-wip",
-    #"cartessian-cnc-wip",
-    # G5: curves are drawn as a few G-code lines instead of hundreds of short G1 moves
-    "with-beziers",
-    "with-arcs",
-
-    "with-spi",
-    "with-sd-card", "sd-card-uses-spi",
-    "with-print-job",
-    "with-serial-usb",
-    #"with-serial-port-1", # Disabled for BTT TFT35, which does not use this
-    #"with-serial-port-2",
-    "with-trinamic",
-    #"with-eeprom",
-    #"with-laser",
-    #"with-hot-end",
-    #"with-hot-bed",
-    "with-probe",
-    #"with-fan-layer",
-    "with-ps-on",
-
-    # M500/M501: settings (probe offset included) in the on-board EEPROM
-    "with-eeprom",
-
-    #"enable_vrefint-with-delay",
-
-    "float-point-f32-impl",
-    #"float-point-f64-impl",
-    #"fixed-point-128-impl",
-    "skr_mini_e3", "printhor-hwi_skr_mini_e3/skr_mini_e3_v3",
-]
-# SKR Mini E3 V3 as a FDM printer (stock Creality Ender-3): hot-end, hot-bed and layer fan
-skr_mini_e3_v3_fdm = [
-    "marlin-compat",
+    "mks_robin_nano_base",
     "cartessian-fdm",
-    # Junction speeds between consecutive moves (no full stop at each vertex of a polyline)
-    "with-motion-chaining",
-    "with-serial-port-2",
-    # Motion execution metrics (M800). Adds two time reads per step ticker interrupt
-    #"motion-metrics",
-    "with-e-axis",
-
-    "with-hot-end",
-    "with-hot-bed",
-
-    "skr_mini_e3_v3",
+    "with-fan-extra-1", # default
 ]
 
-skr_mini_e3 = [
-    "printhor-hwi_skr_mini_e3",
-    "cortex-m-rt",
-]
+#### MKS ROBIN NANO V1.2 ###########################################################################
 
-#################
-####        #####
-#################
+# The board alone: STM32F103VET6 (Cortex-M3 @ 72 MHz, no FPU: target thumbv7m-none-eabi). Behind the
+# MKS bootloader (app at 0x08007000): updatable from the SD card (`Robin_nano35.bin` or `Robin_nano43.bin`
+# by the display, encrypted as Marlin's) and flashable with an ST-Link (add `without-bootloader` to link at 0x08000000). Its USB
+# port is a CH340 on USART3: serial port 1
+mks_robin_nano_v1_2 = ["mks_robin_nano", "printhor-hwi_mks_robin_nano/mks_robin_nano_v1_2"]
 
-rp-2040 = [
-    #"nightly",
-    "with-defmt",
-    "cartessian-cnc-wip",
-    #"cartessian-fdm", # TODO
-    "with-ps-on",
-    "with-serial-usb",
+# The board with its usual options (standalone drivers: no Trinamic UART; no native USB)
+mks_robin_nano_v1_2_base = [
+    "mks_robin_nano_v1_2",
+    # The console: the USB port of the board (CH340 on USART3)
     "with-serial-port-1",
-    "with-serial-port-2",
-    #"with-spi", # TODO
-    #"with-sd-card", "sd-card-uses-spi", # TODO
-    #"with-print-job", # TODO
-    #"with-probe", # TODO
-    #"with-laser", # TODO
+    "with-print-job", # default
+    "sd-card-uses-sdio", # default: the bus of its SD card
+    "with-motion", # default
+    "with-motion-stepper", # default
+    "with-x-axis", # default
+    "with-y-axis", # default
+    "with-arcs", # default
+    "float-point-f32-impl", # default
+]
 
-    "float-point-f32-impl",
-    #"float-point-f64-impl",
-    #"fixed-point-128-impl",
+# MKS Robin Nano V1.2 as an FDM printer: hot-end (HE0, soft PWM), hot-bed and layer fan
+mks_robin_nano_v1_2_fdm = [
+    "mks_robin_nano_v1_2_base",
+    "cartessian-fdm",
+]
 
-    "printhor-hwi_rp_2040/rp-2040",
+#### NUCLEO-64 + ARDUINO CNC SHIELD V3 #############################################################
 
-    "embassy-executor/executor-thread",
-    "printhor-hwi_rp_2040",
-    "cortex-m-rt",
+# The boards alone (the console is serial port 1, the ST-Link virtual COM port: no USB of its own)
+nucleo64-l476rg = ["nucleo_64_arduino_cnc_hat", "printhor-hwi_nucleo_64_arduino_cnc_hat/nucleo64-l476rg"]
+nucleo64-f410rb = ["nucleo_64_arduino_cnc_hat", "printhor-hwi_nucleo_64_arduino_cnc_hat/nucleo64-f410rb"]
+# The board family (the firmware selects its board module with it)
+nucleo_64_arduino_cnc_hat = ["printhor-hwi_nucleo_64_arduino_cnc_hat", "cortex-m-rt"]
+
+# The boards with their usual options
+nucleo64-l476rg_base = [
+    "nucleo64-l476rg",
+    "with-motion-chaining", # default
+    # The console: the board code needs it (the ST-Link virtual COM port)
+    "with-serial-port-1",
+    "with-ps-on", # default
+    "float-point-f32-impl", # default
+]
+# Only fits the `release-opt` profile (128 KB of flash): 64-bit float takes too much room
+nucleo64-f410rb_base = [
+    "nucleo64-f410rb",
+    # The console: the board code needs it (the ST-Link virtual COM port)
+    "with-serial-port-1",
+    "float-point-f32-impl", # default
+]
+
+#### BTT SKR MINI E3 V3.0 ##########################################################################
+
+# The board alone
+skr_mini_e3_v3 = ["skr_mini_e3", "printhor-hwi_skr_mini_e3/skr_mini_e3_v3"]
+# The board family (the firmware selects its board module with it)
+skr_mini_e3 = ["printhor-hwi_skr_mini_e3", "cortex-m-rt"]
+
+# The board with its usual options. Serial port 2 (USART2, PA2/PA3) is the TFT header: a BTT TFT35
+# display takes the M117 messages there (DISPLAY_CHANNEL)
+skr_mini_e3_v3_base = [
+    "skr_mini_e3_v3",
+    "with-serial-usb", # default
+    "with-serial-port-2", # default
+    "float-point-f32-impl", # default
+]
+
+#### RASPBERRY PI PICO (RP2040) ####################################################################
+
+# The board alone
+rp-2040 = ["printhor-hwi_rp_2040", "printhor-hwi_rp_2040/rp-2040", "cortex-m-rt"]
+
+# The board with its usual options
+rp-2040_base = [
+    "rp-2040",
+    "with-ps-on", # default
+    "with-serial-usb", # default
+    "with-serial-port-1", # default
+    "with-serial-port-2", # default
+    "float-point-f32-impl", # default
+    "step-isr-in-ram", # default
+]
+
+#### BTT SKR PICO V1.0 (RP2040) ####################################################################
+
+# The board alone. No debug probe: flashed through USB (BOOTSEL, picotool), see
+# hwi-boards/printhor-hwi_rp_2040/README.md
+skr_pico_v1 = ["printhor-hwi_rp_2040", "printhor-hwi_rp_2040/skr_pico_v1", "cortex-m-rt"]
+
+# The board with its usual options: the motion on its own core, the TMC2209 drivers, the BLTouch
+# (probe header) and the settings in the flash (M500). Add `with-motion-core-xy-kinematics` for a
+# Voron V0. Motion execution metrics (M800, two time reads per step tick): `motion-metrics`
+skr_pico_v1_base = [
+    "skr_pico_v1",
+    "with-motion", # default
+    "with-motion-stepper", # default
+    "with-x-axis", # default
+    "with-y-axis", # default
+    "with-z-axis", # default
+    "with-e-axis", # default
+    "with-motion-chaining", # default
+    "with-arcs", # default
+    "with-beziers", # default
+    # Dual core: the motion queue, the stepper task and the step ticker on core 1, the rest on core
+    # 0 (dense curves as fast or slightly faster). Off: a single core, with a shorter worst case of
+    # the step ticker interrupt (see "Dual core" in the board README)
+    "with-motion-core", # default
+    "with-serial-usb", # default
+    "with-serial-port-1", # default: the Raspberry Pi header (UART0)
+    "with-trinamic", # default
+    "with-probe", # default
+    "with-eeprom", # default
+    "float-point-f32-impl", # default
+    "step-isr-in-ram", # default
+]
+
+# SKR Pico V1.0 as an FDM printer: hot-end (HE/TH0), bed (HB/THB), layer fan (FAN1) and extra fan
+# (FAN2, M106 P1)
+skr_pico_v1_fdm = [
+    "skr_pico_v1_base",
+    "cartessian-fdm",
+    "marlin-compat", # default
+    "with-fan-extra-1", # default
 ]
 
 #################
@@ -590,7 +518,7 @@ embedded-hal-0 = { package = "embedded-hal", version = "0", features = ["unprove
 
 heapless = { version = "0.9.3", default-features = false, features = [] }
 
-async-gcode = { package = "printhor-async-gcode", version = "0.4.0", path = "../libs/async-gcode", default-features = false, features=["parse-trailing-comment", "optional-value", "string-value", "parse-checksum"]}
+async-gcode = { package = "printhor-async-gcode", version = "0.5.0", path = "../libs/async-gcode", default-features = false, features=["parse-trailing-comment", "optional-value", "string-value", "parse-checksum"]}
 
 strum = { version = "0.28.0", default-features = false, features = ["derive"] }
 
@@ -603,18 +531,18 @@ embedded-io-async = { version = "0.7.0", default-features = false, features = []
 tmc2209 = { version = "0.3.0", optional = true }
 
 # Common base
-printhor-hwa-common = { version = "0.0.4", default-features = false, features = [], path = "../printhor-hwa-common" }
-printhor-hwa-utils = { version = "0.0.4", default-features = false, features = [], path = "../printhor-hwa-utils" }
+printhor-hwa-common = { version = "0.0.5", default-features = false, features = [], path = "../printhor-hwa-common" }
+printhor-hwa-utils = { version = "0.0.5", default-features = false, features = [], path = "../printhor-hwa-utils" }
 rust_decimal = { optional = true, version = "1.43.0", default-features = false, features = ["maths"] }
 rust_decimal_macros = { optional = true, version = "1.40.0" }
 
 # Boards (from [patch.crates-io] of the workspace). They are separate workspaces, outside this one:
 # publish them before this crate, as crates.io requires every dependency, optional ones included
-printhor-hwi_native = { version = "0.0.4", default-features = false, optional = true }
-printhor-hwi_skr_mini_e3 = { version = "0.0.4", default-features = false, optional = true }
-printhor-hwi_mks_robin_nano = { version = "0.0.4", default-features = false, optional = true }
-printhor-hwi_nucleo_64_arduino_cnc_hat = { version = "0.0.4", default-features = false, optional = true }
-printhor-hwi_rp_2040 = { version = "0.0.4", default-features = false, optional = true }
+printhor-hwi_native = { version = "0.0.5", default-features = false, optional = true }
+printhor-hwi_skr_mini_e3 = { version = "0.0.5", default-features = false, optional = true }
+printhor-hwi_mks_robin_nano = { version = "0.0.5", default-features = false, optional = true }
+printhor-hwi_nucleo_64_arduino_cnc_hat = { version = "0.0.5", default-features = false, optional = true }
+printhor-hwi_rp_2040 = { version = "0.0.5", default-features = false, optional = true }
 
 ### machinery
 
@@ -634,6 +562,14 @@ futures-test = { version = "0.3.34"}
 [[bin]]
 name = "s_plot"
 required-features = ["s-plot-bin"]
+
+[[bin]]
+name = "laser_plot"
+required-features = ["laser-plot-bin"]
+
+[[bin]]
+name = "milling_plot"
+required-features = ["milling-plot-bin"]
 
 [[bin]]
 name = "printhor"

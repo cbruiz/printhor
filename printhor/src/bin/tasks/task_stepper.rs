@@ -224,6 +224,10 @@ pub async fn task_stepper(
     #[cfg(feature = "with-input-shaping")]
     let mut input_shaper = motion::InputShaper::new(STEPPER_PLANNER_CLOCK_PERIOD_US);
 
+    // The position of the motors: whole steps since an anchor, so that the floating point position
+    // never accumulates rounding errors along a job (see `motion::MotorPosition`)
+    let mut motor_position = motion::MotorPosition::new();
+
     loop {
         let consumed = match embassy_time::with_timeout(
             STEPPER_INACTIVITY_TIMEOUT,
@@ -362,22 +366,24 @@ pub async fn task_stepper(
                     .motion_config()
                     .get_units_per_space_magnitude()
                     * motion_planner.motion_config().get_micro_steps_as_vector();
+                // The step count of the motors goes on from here, unless someone else set the
+                // position (homing, G92, M206) or the steps per unit changed (M92)
+                motor_position.sync(&current_real_pos.space_pos, &deviation_spu);
                 let motion_axes = CoordSel::motion_relevant_axis();
-                // Per axis: (deviation fixed by redirecting the segment, remaining fraction in steps)
-                let whole_deviation = position_offset.map_values(|coord, offset| {
-                    match (motion_axes.contains(coord), deviation_spu.get_coord(coord)) {
-                        (true, Some(spu)) if spu.is_defined_positive() => {
-                            Some((offset * spu).round() / spu)
+                // Per axis: the deviation fixed by redirecting the segment (whole steps, beyond one:
+                // see `motion::split_start_deviation`) and the remaining fraction (in steps)
+                let mut whole_deviation = position_offset;
+                let mut fraction_steps: TVector<Real> = TVector::new();
+                position_offset.foreach_values(|coord, offset| {
+                    if let (true, Some(spu)) = (motion_axes.contains(coord), deviation_spu.get_coord(coord)) {
+                        if spu.is_defined_positive() {
+                            let (whole, fraction) = motion::split_start_deviation(*offset * spu);
+                            whole_deviation.set_coord(
+                                coord,
+                                Some(if whole == math::ZERO { math::ZERO } else { whole / spu }),
+                            );
+                            fraction_steps.set_coord(coord, Some(fraction));
                         }
-                        _ => Some(offset),
-                    }
-                });
-                let fraction_steps = position_offset.map_values(|coord, offset| {
-                    match (motion_axes.contains(coord), deviation_spu.get_coord(coord)) {
-                        (true, Some(spu)) if spu.is_defined_positive() => {
-                            Some(offset * spu - (offset * spu).round())
-                        }
-                        _ => None,
                     }
                 });
                 segment.fix_deviation(&whole_deviation);
@@ -476,7 +482,8 @@ pub async fn task_stepper(
                         // (see `motion::pressure_advance`). The interpolator moves the other axes
                         #[cfg(feature = "with-pressure-advance")]
                         let mut extruder_advance = pressure_advance.begin(
-                            motion_planner.motion_config().get_pressure_advance(),
+                            // The K the move was planned with (M900/M572 in G-code order)
+                            segment.pressure_advance_k,
                             &segment.unit_vector_dir,
                             segment.displacement_su,
                             steps_per_su.get_coord(CoordSel::E).unwrap_or(math::ZERO),
@@ -544,6 +551,10 @@ pub async fn task_stepper(
                             &start_offset_steps,
                             trajectory.eval_velocity(math::ZERO),
                         );
+                        // The tool actions follow the head, which lags behind the commanded motion
+                        // while shaping (see `SoftTimer::set_tool_delay_us`)
+                        #[cfg(feature = "with-input-shaping")]
+                        STEP_DRIVER.set_tool_delay_us(input_shaper.tool_delay_us());
                         #[cfg(feature = "with-input-shaping")]
                         let stepper_enable_flags = match shaping {
                             true => stepper_enable_flags.union(CoordSel::X | CoordSel::Y),
@@ -601,7 +612,7 @@ pub async fn task_stepper(
                         // Laser dynamic power (M4): the mean speed of each window relative to the
                         // programmed one, per mille (`(v_start + v_end) · 500 / v_programmed`).
                         // None for the moves without a programmed cutting speed (G0)
-                        #[cfg(feature = "with-laser")]
+                        #[cfg(feature = "with-laser-or-spindle")]
                         let laser_ratio_scale = match segment.speed_programmed_su_s.is_defined_positive() {
                             true => Some(Real::from_lit(500, 0) / segment.speed_programmed_su_s),
                             false => None,
@@ -657,13 +668,13 @@ pub async fn task_stepper(
                                 // Step rate ramps linearly from the profile velocity at the start
                                 // of the window to the one at its end (continuous motor velocity).
                                 let v_window_end = segment_iterator.current_speed();
-                                #[cfg(feature = "with-laser")]
+                                #[cfg(feature = "with-laser-or-spindle")]
                                 let speed_ratio = laser_ratio_scale.map(|scale| {
                                     ((v_window_start + v_window_end) * scale)
                                         .int()
                                         .clamp(0, u16::MAX as i64) as u16
                                 });
-                                #[cfg(not(feature = "with-laser"))]
+                                #[cfg(not(feature = "with-laser-or-spindle"))]
                                 let speed_ratio = None;
                                 let _has_more = match micro_segment_interpolator
                                     .advance_to_with_velocity(
@@ -817,6 +828,7 @@ pub async fn task_stepper(
 
                         #[cfg(feature = "debug-motion")]
                         let adv_steps = micro_segment_interpolator.advanced_steps();
+                        #[cfg(feature = "debug-motion")]
                         let adv_pos = micro_segment_interpolator.advanced_units();
 
                         #[cfg(feature = "debug-motion")]
@@ -852,18 +864,20 @@ pub async fn task_stepper(
                             }
                         }
                         {
-                            let adv_delta = segment.unit_vector_dir.sign() * adv_pos;
                             #[cfg(feature = "debug-motion")]
                             hwa::info!(
                                 "[task_stepper] order_num:{:?} Advanced space: [{:#?}] {} {:?} steps",
                                 _order_num,
-                                adv_delta,
+                                segment.unit_vector_dir.sign() * adv_pos,
                                 Contract::SPACE_UNIT_MAGNITUDE,
                                 micro_segment_interpolator.advanced_steps()
                             );
-                            let next_real_pos = (current_real_pos.space_pos
-                                + adv_delta.map_nan(&math::ZERO))
-                            .rdp(6);
+                            // The whole steps of the motion axes, signed: the new position is the
+                            // anchor plus every step since (exact, see `motion::MotorPosition`)
+                            let next_real_pos = motor_position.advance_along(
+                                &micro_segment_interpolator.advanced_steps(),
+                                &segment.unit_vector_dir,
+                            );
                             let mut pos = current_real_pos.clone();
                             pos.update_from_space_coordinates(&next_real_pos);
 
@@ -1012,6 +1026,7 @@ pub async fn task_stepper(
                 // Tool actions queued alone: applied below, after the steps already queued
                 motion_planner.consume_current_plan(&event_bus).await
             }
+            #[cfg(feature = "with-homing")]
             Ok(ExecPlan::Homing(_channel, _order_num, plan)) => {
                 // Homing
                 hwa::debug!("Homing init");
@@ -1180,6 +1195,8 @@ async fn flush_shaping(
                 .await;
         }
     }
+    // At rest: the tool actions queued from now on are where the head is
+    STEP_DRIVER.set_tool_delay_us(0);
     // Not part of the next segment (whose steps are checked by its own)
     #[cfg(feature = "assert-motion")]
     if !virtual_motion {
@@ -1191,6 +1208,7 @@ async fn flush_shaping(
 /// by what they lag the commanded one, so that it stays the real one
 #[cfg(feature = "with-input-shaping")]
 fn abort_shaping(input_shaper: &mut motion::InputShaper, motion_planner: &hwa::controllers::MotionPlanner) {
+    STEP_DRIVER.set_tool_delay_us(0);
     let lag = input_shaper.abort();
     if lag == [0, 0] {
         return;
@@ -1248,8 +1266,10 @@ async fn tool_outputs(
         (*driver.fan_layer_controller.lock().await).clone(),
         #[cfg(feature = "with-fan-extra-1")]
         (*driver.fan_extra_1_controller.lock().await).clone(),
-        #[cfg(feature = "with-laser")]
+        #[cfg(feature = "with-laser-or-spindle")]
         (*driver._laser_controller.lock().await).clone(),
+        #[cfg(feature = "with-coolant")]
+        (*driver.coolant_controller.lock().await).clone(),
     )
 }
 

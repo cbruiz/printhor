@@ -1,0 +1,772 @@
+//! The application shell: shared state, the routes, the header (always visible: brand, steps,
+//! summary of the choices, 3D schematic) and the scrolling page below it.
+
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use studio_core::footprint::{self, Estimate, Footprint};
+use studio_core::helper::BuildState;
+use studio_core::i18n::{self, Lang};
+use studio_core::machine::Purpose;
+use studio_core::validate::Issue;
+use studio_core::spec::ResolvedSpec;
+use studio_core::validate::{self, Severity};
+use studio_core::{BuildSpec, Catalog};
+
+use crate::pages::{
+    BoardPage, FeaturesPage, FlashPage, KinematicsPage, ParamsPage, PurposePage, ReviewPage, VerifyPage,
+};
+use crate::route::{Need, Route, Step};
+use crate::console::Console;
+use crate::helper::{self, Helper};
+use crate::prebuilt::{LoadedPrebuilt, PrebuiltButton};
+use crate::schematic::Schematic;
+use crate::{glue, storage, version};
+
+/// A firmware loaded for flashing
+#[derive(Clone, Debug)]
+pub struct LoadedFile {
+    pub name: String,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+/// The state shared by every page (cheap to copy: signals)
+#[derive(Clone, Copy)]
+pub struct Studio {
+    pub catalog: RwSignal<Option<Arc<Catalog>>>,
+    pub catalog_error: RwSignal<Option<String>>,
+    /// Measured flash/RAM of builds (`footprint.json`, optional): the estimates
+    pub footprint: RwSignal<Option<Arc<Footprint>>>,
+    /// The configuration being edited (`None` until a board is picked)
+    pub spec: RwSignal<Option<BuildSpec>>,
+    pub saved: RwSignal<BTreeMap<String, BuildSpec>>,
+    /// Where the app is (follows `location.hash`)
+    pub route: RwSignal<Route>,
+    /// Bumped to scroll to the current route again (a link to where we already are)
+    pub scroll_seq: RwSignal<u32>,
+    /// The section at the top of the page while scrolling (`section-<id>`)
+    pub section: RwSignal<String>,
+    /// The parameter under the pointer or the keyboard focus (highlighted in the schematic)
+    pub hot: RwSignal<Option<String>>,
+    /// The advanced view: the low-level options of every page (remembered)
+    pub advanced: RwSignal<bool>,
+    /// The language of the texts (the browser's, or the one picked)
+    pub lang: RwSignal<Lang>,
+    /// A new version of the app waits to be activated
+    pub update_ready: RwSignal<bool>,
+    /// The browser offers installing the app
+    pub can_install: RwSignal<bool>,
+    pub online: RwSignal<bool>,
+    /// The height of the schematic in the header (px) set with its slider; `None`: the default of
+    /// the screen (`--schematic-h` of the stylesheet)
+    pub schematic_h: RwSignal<Option<f64>>,
+    pub firmware: RwSignal<Option<LoadedFile>>,
+    /// The prebuilt firmware loaded (see `crate::prebuilt`): a build of the configuration
+    pub prebuilt: RwSignal<Option<LoadedPrebuilt>>,
+    pub notice: RwSignal<Option<String>>,
+    /// The local build helper: connection, builds, log
+    pub helper: Helper,
+    /// The board console (Web Serial)
+    pub console: Console,
+}
+
+pub fn use_studio() -> Studio {
+    expect_context::<Studio>()
+}
+
+impl Studio {
+    /// Runs `f` on the resolved configuration (tracks the catalog and the specification)
+    pub fn with_resolved<R>(&self, f: impl FnOnce(&ResolvedSpec) -> R) -> Option<R> {
+        let catalog = self.catalog.get()?;
+        self.spec.with(|spec| {
+            let spec = spec.as_ref()?;
+            spec.resolve(&catalog).ok().map(|r| f(&r))
+        })
+    }
+
+    pub fn update_spec(&self, f: impl FnOnce(&mut BuildSpec)) {
+        self.spec.update(|spec| {
+            if let Some(spec) = spec {
+                f(spec);
+            }
+        });
+    }
+
+    /// The estimated flash/RAM of the configuration (tracks it), `None` without measurements
+    pub fn estimate(&self) -> Option<Estimate> {
+        let footprint = self.footprint.get()?;
+        self.with_resolved(|r| footprint::estimate(&footprint, r)).flatten()
+    }
+
+    /// The estimate of another specification (a choice not made yet)
+    pub fn estimate_of(&self, spec: &BuildSpec) -> Option<Estimate> {
+        let footprint = self.footprint.get()?;
+        let catalog = self.catalog.get()?;
+        let r = spec.resolve(&catalog).ok()?;
+        footprint::estimate(&footprint, &r)
+    }
+
+    /// The warnings of the estimate (flash, RAM, features that did not build, the flash banks of an
+    /// STM32G0B1)
+    pub fn footprint_issues(&self) -> Vec<Issue> {
+        let Some(e) = self.estimate() else { return Vec::new() };
+        let mut issues = footprint::issues(&e);
+        if let Some(bank) = self.with_resolved(|r| validate::flash_bank_issue(r.board, e.flash)).flatten() {
+            issues.push(bank);
+        }
+        issues
+    }
+
+    /// The purpose of the configuration (chosen, or inferred from an older configuration)
+    pub fn purpose(&self) -> Option<Purpose> {
+        let catalog = self.catalog.get()?;
+        self.spec.with(|s| s.as_ref().and_then(|s| s.effective_purpose(&catalog)))
+    }
+
+    /// Whether the decisions a step needs are made
+    pub fn step_enabled(&self, step: Step) -> bool {
+        match step.needs() {
+            Need::Nothing => true,
+            Need::Board => self.spec.with(|s| s.is_some()),
+            Need::Purpose => self.purpose().is_some(),
+        }
+    }
+
+    /// Goes to a route: through the hash (history, back button), or scrolls again if already there
+    pub fn navigate(&self, route: Route) {
+        if let (Some(item), Some(catalog)) = (&route.item, self.catalog.get_untracked()) {
+            // A hidden (advanced) parameter or feature is shown when something links to it
+            let purpose = self.spec.with_untracked(|s| s.as_ref().and_then(|s| s.effective_purpose(&catalog)));
+            let board = self.spec.with_untracked(|s| s.as_ref().and_then(|s| catalog.board(&s.board).cloned()));
+            let hidden_feature = route.step == Step::Features
+                && catalog.feature(item).is_some()
+                && board.is_some_and(|b| studio_core::machine::feature_is_advanced(&b, purpose, item));
+            if catalog.param(item).is_some_and(|p| p.advanced) || hidden_feature {
+                self.advanced.set(true);
+            }
+        }
+        let href = route.href();
+        if glue::current_hash() == href {
+            self.route.set(route);
+            self.scroll_seq.update(|n| *n += 1);
+        } else {
+            glue::set_hash(&href);
+        }
+    }
+
+    /// A notice (toast) that goes away by itself after 2 s (a newer one restarts the count)
+    pub fn notify(&self, text: impl Into<String>) {
+        let text = text.into();
+        self.notice.set(Some(text.clone()));
+        let notice = self.notice;
+        leptos::prelude::set_timeout(
+            move || {
+                if notice.try_get_untracked().flatten().as_deref() == Some(text.as_str()) {
+                    notice.set(None);
+                }
+            },
+            std::time::Duration::from_secs(2),
+        );
+    }
+
+    /// Adapts the configuration being edited to a catalog whose profiles changed (see
+    /// `BuildSpec::adapt_to`), and says so
+    pub fn adapt_spec(&self, catalog: &Catalog) {
+        let Some(mut spec) = self.spec.get_untracked() else { return };
+        let old = spec.profile.clone();
+        if spec.adapt_to(catalog) {
+            if spec.profile == old {
+                // Only the bus of the SD card (a configuration saved before the board had its own)
+                self.notify(t!("The SD card of this board is on its own bus: the features of the other bus were taken out of the configuration."));
+            } else {
+                self.notify(t!(
+                    "The profile `{old}` no longer exists in the checkout: the configuration now uses `{new}` (its purpose, features and parameters are kept).",
+                    old = old,
+                    new = spec.profile
+                ));
+            }
+            self.spec.set(Some(spec));
+        }
+    }
+
+    /// Forgets the configuration being edited (board, purpose, features, parameters) and the
+    /// firmware loaded, back to the first step. The saved configurations, the helper connection and
+    /// the preferences (language, advanced view) stay
+    pub fn start_over(&self) {
+        self.spec.set(None);
+        self.firmware.set(None);
+        self.prebuilt.set(None);
+        self.helper.build.set(None);
+        self.helper.log.set(Vec::new());
+        self.helper.refusal.set(None);
+        self.helper.picotool_run.set(None);
+        self.helper.probe_run.set(None);
+        // The schematic too: its default size (and view, see `Schematic`)
+        self.schematic_h.set(None);
+        self.navigate(Route::step(Step::Board));
+        self.notify(t!("Started over: pick your board."));
+    }
+
+    /// Persists the configuration being edited, and asks once for persistent storage
+    pub fn save_as(&self, name: &str) {
+        let Some(mut spec) = self.spec.get_untracked() else { return };
+        spec.name = name.to_string();
+        self.spec.set(Some(spec.clone()));
+        self.saved.update(|saved| {
+            saved.insert(name.to_string(), spec);
+        });
+        storage::store_saved(&self.saved.get_untracked());
+        spawn_local(async {
+            glue::persist().await;
+        });
+        self.notify(t!("Saved \u{201c}{name}\u{201d} in this browser", name = name));
+    }
+}
+
+#[component]
+pub fn App() -> impl IntoView {
+    let studio = Studio {
+        catalog: RwSignal::new(None),
+        catalog_error: RwSignal::new(None),
+        footprint: RwSignal::new(None),
+        spec: RwSignal::new(storage::load_current()),
+        saved: RwSignal::new(storage::load_saved()),
+        route: RwSignal::new(Route::parse(&glue::current_hash())),
+        scroll_seq: RwSignal::new(0),
+        section: RwSignal::new(String::new()),
+        hot: RwSignal::new(None),
+        advanced: RwSignal::new(storage::load_advanced()),
+        lang: RwSignal::new(storage::load_lang().unwrap_or_else(|| Lang::negotiate([glue::browser_languages().as_str()]))),
+        update_ready: RwSignal::new(false),
+        can_install: RwSignal::new(false),
+        online: RwSignal::new(true),
+        // A size below the default (the smallest of the slider) is not kept
+        schematic_h: RwSignal::new(
+            Some(glue::local_number(&storage::key(SCHEMATIC_H_KEY))).filter(|h| h.is_finite() && *h > glue::root_px("--schematic-h")),
+        ),
+        firmware: RwSignal::new(None),
+        prebuilt: RwSignal::new(None),
+        notice: RwSignal::new(None),
+        helper: Helper::new(),
+        console: Console::new(),
+    };
+    provide_context(studio);
+
+    // The language of the texts: every text of the page follows it (the page is rebuilt below)
+    i18n::set_lang(studio.lang.get_untracked());
+    glue::set_language(studio.lang.get_untracked().code());
+    Effect::new(move |_| {
+        let lang = studio.lang.get();
+        i18n::set_lang(lang);
+        glue::set_language(lang.code());
+    });
+    Effect::new(move |_| storage::store_advanced(studio.advanced.get()));
+
+    // The browser events the header shows: registered once (the header is rebuilt with the language)
+    glue::on_service_worker_update(move || studio.update_ready.set(true));
+    glue::on_install_available(move |available| studio.can_install.set(available));
+    studio.online.set(glue::on_online_change(move |state| studio.online.set(state)));
+    // Back online: a helper that could not be reached is tried again
+    Effect::new(move |was_online: Option<bool>| {
+        let now = studio.online.get();
+        if now && was_online == Some(false) && matches!(studio.helper.link.get_untracked(), helper::Link::Unreachable(_)) {
+            spawn_local(helper::connect(studio, true));
+        }
+        now
+    });
+
+    // The catalog: bundled with the app (and cached by the service worker for offline use)
+    spawn_local(async move {
+        match glue::fetch("catalog.json").await.and_then(|json| Catalog::from_json(&json).map_err(|e| e.to_string())) {
+            Ok(catalog) => {
+                // A saved configuration follows the profiles of this catalog (one renamed or removed);
+                // one for a board it lacks is dropped
+                studio.adapt_spec(&catalog);
+                if studio.spec.with_untracked(|s| s.as_ref().is_some_and(|s| s.resolve(&catalog).is_err())) {
+                    studio.spec.set(None);
+                }
+                studio.catalog.set(Some(Arc::new(catalog)));
+                // A helper paired before: its checkout's catalog replaces the bundled one
+                helper::connect(studio, true).await;
+            }
+            Err(error) => studio.catalog_error.set(Some(error)),
+        }
+    });
+
+    // The measured footprints (optional: without them there are no estimates)
+    spawn_local(async move {
+        if let Ok(json) = glue::fetch("footprint.json").await
+            && let Ok(footprint) = Footprint::from_json(&json)
+        {
+            studio.footprint.set(Some(Arc::new(footprint)));
+        }
+    });
+
+    // The configuration being edited survives reloads
+    Effect::new(move |_| studio.spec.with(|spec| storage::store_current(spec.as_ref())));
+    Effect::new(move |_| glue::set_local_number(&storage::key(SCHEMATIC_H_KEY), studio.schematic_h.get().unwrap_or(f64::NAN)));
+
+    // Toggling or editing something never moves it on screen (content added above it is compensated)
+    glue::keep_interactions_in_place();
+
+    // Routes: the hash drives the page; every route change scrolls to its target
+    glue::on_hash_change(move |hash| studio.route.set(Route::parse(&hash)));
+    let refresh_spy = StoredValue::new_local(glue::on_section_change(move |id| studio.section.set(id)));
+    Effect::new(move |previous: Option<Step>| {
+        let route = studio.route.get();
+        studio.scroll_seq.track();
+        let same_page = previous == Some(route.step);
+        let targets = route.targets();
+        glue::scroll_to(&targets, route.item.is_some(), same_page && !targets.is_empty());
+        refresh_spy.with_value(|f| {
+            let _ = f.call0(&wasm_bindgen::JsValue::NULL);
+        });
+        route.step
+    });
+
+    let step = Memo::new(move |_| studio.route.with(|r| r.step));
+    let ready = Memo::new(move |_| studio.step_enabled(step.get()));
+    // Whether a catalog is loaded: the page is not rebuilt (nor scrolled back to the top) when the
+    // helper's catalog replaces the bundled one, since every page reads the catalog reactively
+    let catalog_loaded = Memo::new(move |_| studio.catalog.with(|c| c.is_some()));
+
+    // A new language rebuilds the whole page (the state lives in the signals above)
+    move || {
+        studio.lang.track();
+        i18n::set_lang(studio.lang.get_untracked());
+    view! {
+        <div class="app" style=move || studio.schematic_h.get().map(|h| format!("--schematic-h: {h:.0}px")).unwrap_or_default()>
+            <Header />
+            <main id="scroller">
+                <div class="page">
+                    {move || {
+                        if let Some(error) = studio.catalog_error.get() {
+                            return view! {
+                                <section class="panel error-card">
+                                    <header class="panel-head">
+                                        <h2>{t!("The catalog could not be loaded")}</h2>
+                                    </header>
+                                    <div class="panel-body">
+                                        <p>{error}</p>
+                                        <p class="muted">
+                                            {t!("The catalog (catalog.json) describes the boards and parameters of printhor. \
+                                             Generate it with studio-extract and rebuild the app.")}
+                                        </p>
+                                    </div>
+                                </section>
+                            }
+                                .into_any();
+                        }
+                        if !catalog_loaded.get() {
+                            return view! { <p class="muted loading">{t!("Loading the catalog\u{2026}")}</p> }.into_any();
+                        }
+                        let step = step.get();
+                        if !ready.get() {
+                            return view! { <Blocked step=step /> }.into_any();
+                        }
+                        match step {
+                            Step::Board => view! { <BoardPage /> }.into_any(),
+                            Step::Purpose => view! { <PurposePage /> }.into_any(),
+                            Step::Kinematics => view! { <KinematicsPage /> }.into_any(),
+                            Step::Features => view! { <FeaturesPage /> }.into_any(),
+                            Step::Parameters => view! { <ParamsPage /> }.into_any(),
+                            Step::Review => view! { <ReviewPage /> }.into_any(),
+                            Step::Flash => view! { <FlashPage /> }.into_any(),
+                            Step::Verify => view! { <VerifyPage /> }.into_any(),
+                        }
+                    }}
+                </div>
+            </main>
+            // Always visible: the summary of the configuration, and what the app is
+            <footer class="app-footer">
+                <Summary />
+                <span class="footer-credits muted small">{version::line()}</span>
+            </footer>
+            <Show when=move || studio.notice.with(|n| n.is_some())>
+                <div class="toast" role="status" on:click=move |_| studio.notice.set(None)>
+                    {move || studio.notice.get().unwrap_or_default()}
+                </div>
+            </Show>
+        </div>
+    }
+    }
+}
+
+/// A step whose earlier decisions are missing: says which one and links to it
+#[component]
+fn Blocked(step: Step) -> impl IntoView {
+    let studio = use_studio();
+    let (missing, target) = match step.needs() {
+        Need::Board | Need::Nothing => (t!("a board"), Step::Board),
+        Need::Purpose if studio.spec.with_untracked(|s| s.is_none()) => (t!("a board"), Step::Board),
+        Need::Purpose => (t!("the purpose of the machine"), Step::Purpose),
+    };
+    view! {
+        <div class="page-head">
+            <h1>{step.label()}</h1>
+        </div>
+        <section class="panel blocked">
+            <div class="panel-body">
+                <p>{t!("{step} comes after choosing {missing}.", step = step.label(), missing = missing)}</p>
+                <a
+                    class="btn btn-primary"
+                    href=Route::step(target).href()
+                    on:click=move |ev| {
+                        ev.prevent_default();
+                        studio.navigate(Route::step(target));
+                    }
+                >
+                    {t!("Go to {step}", step = target.label())}
+                </a>
+            </div>
+        </section>
+    }
+}
+
+/// Where the height of the schematic is kept
+const SCHEMATIC_H_KEY: &str = "printhor-studio.schematic-h";
+
+/// The header: never scrolls away
+#[component]
+fn Header() -> impl IntoView {
+    let studio = use_studio();
+    let (update_ready, can_install, online) = (studio.update_ready, studio.can_install, studio.online);
+    let current = Memo::new(move |_| studio.route.with(|r| r.step));
+
+    let step_link = move |step: Step| {
+            let enabled = move || studio.step_enabled(step);
+            let done = move || enabled() && step.index() < current.get().index() && studio.step_enabled(current.get());
+            view! {
+                <a
+                    class="step"
+                    href=Route::step(step).href()
+                    class:current=move || current.get() == step
+                    class:done=done
+                    class:disabled=move || !enabled()
+                    aria-disabled=move || (!enabled()).to_string()
+                    aria-current=move || if current.get() == step { "step" } else { "false" }
+                    title=step.label()
+                    on:click=move |ev| {
+                        ev.prevent_default();
+                        if enabled() {
+                            studio.navigate(Route::step(step));
+                        }
+                    }
+                >
+                    <span class="step-number">{step.index() + 1}</span>
+                    <span class="step-label">{step.label()}</span>
+                </a>
+            }
+    };
+    // The configuration on the first line; flashing and verifying the machine after it
+    let steps = Step::ALL[..Step::CONFIGURE].iter().map(|s| step_link(*s)).collect_view();
+    let finally = Step::ALL[Step::CONFIGURE..].iter().map(|s| step_link(*s)).collect_view();
+
+    view! {
+        <header class="topbar">
+            <div class="topbar-main">
+                // The brand, then the preferences (language, advanced view, install) at its right
+                <div class="brand-row">
+                    <a
+                        class="brand"
+                        href="#/board"
+                        on:click=move |ev| {
+                            ev.prevent_default();
+                            studio.navigate(Route::step(Step::Board));
+                        }
+                    >
+                        <img src="icons/icon.svg" alt="" width="30" height="30" />
+                        <span>
+                            <span class="brand-name">
+                                "Printhor Studio"
+                                {storage::is_beta().then(|| view! { <span class="brand-channel">"beta"</span> })}
+                            </span>
+                            <span class="brand-source">{move || source_line(studio)}</span>
+                        </span>
+                    </a>
+                    <div class="topbar-actions">
+                        <LangPicker />
+                        <AdvancedToggle />
+                        <Show when=move || can_install.get()>
+                            <button
+                                class="btn btn-small"
+                                on:click=move |_| {
+                                    spawn_local(async move {
+                                        if glue::install().await {
+                                            can_install.set(false);
+                                        }
+                                    })
+                                }
+                            >
+                                {t!("Install app")}
+                            </button>
+                        </Show>
+                        <Show when=move || !online.get()>
+                            <span class="badge badge-warn" title=t!("Configuring and flashing still work offline")>
+                                {t!("Offline")}
+                            </span>
+                        </Show>
+                    </div>
+                </div>
+                <div class="start-over-row">
+                    <StartOver />
+                    <PrebuiltButton />
+                </div>
+                <nav class="stepper" aria-label=t!("Steps")>
+                    <span class="stepper-preamble">{t!("First:")}</span>
+                    {steps}
+                </nav>
+                <nav class="stepper stepper-finally" aria-label=t!("After building")>
+                    <span class="stepper-preamble">{t!("Finally:")}</span>
+                    {finally}
+                </nav>
+            </div>
+            <div class="topbar-schematic">
+                <Schematic />
+            </div>
+            // Never in the middle of a serial session: the update reloads the page
+            <Show when=move || update_ready.get() && !studio.console.is_open()>
+                <div class="banner" role="status">
+                    <span>{t!("A new version of Printhor Studio is ready.")}</span>
+                    <button class="btn btn-primary btn-small" on:click=move |_| glue::apply_update()>
+                        {t!("Reload to update")}
+                    </button>
+                </div>
+            </Show>
+        </header>
+    }
+}
+
+/// Forgets every choice of the configuration (a second click confirms)
+#[component]
+fn StartOver() -> impl IntoView {
+    let studio = use_studio();
+    let asking = RwSignal::new(false);
+    view! {
+        <button
+            class="btn btn-small start-over"
+            id="start-over"
+            class:btn-danger=move || asking.get()
+            title=t!("Forget every choice of this configuration and start again from the board (saved configurations stay)")
+            on:click=move |_| {
+                if asking.get_untracked() {
+                    asking.set(false);
+                    studio.start_over();
+                } else {
+                    asking.set(true);
+                }
+            }
+            on:blur=move |_| asking.set(false)
+        >
+            {move || if asking.get() { t!("Click again to start over") } else { t!("\u{21ba} Start over") }}
+        </button>
+    }
+}
+
+/// The language of the texts
+#[component]
+fn LangPicker() -> impl IntoView {
+    let studio = use_studio();
+    let options = Lang::ALL
+        .into_iter()
+        .map(|lang| view! { <option value=lang.code() selected=move || studio.lang.get() == lang>{lang.name()}</option> })
+        .collect_view();
+    view! {
+        <label class="lang-label" for="lang-picker">{t!("Language")}</label>
+        <select
+            class="lang-picker"
+            id="lang-picker"
+            on:change=move |ev| {
+                if let Some(lang) = Lang::from_code(&event_target_value(&ev)) {
+                    storage::store_lang(lang);
+                    studio.lang.set(lang);
+                }
+            }
+        >
+            {options}
+        </select>
+    }
+}
+
+/// The advanced view, for every page: the low-level options (features, parameters, loading a
+/// firmware by hand)
+#[component]
+fn AdvancedToggle() -> impl IntoView {
+    let studio = use_studio();
+    view! {
+        <label class="switch-label advanced-toggle" title=t!("Show the low-level options on every page")>
+            <input
+                type="checkbox"
+                class="switch"
+                id="advanced-toggle"
+                prop:checked=move || studio.advanced.get()
+                on:change=move |ev| studio.advanced.set(event_target_checked(&ev))
+            />
+            {t!("Advanced")}
+        </label>
+    }
+}
+
+/// The choices so far, as links back to where each one is made
+#[component]
+fn Summary() -> impl IntoView {
+    let studio = use_studio();
+    let chip = move |text: String, route: Route, class: &'static str| {
+        let target = route.clone();
+        let title = text.clone();
+        view! {
+            <a
+                class=format!("chip {class}")
+                title=title
+                href=route.href()
+                on:click=move |ev| {
+                    ev.prevent_default();
+                    studio.navigate(target.clone());
+                }
+            >
+                {text}
+            </a>
+        }
+        .into_any()
+    };
+    // `Flash 58 % · RAM 42 %` (the sizes in its tooltip), a warning color when it is tight
+    let size_chip = move |e: &Estimate| {
+        let warn = !footprint::issues(e).iter().all(|i| i.severity == Severity::Info);
+        let about = if e.exact { "" } else { "\u{2248} " };
+        let route = Route::section(Step::Review, "footprint");
+        let target = route.clone();
+        view! {
+            <a
+                class=if warn { "chip chip-footprint chip-warn" } else { "chip chip-footprint" }
+                title=t!(
+                    "{about}{flash} of flash, {ram} of static RAM",
+                    about = about,
+                    flash = footprint::kb(e.flash as i64),
+                    ram = footprint::kb(e.ram as i64)
+                )
+                href=route.href()
+                on:click=move |ev| {
+                    ev.prevent_default();
+                    studio.navigate(target.clone());
+                }
+            >
+                {t!(
+                    "{about}Flash {flash} % \u{b7} RAM {ram} %",
+                    about = about,
+                    flash = format!("{:.0}", e.flash_ratio() * 100.0),
+                    ram = format!("{:.0}", e.ram_ratio() * 100.0)
+                )}
+            </a>
+        }
+        .into_any()
+    };
+    move || {
+        let catalog = studio.catalog.get()?;
+        let spec = studio.spec.get();
+        let Some(spec) = spec else {
+            return Some(
+                view! { <div class="summary"><span class="muted small">{t!("Start by picking your board.")}</span></div> }
+                    .into_any(),
+            );
+        };
+        let r = spec.resolve(&catalog).ok()?;
+        let mut chips = Vec::new();
+        chips.push(chip(r.board.label.clone(), Route::step(Step::Board), "chip-board"));
+        match spec.effective_purpose(&catalog) {
+            Some(purpose) => {
+                chips.push(chip(purpose.label().to_string(), Route::step(Step::Purpose), "chip-purpose"));
+                chips.push(chip(r.kinematics().label().to_string(), Route::step(Step::Kinematics), "chip-kin"));
+                // The size right after the choices: it stays visible on a narrow header
+                if let Some(e) = studio.estimate() {
+                    chips.push(size_chip(&e));
+                }
+                // A build of the helper: running, or its firmware ready for this configuration
+                match studio.helper.build.get() {
+                    Some(b) if b.state == BuildState::Running => {
+                        chips.push(chip(t!("Building\u{2026}"), Route::section(Step::Review, "build"), "chip-building"));
+                    }
+                    Some(b) if b.state == BuildState::Succeeded && b.fingerprint == spec.fingerprint() => {
+                        chips.push(chip(t!("Firmware ready"), Route::step(Step::Flash), "chip-ready"));
+                    }
+                    _ if studio.prebuilt.get().is_some_and(|p| p.is_current(studio)) => {
+                        chips.push(chip(t!("Firmware ready"), Route::step(Step::Flash), "chip-ready"));
+                    }
+                    _ => {}
+                }
+                let added = spec.extra_features.iter().filter(|f| !r.is_purpose_feature(f)).count();
+                if added > 0 {
+                    chips.push(chip(t!("+{n} feature(s)", n = added), Route::step(Step::Features), ""));
+                }
+                if !spec.overrides.is_empty() {
+                    chips.push(chip(t!("{n} change(s)", n = spec.overrides.len()), Route::step(Step::Parameters), ""));
+                }
+                let mut issues = validate::validate(&catalog, &spec);
+                issues.extend(studio.footprint_issues());
+                let errors = issues.iter().filter(|i| i.severity == Severity::Error).count();
+                let warnings = issues.iter().filter(|i| i.severity == Severity::Warning).count();
+                if errors > 0 {
+                    chips.push(chip(t!("{n} error(s)", n = errors), Route::section(Step::Review, "checks"), "chip-error"));
+                } else if warnings > 0 {
+                    chips.push(chip(t!("{n} warning(s)", n = warnings), Route::section(Step::Review, "checks"), "chip-warn"));
+                }
+            }
+            None => chips.push(chip(t!("Choose the purpose \u{2192}"), Route::step(Step::Purpose), "chip-todo")),
+        }
+        // The chips scroll (and fade) on a narrow header; the button stays whole beside them
+        Some(view! { <div class="summary">{chips}</div> }.into_any())
+    }
+}
+
+fn source_line(studio: Studio) -> String {
+    studio
+        .catalog
+        .with(|catalog| {
+            catalog.as_ref().map(|c| {
+                let rev = c.source.git_rev.as_deref().map(|r| format!(" \u{b7} {}", &r[..r.len().min(8)])).unwrap_or_default();
+                let dirty = if c.source.dirty { t!(" (modified)") } else { String::new() };
+                format!("printhor {}{}{}", c.source.version, rev, dirty)
+            })
+        })
+        .unwrap_or_else(|| t!("Firmware configurator"))
+}
+
+/// A block of generated text with copy and download buttons
+#[component]
+pub fn CodeBlock(
+    #[prop(into)] title: String,
+    #[prop(into)] text: Signal<String>,
+    #[prop(optional, into)] file_name: Option<String>,
+) -> impl IntoView {
+    let studio = use_studio();
+    let copy = move |_| {
+        let content = text.get_untracked();
+        spawn_local(async move {
+            match glue::copy(&content).await {
+                Ok(()) => studio.notify(t!("Copied to the clipboard")),
+                Err(error) => studio.notify(t!("Copy failed: {error}", error = error)),
+            }
+        });
+    };
+    let download = file_name.clone().map(|name| {
+        view! {
+            <button class="btn btn-small" on:click=move |_| glue::download_text(&name, &text.get_untracked())>
+                {t!("Download")}
+            </button>
+        }
+    });
+    view! {
+        <div class="code-block">
+            <div class="code-head">
+                <span>{title}</span>
+                <span class="code-actions">
+                    <button class="btn btn-small" on:click=copy>
+                        {t!("Copy")}
+                    </button>
+                    {download}
+                </span>
+            </div>
+            <pre><code>{move || text.get()}</code></pre>
+        </div>
+    }
+}

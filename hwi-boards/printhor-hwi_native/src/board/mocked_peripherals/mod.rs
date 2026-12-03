@@ -2,7 +2,7 @@
 mod mocked_adc;
 
 pub(crate) mod mocked_pin;
-#[cfg(any(feature = "with-probe", feature = "with-hot-bed", feature = "with-hot-end", feature = "with-fan-layer", feature = "with-laser", feature = "with-fan-extra-1"))]
+#[cfg(any(feature = "with-probe", feature = "with-hot-bed", feature = "with-hot-end", feature = "with-fan-layer", feature = "with-laser-or-spindle", feature = "with-fan-extra-1"))]
 mod mocked_pwm;
 
 cfg_if::cfg_if! {
@@ -73,7 +73,7 @@ pub use mocked_spi::*;
 #[cfg(feature = "with-trinamic")]
 pub use mocked_trinamic::*;
 
-#[cfg(any(feature = "with-probe", feature = "with-hot-bed", feature = "with-hot-end", feature = "with-fan-layer", feature = "with-laser", feature = "with-fan-extra-1"))]
+#[cfg(any(feature = "with-probe", feature = "with-hot-bed", feature = "with-hot-end", feature = "with-fan-layer", feature = "with-laser-or-spindle", feature = "with-fan-extra-1"))]
 pub use mocked_pwm::*;
 
 #[cfg(any(feature = "with-hot-bed", feature = "with-hot-end"))]

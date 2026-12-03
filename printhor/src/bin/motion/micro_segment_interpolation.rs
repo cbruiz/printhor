@@ -65,11 +65,15 @@ impl MicroSegmentInterpolator {
     ///
     /// `start_offset` is, per axis, the ideal start minus the current step position, in steps
     /// and in the direction of motion of the axis (positive: the ideal start is ahead). It is
-    /// clamped to ±½ step (larger deviations must be corrected by redirecting the segment).
+    /// clamped to ±1 step (larger deviations must be corrected by redirecting the segment, see
+    /// [split_start_deviation]).
     ///
     /// Each step is then emitted when the *ideal* position crosses the next half step, so that
     /// the motors follow the ideal segment within ±½ step per axis: without the offset, the path
     /// would be the segment shifted by up to ½ step at its start (up to 1 step of total error).
+    /// An offset beyond +½ is a half-step crossing the previous segment left behind (an ideal end
+    /// on a half step, decided the other way by its rounding): its step is emitted at the first
+    /// tick. One beyond -½ is a step taken ahead: the next one waits for its crossing.
     pub fn new_with_start_offset(
         v_dir_abs: TVector<Real>,
         distance: Real,
@@ -81,7 +85,7 @@ impl MicroSegmentInterpolator {
                 start_offset
                     .get_coord(coord)
                     .unwrap_or(math::ZERO)
-                    .clamp(-math::HALF, math::HALF),
+                    .clamp(-math::ONE, math::ONE),
             )
         });
         Self {
@@ -284,6 +288,30 @@ impl MicroSegmentInterpolator {
         let ideal = self.start_offset.get_coord(coord)?
             + self.v_dir_abs.get_coord(coord)? * self.u_steps_per_space_magnitude.get_coord(coord)? * s;
         Some(advanced - ideal)
+    }
+}
+
+/// Splits the deviation of an axis at the start of a segment (`offset_steps`: ideal start minus
+/// the motor position, in steps) into the whole steps that redirect the segment and the fraction
+/// handed to the interpolator as its start offset (see
+/// [MicroSegmentInterpolator::new_with_start_offset]): `(whole, fraction)`, `whole + fraction ==
+/// offset_steps`.
+///
+/// The motors end each segment at the step closest to its ideal end, so the deviation is within
+/// ±½ step... up to the rounding of the arithmetic: an ideal end on a half step (frequent: 3
+/// decimals G-code with 100 steps/mm puts one end in ten on a half step) is decided by the
+/// interpolator of the segment and by the offset of the next one through different roundings, so
+/// it can come out as ±(½ + ε). Rounding that to a whole step redirected the segment by one step,
+/// and its whole step train was one step early or late (a step period 2-3 times the nominal one,
+/// or two steps one tick apart). Only deviations beyond one step (aborted motion, a position set
+/// by someone else) redirect the segment: up to one step, it is all fraction.
+#[inline]
+pub fn split_start_deviation(offset_steps: Real) -> (Real, Real) {
+    if offset_steps.abs() <= math::ONE {
+        (math::ZERO, offset_steps)
+    } else {
+        let whole = offset_steps.round();
+        (whole, offset_steps - whole)
     }
 }
 

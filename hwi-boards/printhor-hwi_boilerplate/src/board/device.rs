@@ -61,13 +61,13 @@ cfg_if::cfg_if! {
             #[cfg(feature = "with-e-axis")]
             pub e_enable_pin: compile_error!("Provide me"),
 
-            #[cfg(feature = "with-x-axis")]
+            #[cfg(all(feature = "with-endstops", feature = "with-x-axis"))]
             pub x_endstop_pin: compile_error!("Provide me"),
-            #[cfg(feature = "with-y-axis")]
+            #[cfg(all(feature = "with-endstops", feature = "with-y-axis"))]
             pub y_endstop_pin: compile_error!("Provide me"),
-            #[cfg(feature = "with-z-axis")]
+            #[cfg(all(feature = "with-endstops", feature = "with-z-axis"))]
             pub z_endstop_pin: compile_error!("Provide me"),
-            #[cfg(feature = "with-e-axis")]
+            #[cfg(all(feature = "with-endstops", feature = "with-e-axis"))]
             pub e_endstop_pin: compile_error!("Provide me"),
 
             #[cfg(feature = "with-x-axis")]
@@ -225,6 +225,7 @@ cfg_if::cfg_if! {
                 }
             }
 
+            #[cfg(feature = "with-endstops")]
             fn endstop_triggered(&mut self, _channels: hwa::CoordSel) -> bool {
                 #[allow(unused_mut)]
                 let mut triggered = false;

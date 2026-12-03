@@ -7,7 +7,7 @@ gaps at the ends of the lines. The extruder is fed ahead of its nominal position
 proportional to its speed.
 
 In printhor it is the `with-pressure-advance` cargo feature (off by default; it requires
-`with-e-axis`) and the `M900` G-code.
+`with-e-axis`) and the `M900` G-code (`M572` as well, as RepRapFirmware and Prusa's firmware).
 
 ## 1. The model: the nozzle as a pressure lag
 
@@ -120,17 +120,25 @@ an extruder-only window of one micro-segment period moves the motor back by the 
 $\lfloor L + ½ \rfloor$ steps. Not on an abort (`M410`) nor with the steppers parked: the lead is then
 kept, and spread along the next move.
 
-### 4.4 `M900`
+### 4.4 `M900` and `M572`
 
 ```
 M900 [K<seconds>] [T0]
+M572 [S<seconds>] [D0]
 ```
 
-`K` sets the factor (0 to 10; 0, the default, disables it; overridable at build time with
-`DEFAULT_PRESSURE_ADVANCE_K`). Without `K` it reports `Advance K=<k>`. Only the extruder 0 (`T` other
-than 0: `?T value out of range.`). A new `K` is applied from the next move executed: the change of
-lead is spread along it as in §3. Stored by `M500`, restored by `M501`, reset by `M502`, reported by
-`M503` (`M900 K<k>`).
+`K` (`S` of `M572`) sets the factor (0 to 10; 0 disables it). The default is 0.5 s, the middle of
+the Bowden range (overridable at build time with `DEFAULT_PRESSURE_ADVANCE_K`). Without it, it
+reports `Advance K=<k>`. Only the extruder 0 (`T`/`D` other than 0: `?T value out of range.` /
+`?D value out of range.`). Prusa's smoothing time (`M572 W`) is not modelled (ignored).
+
+**Synchronized with the motion**: each move takes the factor in effect when it is planned
+(`Segment::pressure_advance_k`), so a new `K` applies from the next move in G-code order. The moves
+already queued (up to the queue size, 40 on the SKR Mini E3) keep theirs, as Marlin does by waiting
+for the queue to empty, but without stopping the motion. The change of lead is spread along the first
+move with the new `K` as in §3. (Read from the configuration when each move started, a calibration
+pattern with a `K` per line printed every line with the `K` of several lines later.) Stored by
+`M500`, restored by `M501`, reset by `M502`, reported by `M503` (`M900 K<k>`).
 
 ### 4.5 Tuning
 
@@ -149,9 +157,10 @@ line starts bulge and the ends thin, and the extruder works harder (it reverses 
   segment keeps its lead consistent.
 * `micro_segment_interpolation.rs`: the rounding residue of the segments moved by the interpolator is
   carried across them (segments of a fraction of a step add up to their total).
-* Integration scenarios (native simulator): T38 (`M900`, `M503`, `M502`, `M500`/`M501`; the same
-  extrusions with and without $K$: 286 backward steps with $K$ = 0.2, none without, the same net
-  steps and the same path of the other axes) and T40 (the extruder steps of a run of tiny moves and
+* Integration scenarios (native simulator): T38 (`M900`, `M572`, `M503`, `M502`, `M500`/`M501`; the
+  same extrusions with and without $K$: 286 backward steps with $K$ = 0.2, none without, the same net
+  steps and the same path of the other axes; a `K` sent after some queued extrusions does not change
+  them, and those queued after it take it) and T40 (the extruder steps of a run of tiny moves and
   of an arc add up to the nominal extrusion).
 
 ## References
