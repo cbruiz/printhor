@@ -574,7 +574,7 @@ fn extract(archive: &Path, dest: &Path) -> Result<(), String> {
         for i in 0..zip.len() {
             let mut entry = zip.by_index(i).map_err(|e| fail(&e))?;
             let Some(relative) = entry.enclosed_name() else {
-                return Err(fail(&format!("unsafe entry `{}`", entry.name())));
+                return Err(fail(&format!("unsafe entry `{}`", String::from_utf8_lossy(entry.name_raw()))));
             };
             let path = dest.join(relative);
             if entry.is_dir() {
