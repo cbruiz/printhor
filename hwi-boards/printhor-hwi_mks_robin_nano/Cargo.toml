@@ -35,7 +35,8 @@ mks_robin_nano_v3_1 = ["embassy-stm32/stm32f407ve"]
 # MKS Robin Nano V1.2: STM32F103VET6 (Cortex-M3 @ 72 MHz, no FPU), target thumbv7m-none-eabi
 mks_robin_nano_v1_2 = ["embassy-stm32/stm32f103ve"]
 # Hardware device features
-with-serial-usb = ["embassy-usb", "printhor-hwa-common/with-serial-usb"]
+# The V3.1: the native USB (embassy-usb). The V1.2: its USB port, a CH340 on USART3 (embedded-io-async)
+with-serial-usb = ["embassy-usb", "embedded-io-async", "printhor-hwa-common/with-serial-usb"]
 with-serial-port-1 = ["embedded-io-async", "printhor-hwa-common/with-serial-port-1"]
 with-serial-port-2 = ["embedded-io-async", "printhor-hwa-common/with-serial-port-2"]
 with-print-job = ["printhor-hwa-common/with-print-job"]

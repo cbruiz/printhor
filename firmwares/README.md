@@ -10,6 +10,9 @@ Each `*.conf` file here describes one compiled firmware. The
   parameters and the full command line that reproduces it (Studio rebuilds its configuration from it);
 - `.json`: its entry in the index of published builds.
 
+The `.txt` (`Purpose:`) and the `.json` (`purpose`) tell the purpose of the machine. The builds
+published before it was recorded do not: Printhor Studio takes them as FDM 3D printers.
+
 The channel follows a segment of the branch name (`beta/0.0.6` → beta, `release/0.0.6` → final,
 `dev/0.0.5` → dev; no other branch, `main` included, publishes; the rule:
 `tools/cicd_build_firmware.sh --channel <branch>`), and the builds are
@@ -24,6 +27,7 @@ One `KEY=VALUE` per line, no quotes, `#` for comments:
 |------------|------------------------------------------------------------|
 | `FRAME`    | Machine / frame name (first part of the file name)         |
 | `BOARD`    | Board id of the studio catalog (second part of the name)   |
+| `PURPOSE`  | What the machine does, as Printhor Studio's purpose id: `fdm`, `cnc`, `laser`, `robot` or `robot-arm` (required; Studio filters the builds by it) |
 | `TARGET`   | Rust target triple, e.g. `thumbv6m-none-eabi`              |
 | `PROFILE`  | Cargo profile (default `release-opt`)                      |
 | `FEATURES` | Comma separated cargo features (`--no-default-features`)   |

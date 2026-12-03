@@ -82,6 +82,8 @@ where
     spi: hwa::StaticAsyncController<H>,
     cs: RefCell<PIN>,
     card_type: RefCell<Option<CardType>>,
+    /// An access failed (see [hwa::traits::AsyncSDBlockDevice::take_fault])
+    fault: core::cell::Cell<bool>,
     options: AcquireOpts,
     /// Sets the SPI clock (Hz) of the bus, and the clock to use once the card is initialized (see
     /// [Self::with_frequency_control])
@@ -100,6 +102,7 @@ where
             spi,
             cs: RefCell::new(cs),
             card_type: RefCell::new(None),
+            fault: core::cell::Cell::new(false),
             options: AcquireOpts::default(),
             frequency: None,
         }
@@ -197,6 +200,17 @@ where
 
     fn cs_low(&self) -> Result<(), Error> {
         self.cs.borrow_mut().set_low().map_err(|_| Error::GpioError)
+    }
+
+    /// The address of a block for the card (bytes for SD1/SD2, blocks for SDHC), identifying it
+    /// first when it is not yet
+    fn start_index(&self, block: BlockIdx) -> Result<u32, Error> {
+        self.check_init()?;
+        match *self.card_type.borrow() {
+            Some(CardType::SD1 | CardType::SD2) => Ok(block.0 * 512),
+            Some(CardType::SDHC) => Ok(block.0),
+            None => Err(Error::CardNotFound),
+        }
     }
 
     /// Check the card is initialised.
@@ -434,6 +448,18 @@ where
         )
     }
 
+    /// Notes a failed access: the card may have been taken out or replaced, so it is identified
+    /// again on the next access (a new card starts in SD mode: it ignores the commands until CMD0),
+    /// and the volume opened on it becomes stale (see [hwa::traits::AsyncSDBlockDevice::take_fault])
+    #[inline(never)]
+    fn checked<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
+        if result.is_err() {
+            self.fault.set(true);
+            self.card_type.replace(None);
+        }
+        result
+    }
+
     /// Spin until the card returns 0xFF, or we spin too many times and
     /// timeout.
     fn wait_not_busy(&self, mut delay: Delay) -> Result<(), Error> {
@@ -463,13 +489,8 @@ where
         blocks: &mut [Block],
         start_block_idx: BlockIdx,
     ) -> Result<(), Self::Error> {
-        self.check_init()?;
-        let start_idx = match *self.card_type.borrow() {
-            Some(CardType::SD1 | CardType::SD2) => start_block_idx.0 * 512,
-            Some(CardType::SDHC) => start_block_idx.0,
-            None => return Err(Error::CardNotFound),
-        };
-        self.with_chip_select(|s| {
+        let start_idx = self.checked(self.start_index(start_block_idx))?;
+        let result = self.with_chip_select(|s| {
             if blocks.len() == 1 {
                 // Start a single-block read
                 s.card_command(CMD17, start_idx)?;
@@ -484,19 +505,15 @@ where
                 s.card_command(CMD12, 0)?;
             }
             Ok(())
-        })
+        });
+        self.checked(result)
     }
 
     /// Writes the blocks (as embedded-sdmmc's `SdCard`): CMD24 for one block, ACMD23 + CMD25
     /// for several
     fn write(&self, blocks: &[Block], start_block_idx: BlockIdx) -> Result<(), Self::Error> {
-        self.check_init()?;
-        let start_idx = match *self.card_type.borrow() {
-            Some(CardType::SD1 | CardType::SD2) => start_block_idx.0 * 512,
-            Some(CardType::SDHC) => start_block_idx.0,
-            None => return Err(Error::CardNotFound),
-        };
-        self.with_chip_select(|s| {
+        let start_idx = self.checked(self.start_index(start_block_idx))?;
+        let result = self.with_chip_select(|s| {
             if blocks.len() == 1 {
                 s.card_command(CMD24, start_idx)?;
                 s.write_data(DATA_START_BLOCK, &blocks[0].contents)?;
@@ -520,15 +537,16 @@ where
                 s.write_byte(STOP_TRAN_TOKEN)?;
             }
             Ok(())
-        })
+        });
+        self.checked(result)
     }
 
     fn num_blocks(&self) -> Result<BlockCount, Self::Error> {
-        let num_blocks = self.with_chip_select(|s| {
+        let num_blocks = self.checked(self.with_chip_select(|s| {
             let csd = s.read_csd()?;
             //debug!("CSD: {:?}", csd);
             Ok(csd.card_capacity_blocks())
-        })?;
+        }))?;
         Ok(BlockCount(num_blocks))
     }
 }
@@ -564,6 +582,10 @@ where
 
     fn reset_card(&mut self) {
         self.card_type.replace(None);
+    }
+
+    fn take_fault(&mut self) -> bool {
+        self.fault.replace(false)
     }
 }
 
@@ -604,9 +626,38 @@ pub enum Error {
     GpioError,
 }
 
+/// As the derived `Debug` (`TimeoutCommand(8)`, `CrcError(1, 2)`), written by hand: the derived
+/// one takes the generic tuple formatting (~0.9 KB on the Cortex-M0+), and this text is what M21
+/// and M20 report when the card can not be opened
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Debug::fmt(self, f)
+        let (name, args): (&str, [Option<u16>; 2]) = match *self {
+            Error::Transport => ("Transport", [None, None]),
+            Error::CantEnableCRC => ("CantEnableCRC", [None, None]),
+            Error::TimeoutReadBuffer => ("TimeoutReadBuffer", [None, None]),
+            Error::TimeoutWaitNotBusy => ("TimeoutWaitNotBusy", [None, None]),
+            Error::TimeoutCommand(c) => ("TimeoutCommand", [Some(c.into()), None]),
+            Error::TimeoutACommand(c) => ("TimeoutACommand", [Some(c.into()), None]),
+            Error::Cmd58Error => ("Cmd58Error", [None, None]),
+            Error::RegisterReadError => ("RegisterReadError", [None, None]),
+            Error::CrcError(a, b) => ("CrcError", [Some(a), Some(b)]),
+            Error::ReadError => ("ReadError", [None, None]),
+            Error::WriteError => ("WriteError", [None, None]),
+            Error::BadState => ("BadState", [None, None]),
+            Error::CardNotFound => ("CardNotFound", [None, None]),
+            Error::GpioError => ("GpioError", [None, None]),
+        };
+        f.write_str(name)?;
+        let mut separator = "(";
+        for value in args.into_iter().flatten() {
+            f.write_str(separator)?;
+            core::fmt::Display::fmt(&value, f)?;
+            separator = ", ";
+        }
+        if separator != "(" {
+            f.write_str(")")?;
+        }
+        Ok(())
     }
 }
 
@@ -765,5 +816,33 @@ mod no_card_tests {
         assert!(expected * 20 < 250_000, "{} bytes take too long at 400 kHz", expected);
         // Here only the 10 us delays of the polls count
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+}
+
+#[cfg(all(test, feature = "with-sd-card"))]
+mod display_tests {
+    use super::Error;
+
+    /// The text of the errors is the one of the derived `Debug`
+    #[test]
+    fn display_is_debug() {
+        for e in [
+            Error::Transport,
+            Error::CantEnableCRC,
+            Error::TimeoutReadBuffer,
+            Error::TimeoutWaitNotBusy,
+            Error::TimeoutCommand(8),
+            Error::TimeoutACommand(41),
+            Error::Cmd58Error,
+            Error::RegisterReadError,
+            Error::CrcError(0x1234, 7),
+            Error::ReadError,
+            Error::WriteError,
+            Error::BadState,
+            Error::CardNotFound,
+            Error::GpioError,
+        ] {
+            assert_eq!(std::format!("{}", e), std::format!("{:?}", e));
+        }
     }
 }

@@ -33,8 +33,7 @@ timing resolution, so the default spends the least CPU that still keeps the step
   smooths.
 - 16 windows of step queue (128 ms): they cover the longest look-ahead chaining measured (~115 ms on
   dense curves). They cost 768 bytes of RAM over 10 windows.
-- `motion-metrics` is off in the `skr_mini_e3_v3_fdm` profile: its two time reads per tick cost
-  ~3.4 µs on the M0+.
+- `motion-metrics` is off by default: its two time reads per tick cost ~3.4 µs on the M0+.
 
 Long moves at 300 mm/s run with no stall and at their planned speed with every setting. On curves
 of short segments, the default stalls the least and runs the fastest of the settings measured (with
@@ -64,15 +63,18 @@ Avoid these settings:
 
 The other profiles are build-time overrides. The frequencies and the queue size are `const_env`
 items, and cargo does not rebuild when an environment variable changes, so touch the board module
-(or run `cargo clean -p printhor-hwi_skr_mini_e3`) first:
+(or run `cargo clean -p printhor-hwi_skr_mini_e3`) first. `SKR_FDM` holds the features of the
+`skr_mini_e3_v3_fdm` profile the measurements below were made with (removed in 0.0.5, when the
+board profiles became `skr_mini_e3_v3_base` plus the machine):
 
 ```shell
+SKR_FDM=skr_mini_e3_v3_base,cartessian-fdm,with-motion-chaining,with-arcs,with-beziers,with-trinamic,with-probe,with-print-job,sd-card-uses-spi,with-ps-on,with-eeprom,marlin-compat,with-defmt
 touch hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs
 STEP_PLANNER_CLOCK_FREQUENCY=50000 MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY=125 U_SEGMENT_QUEUE_SIZE=16 \
 DEFMT_LOG=info MACHINE_TYPE=CBR3DPrinter SERIAL_PORT2_BAUD_RATE=250000 \
 RUSTFLAGS='--cfg board="skr_mini_e3_v3"' \
 cargo run --profile release-opt --no-default-features \
-  --features skr_mini_e3_v3_fdm,with-pressure-advance,with-input-shaping \
+  --features $SKR_FDM,with-pressure-advance,with-input-shaping \
   --target thumbv6m-none-eabi --bin printhor
 ```
 
@@ -117,7 +119,8 @@ into windows. Inside a window, the step rate ramps linearly.
 ### Setup
 
 - SKR Mini E3 V3 on an Ender-3, X and Y TMC2209 (UART). Build profile `release-opt`, features
-  `skr_mini_e3_v3_fdm` (which then included `motion-metrics`) + `with-pressure-advance` +
+  `skr_mini_e3_v3_fdm` (the profile of then, `SKR_FDM` above; it then included `motion-metrics`) +
+  `with-pressure-advance` +
   `with-input-shaping`, `MACHINE_TYPE=CBR3DPrinter`, `SERIAL_PORT2_BAUD_RATE=250000`.
   `mcu-bench` was added to measure. Without `motion-metrics`, only the ticker cost and the job
   times were measured.
@@ -204,11 +207,11 @@ Without `motion-metrics` (job times, curves `poly055` / `poly1` / `poly02`):
 ## Reproduce
 
 ```shell
-# Your build with the new defaults
+# Your build with the new defaults (SKR_FDM: the features of the profile of then, see above)
 DEFMT_LOG=info MACHINE_TYPE=CBR3DPrinter SERIAL_PORT2_BAUD_RATE=250000 \
 RUSTFLAGS='--cfg board="skr_mini_e3_v3"' \
 cargo run --profile release-opt --no-default-features \
-  --features skr_mini_e3_v3_fdm,with-pressure-advance,with-input-shaping \
+  --features $SKR_FDM,with-pressure-advance,with-input-shaping \
   --target thumbv6m-none-eabi --bin printhor
 
 # Other frequencies: STEP_PLANNER_CLOCK_FREQUENCY, MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY and

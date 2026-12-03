@@ -202,10 +202,10 @@ impl ToolOutputs {
         }
         #[cfg(feature = "with-fan-extra-1")]
         if let Some(power) = _actions.fan_extra1 {
-            // The manual setting the hot-end auto fan restores once cold (see `task_temperature`)
+            // The manual setting, not below what the hot-end fan needs (see `task_temperature`)
             crate::processing::FAN_EXTRA1_MANUAL_POWER
                 .store(power, core::sync::atomic::Ordering::Relaxed);
-            self.fan_extra1.set_power(power);
+            self.fan_extra1.set_power(crate::processing::fan_extra1_power(power));
         }
         #[cfg(feature = "with-laser-or-spindle")]
         if let Some(cutter) = _actions.cutter {

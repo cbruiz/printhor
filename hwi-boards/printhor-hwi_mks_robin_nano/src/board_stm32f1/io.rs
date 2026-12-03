@@ -1,5 +1,66 @@
 //! IO devices of the MKS Robin Nano V1.2 (STM32F103VET6): serial ports, ADC and the software PWM
 
+/// The USB port of the board as `with-serial-usb`: a CH340 (USB to UART) on USART3. The same
+/// stream as the serial port 1, with the transmitter of a USB port (`write_packet`)
+#[cfg(feature = "with-serial-usb")]
+pub mod serial_usb {
+    use printhor_hwa_common as hwa;
+
+    pub struct SerialUsbTx {
+        tx: embassy_stm32::usart::UartTx<'static, embassy_stm32::mode::Async>,
+    }
+
+    impl SerialUsbTx {
+        pub fn new(tx: embassy_stm32::usart::UartTx<'static, embassy_stm32::mode::Async>) -> Self {
+            Self { tx }
+        }
+
+        /// The packets of the USB serial (at most 64 bytes, see `GCodeProcessor::write`) go out as
+        /// they come: the CH340 makes the USB packets. An empty one (the end of a transfer on a
+        /// native USB) sends nothing
+        pub async fn write_packet(&mut self, data: &[u8]) -> Result<(), embassy_stm32::usart::Error> {
+            if data.is_empty() {
+                return Ok(());
+            }
+            self.tx.write(data).await
+        }
+    }
+
+    pub struct SerialUsbInputStream {
+        receiver: embassy_stm32::usart::RingBufferedUartRx<'static>,
+    }
+
+    impl SerialUsbInputStream {
+        pub fn new(receiver: embassy_stm32::usart::UartRx<'static, embassy_stm32::mode::Async>) -> Self {
+            type BufferType = [u8; crate::board::SERIAL_USB_RX_BUFFER_SIZE];
+
+            Self {
+                receiver: receiver.into_ring_buffered(hwa::make_static_ref!(
+                    "SerialUsbRXRingBuff",
+                    BufferType,
+                    [0; crate::board::SERIAL_USB_RX_BUFFER_SIZE]
+                )),
+            }
+        }
+    }
+
+    impl async_gcode::ByteStream for SerialUsbInputStream {
+        type Item = Result<u8, async_gcode::Error>;
+
+        async fn next(&mut self) -> Option<Self::Item> {
+            use embedded_io_async::Read;
+
+            let mut buff: [u8; 1] = [0; 1];
+            match self.receiver.read_exact(&mut buff).await {
+                Ok(_r) => Some(Ok(buff[0])),
+                Err(_e) => None,
+            }
+        }
+
+        async fn recovery_check(&mut self) {}
+    }
+}
+
 #[cfg(feature = "with-serial-port-1")]
 pub mod serial_port_1 {
     use printhor_hwa_common as hwa;
@@ -559,6 +620,8 @@ pub mod sd_card {
     struct State {
         device: Device,
         ready: bool,
+        /// An access failed (see `AsyncSDBlockDevice::take_fault`)
+        fault: bool,
         frequency: u32,
     }
 
@@ -572,7 +635,7 @@ pub mod sd_card {
         pub fn new(sdio: embassy_stm32::Peri<'static, embassy_stm32::peripherals::SDIO>, pins: SdioPins, frequency: u32) -> Self {
             let bus = F1SdioBus::new(sdio, pins, frequency);
             Self {
-                state: RefCell::new(State { device: Device::new_uninit(bus, embassy_time::Delay), ready: false, frequency }),
+                state: RefCell::new(State { device: Device::new_uninit(bus, embassy_time::Delay), ready: false, fault: false, frequency }),
             }
         }
 
@@ -582,6 +645,7 @@ pub mod sd_card {
                 let frequency = state.frequency;
                 if let Err(e) = block_on(state.device.reacquire(frequency)) {
                     hwa::warn!("SD card (SDIO): not ready");
+                    state.fault = true;
                     regs().power().write(|w| w.set_pwrctrl(0));
                     return Err(e);
                 }
@@ -603,6 +667,7 @@ pub mod sd_card {
                 if let Err(e) = block_on(state.device.read(start_block_idx.0 + i as u32, &mut buf)) {
                     // The card may have been taken out: identified again on the next access
                     state.ready = false;
+                    state.fault = true;
                     return Err(e);
                 }
                 block.contents.copy_from_slice(&buf[0][..]);
@@ -618,6 +683,7 @@ pub mod sd_card {
                 buf[0].copy_from_slice(&block.contents);
                 if let Err(e) = block_on(state.device.write(start_block_idx.0 + i as u32, &buf)) {
                     state.ready = false;
+                    state.fault = true;
                     return Err(e);
                 }
             }
@@ -650,6 +716,10 @@ pub mod sd_card {
 
         fn reset_card(&mut self) {
             self.state.borrow_mut().ready = false;
+        }
+
+        fn take_fault(&mut self) -> bool {
+            core::mem::take(&mut self.state.borrow_mut().fault)
         }
     }
 }

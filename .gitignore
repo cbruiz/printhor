@@ -47,3 +47,4 @@ libs/*/target
 /dist/
 /run_all_tests.sh
 /tools/*.py
+tools/__pycache__/

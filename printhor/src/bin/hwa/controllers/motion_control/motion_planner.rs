@@ -625,31 +625,37 @@ impl MotionPlanner {
                                 );
                                 let period_s = Real::from_lit(rb.move_period_us as i64, 0)
                                     * Real::from_f32(1.0e-6);
+                                let d = curr_segment.displacement_su;
                                 let mut v = motion::throughput_speed_cap(
-                                    curr_segment.displacement_su,
+                                    d,
                                     curr_segment.speed_target_su_s,
                                     rb.used,
                                     Contract::SEGMENT_QUEUE_SIZE,
                                     period_s,
+                                    &mut rb.slowdown_credit_s,
                                 );
                                 // Along a run of short moves (those the slowdown may affect: they
                                 // last less than 1.5 production times at their target speed), the
-                                // speed rises by at most 2% per move; it may drop at once (the
+                                // move rate rises by at most 2% per move; it may drop at once (the
                                 // queue is emptying). The production time goes up when the motion
                                 // is faster (the stepper task takes more CPU per second), which
                                 // made the speed oscillate between the slowed down and the target
-                                // speed
-                                let short = curr_segment.displacement_su
-                                    < curr_segment.speed_target_su_s
-                                        * period_s
-                                        * Real::from_f32(1.5);
-                                if short && rb.slowdown_speed > math::ZERO {
-                                    v = v.min(rb.slowdown_speed * Real::from_f32(1.02));
+                                // speed. The rate, not the speed: the throughput bounds the moves
+                                // per second, and a move slowed down for being much shorter (its
+                                // speed is proportional to its length) held the next ones at its
+                                // speed, rising 2% per move (a crawl of tens of moves, through a
+                                // retraction, a Z hop and a travel)
+                                let short = d < curr_segment.speed_target_su_s
+                                    * period_s
+                                    * Real::from_f32(1.5);
+                                if short && rb.slowdown_rate > math::ZERO {
+                                    v = v.min(d * rb.slowdown_rate * Real::from_f32(1.02));
                                 }
-                                rb.slowdown_speed = match short
+                                rb.slowdown_rate = match short
                                     && v < curr_segment.speed_target_su_s
+                                    && d > math::ZERO
                                 {
-                                    true => v,
+                                    true => v / d,
                                     false => math::ZERO,
                                 };
                                 // TMPTRACE
@@ -837,6 +843,16 @@ impl MotionPlanner {
                     let wait_slot = fills_queue && !blocking && !is_defer;
                     if wait_slot {
                         rb.slot_waiter = Some((action, channel, num_order));
+                    }
+                    // The issuer is answered when a slot is freed (or the entry executed): the
+                    // interval to its next move is the pace of the motion, not a production time.
+                    // Measured, it made the throughput slowdown follow the motion: with the queue
+                    // full (a host streaming), every move took the duration of the moves executed
+                    // meanwhile as its production time (~25 ms instead of a few), and the slowdown
+                    // then made the motion slower still
+                    #[cfg(feature = "with-motion-chaining")]
+                    if wait_slot || is_defer {
+                        rb.break_move_period();
                     }
                     return if is_defer || wait_slot {
                         // Shall wait for one de-allocation in order to enqueue more

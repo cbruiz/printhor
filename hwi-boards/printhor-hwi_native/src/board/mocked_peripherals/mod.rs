@@ -44,7 +44,7 @@ cfg_if::cfg_if! {
 cfg_if::cfg_if! {
     if #[cfg(feature = "with-sd-card")] {
         mod mocked_sd_card;
-        pub use mocked_sd_card::MockedSDCardBlockDevice;
+        pub use mocked_sd_card::{MockedSDCardBlockDevice, sd_card_set_inserted};
     }
 }
 

@@ -271,6 +271,255 @@ pub fn speed_square(layout: &GeometryLayout, half: f64) -> [[f64; 2]; 4] {
     [[c[0] - half, c[1] - half], [c[0] + half, c[1] - half], [c[0] + half, c[1] + half], [c[0] - half, c[1] + half]]
 }
 
+/// The dynamics of an axis: its top speed (mm/s), acceleration (mm/s²) and jerk (mm/s³, the slope
+/// of the acceleration of the S-curve profile)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dynamics {
+    pub speed: f64,
+    pub accel: f64,
+    pub jerk: f64,
+}
+
+impl Dynamics {
+    /// The runtime commands of the speed, the acceleration and the jerk, in this order
+    pub const CODES: [&'static str; 3] = ["M203", "M201", "M800"];
+
+    pub const fn new(speed: f64, accel: f64, jerk: f64) -> Self {
+        Self { speed, accel, jerk }
+    }
+
+    /// The speed (0), the acceleration (1) or the jerk (2)
+    pub fn get(&self, i: usize) -> f64 {
+        match i {
+            0 => self.speed,
+            1 => self.accel,
+            _ => self.jerk,
+        }
+    }
+
+    /// With the speed (0), the acceleration (1) or the jerk (2) set to `value`
+    pub fn with(self, i: usize, value: f64) -> Self {
+        match i {
+            0 => Self { speed: value, ..self },
+            1 => Self { accel: value, ..self },
+            _ => Self { jerk: value, ..self },
+        }
+    }
+
+    /// Each value, the larger of both
+    pub fn max(self, other: Self) -> Self {
+        Self::new(self.speed.max(other.speed), self.accel.max(other.accel), self.jerk.max(other.jerk))
+    }
+
+    /// The speed never above `max_speed` (the maximum of the board)
+    pub fn capped(self, max_speed: Option<f64>) -> Self {
+        match max_speed {
+            Some(max) if max > 0.0 && self.speed > max => Self { speed: max, ..self },
+            _ => self,
+        }
+    }
+
+    /// Every value a number above zero (a value a test can send)
+    pub fn is_valid(&self) -> bool {
+        [self.speed, self.accel, self.jerk].iter().all(|v| v.is_finite() && *v > 0.0)
+    }
+
+    /// The dynamics of `axis` (`'X'`) a report of `M503` gives (`M203`, `M201`, `M800`): `None`
+    /// when one of them is missing
+    pub fn of_report(report: &crate::console::Report, axis: char) -> Option<Self> {
+        let value = |i: usize| report.get(Self::CODES[i]).and_then(|w| w.get(&axis.to_ascii_uppercase()).copied());
+        Some(Self::new(value(0)?, value(1)?, value(2)?))
+    }
+}
+
+/// The runtime command that sets the speed (0, `M203`), the acceleration (1, `M201`) or the jerk
+/// (2, `M800`) of `axes`: `M201 X3000 Y3000 Z200`
+pub fn dynamics_command(i: usize, axes: &[(char, Dynamics)]) -> String {
+    let words: Vec<String> = axes.iter().map(|(axis, d)| format!("{}{}", axis.to_ascii_uppercase(), crate::settings::gcode_number(d.get(i)))).collect();
+    format!("{} {}", Dynamics::CODES[i.min(2)], words.join(" "))
+}
+
+/// The target of the speed test, picked in a list: the limits of the board as they are, a target
+/// print speed (low, medium, high) or the values of the user
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpeedProfile {
+    /// The limits of the board now (`M203`, `M201`, `M800`)
+    #[default]
+    Board,
+    /// Quality: fine details and overhangs
+    Low,
+    /// Everyday printing
+    Medium,
+    /// Fast drafts
+    High,
+    /// The values of the user: editing any value picks it
+    Custom,
+}
+
+impl SpeedProfile {
+    pub const ALL: [SpeedProfile; 5] = [SpeedProfile::Board, SpeedProfile::Low, SpeedProfile::Medium, SpeedProfile::High, SpeedProfile::Custom];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            SpeedProfile::Board => "board",
+            SpeedProfile::Low => "low",
+            SpeedProfile::Medium => "medium",
+            SpeedProfile::High => "high",
+            SpeedProfile::Custom => "custom",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.id() == id)
+    }
+
+    /// The target dynamics of a print speed for `axis` (`'X'`, `'Y'`, `'Z'`), before the cap of
+    /// the board (see [Dynamics::capped]). X and Y: a slicer's print speed, the acceleration a well
+    /// built printer keeps at it, and the jerk reaching that acceleration in 60-100 ms. Z: a lead
+    /// screw's. `None` for the board and the custom values (not fixed) and for the other axes
+    pub fn preset(self, axis: char) -> Option<Dynamics> {
+        let xy = match axis.to_ascii_uppercase() {
+            'X' | 'Y' => true,
+            'Z' => false,
+            _ => return None,
+        };
+        Some(match (self, xy) {
+            (SpeedProfile::Low, true) => Dynamics::new(50.0, 1000.0, 10_000.0),
+            (SpeedProfile::Medium, true) => Dynamics::new(100.0, 2500.0, 30_000.0),
+            (SpeedProfile::High, true) => Dynamics::new(200.0, 5000.0, 80_000.0),
+            (SpeedProfile::Low, false) => Dynamics::new(5.0, 100.0, 1000.0),
+            (SpeedProfile::Medium, false) => Dynamics::new(10.0, 200.0, 2500.0),
+            (SpeedProfile::High, false) => Dynamics::new(15.0, 400.0, 6000.0),
+            (SpeedProfile::Board | SpeedProfile::Custom, _) => return None,
+        })
+    }
+}
+
+/// The nozzle diameters (mm) the ideal limits of the extruder can be computed for
+pub const NOZZLES: [f64; 8] = [0.2, 0.25, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0];
+
+/// What the ideal limits of the extruder depend on (see [extruder_dynamics]): the largest line the
+/// nozzle extrudes, the filament, and the firmware retraction (`M207`, `M208`)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Extrusion {
+    /// Nozzle diameter (mm)
+    pub nozzle: f64,
+    /// Filament diameter (mm)
+    pub filament: f64,
+    /// Retraction length (mm, `M207 S`)
+    pub retract_length: f64,
+    /// Retraction speed (mm/s, `M207 F` in mm/min)
+    pub retract_speed: f64,
+    /// Recover speed (mm/s, `M208 F` in mm/min)
+    pub recover_speed: f64,
+}
+
+impl Default for Extrusion {
+    /// A 0.4 mm nozzle, 1.75 mm filament and the firmware retraction of printhor (3 mm at 45 mm/s,
+    /// recovered at 25 mm/s)
+    fn default() -> Self {
+        Self { nozzle: 0.4, filament: 1.75, retract_length: 3.0, retract_speed: 45.0, recover_speed: 25.0 }
+    }
+}
+
+impl Extrusion {
+    /// The filament fed per mm of path of the largest line: its cross-section, 4 × nozzle²
+    /// (Klipper's `max_extrude_cross_section`), over the one of the filament. 0.27 for a 0.4 mm
+    /// nozzle and 1.75 mm filament
+    pub fn max_ratio(&self) -> f64 {
+        if self.filament <= 0.0 {
+            return 0.0;
+        }
+        4.0 * self.nozzle * self.nozzle / (std::f64::consts::PI * self.filament * self.filament / 4.0)
+    }
+
+    /// With the retraction of a report of `M503` (`M207 S F`, `M208 F`, in mm/min) and its filament
+    /// (`M200 D`, when above zero), where it has them
+    pub fn with_report(self, report: &crate::console::Report) -> Self {
+        let word = |code: &str, w: char| report.get(code).and_then(|words| words.get(&w).copied()).filter(|v| v.is_finite() && *v >= 0.0);
+        Self {
+            filament: word("M200", 'D').filter(|d| *d > 0.0).unwrap_or(self.filament),
+            retract_length: word("M207", 'S').unwrap_or(self.retract_length),
+            retract_speed: word("M207", 'F').map_or(self.retract_speed, |f| f / 60.0),
+            recover_speed: word("M208", 'F').map_or(self.recover_speed, |f| f / 60.0),
+            ..self
+        }
+    }
+}
+
+/// `value` rounded up to a multiple of `step`
+fn round_up(value: f64, step: f64) -> f64 {
+    (value / step - 1e-9).ceil() * step
+}
+
+/// The ideal limits of the extruder for the dynamics `xy` of X and Y (the larger of both):
+/// - the extrusion never limits X and Y: the largest line ([Extrusion::max_ratio]) follows their
+///   speed, acceleration and jerk (as Klipper's extruder-only limits);
+/// - the retraction keeps its speed (and the recover), and reaches it within half its length
+///   (`v²/L`);
+/// - the jerk lets the S-curve reach that acceleration (`a²/v`).
+///
+/// Rounded up (1 mm/s, 10 mm/s², 100 mm/s³)
+pub fn extruder_dynamics(xy: Dynamics, extrusion: &Extrusion) -> Dynamics {
+    let k = extrusion.max_ratio();
+    let speed = (k * xy.speed).max(extrusion.retract_speed).max(extrusion.recover_speed);
+    let retract_accel = match extrusion.retract_length > 0.0 {
+        true => extrusion.retract_speed * extrusion.retract_speed / extrusion.retract_length,
+        false => 0.0,
+    };
+    let accel = (k * xy.accel).max(retract_accel);
+    let reach = match speed > 0.0 {
+        true => accel * accel / speed,
+        false => 0.0,
+    };
+    let jerk = (k * xy.jerk).max(reach);
+    Dynamics::new(round_up(speed, 1.0), round_up(accel, 10.0), round_up(jerk, 100.0))
+}
+
+/// The height the speed test starts and ends at (Z, mm)
+pub const SPEED_TEST_Z: f64 = 10.0;
+
+/// The Z strokes of the speed test: up from [SPEED_TEST_Z], 20 mm at most and half the travel
+/// left above (none when there is no room)
+pub fn speed_test_z_stroke(layout: &GeometryLayout) -> Option<f64> {
+    let stroke = ((layout.travel_max()[2] - SPEED_TEST_Z) / 2.0).min(20.0);
+    (stroke >= 2.0).then_some(stroke)
+}
+
+/// The moves of the speed test, from the center of the travel at [SPEED_TEST_Z]: three squares
+/// (`half` mm each side) and their diagonals, each line at the speed of the axis it moves (`xy`,
+/// mm/s; the diagonals at the lower of both, as a print line), then, with `z` (its speed in mm/s
+/// and the stroke), three strokes up and down; back at the center
+pub fn speed_test_moves(layout: &GeometryLayout, half: f64, xy: [f64; 2], z: Option<(f64, f64)>) -> Vec<String> {
+    use crate::settings::gcode_number as n;
+    let square = speed_square(layout, half);
+    let c = layout.travel_center();
+    let feed = |mm_s: f64| n(mm_s * 60.0);
+    let line = |p: [f64; 2], mm_s: f64| format!("G1 X{} Y{} F{}", n(p[0]), n(p[1]), feed(mm_s));
+    let center = format!("G1 X{} Y{} F3000", n(c[0]), n(c[1]));
+    let diagonal = xy[0].min(xy[1]);
+    let mut moves = vec!["G90".to_string(), format!("G1 Z{} F300", n(SPEED_TEST_Z)), center.clone()];
+    for _ in 0..3 {
+        moves.push(line(square[0], diagonal));
+        // The sides: along X, Y, X and Y
+        for k in 1..=4 {
+            moves.push(line(square[k % 4], xy[(k - 1) % 2]));
+        }
+        // The diagonals: both motors at once
+        moves.push(line(square[2], diagonal));
+        moves.push(line(square[0], diagonal));
+    }
+    if let Some((speed, stroke)) = z {
+        for _ in 0..3 {
+            moves.push(format!("G1 Z{} F{}", n(SPEED_TEST_Z + stroke), feed(speed)));
+            moves.push(format!("G1 Z{} F{}", n(SPEED_TEST_Z), feed(speed)));
+        }
+    }
+    moves.push(center);
+    moves.push("M400".to_string());
+    moves
+}
+
 /// The corners for the bed tramming (leveling screws), `inset` mm inside the operating area
 pub fn tramming_corners(layout: &GeometryLayout, inset: f64) -> [[f64; 2]; 4] {
     let (lo, hi) = (layout.travel_min(), layout.travel_max());
@@ -392,5 +641,92 @@ mod tests {
         assert_eq!(tramming_corners(&shifted, 30.0)[0], [12.7, 9.0]);
         assert!((spread(&[0.11, 0.12, 0.10]).unwrap() - 0.02).abs() < 1e-9);
         assert_eq!(parse_probe_z(&["Bed X: 110.00 Y: 110.00 Z: 0.12"]), Some(0.12));
+    }
+
+    #[test]
+    fn speed_profiles() {
+        assert!(SpeedProfile::ALL.iter().all(|p| SpeedProfile::from_id(p.id()) == Some(*p)));
+        assert_eq!(SpeedProfile::from_id("fast"), None);
+        // Faster profiles: more speed, acceleration and jerk, on every axis
+        for axis in ['X', 'y', 'Z'] {
+            let [low, medium, high] = [SpeedProfile::Low, SpeedProfile::Medium, SpeedProfile::High].map(|p| p.preset(axis).unwrap());
+            for i in 0..3 {
+                assert!(low.get(i) < medium.get(i) && medium.get(i) < high.get(i), "{axis} {i}");
+            }
+        }
+        assert!(SpeedProfile::High.preset('Z').unwrap().speed < SpeedProfile::Low.preset('X').unwrap().speed);
+        assert_eq!(SpeedProfile::Board.preset('X'), None);
+        assert_eq!(SpeedProfile::Custom.preset('X'), None);
+        assert_eq!(SpeedProfile::Medium.preset('E'), None);
+        // Never above the maximum of the board; the acceleration and the jerk untouched
+        let high = SpeedProfile::High.preset('X').unwrap();
+        assert_eq!(high.capped(Some(150.0)), Dynamics::new(150.0, high.accel, high.jerk));
+        assert_eq!(high.capped(Some(500.0)), high);
+        assert_eq!(high.capped(None), high);
+        assert_eq!(high.with(1, 3000.0).accel, 3000.0);
+        assert!(high.is_valid() && !high.with(2, 0.0).is_valid() && !high.with(0, f64::NAN).is_valid());
+        let axes = [('x', Dynamics::new(150.0, 3000.0, 40_000.0)), ('Z', Dynamics::new(10.5, 200.0, 2500.0))];
+        assert_eq!(dynamics_command(0, &axes), "M203 X150 Z10.5");
+        assert_eq!(dynamics_command(1, &axes), "M201 X3000 Z200");
+        assert_eq!(dynamics_command(2, &axes), "M800 X40000 Z2500");
+    }
+
+    #[test]
+    fn dynamics_and_retraction_of_the_report() {
+        let report = crate::console::parse_report(&[
+            "echo:  M203 X500.00 Y500.00 Z100.00 E300.00",
+            "echo:  M201 X3000.00 Y3000.00 Z500.00 E3000.00",
+            "echo:  M800 X40000.00 Y40000.00 Z20000.00 E200000.00",
+            "echo:  M207 S0.80 F2100.00 Z0.00",
+            "echo:  M208 S0.00 F1500.00",
+        ]);
+        assert_eq!(Dynamics::of_report(&report, 'z'), Some(Dynamics::new(100.0, 500.0, 20_000.0)));
+        assert_eq!(Dynamics::of_report(&report, 'A'), None);
+        let e = Extrusion::default().with_report(&report);
+        assert_eq!((e.retract_length, e.retract_speed, e.recover_speed, e.filament), (0.8, 35.0, 25.0, 1.75));
+        assert_eq!(Extrusion::default().with_report(&Default::default()), Extrusion::default());
+    }
+
+    #[test]
+    fn ideal_extruder_limits() {
+        let e = Extrusion::default();
+        assert!((e.max_ratio() - 0.266).abs() < 1e-3);
+        // Medium: the retraction sets the speed (45 mm/s) and the acceleration (45² / 3 = 675)
+        let medium = extruder_dynamics(SpeedProfile::Medium.preset('X').unwrap(), &e);
+        assert_eq!(medium, Dynamics::new(45.0, 680.0, 10_200.0));
+        // High: the extrusion of X and Y (0.266 × 200 mm/s...)
+        let high = extruder_dynamics(SpeedProfile::High.preset('X').unwrap(), &e);
+        assert_eq!(high, Dynamics::new(54.0, 1340.0, 33_300.0));
+        // The largest line of a 0.8 mm nozzle takes more filament than the path is long
+        let big = extruder_dynamics(SpeedProfile::Medium.preset('X').unwrap(), &Extrusion { nozzle: 0.8, ..e });
+        assert!(big.speed > 100.0 && big.accel > 2500.0 && big.jerk > 30_000.0);
+        // Without firmware retraction, the extrusion alone (the recover speed still a floor)
+        let none = extruder_dynamics(Dynamics::new(300.0, 3000.0, 40_000.0), &Extrusion { retract_length: 0.0, retract_speed: 0.0, recover_speed: 0.0, ..e });
+        assert_eq!(none, Dynamics::new(80.0, 800.0, 10_700.0));
+        // The extruder never limits X and Y: its limits cover the largest line along them
+        for xy in [SpeedProfile::Low, SpeedProfile::Medium, SpeedProfile::High].map(|p| p.preset('X').unwrap()) {
+            let limits = extruder_dynamics(xy, &e);
+            for i in 0..3 {
+                assert!(limits.get(i) >= e.max_ratio() * xy.get(i));
+            }
+        }
+    }
+
+    #[test]
+    fn the_speed_test_moves() {
+        let layout = GeometryLayout { world_size: [220.0, 220.0, 250.0], ..Default::default() };
+        assert_eq!(speed_test_z_stroke(&layout), Some(20.0));
+        assert_eq!(speed_test_z_stroke(&GeometryLayout { world_size: [220.0, 220.0, 20.0], ..layout }), Some(5.0));
+        assert_eq!(speed_test_z_stroke(&GeometryLayout { world_size: [220.0, 220.0, 12.0], ..layout }), None);
+        let m = speed_test_moves(&layout, 50.0, [100.0, 50.0], Some((10.0, 20.0)));
+        assert_eq!(m[..3], ["G90", "G1 Z10 F300", "G1 X110 Y110 F3000"]);
+        // To the first corner (the lower speed, as the diagonals), then the sides: X at 100 mm/s,
+        // Y at 50 mm/s
+        assert_eq!(m[3..10], ["G1 X60 Y60 F3000", "G1 X160 Y60 F6000", "G1 X160 Y160 F3000", "G1 X60 Y160 F6000", "G1 X60 Y60 F3000", "G1 X160 Y160 F3000", "G1 X60 Y60 F3000"]);
+        assert_eq!(m.iter().filter(|l| *l == "G1 X160 Y60 F6000").count(), 3);
+        assert_eq!(m.iter().filter(|l| *l == "G1 Z30 F600").count(), 3);
+        assert_eq!(m.iter().filter(|l| *l == "G1 Z10 F600").count(), 3);
+        assert_eq!(m[m.len() - 2..], ["G1 X110 Y110 F3000", "M400"]);
+        assert!(!speed_test_moves(&layout, 50.0, [100.0, 100.0], None).iter().any(|l| l.contains('Z') && l != "G1 Z10 F300"));
     }
 }

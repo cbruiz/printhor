@@ -36,25 +36,35 @@ is its own workspace, so they are built through `printhor` with a board feature.
 Everything is selected with cargo features of `printhor/Cargo.toml`; most of them are forwarded to
 the board crate (`printhor-hwi_xxx?/with-...`).
 
-- **Board** (exactly one): `native` (default), `skr_mini_e3_v3`, `mks_robin_nano`,
-  `nucleo_64_arduino_cnc_hat` + `nucleo64-f410rb` / `nucleo64-l476rg`, `rp-2040`, `skr_pico_v1`.
-  The `*_fdm` profiles (`skr_mini_e3_v3_fdm`, `mks_robin_nano_fdm`, `skr_pico_v1_fdm`) add the
-  heaters and fans of a printer.
+- **Board** (exactly one): `native` (default), `skr_mini_e3_v3`, `mks_robin_nano_v3_1`,
+  `mks_robin_nano_v1_2`, `nucleo64-f410rb`, `nucleo64-l476rg`, `rp-2040`, `skr_pico_v1`: the board
+  alone, its hardware and nothing else.
+- **Board profiles**: `<board>_base`, the board with the options it usually runs
+  (`skr_mini_e3_v3_base`, `mks_robin_nano_base`, `mks_robin_nano_v1_2_base`,
+  `nucleo64-l476rg_base`, `nucleo64-f410rb_base`, `rp-2040_base`, `skr_pico_v1_base`), and
+  `<board>_fdm`, the board as an FDM printer (`mks_robin_nano_fdm`, `mks_robin_nano_v1_2_fdm`,
+  `skr_pico_v1_fdm`). The SKR Mini E3 V3 has no `_fdm` profile: its base plus `cartessian-fdm` and
+  the options (see its README), or the published build `firmwares/P3Steel-skr_mini_e3_v3.conf`.
+  An entry marked `# default` in a profile is on by default in Printhor Studio, which builds with
+  the board and explicit features, never with a profile.
 - **Machine profiles** (for the native simulator or as a base of the board profiles):
   `cartessian-fdm`, `cartessian-cnc` (the default), `core-xy-fdm`, `core-xy-cnc`,
   `anthropomorphic-quad-robot`.
 - **Axes**: `with-x-axis` ... `with-e-axis`, and `with-a-axis` ... `with-w-axis`.
-- **Kinematics**: Cartesian by default, `with-motion-core-xy-kinematics`,
-  `with-motion-delta-kinematics`, `with-motion-anthropomorphic-kinematics`.
+- **Kinematics**: Cartesian by default (`with-motion-cartessian-kinematics`),
+  `with-motion-core-xy-kinematics`, `with-motion-anthropomorphic-kinematics`;
+  `with-motion-delta-kinematics` is a stub (TODO).
 - **Motion**: `with-motion`, `with-motion-chaining` (look-ahead), `with-arcs`, `with-beziers`,
-  `with-mesh-leveling`, `with-pressure-advance`, `with-input-shaping`, `with-motion-core` (SKR Pico
-  dual core, in its profiles).
-- **Peripherals**: `with-serial-usb`, `with-serial-port-1/2`, `with-hot-end`, `with-hot-bed`,
+  `with-pressure-advance`, `with-input-shaping`, `with-motion-core` (SKR Pico dual core, in its
+  profiles); `with-mesh-leveling` has no implementation yet.
+- **Peripherals**: `with-serial-usb`, `with-serial-port-1/2`, `with-endstops`, `with-homing`, `with-hot-end`, `with-hot-bed`,
   `with-fan-layer`, `with-fan-extra-1`, `with-probe`, `with-laser-or-spindle`, `with-coolant`, `with-sd-card`, `with-print-job`,
-  `with-trinamic`, `with-eeprom`, `with-ps-on`...
+  `with-trinamic`, `with-eeprom`, `with-ps-on` (with `with-ps-on-default-on`, a default of every board, the power
+  supply is switched on at boot: `ATX_ON` without an `M80`; `M81`/`M80` as usual)...
 - **Precision**: `float-point-f32-impl` (default), `float-point-f64-impl`, `fixed-point-128-impl`.
   The motion code uses `hwa::math::Real`, never a primitive float, so it builds with any of them.
-- **Protocol**: `marlin-compat` (Marlin replies and `M115` capabilities, needed by the BTT TFTs).
+- **Protocol**: `marlin-compat` (Marlin replies and `M115` capabilities, needed by the BTT TFTs),
+  `grbl-compat` (the GRBL `?` status and `$` commands).
 - **Diagnostics**: `motion-metrics` (`M800`), `mcu-bench` (`M801`), `trace-commands`, `debug-*`,
   `verbose-timings`, `with-defmt` (logs through a debug probe).
 
@@ -62,9 +72,14 @@ Building for a board always takes `--no-default-features` (the default is the na
 and the target of its MCU:
 
 ```shell
-cargo build --bin printhor --release --no-default-features --features skr_mini_e3_v3_fdm \
+cargo build --bin printhor --profile release-opt --no-default-features \
+  --features skr_mini_e3_v3_base,cartessian-fdm,with-motion-chaining,with-trinamic,with-eeprom \
   --target thumbv6m-none-eabi
 ```
+
+`release-opt` is the profile of the published firmwares (`--release` keeps the debug assertions
+and the overflow checks). A published build is described by a `firmwares/*.conf` file (features and
+build-time parameters) and built with `tools/cicd_build_firmware.sh firmwares/<name>.conf`.
 
 The machine parameters that are not features (frequencies, queue sizes, thermistors, directions,
 homing...) are build-time environment variables read with `const_env`: see the `[env]` section of

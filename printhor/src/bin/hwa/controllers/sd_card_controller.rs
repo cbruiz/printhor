@@ -112,15 +112,8 @@ where
         CardAsyncDirIterator<D, MAX_DIRS, MAX_FILES, MAX_OPENED_ENTRIES>,
         hwa::sd_card::SDCardError,
     > {
-        hwa::debug!("Locking card");
-        let mut card = self.card.lock().await;
-        // A card inserted (or not ready) after the start is mounted now
-        let _ = card.mount().await;
-        hwa::debug!("Retaining device");
-        let _r = card.retain_device().await;
-        hwa::debug!("opening root dir");
-        let dir = card.open_path(full_path);
-        let _ = card.release_device();
+        // A card inserted (or not ready, or replaced) after the start is mounted now
+        let dir = self.card.lock().await.run(|card| card.open_path(full_path)).await;
         Ok(CardAsyncDirIterator::new(self.clone(), dir?))
     }
 
@@ -170,12 +163,16 @@ where
         &self,
         path: &str,
     ) -> Result<heapless::String<LONG_PATH_LEN>, hwa::sd_card::SDCardError> {
-        let mut card = self.card.lock().await;
-        let _ = card.mount().await;
-        let _ = card.retain_device().await;
         let mut out = heapless::String::new();
-        let result = card.long_path(path, &mut out);
-        let _ = card.release_device();
+        let result = self
+            .card
+            .lock()
+            .await
+            .run(|card| {
+                out.clear();
+                card.long_path(path, &mut out)
+            })
+            .await;
         result.map(|_| out)
     }
 
@@ -198,28 +195,30 @@ where
         _file_path: &str,
     ) -> Result<SDCardStream<D, MAX_DIRS, MAX_FILES, MAX_OPENED_ENTRIES>, hwa::sd_card::SDCardError>
     {
-        let mut card = self.card.lock().await;
-        let _ = card.mount().await;
-        let _ = card.retain_device().await;
-        hwa::debug!("Opened root dir");
-        let result = card.open_file_path(_file_path);
         // The size is read here, with the card already locked: the users get it without awaiting
         // while holding the (large) stream
-        let length = match &result {
-            Ok(path) => path.last().map_or(0, |entry| card.file_length(*entry).unwrap_or(0)),
-            Err(_) => 0,
-        };
-        let _ = card.release_device();
-        match result {
-            Ok(path) => Ok(SDCardStream::new(self.clone(), path, length)),
-            Err(_e) => Err(_e),
-        }
+        let opened = self
+            .card
+            .lock()
+            .await
+            .run(|card| {
+                let path = card.open_file_path(_file_path)?;
+                let length = path.last().map_or(0, |entry| card.file_length(*entry).unwrap_or(0));
+                Ok((path, length))
+            })
+            .await;
+        opened.map(|(path, length)| SDCardStream::new(self.clone(), path, length))
     }
 
-    /// Mounts the card (M21): initializes it again when the volume is not open. On failure, the
-    /// reason (see [Self::mount_error]).
+    /// Mounts the card (M21): initializes it and opens the volume again (a card inserted or
+    /// changed), unless entries are open on it (a print job): then it is kept as it is. On
+    /// failure, the reason (see [Self::mount_error]).
     pub async fn mount(&self) -> Result<(), hwa::sd_card::SDCardError> {
-        self.card.lock().await.mount().await
+        let mut card = self.card.lock().await;
+        match card.remount().await {
+            Err(hwa::sd_card::SDCardError::Busy) => card.mount().await,
+            result => result,
+        }
     }
 
     /// Releases the card (M22). Refused while files or directories are open.
@@ -241,12 +240,7 @@ where
         file_path: &str,
     ) -> Result<heapless::Vec<hwa::sd_card::EntryRef, MAX_OPENED_ENTRIES>, hwa::sd_card::SDCardError>
     {
-        let mut card = self.card.lock().await;
-        let _ = card.mount().await;
-        let _ = card.retain_device().await;
-        let result = card.create_file(file_path);
-        let _ = card.release_device();
-        result
+        self.card.lock().await.run(|card| card.create_file(file_path)).await
     }
 
     /// Appends `data` to a file opened with [Self::create_file]

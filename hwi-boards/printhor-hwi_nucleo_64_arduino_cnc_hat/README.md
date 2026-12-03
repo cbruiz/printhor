@@ -21,8 +21,10 @@ These development boards have a built-in ST-LINK (SWD) probe, so probe-rs can fl
 https://os.mbed.com/platforms/ST-Nucleo-F410RB/
 
 Please note that this board is very limited in terms of flash and memory (32kB SRAM, 128kB flash): the firmware only fits
-when it is optimized for size, with the `release-opt` profile (about 126kB with `DEFMT_LOG=info`). An FDM printer fits
-without the motion chaining (`with-motion-chaining`).
+when it is optimized for size, with the `release-opt` profile. As of 0.1.0, a CNC with the motion chaining (the command
+below) takes about 103kB of flash. An FDM printer (motion, homing, X/Y/Z/E, hot-end and hot-bed; `cartessian-fdm` does not
+build here: it brings the layer fan, which has no timer on this MCU) takes about 116kB, and 128kB with the motion
+chaining (`with-motion-chaining`): it fits, with almost nothing to spare.
 
 The STM32F410 has fewer timers than the L476 (no TIM2, TIM3 nor TIM15), so its outputs are on other pins of the morpho
 header CN7 (logic outputs for external MOSFET modules: the CNC shield has no heater outputs):
@@ -44,7 +46,7 @@ cargo install flip-link
 ```
 
 ```shell
-DEFMT_LOG=info RUST_BACKTRACE=0 RUSTFLAGS='--cfg board="nucleo64-f410rb"' cargo run --profile release-opt --no-default-features --features nucleo_64_arduino_cnc_hat,nucleo64-f410rb --target thumbv7em-none-eabihf --bin printhor
+RUST_BACKTRACE=0 RUSTFLAGS='--cfg board="nucleo64-f410rb"' cargo run --profile release-opt --no-default-features --features nucleo64-f410rb_base,cartessian-cnc,with-motion-chaining --target thumbv7em-none-eabihf --bin printhor
 ```
 
 ### nucleo-l476rg
@@ -53,7 +55,7 @@ https://os.mbed.com/platforms/ST-Nucleo-L476RG/
 This one is a bit slower, but it has much more RAM and flash (128kB SRAM, 1MB flash): enough even for a firmware that is not optimized for size and has many features.
 
 ```shell
-DEFMT_LOG=info RUST_BACKTRACE=0 RUSTFLAGS='--cfg board="nucleo64-l476rg"' cargo run --release --no-default-features --features nucleo_64_arduino_cnc_hat,nucleo64-l476rg --target thumbv7em-none-eabihf --bin printhor
+DEFMT_LOG=info RUST_BACKTRACE=0 RUSTFLAGS='--cfg board="nucleo64-l476rg"' cargo run --release --no-default-features --features nucleo64-l476rg_base,cartessian-cnc,with-defmt --target thumbv7em-none-eabihf --bin printhor
 ```
 
 
@@ -65,5 +67,5 @@ the motion and turned off by a quick stop (`M410`) or an emergency stop. Drive t
 relay or a MOSFET module: the pin only gives a 3.3 V logic level.
 
 ```shell
-DEFMT_LOG=info RUSTFLAGS='--cfg board="nucleo64-l476rg"' cargo run --release --no-default-features --features nucleo_64_arduino_cnc_hat,nucleo64-l476rg,with-coolant --target thumbv7em-none-eabihf --bin printhor
+DEFMT_LOG=info RUSTFLAGS='--cfg board="nucleo64-l476rg"' cargo run --release --no-default-features --features nucleo64-l476rg_base,cartessian-cnc,with-defmt,with-coolant --target thumbv7em-none-eabihf --bin printhor
 ```

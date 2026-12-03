@@ -4,12 +4,16 @@ use core::future;
 #[allow(unused)]
 use hwa::traits;
 
-/// Whether X is homed towards its maximum (see [HwiContract::HOMING_TO_MAX])
+/// Whether the X end-stop is at the maximum of the travel, the right end: the nozzle is at the
+/// rightmost X when it triggers (see [HwiContract::HOMING_TO_MAX])
 #[cfg(feature = "with-x-axis")]
 #[const_env::env_item("X_HOME_TO_MAX")]
 const X_HOME_TO_MAX: bool = false;
 
-/// Whether Y is homed towards its maximum (see [HwiContract::HOMING_TO_MAX])
+/// Whether the Y end-stop is at the maximum of the travel: the nozzle is over the back edge of the
+/// bed when it triggers (on a moving bed printer, the bed is then at the front). An end-stop that
+/// triggers with the nozzle over the front edge of the bed (a moving bed at the back) is at the
+/// minimum (see [HwiContract::HOMING_TO_MAX])
 #[cfg(feature = "with-y-axis")]
 #[const_env::env_item("Y_HOME_TO_MAX")]
 const Y_HOME_TO_MAX: bool = false;
@@ -30,16 +34,24 @@ const HOMING_TO_MAX_FROM_ENV: hwa::CoordSel = const {
     axes
 };
 
-/// Whether the DIR signal of each motor is inverted (see [HwiContract::STEPPER_DIR_INVERTED])
+/// Whether the DIR signal of the X motor is inverted (see [HwiContract::STEPPER_DIR_INVERTED]):
+/// right when `G1 X+` moves the head to the right
 #[cfg(feature = "with-x-axis")]
 #[const_env::env_item("INVERT_X_DIR")]
 const INVERT_X_DIR: bool = false;
+/// Whether the DIR signal of the Y motor is inverted (see [HwiContract::STEPPER_DIR_INVERTED]):
+/// right when `G1 Y+` moves the nozzle towards the back of the bed (a moving bed comes towards
+/// the front)
 #[cfg(feature = "with-y-axis")]
 #[const_env::env_item("INVERT_Y_DIR")]
 const INVERT_Y_DIR: bool = false;
+/// Whether the DIR signal of the Z motor is inverted (see [HwiContract::STEPPER_DIR_INVERTED]):
+/// right when `G1 Z+` moves the nozzle away from the bed
 #[cfg(feature = "with-z-axis")]
 #[const_env::env_item("INVERT_Z_DIR")]
 const INVERT_Z_DIR: bool = false;
+/// Whether the DIR signal of the extruder motor is inverted (see
+/// [HwiContract::STEPPER_DIR_INVERTED]): right when `G1 E+` pushes the filament into the hot-end
 #[cfg(feature = "with-e-axis")]
 #[const_env::env_item("INVERT_E_DIR")]
 const INVERT_E_DIR: bool = false;
@@ -256,8 +268,17 @@ pub trait HwiContract: Sized {
             /// downwards (its end-stop, or the probe). By default, from the build time
             /// environment variables `X_HOME_TO_MAX` and `Y_HOME_TO_MAX` (`false` by default).
             ///
-            /// The end-stops are always world (head) axes, also on Core-XY: the X end-stop is
-            /// triggered by the X of the head, whatever motors move it.
+            /// The end-stops are always world (tool) axes, also on Core-XY: the X end-stop is
+            /// triggered by the X of the head, whatever motors move it. Their side is where the
+            /// tool is over the work when they trigger, not which way a part of the machine moves
+            /// to reach them: on a moving bed printer, the usual Y end-stop triggers with the bed
+            /// at the back, the nozzle over the front edge of the bed, which is the minimum of Y.
+            ///
+            /// The homing moves the tool towards that side through the motors, so it depends on
+            /// their direction too: a homing that runs away from the end-stop is a motor turning
+            /// the wrong way ([hwa::HwiContract::STEPPER_DIR_INVERTED]), not an end-stop on the
+            /// other side. Moving the end-stop to the other side instead would mirror the axis
+            /// (every coordinate measured from the wrong end).
             const HOMING_TO_MAX: hwa::CoordSel = HOMING_TO_MAX_FROM_ENV;
 
             /// The motors whose DIR signal is inverted (as Marlin's `INVERT_X_DIR`...), on top of
@@ -266,6 +287,12 @@ pub trait HwiContract: Sized {
             /// environment variables `INVERT_X_DIR`, `INVERT_Y_DIR`, `INVERT_Z_DIR` and
             /// `INVERT_E_DIR` (`false` by default). A board that inverts the signals by itself
             /// (from the same variables) overrides it with none.
+            ///
+            /// Forward is the positive direction of the tool relative to the work (see
+            /// `doc/COORDINATE_SYSTEM.md`): `X+` the head to the right, `Y+` the nozzle towards the
+            /// back of the bed (so a moving bed comes towards the front), `Z+` the nozzle away from
+            /// the bed, `E+` extrusion. Check it before the first homing, with a short relative
+            /// move (`G91`, `G1 Y10`): a homing with a motor inverted runs away from its end-stop.
             ///
             /// These are motors, not world axes: on Core-XY, X is the motor A (`X + Y`) and Y the
             /// motor B (`X - Y`). See [hwa::kinematics::core_xy] for how to check the wiring.

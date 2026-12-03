@@ -276,6 +276,26 @@ pub async fn task_integration(
 
     #[cfg(feature = "with-ps-on")]
     {
+        macro_rules! ensure_power {
+            ($test_name:expr, $on:expr, $what:expr) => {
+                if processor.event_bus.has_flags(EventFlags::ATX_ON).await != $on {
+                    hwa::error!("{}: {}", $test_name, $what);
+                    finish_task(Err($test_name));
+                    return;
+                }
+            };
+        }
+        // The power supply at boot: on with with-ps-on-default-on (no M80 sent yet), else off
+        let test_name = "T1a [PS-ON at boot]";
+        begin_test(test_name);
+        ensure_power!(
+            test_name,
+            cfg!(feature = "with-ps-on-default-on"),
+            "the power at boot is not as with-ps-on-default-on says"
+        );
+        end_test(test_name);
+
+        // M81 and M80 switch it off and on as usual
         let test_name = "T1b [M81 (Power Off)]";
         expect_err("moves and heaters are rejected while the power is off (M81)");
         step_ok!(
@@ -290,6 +310,7 @@ pub async fn task_integration(
                 .and_then(expect_immediate),
             "M81 failed"
         );
+        ensure_power!(test_name, false, "ATX_ON still set after M81");
 
         step_err!(
             test_name,
@@ -418,6 +439,7 @@ pub async fn task_integration(
                 .and_then(expect_immediate),
             "M80 failed"
         );
+        ensure_power!(test_name, true, "ATX_ON not set after M80");
         end_test(test_name);
     }
 
@@ -2270,6 +2292,64 @@ pub async fn task_integration(
         let opened = card_controller.opened_entries_count().await;
         ensure!(opened == 0, "card entries leaked after the jobs", alloc::format!("{} entries", opened));
 
+        // Hot swap: the card is taken out during a job, then put back. The job is aborted (not
+        // completed), the commands fail without halting nor blocking the firmware, and once the
+        // card is back it is mounted again by itself (no M21 needed)
+        {
+            use printhor_hwi_native::test_hooks::sd_card_set_inserted;
+            let sel = serial_until("M23 TESTS/LONG.G\n", "ok", Duration::from_secs(20)).await;
+            ensure!(sel.contains("ok"), "M23 TESTS/LONG.G failed", sel);
+            let out = serial_until("M24\n", "Print job resumed", Duration::from_secs(20)).await;
+            ensure!(out.contains("Print job resumed"), "M24 failed", out);
+            expect_err("The card is taken out during LONG.G: the read fails and the job is aborted");
+            sd_card_set_inserted(false);
+            let out = serial_until("M27\n", "Job aborted", Duration::from_secs(60)).await;
+            ensure!(
+                out.contains("SD card read failed") && out.contains("Job aborted") && !out.contains("Done printing file"),
+                "the job was not aborted when the card was taken out",
+                out
+            );
+            let flags = event_bus.get_status().await;
+            ensure!(
+                !flags.intersects(EventFlags::JOB_PRINTING | EventFlags::JOB_COMPLETED | EventFlags::SYS_ALARM),
+                "wrong flags after the card was taken out",
+                alloc::format!("{:?}", flags)
+            );
+            let opened = card_controller.opened_entries_count().await;
+            ensure!(opened == 0, "the aborted job left entries open", alloc::format!("{} entries", opened));
+
+            // Without the card: errors, and the machine goes on answering
+            expect_err("No card: M20, M23 and M21 fail");
+            let out = serial_until("M20\n", "Unable to list", Duration::from_secs(20)).await;
+            ensure!(out.contains("Unable to list") && out.contains("ok"), "M20 without card", out);
+            let out = serial_until("M23 TESTS/NOTIMPL.G\n", "ok", Duration::from_secs(20)).await;
+            ensure!(out.contains("open failed"), "M23 without card", out);
+            let out = serial_until("M21\n", "ok", Duration::from_secs(20)).await;
+            ensure!(out.contains("SD init fail"), "M21 without card", out);
+            let out = serial_until("M105\n", "ok", Duration::from_secs(20)).await;
+            ensure!(out.contains("ok"), "the firmware stopped answering without card", out);
+
+            // The card is back: listed and printed again without M21
+            sd_card_set_inserted(true);
+            let list = serial_until("M20\n", "End file list", Duration::from_secs(20)).await;
+            ensure!(list.contains("BENCHY.G") && list.contains("End file list"), "M20 after the card came back", list);
+            expect_err("NOTIMPL.G has an unsupported (M9999) and a malformed line: both are skipped");
+            let out = job!("TESTS/NOTIMPL.G", "Done printing file");
+            ensure!(out.contains("Done printing file"), "NOTIMPL.G after the card came back", out);
+
+            // Taken out and back between commands, with the volume open: M20 (retried after the
+            // failure) and M21 (initializes the card again) work
+            sd_card_set_inserted(false);
+            let _ = serial_until("M20\n", "ok", Duration::from_secs(20)).await;
+            sd_card_set_inserted(true);
+            let out = serial_until("M21\n", "ok", Duration::from_secs(20)).await;
+            ensure!(out.contains("SD card ok"), "M21 after the card came back", out);
+            let list = serial_until("M20\n", "End file list", Duration::from_secs(20)).await;
+            ensure!(list.contains("BENCHY.G"), "M20 after M21", list);
+            let opened = card_controller.opened_entries_count().await;
+            ensure!(opened == 0, "card entries leaked after the hot swap", alloc::format!("{} entries", opened));
+        }
+
         end_test(test_name);
     }
 
@@ -3262,15 +3342,22 @@ pub async fn task_integration(
             fail!("M109 S90 answered before reaching the target", (out, Real::from_f32(temp)));
         }
 
-        // While hot, the auto fan runs the extra fan at full power, even against M106 P1
+        // While hot, the hot-end fan runs the extra fan at full power, even against M106 P1: at
+        // once (the floor of the manual setting), not only at the next control period
         #[cfg(feature = "with-fan-extra-1")]
         {
+            Timer::after(Duration::from_millis(1200)).await;
             let _ = serial_until("M106 P1 S0\n", "ok", Duration::from_secs(5)).await;
+            let _ = serial_until("M400\n", "ok", Duration::from_secs(5)).await;
+            let power = processor.fan_extra1.lock().await.get_power();
+            if (power - 100.0).abs() > 0.5 {
+                fail!("M106 P1 S0 stops the hot-end fan while hot", Real::from_f32(power));
+            }
             let _ = serial_until("M106 P1 S127.5\n", "ok", Duration::from_secs(5)).await;
             Timer::after(Duration::from_millis(1200)).await;
             let power = processor.fan_extra1.lock().await.get_power();
             if (power - 100.0).abs() > 0.5 {
-                fail!("the auto fan does not run the extra fan while hot", Real::from_f32(power));
+                fail!("the hot-end fan does not run the extra fan while hot", Real::from_f32(power));
             }
         }
 
@@ -3304,7 +3391,17 @@ pub async fn task_integration(
         if !out.contains("ok") || (temp - 45.0).abs() > window || t0.elapsed() < Duration::from_millis(500) {
             fail!("M109 R45 answered out of the window", (out, Real::from_f32(temp)));
         }
-        // Once cold, the auto fan gives the extra fan back to its manual setting
+        // Cold, but with a target (M109 R45): the hot-end fan keeps running, as Klipper's heater_fan
+        #[cfg(feature = "with-fan-extra-1")]
+        {
+            Timer::after(Duration::from_millis(1200)).await;
+            let power = processor.fan_extra1.lock().await.get_power();
+            if (power - 100.0).abs() > 0.5 {
+                fail!("the hot-end fan stops with a target", Real::from_f32(power));
+            }
+        }
+        let _ = serial_until("M104 S0\n", "ok", Duration::from_secs(5)).await;
+        // Cold, with no target: the hot-end fan gives the extra fan back to its manual setting
         #[cfg(feature = "with-fan-extra-1")]
         {
             Timer::after(Duration::from_millis(1200)).await;
@@ -3312,9 +3409,21 @@ pub async fn task_integration(
             if (power - 50.0).abs() > 1.5 {
                 fail!("the manual extra fan setting was not restored", Real::from_f32(power));
             }
+            // A target turns it on again, cold
+            let _ = serial_until("M104 S40\n", "ok", Duration::from_secs(5)).await;
+            Timer::after(Duration::from_millis(1200)).await;
+            let power = processor.fan_extra1.lock().await.get_power();
+            if (power - 100.0).abs() > 0.5 {
+                fail!("a target does not turn the hot-end fan on", Real::from_f32(power));
+            }
+            let _ = serial_until("M104 S0\n", "ok", Duration::from_secs(5)).await;
             let _ = serial_until("M106 P1 S0\n", "ok", Duration::from_secs(5)).await;
+            Timer::after(Duration::from_millis(1200)).await;
+            let power = processor.fan_extra1.lock().await.get_power();
+            if power > 0.5 {
+                fail!("the extra fan is still on, cold and with no target", Real::from_f32(power));
+            }
         }
-        let _ = serial_until("M104 S0\n", "ok", Duration::from_secs(5)).await;
 
         // The same for the hot-bed: M190 S waits for the heating, an autotune overshoot is reported
         #[cfg(feature = "with-hot-bed")]

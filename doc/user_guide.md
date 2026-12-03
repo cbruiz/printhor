@@ -9,23 +9,32 @@ are listed in the [root README](../README.md#gcode-compliance).
 
 Install the toolchain first (Rust >= 1.99, the embedded targets, `cargo-binutils` and, for the
 boards flashed with a probe, `probe-rs`): see [Compiling](../README.md#compiling) in the root README.
-Every board build uses `--no-default-features` and a board profile; the `*_fdm` profiles add the
-heaters and fans of a printer.
+Every board build uses `--no-default-features` and a board, usually through a board profile:
+`<board>_base` is the board with its usual options, and the `*_fdm` profiles add the heaters and
+fans of a printer. [Printhor Studio](../printhor-studio/README.md) builds any other configuration,
+or flashes a published one ("Use a prebuilt firmware").
 
 | Board | Profile | Flashing | Instructions |
 |---|---|---|---|
-| BTT SKR Mini E3 V3.0 | `skr_mini_e3_v3_fdm` | `firmware.bin` on the SD card (behind the BTT bootloader), or `probe-rs` | [README](../hwi-boards/printhor-hwi_skr_mini_e3/README.md) |
+| BTT SKR Mini E3 V3.0 | `skr_mini_e3_v3_base` + `cartessian-fdm` and options (or the published `firmwares/P3Steel-skr_mini_e3_v3.conf`) | `firmware.bin` on the SD card (behind the BTT bootloader), or `probe-rs` | [README](../hwi-boards/printhor-hwi_skr_mini_e3/README.md) |
 | MKS Robin Nano V3.1 | `mks_robin_nano_fdm` | `firmware.bin` on the SD card (behind the MKS bootloader, at `0x0800C000`), or `probe-rs` | [README](../hwi-boards/printhor-hwi_mks_robin_nano/README.md) |
+| MKS Robin Nano V1.2 | `mks_robin_nano_v1_2_fdm` | `Robin_nano35.bin` / `Robin_nano43.bin` on the SD card (behind the MKS bootloader, at `0x08007000`, encrypted as Marlin's), or `probe-rs` | [README](../hwi-boards/printhor-hwi_mks_robin_nano/README.md#mks-robin-nano-v12) |
 | BTT SKR Pico V1.0 | `skr_pico_v1_fdm` | USB, no probe: `flash-picotool.sh` (BOOTSEL by hand only the first time) | [README](../hwi-boards/printhor-hwi_rp_2040/README.md#btt-skr-pico-v10) |
-| Nucleo-64 F410RB / L476RG + CNC Shield | `nucleo_64_arduino_cnc_hat` + `nucleo64-f410rb` / `nucleo64-l476rg` | `cargo run` through the on-board ST-LINK (`probe-rs`) | [README](../hwi-boards/printhor-hwi_nucleo_64_arduino_cnc_hat/README.md) |
-| Raspberry Pi Pico | `rp-2040` | As the SKR Pico | [README](../hwi-boards/printhor-hwi_rp_2040/README.md) |
+| Nucleo-64 F410RB / L476RG + CNC Shield | `nucleo64-f410rb_base` / `nucleo64-l476rg_base` + a machine profile (e.g. `cartessian-cnc`) | `cargo run` through the on-board ST-LINK (`probe-rs`) | [README](../hwi-boards/printhor-hwi_nucleo_64_arduino_cnc_hat/README.md) |
+| Raspberry Pi Pico | `rp-2040_base` | As the SKR Pico | [README](../hwi-boards/printhor-hwi_rp_2040/README.md) |
 
-For instance, the SD card image of an SKR Mini E3 V3.0 in a stock Ender-3:
+For instance, the SD card image of an SKR Mini E3 V3.0 as an FDM printer, with the look-ahead
+chaining, the TMC2209 drivers and the settings in its EEPROM (`release-opt`, the profile of the
+published firmwares):
 
 ```shell
-cargo objcopy --release --no-default-features --features skr_mini_e3_v3_fdm \
+cargo objcopy --profile release-opt --no-default-features \
+  --features skr_mini_e3_v3_base,cartessian-fdm,with-motion-chaining,with-trinamic,with-eeprom \
   --target thumbv6m-none-eabi --bin printhor -- -O binary firmware.bin
 ```
+
+A published configuration (`firmwares/*.conf`: the features and the build-time parameters of a
+machine) is built into `dist/` with `tools/cicd_build_firmware.sh firmwares/<name>.conf`.
 
 Copy `firmware.bin` to the SD card, insert it and power the board on: the bootloader flashes it.
 
@@ -44,8 +53,9 @@ run time and stored, see below.
 
 # Settings
 
-With `with-eeprom` (enabled in the board profiles that have one: an I2C EEPROM, or the flash on the
-SKR Pico) the settings survive a reset:
+With `with-eeprom` the settings survive a reset: in the I2C EEPROM of the SKR Mini E3 V3 and the
+MKS Robin Nano V3.1, or in the flash of the SKR Pico (on in its profiles). Not implemented yet on
+the MKS Robin Nano V1.2 and the Nucleo-64 boards (the build stops with a message):
 
 | Command | Effect |
 |---|---|
@@ -72,9 +82,16 @@ To go back to the defaults: `M502` then `M500`.
 A typical order for a printer:
 
 1. **Directions and end-stops**. Move each axis a little (`G91`, `G1 X5`, `G90`) after `G92 X0 Y0 Z0`
-   and check its direction (`INVERT_*_DIR` at build time otherwise). Check the end-stops with `M119`.
-   Then home with `G28`. X and Y are homed towards their minimum unless built with
-   `X_HOME_TO_MAX=true` / `Y_HOME_TO_MAX=true` (end-stops at the maximum, e.g. a Voron). On Core-XY
+   and check its direction (`INVERT_*_DIR` at build time otherwise): `X+` moves the head to the
+   right, `Z+` the nozzle away from the bed and `Y+` the nozzle towards the back of the bed, so on a
+   moving bed printer (bed slinger) `Y+` brings the **bed towards you**. Check the end-stops with
+   `M119`. Then home with `G28`. X and Y are homed towards their minimum unless built with
+   `X_HOME_TO_MAX=true` / `Y_HOME_TO_MAX=true` (end-stops at the maximum, e.g. a Voron). The side of
+   an end-stop is where the tool is when it triggers: the usual Y end-stop of a bed slinger triggers
+   with the bed at the back, the nozzle over the front edge of the bed, which is the minimum. A
+   `G28` that runs away from an end-stop is an inverted motor (`INVERT_*_DIR`), never a reason to
+   switch the end-stop to the other side, which would mirror the axis (see
+   [the coordinate system](COORDINATE_SYSTEM.md#motor-direction-or-end-stop-side)). On Core-XY
    the end-stops are head axes and `INVERT_X_DIR`/`INVERT_Y_DIR` invert the motors A (`X + Y`) and B
    (`X − Y`): the table of `printhor-hwa-common/src/kinematics/core_xy.rs` tells which one to
    invert (or to swap them) from where `G1 X10` takes the head.

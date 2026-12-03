@@ -44,10 +44,14 @@ pub struct RingBuffer {
     /// see `motion::throughput_speed_cap`)
     #[cfg(feature = "with-motion-chaining")]
     pub move_period_us: u32,
-    /// Target speed the throughput slowdown gave to the last move, 0 when it was not slowed down
-    /// (see `MotionPlanner`: it rises by at most 2% per move)
+    /// Rate (1/duration, moves per second) the throughput slowdown gave to the last move, 0 when
+    /// it was not slowed down (see `MotionPlanner`: it rises by at most 2% per move)
     #[cfg(feature = "with-motion-chaining")]
-    pub slowdown_speed: hwa::math::Real,
+    pub slowdown_rate: hwa::math::Real,
+    /// Time banked by the moves that last longer than the throughput slowdown requires (see
+    /// `motion::throughput_speed_cap`)
+    #[cfg(feature = "with-motion-chaining")]
+    pub slowdown_credit_s: hwa::math::Real,
 }
 
 impl RingBuffer {
@@ -71,7 +75,9 @@ impl RingBuffer {
             #[cfg(feature = "with-motion-chaining")]
             move_period_us: 0,
             #[cfg(feature = "with-motion-chaining")]
-            slowdown_speed: hwa::math::ZERO,
+            slowdown_rate: hwa::math::ZERO,
+            #[cfg(feature = "with-motion-chaining")]
+            slowdown_credit_s: hwa::math::ZERO,
         }
     }
 

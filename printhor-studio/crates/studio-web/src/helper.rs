@@ -688,6 +688,8 @@ async fn fetch_elf(studio: Studio) {
     let url = helper.url(&format!("/api/builds/{}/elf", status.id));
     match glue::helper_bytes(&url, &helper.token_now()).await {
         Ok(bytes) => {
+            // Its real size prevails over the estimate while the configuration is the one built
+            studio.record_build(status.fingerprint.clone(), &name, &bytes);
             studio.firmware.set(Some(LoadedFile { name, bytes: Arc::new(bytes) }));
             studio.notify(t!("Firmware built: it is ready on the Flash step"));
         }

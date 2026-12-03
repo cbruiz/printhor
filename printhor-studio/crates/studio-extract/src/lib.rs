@@ -164,8 +164,14 @@ pub fn extract(options: &Options) -> Result<Catalog, ExtractError> {
             warnings.push(format!("board {}: no board_source in boards.toml (no glossary)", board.id));
             continue;
         };
+        // The sources of the board crate and of hwa-common: their constructors and type aliases
+        let crate_dir = checkout.join(source).ancestors().find(|d| d.join("Cargo.toml").is_file()).map(Path::to_path_buf);
+        let mut crates: Vec<String> = Vec::new();
+        for dir in crate_dir.iter().map(|d| d.join("src")).chain(std::iter::once(checkout.join("printhor-hwa-common/src"))) {
+            rust_sources(&dir, &mut crates);
+        }
         match std::fs::read_to_string(checkout.join(source)) {
-            Ok(text) => match glossary::scan(&board.id, &text) {
+            Ok(text) => match glossary::scan_with(&board.id, &text, &crates) {
                 Ok(uses) => catalog.peripherals.extend(uses),
                 Err(e) => warnings.push(format!("board {}: {source}: {e}", board.id)),
             },
@@ -451,4 +457,20 @@ fn validate_overrides(catalog: &Catalog, overrides: &BTreeMap<String, ParamOverr
 /// The boards of a catalog as `(id, label)`, for the CLI summary
 pub fn board_summary(boards: &[Board]) -> Vec<(String, String)> {
     boards.iter().map(|b| (b.id.clone(), b.label.clone())).collect()
+}
+
+/// The text of the Rust sources under a directory
+fn rust_sources(dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            rust_sources(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs")
+            && let Ok(text) = std::fs::read_to_string(&path)
+        {
+            out.push(text);
+        }
+    }
 }

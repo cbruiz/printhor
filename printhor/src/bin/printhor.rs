@@ -551,6 +551,14 @@ async fn init_controllers_and_spawn_tasks(
 
     //#endregion
 
+    //#region "Power supply on at boot (with-ps-on and with-ps-on-default-on)"
+
+    // Before the tasks: they start with the power on, as if an M80 had come first
+    #[cfg(all(feature = "with-ps-on", feature = "with-ps-on-default-on"))]
+    processor.power_on_at_boot().await;
+
+    //#endregion
+
     //#region "Configure Motion defaults (if with-motion is set)"
 
     cfg_if::cfg_if! {

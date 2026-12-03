@@ -14,10 +14,51 @@ const TEMPERATURE_CONTROL_PERIOD_MS: u64 = 500;
 #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
 const AUTOTUNE_REPORT_PERIODS: u32 = 4;
 
-/// Hot-end auto fan: above this temperature (ºC) the extra fan (FAN1, usually the hot-end heat-sink
-/// fan) runs at full power, as Marlin's `E0_AUTO_FAN` does
+// ── The hot-end fan ──────────────────────────────────────────────────────────────────────────
+//
+// The extra fan (FAN1) is the fan of the hot-end heat sink, as Klipper's `heater_fan` and Marlin's
+// `E0_AUTO_FAN`: it keeps the heat break cold, so that the filament only melts in the nozzle (with
+// it stopped the heat creeps up and the extruder jams). See [hot_end_fan_power]
+
+/// The hot-end fan runs while the hot-end heats (it has a target) or is at or above this
+/// temperature (ºC): Klipper's `heater_temp`, Marlin's `EXTRUDER_AUTO_FAN_TEMPERATURE`
 #[cfg(all(feature = "with-hot-end", feature = "with-fan-extra-1"))]
-const HOT_END_AUTO_FAN_TEMP: f32 = 50.0;
+#[const_env::env_item("HOT_END_FAN_TEMP")]
+const HOT_END_FAN_TEMP: f32 = 50.0;
+
+/// The power of the hot-end fan while it runs (%): Klipper's `fan_speed` × 100, Marlin's
+/// `EXTRUDER_AUTO_FAN_SPEED` × 100 / 255. Below 100 it starts at full power (Klipper's
+/// `kick_start_time`). `M106 P1` can raise it, not lower it
+#[cfg(all(feature = "with-hot-end", feature = "with-fan-extra-1"))]
+#[const_env::env_item("HOT_END_FAN_POWER")]
+const HOT_END_FAN_POWER: u8 = 100;
+
+#[cfg(all(feature = "with-hot-end", feature = "with-fan-extra-1"))]
+const _: () = assert!(
+    HOT_END_FAN_POWER > 0 && HOT_END_FAN_POWER <= 100,
+    "HOT_END_FAN_POWER: a power in (0, 100] %"
+);
+
+/// The power (%) of the hot-end fan for a control period, as Klipper's `heater_fan`:
+///
+/// * Full power on a shutdown (a heater fault, `M112`: `SYS_ALARM`), as its `shutdown_speed`: the
+///   hot-end is still hot once its heater is off.
+/// * `power` while the hot-end heats (`heating`: a target, an autotune) or is at or above `on_temp`
+///   (a NaN, a failed sensor, too). The period it starts, at full power (`kick_start_time`: one
+///   period instead of Klipper's 0.1 s).
+/// * Off otherwise.
+///
+/// `last`: the power of the previous period
+#[cfg(all(feature = "with-hot-end", feature = "with-fan-extra-1"))]
+fn hot_end_fan_power(temp: f32, heating: bool, shutdown: bool, last: u8, on_temp: f32, power: u8) -> u8 {
+    if shutdown {
+        100
+    } else if heating || !(temp < on_temp) {
+        if last == 0 { 100 } else { power }
+    } else {
+        0
+    }
+}
 
 ///
 /// # Asynchronous Task Entry Point
@@ -30,7 +71,8 @@ const HOT_END_AUTO_FAN_TEMP: f32 = 50.0;
 ///    the machine (see [processing::GCodeProcessor::emergency_stop]) and reports the error to the
 ///    hosts with the Marlin format (`Error:...`), which host software recognizes.
 /// 3. While `SYS_ALARM` is set (by any source, e.g. `M112`), keeps every heater shut down.
-/// 4. Reports the PID autotune (`M303`) as Marlin does: each relay cycle, the temperatures every
+/// 4. Drives the hot-end fan (the extra fan, with `with-fan-extra-1`): see [hot_end_fan_power].
+/// 5. Reports the PID autotune (`M303`) as Marlin does: each relay cycle, the temperatures every
 ///    [AUTOTUNE_REPORT_PERIODS] periods, and the outcome, to the channel that asked for it; its
 ///    response (`ok`) then completes.
 #[embassy_executor::task(pool_size = 1)]
@@ -39,7 +81,7 @@ pub async fn task_temperature(processor: processing::GCodeProcessor) {
 
     let event_bus = processor.event_bus.clone();
     #[cfg(all(feature = "with-hot-end", feature = "with-fan-extra-1"))]
-    let mut auto_fan_on = false;
+    let mut hot_end_fan: u8 = 0;
     let mut ticker = Ticker::every(Duration::from_millis(TEMPERATURE_CONTROL_PERIOD_MS));
     #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
     let mut periods: u32 = 0;
@@ -65,49 +107,33 @@ pub async fn task_temperature(processor: processing::GCodeProcessor) {
 
         #[cfg(feature = "with-hot-end")]
         {
-            let mut h = processor.hot_end.lock().await;
-            if let Some(f) = h.update(&event_bus).await {
-                fault = Some(("0", f));
-            }
-            let events = h.take_autotune_events();
-            let running = h.autotune_channel();
+            let (f, running) = control_heater(&processor, &processor.hot_end, &event_bus, "").await;
+            fault = fault.or(f.map(|f| ("0", f)));
             autotune_channel = autotune_channel.or(running);
-            drop(h);
-            if let Some(end) = report_autotune(&processor, "", events, running).await {
-                processor.hot_end.lock().await.complete_autotune(&end).await;
-            }
-        }
-
-        #[cfg(all(feature = "with-hot-end", feature = "with-fan-extra-1"))]
-        {
-            let temp = processor.hot_end.lock().await.get_current_temp();
-            // NaN (sensor error) also keeps the fan running
-            let hot = !(temp < HOT_END_AUTO_FAN_TEMP);
-            // While hot, full power is reapplied every period, so that `M106 P1 S0` can not
-            // stop the heat-sink fan. Once cold, the manual setting is restored.
-            if hot {
-                processor.fan_extra1.lock().await.set_power(100);
-            } else if auto_fan_on {
-                let manual = crate::processing::FAN_EXTRA1_MANUAL_POWER
-                    .load(core::sync::atomic::Ordering::Relaxed);
-                processor.fan_extra1.lock().await.set_power(manual);
-            }
-            auto_fan_on = hot;
         }
 
         #[cfg(feature = "with-hot-bed")]
         {
-            let mut h = processor.hot_bed.lock().await;
-            if let Some(f) = h.update(&event_bus).await {
-                fault = fault.or(Some(("-1", f)));
-            }
-            let events = h.take_autotune_events();
-            let running = h.autotune_channel();
+            let (f, running) = control_heater(&processor, &processor.hot_bed, &event_bus, "bed").await;
+            fault = fault.or(f.map(|f| ("-1", f)));
             autotune_channel = autotune_channel.or(running);
-            drop(h);
-            if let Some(end) = report_autotune(&processor, "bed", events, running).await {
-                processor.hot_bed.lock().await.complete_autotune(&end).await;
-            }
+        }
+
+        // The hot-end fan. Its power is the floor of the extra fan: `M106 P1` sets it higher, not
+        // lower (see `FAN_EXTRA1_AUTO_POWER`). Applied every period, also over a manual setting
+        // that raced with it
+        #[cfg(all(feature = "with-hot-end", feature = "with-fan-extra-1"))]
+        {
+            use core::sync::atomic::Ordering;
+            let (temp, heating) = {
+                let mut h = processor.hot_end.lock().await;
+                (h.get_current_temp(), h.get_target_temp() > 0.0 || h.is_autotuning())
+            };
+            let shutdown = fault.is_some() || event_bus.has_flags(hwa::EventFlags::SYS_ALARM).await;
+            hot_end_fan = hot_end_fan_power(temp, heating, shutdown, hot_end_fan, HOT_END_FAN_TEMP, HOT_END_FAN_POWER);
+            processing::FAN_EXTRA1_AUTO_POWER.store(hot_end_fan, Ordering::Relaxed);
+            let manual = processing::FAN_EXTRA1_MANUAL_POWER.load(Ordering::Relaxed);
+            processor.fan_extra1.lock().await.set_power(manual.max(hot_end_fan));
         }
 
         // While autotuning, the temperatures (as Marlin, the host gets no response meanwhile)
@@ -131,6 +157,39 @@ pub async fn task_temperature(processor: processing::GCodeProcessor) {
             processor.shutdown_heaters().await;
         }
     }
+}
+
+/// One control period of a heater: samples it, checks its safety and updates its PID (see
+/// [hwa::controllers::HeaterController::update]), then reports its autotune (`defaults`: see
+/// [report_autotune]). Returns its fault, if any, and the channel of its autotune while it runs.
+/// One code for both heaters: compiled once when they are of the same type (most boards)
+#[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+#[inline(never)]
+async fn control_heater<HA, HP>(
+    processor: &processing::GCodeProcessor,
+    heater: &hwa::StaticAsyncController<
+        hwa::AsyncStandardStrategy<hwa::types::ControllerMutexType, hwa::controllers::HeaterController<HA, HP>>,
+    >,
+    event_bus: &hwa::types::EventBus,
+    defaults: &str,
+) -> (Option<hwa::controllers::HeaterFault>, Option<hwa::CommChannel>)
+where
+    HA: hwa::AsyncMutexStrategy + 'static,
+    HA::Resource: hwa::traits::UnifiedAdc16 + 'static,
+    HP: hwa::SyncMutexStrategy + 'static,
+    HP::Resource: hwa::traits::Pwm + 'static,
+    <HP::Resource as hwa::traits::Pwm>::Channel: Copy,
+    <HP::Resource as hwa::traits::Pwm>::Duty: core::fmt::Debug + Copy + Ord + Into<u32> + From<u16> + TryFrom<u32>,
+{
+    let mut h = heater.lock().await;
+    let fault = h.update(event_bus).await;
+    let events = h.take_autotune_events();
+    let running = h.autotune_channel();
+    drop(h);
+    if let Some(end) = report_autotune(processor, defaults, events, running).await {
+        heater.lock().await.complete_autotune(&end).await;
+    }
+    (fault, running)
 }
 
 /// Reports the autotune events of a heater (see [hwa::controllers::HeaterController::take_autotune_events])
@@ -243,3 +302,34 @@ fn gains_line(
 /// (10 chars per number at most)
 #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
 const AUTOTUNE_LINE_CAPACITY: usize = 7 + 11 + 4 + 11 + 6 + 10 + 6 + 10 + 5 + 10 + 5 + 10 + 1;
+
+#[cfg(all(test, feature = "with-hot-end", feature = "with-fan-extra-1"))]
+mod tests {
+    use super::hot_end_fan_power as power;
+
+    /// As Klipper's `heater_fan`: on with a target or hot, at full power on a shutdown
+    #[test]
+    fn the_hot_end_fan_runs_as_a_heater_fan() {
+        // Cold, no target: off
+        assert_eq!(power(25.0, false, false, 0, 50.0, 100), 0);
+        // A target, still cold: on (Klipper; Marlin waits for the temperature)
+        assert_eq!(power(25.0, true, false, 0, 50.0, 100), 100);
+        // At the temperature, or above, with no target: on
+        assert_eq!(power(50.0, false, false, 100, 50.0, 100), 100);
+        assert_eq!(power(180.0, false, false, 100, 50.0, 100), 100);
+        // Cooled down below it: off
+        assert_eq!(power(49.9, false, false, 100, 50.0, 100), 0);
+        // A failed sensor: on
+        assert_eq!(power(f32::NAN, false, false, 0, 50.0, 100), 100);
+        // A shutdown: full power, even cold
+        assert_eq!(power(25.0, false, true, 0, 50.0, 60), 100);
+    }
+
+    /// Below full power it starts at full power for one period (Klipper's `kick_start_time`)
+    #[test]
+    fn the_hot_end_fan_kick_starts() {
+        assert_eq!(power(60.0, false, false, 0, 50.0, 60), 100);
+        assert_eq!(power(60.0, false, false, 100, 50.0, 60), 60);
+        assert_eq!(power(60.0, false, false, 60, 50.0, 60), 60);
+    }
+}

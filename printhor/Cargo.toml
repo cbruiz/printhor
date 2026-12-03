@@ -71,6 +71,10 @@ with-spi = ["printhor-hwi_native?/with-spi", "printhor-hwi_nucleo_64_arduino_cnc
 with-i2c = ["printhor-hwi_native?/with-i2c", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-i2c", "printhor-hwi_skr_mini_e3?/with-i2c", "printhor-hwi_mks_robin_nano?/with-i2c", "printhor-hwi_rp_2040?/with-i2c"]
 with-motion = ["printhor-hwi_native?/with-motion", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-motion", "printhor-hwi_skr_mini_e3?/with-motion", "printhor-hwi_mks_robin_nano?/with-motion", "printhor-hwi_rp_2040?/with-motion"]
 with-ps-on = ["printhor-hwi_native?/with-ps-on", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-ps-on", "printhor-hwi_skr_mini_e3?/with-ps-on", "printhor-hwi_mks_robin_nano?/with-ps-on", "printhor-hwi_rp_2040?/with-ps-on"]
+# The power supply on at boot (with-ps-on): the PS-ON pin active and the power reported on (ATX_ON)
+# right after, without an M80, as Marlin without PSU_DEFAULT_OFF. M81 and M80 switch it off and on
+# as usual. Ignored without with-ps-on. On by default on every board
+with-ps-on-default-on = []
 
 with-probe = ["embedded-hal-0", "with-homing", "printhor-hwi_native?/with-probe", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-probe", "printhor-hwi_skr_mini_e3?/with-probe", "printhor-hwi_mks_robin_nano?/with-probe", "printhor-hwi_rp_2040?/with-probe"]
 with-laser-or-spindle = ["printhor-hwi_native?/with-laser-or-spindle", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-laser-or-spindle", "printhor-hwi_skr_mini_e3?/with-laser-or-spindle", "printhor-hwi_mks_robin_nano?/with-laser-or-spindle", "printhor-hwi_rp_2040?/with-laser-or-spindle"]
@@ -315,6 +319,7 @@ anthropomorphic-quad-robot = [
 native = [
     "printhor-hwi_native",
     "embassy-executor/platform-std", "embassy-sync/std", "embassy-time/std",
+    "with-ps-on-default-on", # default: with with-ps-on, the power supply on at boot
     "with-log", # default
     "assert-motion", # default
     "with-motion-chaining", # default
@@ -344,6 +349,7 @@ mks_robin_nano = ["printhor-hwi_mks_robin_nano", "cortex-m-rt"]
 # The board with its usual options
 mks_robin_nano_base = [
     "mks_robin_nano_v3_1",
+    "with-ps-on-default-on", # default: with with-ps-on, the power supply on at boot
     "with-motion", # default
     "with-motion-stepper", # default
     "with-motion-chaining", # default
@@ -372,14 +378,16 @@ mks_robin_nano_fdm = [
 # The board alone: STM32F103VET6 (Cortex-M3 @ 72 MHz, no FPU: target thumbv7m-none-eabi). Behind the
 # MKS bootloader (app at 0x08007000): updatable from the SD card (`Robin_nano35.bin` or `Robin_nano43.bin`
 # by the display, encrypted as Marlin's) and flashable with an ST-Link (add `without-bootloader` to link at 0x08000000). Its USB
-# port is a CH340 on USART3: serial port 1
+# port is a CH340 on USART3: serial port 1 (`with-serial-port-1`) or, as the USB port, `with-serial-usb`: one or the
+# other. The settings (`with-eeprom`) in its AT24C16
 mks_robin_nano_v1_2 = ["mks_robin_nano", "printhor-hwi_mks_robin_nano/mks_robin_nano_v1_2"]
 
 # The board with its usual options (standalone drivers: no Trinamic UART; no native USB)
 mks_robin_nano_v1_2_base = [
     "mks_robin_nano_v1_2",
-    # The console: the USB port of the board (CH340 on USART3)
-    "with-serial-port-1",
+    "with-ps-on-default-on", # default: with with-ps-on, the power supply on at boot
+    "with-serial-port-1", # default: the console on the USB port of the board (CH340 on USART3), or with-serial-usb
+    "with-eeprom", # default: the settings (M500) in the AT24C16 of the board
     "with-print-job", # default
     "sd-card-uses-sdio", # default: the bus of its SD card
     "with-motion", # default
@@ -390,10 +398,12 @@ mks_robin_nano_v1_2_base = [
     "float-point-f32-impl", # default
 ]
 
-# MKS Robin Nano V1.2 as an FDM printer: hot-end (HE0, soft PWM), hot-bed and layer fan
+# MKS Robin Nano V1.2 as an FDM printer: hot-end (HE0, soft PWM), hot-bed, layer fan (FAN, PB1) and
+# the hot-end fan (HEATER2, PB0: the extra fan, on above 50 °C)
 mks_robin_nano_v1_2_fdm = [
     "mks_robin_nano_v1_2_base",
     "cartessian-fdm",
+    "with-fan-extra-1", # default
 ]
 
 #### NUCLEO-64 + ARDUINO CNC SHIELD V3 #############################################################
@@ -407,6 +417,7 @@ nucleo_64_arduino_cnc_hat = ["printhor-hwi_nucleo_64_arduino_cnc_hat", "cortex-m
 # The boards with their usual options
 nucleo64-l476rg_base = [
     "nucleo64-l476rg",
+    "with-ps-on-default-on", # default: with with-ps-on, the power supply on at boot
     "with-motion-chaining", # default
     # The console: the board code needs it (the ST-Link virtual COM port)
     "with-serial-port-1",
@@ -416,6 +427,7 @@ nucleo64-l476rg_base = [
 # Only fits the `release-opt` profile (128 KB of flash): 64-bit float takes too much room
 nucleo64-f410rb_base = [
     "nucleo64-f410rb",
+    "with-ps-on-default-on", # default: with with-ps-on, the power supply on at boot
     # The console: the board code needs it (the ST-Link virtual COM port)
     "with-serial-port-1",
     "float-point-f32-impl", # default
@@ -432,6 +444,7 @@ skr_mini_e3 = ["printhor-hwi_skr_mini_e3", "cortex-m-rt"]
 # display takes the M117 messages there (DISPLAY_CHANNEL)
 skr_mini_e3_v3_base = [
     "skr_mini_e3_v3",
+    "with-ps-on-default-on", # default: with with-ps-on, the power supply on at boot
     "with-serial-usb", # default
     "with-serial-port-2", # default
     "float-point-f32-impl", # default
@@ -445,6 +458,7 @@ rp-2040 = ["printhor-hwi_rp_2040", "printhor-hwi_rp_2040/rp-2040", "cortex-m-rt"
 # The board with its usual options
 rp-2040_base = [
     "rp-2040",
+    "with-ps-on-default-on", # default: with with-ps-on, the power supply on at boot
     "with-ps-on", # default
     "with-serial-usb", # default
     "with-serial-port-1", # default
@@ -464,6 +478,7 @@ skr_pico_v1 = ["printhor-hwi_rp_2040", "printhor-hwi_rp_2040/skr_pico_v1", "cort
 # Voron V0. Motion execution metrics (M800, two time reads per step tick): `motion-metrics`
 skr_pico_v1_base = [
     "skr_pico_v1",
+    "with-ps-on-default-on", # default: with with-ps-on, the power supply on at boot
     "with-motion", # default
     "with-motion-stepper", # default
     "with-x-axis", # default

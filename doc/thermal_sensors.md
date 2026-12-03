@@ -6,7 +6,9 @@ of the MCU. Only thermistors are supported as of now.
 ## The circuit and the conversion
 
 The usual circuit is a pull-up resistor between the ADC reference (+3.3 V) and the ADC pin, and
-the thermistor between the ADC pin and ground. With a 12-bit sample `s` (0-4095):
+the thermistor between the ADC pin and ground. The pull-up is a resistor of the board (4.7 kΩ on
+most of them), not the internal pull-up of the MCU: an analog input has none (and an internal
+pull-up, 30-50 kΩ, would be far too imprecise). With a 12-bit sample `s` (0-4095):
 
 ```text
 R = R_pullup · s / (4095 − s)                         (the thermistor resistance)
@@ -28,12 +30,13 @@ Three build-time parameters per sensor, set by environment variables (the `[env]
 
 | Variable | Meaning | Default in the board code | Repository `.cargo/config.toml` |
 |---|---|---|---|
-| `HOT_END_THERM_PULL_UP_RESISTANCE`, `HOT_BED_THERM_PULL_UP_RESISTANCE` | Pull-up resistance of the sensor circuit (Ω), from the board schematic | 4700 | 4685 |
+| `HOT_END_THERM_PULL_UP_RESISTANCE`, `HOT_BED_THERM_PULL_UP_RESISTANCE` | Pull-up resistance of the sensor circuit (Ω), from the board schematic | 4700 from the schematic on the MKS Robin Nano V1.2 (R56, R55), the SKR Mini E3 V3 (R17, R18) and the SKR Pico (R25, R11); 4685 on the others | not set: the board's |
 | `HOT_END_THERM_NOMINAL_RESISTANCE`, `HOT_BED_THERM_NOMINAL_RESISTANCE` | Thermistor resistance at 25 ºC (Ω), from its datasheet | 100000 | 100000 |
 | `HOT_END_THERM_BETA`, `HOT_BED_THERM_BETA` | β of the thermistor, from its datasheet | 3950 | 3950 |
 
-The repository configuration overrides the board defaults, so a build from the repository uses a
-4685 Ω pull-up. For instance, for a 2 kΩ pull-up and an NTC 10k 3950:
+The pull-up is the board's: the repository configuration leaves it to each board crate (until
+2026-12 it set 4685 Ω for every board; the MKS Robin Nano V1.2, the SKR Mini E3 V3 and the SKR Pico
+have their schematic's 4.7 kΩ, the others keep 4685 Ω as their own default). For instance, for a 2 kΩ pull-up and an NTC 10k 3950:
 
 ```text
 HOT_END_THERM_PULL_UP_RESISTANCE=2000 HOT_END_THERM_NOMINAL_RESISTANCE=10000 cargo build [...]

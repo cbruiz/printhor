@@ -20,7 +20,7 @@ pub fn feature_group(name: &str, board_features: &[String]) -> FeatureGroup {
     const STORAGE: [&str; 4] = ["with-sd-card", "sd-card-uses-spi", "with-print-job", "with-eeprom"];
     const COMMUNICATION: [&str; 7] =
         ["with-serial-usb", "with-serial-port-1", "with-serial-port-2", "with-spi", "with-i2c", "with-defmt", "with-log"];
-    const PERIPHERALS: [&str; 4] = ["with-trinamic", "with-probe", "with-ps-on", "with-endstops"];
+    const PERIPHERALS: [&str; 5] = ["with-trinamic", "with-probe", "with-ps-on", "with-ps-on-default-on", "with-endstops"];
     const COMPATIBILITY: [&str; 2] = ["marlin-compat", "grbl-compat"];
 
     let is_axis = |n: &str| {

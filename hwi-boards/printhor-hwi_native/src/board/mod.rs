@@ -268,8 +268,10 @@ impl hwa::HwiContract for Contract {
             #[const_env::env_item("HOT_END_THERM_NOMINAL_RESISTANCE")]
             const HOT_END_THERM_NOMINAL_RESISTANCE: f32 = 100_000.0;
 
+            /// 4685 Ω: what the builds of the repository took from its `.cargo/config.toml` until it
+            /// left the value to each board (a slight correction of the nominal 4.7 kΩ, 2024)
             #[const_env::env_item("HOT_END_THERM_PULL_UP_RESISTANCE")]
-            const HOT_END_THERM_PULL_UP_RESISTANCE: f32 = 4700.0;
+            const HOT_END_THERM_PULL_UP_RESISTANCE: f32 = 4685.0;
         }
     }
 
@@ -292,8 +294,10 @@ impl hwa::HwiContract for Contract {
             #[const_env::env_item("HOT_BED_THERM_NOMINAL_RESISTANCE")]
             const HOT_BED_THERM_NOMINAL_RESISTANCE: f32 = 100_000.0;
 
+            /// 4685 Ω: what the builds of the repository took from its `.cargo/config.toml` until it
+            /// left the value to each board (a slight correction of the nominal 4.7 kΩ, 2024)
             #[const_env::env_item("HOT_BED_THERM_PULL_UP_RESISTANCE")]
-            const HOT_BED_THERM_PULL_UP_RESISTANCE: f32 = 4700.0;
+            const HOT_BED_THERM_PULL_UP_RESISTANCE: f32 = 4685.0;
         }
     }
 

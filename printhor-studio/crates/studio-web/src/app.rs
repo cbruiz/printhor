@@ -20,9 +20,24 @@ use crate::pages::{
 use crate::route::{Need, Route, Step};
 use crate::console::Console;
 use crate::helper::{self, Helper};
+use crate::importer::ImportButton;
 use crate::prebuilt::{LoadedPrebuilt, PrebuiltButton};
 use crate::schematic::Schematic;
 use crate::{glue, storage, version};
+
+/// The size of a real build of a configuration (the prebuilt firmware loaded, the build of the
+/// helper): it prevails over the estimate while the configuration is the one built
+#[derive(Clone, Debug, PartialEq)]
+pub struct BuiltSize {
+    /// [BuildSpec::fingerprint] of the configuration built
+    pub fingerprint: String,
+    /// The image from the application base (as the estimate)
+    pub flash: u64,
+    /// Static RAM (data + bss)
+    pub ram: u64,
+    /// The firmware (its file name)
+    pub name: String,
+}
 
 /// A firmware loaded for flashing
 #[derive(Clone, Debug)]
@@ -64,6 +79,8 @@ pub struct Studio {
     pub firmware: RwSignal<Option<LoadedFile>>,
     /// The prebuilt firmware loaded (see `crate::prebuilt`): a build of the configuration
     pub prebuilt: RwSignal<Option<LoadedPrebuilt>>,
+    /// The size of the last real build of a configuration (see [Studio::built_size])
+    pub built: RwSignal<Option<BuiltSize>>,
     pub notice: RwSignal<Option<String>>,
     /// The local build helper: connection, builds, log
     pub helper: Helper,
@@ -107,12 +124,58 @@ impl Studio {
         footprint::estimate(&footprint, &r)
     }
 
-    /// The warnings of the estimate (flash, RAM, features that did not build, the flash banks of an
-    /// STM32G0B1)
+    /// Records the size of a real build (an ELF) of the configuration with this fingerprint
+    pub fn record_build(&self, fingerprint: String, name: &str, elf: &[u8]) {
+        let Some(memory) = self.with_resolved(|r| r.board.memory) else { return };
+        match studio_core::image::Firmware::from_elf(elf) {
+            Ok(fw) => {
+                let report = fw.size_report(&memory);
+                self.built.set(Some(BuiltSize {
+                    fingerprint,
+                    flash: u64::from(report.flash_bytes),
+                    ram: u64::from(report.ram_bytes),
+                    name: name.to_string(),
+                }))
+            }
+            Err(_) => self.built.set(None),
+        }
+    }
+
+    /// The size of the real build of the configuration being edited (tracks both): `None` without
+    /// one, or once the configuration changed
+    pub fn built_size(&self) -> Option<BuiltSize> {
+        let current = self.spec.with(|s| s.as_ref().map(|s| s.fingerprint()))?;
+        self.built.with(|b| b.clone().filter(|b| b.fingerprint == current))
+    }
+
+    /// The flash and RAM the board has for the firmware: (flash, RAM)
+    pub fn capacity(&self) -> Option<(u32, u32)> {
+        self.with_resolved(|r| (r.board.memory.app_capacity(), r.board.memory.ram_size))
+    }
+
+    /// The warnings of the size (flash, RAM, features that did not build, the flash banks of an
+    /// STM32G0B1). The real build of the configuration, when there is one, prevails over the
+    /// estimate: an estimate that is off warns of nothing the build does not have
     pub fn footprint_issues(&self) -> Vec<Issue> {
-        let Some(e) = self.estimate() else { return Vec::new() };
-        let mut issues = footprint::issues(&e);
-        if let Some(bank) = self.with_resolved(|r| validate::flash_bank_issue(r.board, e.flash)).flatten() {
+        let estimate = self.estimate();
+        let built = self.built_size();
+        let (flash, mut issues) = match (estimate, &built) {
+            (Some(mut e), Some(b)) => {
+                e.flash = b.flash;
+                e.ram = b.ram;
+                e.exact = true;
+                // Not what the measured builds tell any more: the real one built
+                e.failing.clear();
+                (b.flash, footprint::real_issues(&e))
+            }
+            (Some(e), None) => (e.flash, footprint::issues(&e)),
+            (None, Some(b)) => {
+                let Some((flash_capacity, ram_capacity)) = self.capacity() else { return Vec::new() };
+                (b.flash, footprint::real_issues(&footprint::Estimate::built(b.flash, b.ram, flash_capacity, ram_capacity)))
+            }
+            (None, None) => return Vec::new(),
+        };
+        if let Some(bank) = self.with_resolved(|r| validate::flash_bank_issue(r.board, flash)).flatten() {
             issues.push(bank);
         }
         issues
@@ -197,6 +260,7 @@ impl Studio {
         self.spec.set(None);
         self.firmware.set(None);
         self.prebuilt.set(None);
+        self.built.set(None);
         self.helper.build.set(None);
         self.helper.log.set(Vec::new());
         self.helper.refusal.set(None);
@@ -247,6 +311,7 @@ pub fn App() -> impl IntoView {
         ),
         firmware: RwSignal::new(None),
         prebuilt: RwSignal::new(None),
+        built: RwSignal::new(None),
         notice: RwSignal::new(None),
         helper: Helper::new(),
         console: Console::new(),
@@ -331,65 +396,168 @@ pub fn App() -> impl IntoView {
     // helper's catalog replaces the bundled one, since every page reads the catalog reactively
     let catalog_loaded = Memo::new(move |_| studio.catalog.with(|c| c.is_some()));
 
+    // Phones: the page and the 3D schematic on two tabs, swiped between (see `PhoneTabs`). Whether
+    // it is a phone is known once: a narrow window of a computer keeps the schematic in the header
+    let phone = glue::is_phone();
+    let show_3d = RwSignal::new(false);
+    if phone {
+        glue::on_swipe(move |direction| show_3d.set(direction > 0));
+        // A route (a part of the schematic, a link, the back button) shows the page it leads to
+        Effect::new(move |seen: Option<()>| {
+            studio.route.track();
+            studio.scroll_seq.track();
+            if seen.is_some() {
+                show_3d.set(false);
+            }
+        });
+    }
+
     // A new language rebuilds the whole page (the state lives in the signals above)
     move || {
         studio.lang.track();
         i18n::set_lang(studio.lang.get_untracked());
-    view! {
-        <div class="app" style=move || studio.schematic_h.get().map(|h| format!("--schematic-h: {h:.0}px")).unwrap_or_default()>
-            <Header />
-            <main id="scroller">
-                <div class="page">
-                    {move || {
-                        if let Some(error) = studio.catalog_error.get() {
-                            return view! {
-                                <section class="panel error-card">
-                                    <header class="panel-head">
-                                        <h2>{t!("The catalog could not be loaded")}</h2>
-                                    </header>
-                                    <div class="panel-body">
-                                        <p>{error}</p>
-                                        <p class="muted">
-                                            {t!("The catalog (catalog.json) describes the boards and parameters of printhor. \
-                                             Generate it with studio-extract and rebuild the app.")}
-                                        </p>
-                                    </div>
-                                </section>
-                            }
-                                .into_any();
-                        }
-                        if !catalog_loaded.get() {
-                            return view! { <p class="muted loading">{t!("Loading the catalog\u{2026}")}</p> }.into_any();
-                        }
-                        let step = step.get();
-                        if !ready.get() {
-                            return view! { <Blocked step=step /> }.into_any();
-                        }
-                        match step {
-                            Step::Board => view! { <BoardPage /> }.into_any(),
-                            Step::Purpose => view! { <PurposePage /> }.into_any(),
-                            Step::Kinematics => view! { <KinematicsPage /> }.into_any(),
-                            Step::Features => view! { <FeaturesPage /> }.into_any(),
-                            Step::Parameters => view! { <ParamsPage /> }.into_any(),
-                            Step::Review => view! { <ReviewPage /> }.into_any(),
-                            Step::Flash => view! { <FlashPage /> }.into_any(),
-                            Step::Verify => view! { <VerifyPage /> }.into_any(),
-                        }
-                    }}
+        let page = move || {
+            if let Some(error) = studio.catalog_error.get() {
+                return view! {
+                    <section class="panel error-card">
+                        <header class="panel-head">
+                            <h2>{t!("The catalog could not be loaded")}</h2>
+                        </header>
+                        <div class="panel-body">
+                            <p>{error}</p>
+                            <p class="muted">
+                                {t!("The catalog (catalog.json) describes the boards and parameters of printhor. \
+                                 Generate it with studio-extract and rebuild the app.")}
+                            </p>
+                        </div>
+                    </section>
+                }
+                    .into_any();
+            }
+            if !catalog_loaded.get() {
+                return view! { <p class="muted loading">{t!("Loading the catalog\u{2026}")}</p> }.into_any();
+            }
+            let step = step.get();
+            if !ready.get() {
+                return view! { <Blocked step=step /> }.into_any();
+            }
+            match step {
+                Step::Board => view! { <BoardPage /> }.into_any(),
+                Step::Purpose => view! { <PurposePage /> }.into_any(),
+                Step::Kinematics => view! { <KinematicsPage /> }.into_any(),
+                Step::Features => view! { <FeaturesPage /> }.into_any(),
+                Step::Parameters => view! { <ParamsPage /> }.into_any(),
+                Step::Review => view! { <ReviewPage /> }.into_any(),
+                Step::Flash => view! { <FlashPage /> }.into_any(),
+                Step::Verify => view! { <VerifyPage /> }.into_any(),
+            }
+        };
+        if phone {
+            // The tabs side by side, the one shown in the window: they slide (following the finger
+            // while swiped). The other one is inert (no focus, no screen reader)
+            return view! {
+                <div class="app phone" data-tab=move || if show_3d.get() { "1" } else { "0" } data-tabs="2">
+                    <PhoneTabs show_3d=show_3d />
+                    <div class="pager">
+                        <div class="pager-track">
+                            <div class="pane pane-config" id="pane-config" role="tabpanel" aria-labelledby="tab-config" inert=move || show_3d.get()>
+                                <Header schematic=false />
+                                <main id="scroller">
+                                    <div class="page">{page}</div>
+                                </main>
+                            </div>
+                            <div class="pane pane-3d" id="pane-3d" role="tabpanel" aria-labelledby="tab-3d" inert=move || !show_3d.get()>
+                                <div class="schematic-frame">
+                                    <Schematic />
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    <AppFooter />
+                    <Notice />
                 </div>
-            </main>
-            // Always visible: the summary of the configuration, and what the app is
-            <footer class="app-footer">
-                <Summary />
-                <span class="footer-credits muted small">{version::line()}</span>
-            </footer>
-            <Show when=move || studio.notice.with(|n| n.is_some())>
-                <div class="toast" role="status" on:click=move |_| studio.notice.set(None)>
-                    {move || studio.notice.get().unwrap_or_default()}
-                </div>
-            </Show>
-        </div>
+            }
+            .into_any();
+        }
+        view! {
+            <div class="app" style=move || studio.schematic_h.get().map(|h| format!("--schematic-h: {h:.0}px")).unwrap_or_default()>
+                <Header />
+                <main id="scroller">
+                    <div class="page">{page}</div>
+                </main>
+                <AppFooter />
+                <Notice />
+            </div>
+        }
+        .into_any()
     }
+}
+
+/// Always visible: the summary of the configuration, and what the app is
+#[component]
+fn AppFooter() -> impl IntoView {
+    view! {
+        <footer class="app-footer">
+            <Summary />
+            <span class="footer-credits muted small">{version::line()}</span>
+        </footer>
+    }
+}
+
+/// The notice of [Studio::notify] (a click dismisses it)
+#[component]
+fn Notice() -> impl IntoView {
+    let studio = use_studio();
+    view! {
+        <Show when=move || studio.notice.with(|n| n.is_some())>
+            <div class="toast" role="status" on:click=move |_| studio.notice.set(None)>
+                {move || studio.notice.get().unwrap_or_default()}
+            </div>
+        </Show>
+    }
+}
+
+/// Phones: the tabs of the page and of the 3D schematic, also swiped between anywhere on the screen
+/// (see `glue::on_swipe`). The bar under them follows the swipe
+#[component]
+fn PhoneTabs(show_3d: RwSignal<bool>) -> impl IntoView {
+    let tab = move |is_3d: bool, id: &'static str, panel: &'static str, label: String, icon: AnyView| {
+        view! {
+            <button
+                type="button"
+                role="tab"
+                class="phone-tab"
+                id=id
+                aria-controls=panel
+                aria-selected=move || (show_3d.get() == is_3d).to_string()
+                on:click=move |_| show_3d.set(is_3d)
+            >
+                {icon}
+                <span>{label}</span>
+            </button>
+        }
+    };
+    let sliders = view! {
+        <svg class="phone-tab-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16" />
+            <circle cx="9" cy="7" r="2.2" />
+            <circle cx="16" cy="12" r="2.2" />
+            <circle cx="7" cy="17" r="2.2" />
+        </svg>
+    }
+    .into_any();
+    let cube = view! {
+        <svg class="phone-tab-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 2.5 20.5 7v10L12 21.5 3.5 17V7Z M3.5 7 12 11.5 20.5 7 M12 11.5v10" />
+        </svg>
+    }
+    .into_any();
+    view! {
+        <div class="phone-tabs" role="tablist" aria-label=t!("Views")>
+            {tab(false, "tab-config", "pane-config", t!("Configuration"), sliders)}
+            {tab(true, "tab-3d", "pane-3d", t!("3D view"), cube)}
+            <span class="phone-tab-indicator" aria-hidden="true"></span>
+        </div>
     }
 }
 
@@ -427,9 +595,9 @@ fn Blocked(step: Step) -> impl IntoView {
 /// Where the height of the schematic is kept
 const SCHEMATIC_H_KEY: &str = "printhor-studio.schematic-h";
 
-/// The header: never scrolls away
+/// The header: never scrolls away. `schematic`: with the 3D schematic (on phones it has a tab)
 #[component]
-fn Header() -> impl IntoView {
+fn Header(#[prop(default = true)] schematic: bool) -> impl IntoView {
     let studio = use_studio();
     let (update_ready, can_install, online) = (studio.update_ready, studio.can_install, studio.online);
     let current = Memo::new(move |_| studio.route.with(|r| r.step));
@@ -512,6 +680,7 @@ fn Header() -> impl IntoView {
                 <div class="start-over-row">
                     <StartOver />
                     <PrebuiltButton />
+                    <ImportButton />
                 </div>
                 <nav class="stepper" aria-label=t!("Steps")>
                     <span class="stepper-preamble">{t!("First:")}</span>
@@ -522,9 +691,11 @@ fn Header() -> impl IntoView {
                     {finally}
                 </nav>
             </div>
-            <div class="topbar-schematic">
-                <Schematic />
-            </div>
+            {schematic.then(|| view! {
+                <div class="topbar-schematic">
+                    <Schematic />
+                </div>
+            })}
             // Never in the middle of a serial session: the update reloads the page
             <Show when=move || update_ready.get() && !studio.console.is_open()>
                 <div class="banner" role="status">

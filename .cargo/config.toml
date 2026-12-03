@@ -6,15 +6,14 @@
 
 ## Heater and bed configuration (thermistor based) ##
 
-# [Depends on the board] the pull-up resistance of hot-end sensor circuit in ohms
-HOT_END_THERM_PULL_UP_RESISTANCE = "4685.0"
+# The pull-up resistances of the sensors (HOT_END_THERM_PULL_UP_RESISTANCE,
+# HOT_BED_THERM_PULL_UP_RESISTANCE) depend on the board: the default of each board crate, from its
+# schematic. Set them here (or in the shell) only to override them
 # Nominal resistance of hot-end NTC thermistor at 25ºC
 HOT_END_THERM_NOMINAL_RESISTANCE = "100000.0"
 # BETA value of hot-end NTC thermistor
 HOT_END_THERM_BETA = "3950.0"
 
-# [Depends on the board] the pull-up resistance of hot-bed sensor circuit in ohms
-HOT_BED_THERM_PULL_UP_RESISTANCE = "4685.0"
 # Nominal resistance of hot-bed NTC thermistor at 25ºC
 HOT_BED_THERM_NOMINAL_RESISTANCE = "100000.0"
 # BETA value of hot-bed NTC thermistor
@@ -41,7 +40,10 @@ HOT_BED_THERM_BETA = "3950.0"
 # Z raise after homing (Z_AFTER_HOMING)
 #Z_AFTER_HOMING_MM = "10.0"
 # X/Y end-stops at the maximum of the axis, homed towards it (X_HOME_DIR 1 / Y_HOME_DIR 1). The
-# end-stops are head axes, also on Core-XY. Z is always homed downwards (end-stop or probe)
+# end-stops are head axes, also on Core-XY. Z is always homed downwards (end-stop or probe). The side
+# is where the tool is when it triggers: a bed slinger whose bed homes to the back (the nozzle over
+# the front edge of the bed) has its Y end-stop at the minimum. A homing that runs away from the
+# end-stop is an inverted motor (INVERT_<AXIS>_DIR below), not an end-stop at the maximum
 #X_HOME_TO_MAX = "false"
 #Y_HOME_TO_MAX = "false"
 # The probe offset (M851 X Y Z) defaults to the board's DEFAULT_PROBE_OFFSET_FU and the home offset
@@ -53,6 +55,8 @@ HOT_BED_THERM_BETA = "3950.0"
 # DEFAULT_Z_PROBE_POINT_FU). See doc/COORDINATE_SYSTEM.md
 
 ## Motor directions (INVERT_X_DIR...), on top of what the board does ##
+# Right when X+ moves the head to the right, Y+ the nozzle towards the back of the bed (a moving bed
+# comes towards you) and Z+ the nozzle away from the bed. See doc/COORDINATE_SYSTEM.md
 # Motors, not world axes: on Core-XY X is the motor A (X + Y) and Y the motor B (X - Y), see
 # printhor-hwa-common/src/kinematics/core_xy.rs. The SKR Pico inverts them by itself (E by default)
 #INVERT_X_DIR = "false"

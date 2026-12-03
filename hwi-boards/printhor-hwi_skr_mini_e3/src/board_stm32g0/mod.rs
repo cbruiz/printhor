@@ -241,8 +241,8 @@ impl HwiContract for Contract {
                         hwa::make_vector_real!(env = "HOMING_FEED_RATE_PS", x=51.0, y=51.0, z=5.0)
                     };
 
-                    /// Z: lead screw (50 full steps/mm), 20 mm/s is 1000 full steps/s. E: 100 mm/s
-                    /// is 40 kHz (400 steps/mm), within the 50 kHz step clock (125 mm/s)
+                    /// X/Y: 500 mm/s is 40 kHz (80 steps/mm), the 40 kHz step clock. Z: lead screw
+                    /// (400 steps/mm), 100 mm/s is 40 kHz. E: 300 mm/s is 30 kHz (100 steps/mm)
                     const DEFAULT_MAX_SPEED_PS: hwa::math::TVector<hwa::math::Real> = const {
                         hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=500.0, y=500.0, z=100.0, e=300.0)
                     };
@@ -284,8 +284,8 @@ impl HwiContract for Contract {
 
                     /// Full steps per mm (independent of the micro-stepping): X/Y 10 and Z 50.
                     /// Not the usual 1.8° motors (5, 25 and ~5.8): 0.9° motors (or other
-                    /// pulleys and lead screw). E 50 800 steps/mm at 16 micro-steps
-                    /// (400 steps/mm at the 8 micro-steps here)
+                    /// pulleys and lead screw). E 50: 800 steps/mm at 16 micro-steps, 100 steps/mm
+                    /// at the 2 micro-steps here
                     const DEFAULT_UNITS_PER_WU: hwa::math::TVector<hwa::math::Real> = const {
                         hwa::make_vector_real!(env = "DEFAULT_UNITS_PER_WU", x=10.0, y=10.0, z=50.0, e=50.0)
                     };
@@ -350,6 +350,9 @@ impl HwiContract for Contract {
             #[const_env::env_item("HOT_END_THERM_NOMINAL_RESISTANCE")]
             const HOT_END_THERM_NOMINAL_RESISTANCE: f32 = 100000.0;
 
+            /// The pull-up of TH0 on the board: R17, 4.7 kΩ to 3.3V (schematic of the BTT SKR Mini E3
+            /// V3.0, as the V2.0; R14 and R15, 2.37 kΩ, in series to PA0, C16, 0.1 µF, to ground and a
+            /// BAV99 clamp). Not the internal pull-up of the MCU: an analog input has none
             #[const_env::env_item("HOT_END_THERM_PULL_UP_RESISTANCE")]
             const HOT_END_THERM_PULL_UP_RESISTANCE: f32 = 4700.0;
         }
@@ -371,6 +374,8 @@ impl HwiContract for Contract {
             #[const_env::env_item("HOT_BED_THERM_NOMINAL_RESISTANCE")]
             const HOT_BED_THERM_NOMINAL_RESISTANCE: f32 = 100000.0;
 
+            /// The pull-up of THB on the board: R18, 4.7 kΩ to 3.3V (schematic of the BTT SKR Mini E3
+            /// V3.0, as the V2.0; R16 and R77, 2.37 kΩ, in series to PC4, C61, 0.1 µF, to ground)
             #[const_env::env_item("HOT_BED_THERM_PULL_UP_RESISTANCE")]
             const HOT_BED_THERM_PULL_UP_RESISTANCE: f32 = 4700.0;
         }
@@ -435,7 +440,7 @@ impl HwiContract for Contract {
     cfg_if::cfg_if! {
         if #[cfg(feature = "with-serial-port-2")] {
             #[const_env::env_item("SERIAL_PORT2_BAUD_RATE")]
-            const SERIAL_PORT2_BAUD_RATE: u32 = 115200;
+            const SERIAL_PORT2_BAUD_RATE: u32 = 250000;
             #[const_env::env_item("SERIAL_PORT2_RX_BUFFER_SIZE")]
             const SERIAL_PORT2_RX_BUFFER_SIZE: usize = 128;
 

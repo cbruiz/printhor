@@ -583,7 +583,7 @@ fn scene(g: &MachineGeometry) -> Scene {
             let at = [min[0], endstop(1) + out(g.endstop_max[1]), top];
             let word = if g.endstop_max[1] { "max" } else { "min" };
             items.push(
-                Item::new("sx-endstop", if g.endstop_max[1] { t!("Y end-stop at the maximum (click to switch)") } else { t!("Y end-stop at the minimum (click to switch)") }, Some(param_or(targets::Y_HOME_TO_MAX, Some("y"), Route::section(Step::Parameters, "homing"))))
+                Item::new("sx-endstop", if g.endstop_max[1] { t!("Y end-stop at the maximum: the nozzle over the back edge of the bed, a moving bed at the front (click to switch)") } else { t!("Y end-stop at the minimum: the nozzle over the front edge of the bed, a moving bed at the back (click to switch)") }, Some(param_or(targets::Y_HOME_TO_MAX, Some("y"), Route::section(Step::Parameters, "homing"))))
                     .with(centered_cuboid(at, [e * 0.6; 3], "sx-solid"))
                     .with([text(add(at, [-e * 1.4, 0.0, e * 1.2]), format!("Y {word}"), "end")]),
             );
@@ -718,15 +718,19 @@ fn scene(g: &MachineGeometry) -> Scene {
             .iter()
             .find(|(a, _)| a == name)
             .map(|(_, p)| param_or(p, None, Route::section(Step::Parameters, "drivers")));
+        let title = match i {
+            1 => t!("Y axis, positive direction: the nozzle towards the back of the bed (a moving bed comes towards you). Motor direction: {direction} (Stepper drivers)", direction = inverted),
+            _ => t!("{axis} axis, positive direction. Motor direction: {direction} (Stepper drivers)", axis = name.to_uppercase(), direction = inverted),
+        };
         items.push(
-            Item::new(class, t!("{axis} axis, positive direction. Motor direction: {direction} (Stepper drivers)", axis = name.to_uppercase(), direction = inverted), target)
+            Item::new(class, title, target)
                 .with([Shape::Arrow { a: origin, b: tip_at }, text(label_at, name.to_uppercase(), "middle")]),
         );
     }
     items.push(
         Item::new(
             "sx-origin",
-            t!("World origin (0, 0, 0 in world units), where the offset to origin points to. ENU: X+ right, Y+ back, Z+ up, seen from the front"),
+            t!("World origin (0, 0, 0 in world units), where the offset to origin points to. ENU, seen from the front: X+ right, Y+ the nozzle towards the back of the bed, Z+ up"),
             Some(param_or(targets::HOMING_POINT, None, geometry_panel())),
         )
             .with([Shape::Dot { at: origin, radius: 0.32 }, Shape::Text { at: origin, text: "0".into(), anchor: "end", dy: 1.3 }]),

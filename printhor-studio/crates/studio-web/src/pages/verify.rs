@@ -22,7 +22,8 @@ use studio_core::settings::gcode_number;
 use studio_core::verify::{
     self, Endstops, JOG_FEED, JOG_FEED_Z, MAX_BED, MAX_HOT_END, Temps, ThermistorState, e_steps, jog, middle_of_travel,
     parse_m105, parse_m114, parse_m119, parse_m802, parse_pid, parse_probe_z, plausible_room_temp, probe_z_after_paper,
-    shift_origin, speed_square, spread, tramming_corners,
+    shift_origin, spread, tramming_corners, Dynamics, Extrusion, NOZZLES, SpeedProfile, dynamics_command, extruder_dynamics,
+    speed_test_moves, speed_test_z_stroke,
 };
 
 use crate::app::{Studio, use_studio};
@@ -666,8 +667,8 @@ fn EndstopsSection(ctx: Ctx) -> impl IntoView {
             ),
             _ => (
                 t!("Push the head (or the bed) by hand until the Y end-stop triggers. The tool is then, over the bed, at:"),
-                t!("The lowest Y (the front edge of the bed)"),
-                t!("The highest Y (the back edge of the bed)"),
+                t!("The lowest Y: the front edge of the bed (a moving bed is at the back)"),
+                t!("The highest Y: the back edge of the bed (a moving bed is at the front)"),
             ),
         };
         let at_max = move || flag(studio, name);
@@ -718,7 +719,7 @@ fn EndstopsSection(ctx: Ctx) -> impl IntoView {
         } else {
             t!("Press each end-stop with a finger (or push the head against it, gently): it must read TRIGGERED (\u{2713} once seen). One that never triggers is unplugged or broken.")
         }, view! { <span></span> })}
-        {step(n(4), t!("Tell where each end-stop is: the homing goes towards it. Z always homes downwards."), view! {
+        {step(n(4), t!("Tell where each end-stop is, by where the tool is when it triggers (not by which way the bed moves): the homing goes towards it. Z always homes downwards. A homing that later runs away from its end-stop is a motor turning the wrong way (Directions), not an end-stop on the other side."), view! {
             {move || axes()[0].then(|| side(0))}
             {move || axes()[1].then(|| side(1))}
         })}
@@ -805,7 +806,7 @@ fn DirectionSection(ctx: Ctx) -> impl IntoView {
                 <button class="btn btn-primary" id="verify-set-middle" prop:disabled=move || !ctx.idle() || !ready.get() on:click=set_middle>{t!("Set the middle (G92)")}</button>
             </div>
         })}
-        {step("3", t!("Move each axis and tell which way it went. Seen from the front (ENU): X+ to the right, Y+ to the back, Z+ up."), view! {
+        {step("3", t!("Move each axis and tell which way it went. Seen from the front (ENU), the tool over the work: X+ to the right, Y+ the nozzle towards the back of the bed (a moving bed comes towards you), Z+ up, away from the bed."), view! {
             {move || (0..3).filter(|i| axes()[*i]).map(axis_test).collect_view()}
             {core_xy.then(|| view! {
                 <p class="small muted">{t!("Core-XY: a move along a diagonal means the motors are swapped or one is inverted. Invert the motor the table of core_xy.rs tells, build, flash and test again.")}</p>
@@ -1028,7 +1029,7 @@ fn PositioningSection(ctx: Ctx) -> impl IntoView {
     };
     let homed = move || ctx.homed.get();
     let body = view! {
-        {step("1", t!("Home every axis. Only after the end-stops and the directions are right."), view! {
+        {step("1", t!("Home every axis. Only after the end-stops and the directions are right: each axis must head towards its end-stop. One that heads away has its motor inverted (Directions), not its end-stop on the other side."), view! {
             <div class="row-actions">
                 <button class="btn btn-primary" id="verify-home" prop:disabled=move || !ctx.idle() on:click=home>{t!("Home (G28)")}</button>
                 <span class="small mono">{pos_text}</span>
@@ -1219,14 +1220,73 @@ fn HeatersSection(ctx: Ctx) -> impl IntoView {
     section(ctx, "heaters", 5, t!("Heaters"), t!("The thermistors read right, and the heaters hold their temperature (PID)."), body, on_done)
 }
 
-/// The dynamics the speed test can try (X and Y): the parameter, its runtime command, the label
-const DYNAMICS: [(&str, &str); 3] = [("DEFAULT_MAX_SPEED_PS", "M203"), ("DEFAULT_MAX_ACCEL_PS", "M201"), ("DEFAULT_MAX_JERK_PS", "M800")];
+/// The parameters of the speed, the acceleration and the jerk of each axis (set at runtime by
+/// [Dynamics::CODES])
+const DYNAMICS: [&str; 3] = ["DEFAULT_MAX_SPEED_PS", "DEFAULT_MAX_ACCEL_PS", "DEFAULT_MAX_JERK_PS"];
+/// The axes of the table of the speed test: X, Y and Z (those the build has) are tried, E is
+/// computed (see [extruder_dynamics])
+const DYN_AXES: [char; 4] = ['X', 'Y', 'Z', 'E'];
 
-/// The lower of the X and Y values of a vector parameter in this build
-fn xy_value(studio: Studio, param: &str) -> Option<f64> {
-    match (axis_value(studio, param, "x"), axis_value(studio, param, "y")) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (x, y) => x.or(y),
+/// The dynamics of an axis in the configuration
+fn config_dynamics(studio: Studio, axis: char) -> Option<Dynamics> {
+    let axis = axis.to_ascii_lowercase().to_string();
+    let value = |i: usize| axis_value(studio, DYNAMICS[i], &axis);
+    Some(Dynamics::new(value(0)?, value(1)?, value(2)?))
+}
+
+/// The value of a number parameter in this build
+fn scalar(studio: Studio, name: &str) -> Option<f64> {
+    studio
+        .with_resolved(|r| {
+            r.catalog.param(name).and_then(|p| r.effective_value(p)).and_then(|v| match v {
+                ParamValue::Scalar(t) => t.trim().parse::<f64>().ok(),
+                _ => None,
+            })
+        })
+        .flatten()
+}
+
+/// Reads the limits of the board (`M503`): the dynamics of X, Y, Z and E (what M203, M201 and
+/// M800 set since its firmware was built; the others are kept) and its retraction
+async fn read_limits(studio: Studio, board: RwSignal<[Option<Dynamics>; 4]>, extrusion: RwSignal<Extrusion>) -> Result<(), String> {
+    let report = studio_core::console::parse_report(&send(studio, "M503", SHORT_MS).await?);
+    board.try_update(|b| {
+        for (i, axis) in DYN_AXES.iter().enumerate() {
+            if let Some(d) = Dynamics::of_report(&report, *axis) {
+                b[i] = Some(d);
+            }
+        }
+    });
+    extrusion.try_update(|e| *e = e.with_report(&report));
+    Ok(())
+}
+
+fn profile_label(p: SpeedProfile) -> String {
+    match p {
+        SpeedProfile::Board => t!("The limits of the board"),
+        SpeedProfile::Low => t!("Low speed: quality"),
+        SpeedProfile::Medium => t!("Medium speed: everyday printing"),
+        SpeedProfile::High => t!("High speed: fast drafts"),
+        SpeedProfile::Custom => t!("Custom"),
+    }
+}
+
+fn profile_hint(p: SpeedProfile) -> String {
+    match p {
+        SpeedProfile::Board => t!("What the board runs at now (M203, M201, M800)."),
+        SpeedProfile::Low => t!("Fine details and overhangs, at low acceleration."),
+        SpeedProfile::Medium => t!("The usual speed and acceleration of a well built printer."),
+        SpeedProfile::High => t!("The frame and the motors near their limits."),
+        SpeedProfile::Custom => t!("Your values: edit any of them."),
+    }
+}
+
+/// The speed (0), the acceleration (1) or the jerk (2), with its unit
+fn dynamics_label(i: usize) -> (String, &'static str) {
+    match i {
+        0 => (t!("Speed"), "mm/s"),
+        1 => (t!("Acceleration"), "mm/s\u{b2}"),
+        _ => (t!("Jerk"), "mm/s\u{b3}"),
     }
 }
 
@@ -1235,14 +1295,98 @@ fn SpeedSection(ctx: Ctx) -> impl IntoView {
     let studio = ctx.studio;
     let note = RwSignal::new(None);
     let answer = RwSignal::new(None::<u8>);
-    // Other speed, acceleration and jerk for the test (X and Y), from the configuration
-    let custom = RwSignal::new(false);
-    let values: [RwSignal<f64>; 3] = std::array::from_fn(|i| RwSignal::new(xy_value(studio, DYNAMICS[i].0).unwrap_or([100.0, 1000.0, 10000.0][i])));
-    let reset_values = move || {
-        for (i, v) in values.iter().enumerate() {
-            if let Some(x) = xy_value(studio, DYNAMICS[i].0) {
-                v.set(x);
+    let has_e = has(studio, "with-e-axis");
+    // The rows tried: X, Y and Z
+    let rows = if has(studio, "with-z-axis") { 3 } else { 2 };
+    // The limits of the board: the ones of the configuration until it reports its own (M503)
+    let board = RwSignal::new(DYN_AXES.map(|axis| config_dynamics(studio, axis)));
+    let filament = scalar(studio, "DEFAULT_FILAMENT_DIAMETER_MM").filter(|d| *d > 0.0);
+    let extrusion = RwSignal::new(Extrusion { filament: filament.unwrap_or(Extrusion::default().filament), ..Extrusion::default() });
+    let nozzle = RwSignal::new(Extrusion::default().nozzle);
+    let profile = RwSignal::new(SpeedProfile::Board);
+    // What the test tries: the limits of the board at first
+    let fallback = |i: usize| match i {
+        2 => Dynamics::new(10.0, 200.0, 2500.0),
+        _ => Dynamics::new(100.0, 1000.0, 10_000.0),
+    };
+    let table: [RwSignal<Dynamics>; 3] = std::array::from_fn(|i| RwSignal::new(board.get_untracked()[i].unwrap_or(fallback(i))));
+    // X and Y edited together (the usual), unless the board has different limits for them
+    let linked = RwSignal::new(table[0].get_untracked() == table[1].get_untracked());
+    let keep_speeds = RwSignal::new(false);
+    // The extruder: computed from X and Y, never edited
+    let e_limits = Memo::new(move |_| extruder_dynamics(table[0].get().max(table[1].get()), &Extrusion { nozzle: nozzle.get(), ..extrusion.get() }));
+    let cap = move |i: usize| board.with(|b| b[i].map(|d| d.speed));
+    let cap_untracked = move |i: usize| board.with_untracked(|b| b[i].map(|d| d.speed));
+    // The target speed of the profile is above the maximum of the board: the speed is capped
+    let capped_preset = move |i: usize| profile.get().preset(DYN_AXES[i]).zip(cap(i)).is_some_and(|(p, max)| p.speed > max);
+
+    // The table with the values of a profile: the presets, with their speeds capped by the maxima
+    // of the board
+    let show_profile = move |p: SpeedProfile| {
+        profile.set(p);
+        let limits = board.get_untracked();
+        for i in 0..rows {
+            let values = match p {
+                SpeedProfile::Board => limits[i],
+                SpeedProfile::Custom => Some(table[i].get_untracked()),
+                _ => p.preset(DYN_AXES[i]),
+            };
+            if let Some(v) = values {
+                table[i].set(v.capped(limits[i].map(|d| d.speed)));
             }
+        }
+        // A target speed is the same for X and Y (each one capped by its own maximum); the board
+        // may have different limits for them
+        match p {
+            SpeedProfile::Board => linked.set(table[0].get_untracked() == table[1].get_untracked()),
+            SpeedProfile::Custom => {}
+            _ => linked.set(true),
+        }
+    };
+    // The limits of the board as soon as it is connected: the maxima of the speeds
+    let read = StoredValue::new(false);
+    Effect::new(move |_| {
+        if !studio.console.is_open() {
+            read.set_value(false);
+        } else if !read.get_value() && !ctx.stopped.get_untracked() {
+            read.set_value(true);
+            spawn_local(async move {
+                if read_limits(studio, board, extrusion).await.is_ok() && ctx.alive() {
+                    show_profile(profile.get_untracked());
+                }
+            });
+        }
+    });
+    // A value typed in the table: the speeds never above the maximum of the board; X and Y
+    // together when linked. Any edit makes the profile custom
+    let edit = move |row: usize, col: usize, text: String| {
+        let Some(value) = text.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0) else {
+            note.set(Some((false, t!("The value must be above 0."))));
+            // The input shows the value again
+            table[row].update(|_| {});
+            return;
+        };
+        note.set(None);
+        let edited = match linked.get_untracked() && row < 2 {
+            true => vec![0, 1],
+            false => vec![row],
+        };
+        for i in edited {
+            let wanted = table[i].get_untracked().with(col, value);
+            let capped = wanted.capped(cap_untracked(i));
+            if capped.speed < wanted.speed {
+                note.set(Some((false, t!("{axis}: {speed} mm/s is above the maximum speed of the board, {max} mm/s: capped.", axis = DYN_AXES[i], speed = fmt(value), max = fmt(capped.speed)))));
+            }
+            table[i].set(capped);
+        }
+        profile.set(SpeedProfile::Custom);
+    };
+    let link = move |on: bool| {
+        linked.set(on);
+        let x = table[0].get_untracked().capped(cap_untracked(1));
+        if on && x != table[1].get_untracked() {
+            table[1].set(x);
+            profile.set(SpeedProfile::Custom);
         }
     };
     let home = move |_| {
@@ -1255,45 +1399,25 @@ fn SpeedSection(ctx: Ctx) -> impl IntoView {
     };
     let run = move |factor: f64| {
         answer.set(None);
-        let tried = custom.get_untracked().then(|| values.map(|v| v.get_untracked()));
         act(ctx, t!("Speed test"), note, move || async move {
             let layout = layout(studio).ok_or_else(|| t!("No geometry"))?;
+            // The limits of the board now: the maxima of the speeds, and what it gets back after
+            // the test
+            read_limits(studio, board, extrusion).await?;
+            show_profile(profile.get_untracked());
+            let tried: Vec<(char, Dynamics)> = (0..rows).map(|i| (DYN_AXES[i], table[i].get_untracked())).collect();
+            if tried.iter().any(|(_, d)| !d.is_valid()) {
+                return Err(t!("The value must be above 0."));
+            }
+            let limits = board.get_untracked();
+            let now: Option<Vec<(char, Dynamics)>> = (0..rows).map(|i| limits[i].map(|d| (DYN_AXES[i], d))).collect();
+            let restore: Vec<String> = now.map(|now| vec![dynamics_command(1, &now), dynamics_command(2, &now)]).unwrap_or_default();
+            // The acceleration and the jerk tried (the speeds are the feed rates of the moves)
+            send_all(studio, &[dynamics_command(1, &tried), dynamics_command(2, &tried)], SHORT_MS).await?;
             let half = (layout.world_size[0].min(layout.world_size[1]) / 4.0).max(10.0);
-            let square = speed_square(&layout, half);
-            let speed = match tried {
-                Some(v) => v[0],
-                None => xy_value(studio, "DEFAULT_MAX_SPEED_PS").unwrap_or(100.0),
-            };
-            // Other limits for the test: the ones of the board now, to put back after it
-            let mut restore: Vec<String> = Vec::new();
-            if let Some(tried) = tried {
-                let report = studio_core::console::parse_report(&send(studio, "M503", SHORT_MS).await?);
-                let mut set = Vec::new();
-                for (i, (param, code)) in DYNAMICS.iter().enumerate() {
-                    let now = |axis: char| {
-                        report.get(*code).and_then(|w| w.get(&axis).copied()).or_else(|| axis_value(studio, param, &axis.to_ascii_lowercase().to_string()))
-                    };
-                    if let (Some(x), Some(y)) = (now('X'), now('Y')) {
-                        restore.push(format!("{code} X{} Y{}", gcode_number(x), gcode_number(y)));
-                    }
-                    set.push(format!("{code} X{v} Y{v}", v = gcode_number(tried[i])));
-                }
-                send_all(studio, &set, SHORT_MS).await?;
-            }
-            let f = gcode_number(speed * 60.0 * factor);
-            let c = layout.travel_center();
-            let mut commands = vec!["G90".into(), "G1 Z10 F300".into(), format!("G1 X{} Y{} F3000", gcode_number(c[0]), gcode_number(c[1]))];
-            for _ in 0..3 {
-                for p in square.iter().chain(std::iter::once(&square[0])) {
-                    commands.push(format!("G1 X{} Y{} F{f}", gcode_number(p[0]), gcode_number(p[1])));
-                }
-                // The diagonals: both motors at once
-                commands.push(format!("G1 X{} Y{} F{f}", gcode_number(square[2][0]), gcode_number(square[2][1])));
-                commands.push(format!("G1 X{} Y{} F{f}", gcode_number(square[0][0]), gcode_number(square[0][1])));
-            }
-            commands.push(format!("G1 X{} Y{} F3000", gcode_number(c[0]), gcode_number(c[1])));
-            commands.push("M400".into());
-            let result = send_all(studio, &powered(studio, commands), LONG_MS).await;
+            let z = tried.get(2).zip(speed_test_z_stroke(&layout)).map(|((_, z), stroke)| (z.speed * factor, stroke));
+            let moves = speed_test_moves(&layout, half, [tried[0].1.speed * factor, tried[1].1.speed * factor], z);
+            let result = send_all(studio, &powered(studio, moves), LONG_MS).await;
             // The limits of the board back, whatever happened (not after a STOP: nothing runs then)
             if !restore.is_empty() && !ctx.stopped.get_untracked() {
                 let _ = send_all(studio, &restore, SHORT_MS).await;
@@ -1302,42 +1426,58 @@ fn SpeedSection(ctx: Ctx) -> impl IntoView {
             Ok(t!("Back at the center: is the nozzle exactly over the mark you made?"))
         })
     };
-    let reduce = move |param: &'static str, code: &'static str, factor: f64| {
-        act(ctx, t!("Reducing"), note, move || async move {
-            let mut words = Vec::new();
-            for axis in ["x", "y"] {
-                if let Some(v) = axis_value(studio, param, axis) {
-                    let new = v * factor;
-                    words.push(format!("{}{}", axis.to_uppercase(), gcode_number(new)));
-                    set_axis(ctx, param, axis, new);
-                }
-            }
-            send_all(studio, &[format!("{code} {}", words.join(" ")), "M500".into()], SHORT_MS).await?;
-            reset_values();
-            Ok(t!("{code} {words}: applied, saved (M500) and set in the configuration. Run the test again.", code = code, words = words.join(" ")))
-        })
+    // Lower the acceleration (1) or the jerk (2) of every axis tried, to run the test again
+    let reduce = move |col: usize, factor: f64| {
+        for row in table.iter().take(rows) {
+            row.update(|d| *d = d.with(col, (d.get(col) * factor).round().max(1.0)));
+        }
+        profile.set(SpeedProfile::Custom);
+        answer.set(None);
+        note.set(Some((true, t!("Lowered in the table: run the test again."))));
     };
-    // A value tried, as the maximum of X and Y: on the board (saved) and in the configuration
-    let set_max = move |i: usize| {
-        let (param, code) = DYNAMICS[i];
-        let v = values[i].get_untracked();
-        act(ctx, t!("Setting the maximum"), note, move || async move {
-            if v.is_nan() || v <= 0.0 {
+    // The values tried, as the limits of the machine: on the board (saved) and in the
+    // configuration. The acceleration and the jerk of X, Y, Z; E all of its own; the speeds of X,
+    // Y, Z when asked (they are never above the maxima: they can only lower them)
+    let keep = move |_| {
+        let with_speeds = keep_speeds.get_untracked();
+        act(ctx, t!("Keeping the limits"), note, move || async move {
+            let mut axes: Vec<(char, Dynamics)> = (0..rows).map(|i| (DYN_AXES[i], table[i].get_untracked().capped(cap_untracked(i)))).collect();
+            if has_e {
+                axes.push(('E', e_limits.get_untracked()));
+            }
+            if axes.iter().any(|(_, d)| !d.is_valid()) {
                 return Err(t!("The value must be above 0."));
             }
-            send_all(studio, &[format!("{code} X{v} Y{v}", v = gcode_number(v)), "M500".into()], SHORT_MS).await?;
-            set_axis(ctx, param, "x", v);
-            set_axis(ctx, param, "y", v);
-            Ok(t!("{code} X{v} Y{v}: applied, saved (M500) and set in the configuration.", code = code, v = gcode_number(v)))
+            let speeds: Vec<(char, Dynamics)> = axes.iter().filter(|(axis, _)| with_speeds || *axis == 'E').copied().collect();
+            let mut commands = vec![dynamics_command(1, &axes), dynamics_command(2, &axes)];
+            if !speeds.is_empty() {
+                commands.push(dynamics_command(0, &speeds));
+            }
+            send_all(studio, &[commands.clone(), vec!["M500".to_string()]].concat(), SHORT_MS).await?;
+            for (axis, d) in &axes {
+                let name = axis.to_ascii_lowercase().to_string();
+                set_axis(ctx, DYNAMICS[1], &name, d.accel);
+                set_axis(ctx, DYNAMICS[2], &name, d.jerk);
+                if speeds.iter().any(|(s, _)| s == axis) {
+                    set_axis(ctx, DYNAMICS[0], &name, d.speed);
+                }
+            }
+            // What the board has now
+            board.update(|b| {
+                for (axis, d) in &axes {
+                    if let Some(i) = DYN_AXES.iter().position(|a| a == axis) {
+                        let kept_speed = speeds.iter().any(|(s, _)| s == axis);
+                        let speed = b[i].filter(|_| !kept_speed).map_or(d.speed, |old| old.speed);
+                        b[i] = Some(Dynamics { speed, ..*d });
+                    }
+                }
+            });
+            Ok(t!("{commands}: applied, saved (M500) and set in the configuration.", commands = commands.join(", ")))
         })
     };
-    // The speed tried, as the default travel speed: a build setting (no runtime command)
+    // The speed of X and Y tried, as the default travel speed: a build setting (no runtime command)
     let set_travel = move |_| {
-        let v = values[0].get_untracked();
-        if v.is_nan() || v <= 0.0 {
-            note.set(Some((false, t!("The value must be above 0."))));
-            return;
-        }
+        let v = table[0].get_untracked().speed.min(table[1].get_untracked().speed);
         ctx.studio.update_spec(|s| {
             s.overrides.insert("DEFAULT_TRAVEL_SPEED_PS".into(), ParamValue::Scalar(gcode_number(v)));
         });
@@ -1345,32 +1485,124 @@ fn SpeedSection(ctx: Ctx) -> impl IntoView {
         note.set(Some((true, t!("Travel speed {v} mm/s set in the configuration: build and flash to use it.", v = gcode_number(v)))));
     };
     let has_travel = studio.with_resolved(|r| r.params().iter().any(|p| p.name == "DEFAULT_TRAVEL_SPEED_PS")).unwrap_or(false);
-    let input = move |i: usize, unit: &'static str| {
-        let label = [t!("Speed"), t!("Acceleration"), t!("Jerk")][i].clone();
+    let cell = move |row: usize, col: usize| {
+        let axis = DYN_AXES[row];
+        let (label, unit) = dynamics_label(col);
         view! {
-            <div class="verify-axis">
-                <span class="small verify-dyn-label">{label}</span>
+            <td>
                 <input
                     class="verify-number"
                     type="number"
                     min="0"
-                    id=format!("verify-dyn-{i}")
-                    prop:value=move || fmt(values[i].get())
-                    on:change=move |ev| {
-                        if let Ok(v) = event_target_value(&ev).parse::<f64>() {
-                            values[i].set(v);
-                        }
-                    }
+                    step="any"
+                    id=format!("verify-dyn-{}-{}", axis.to_ascii_lowercase(), ["speed", "accel", "jerk"][col])
+                    aria-label=format!("{axis} {label} ({unit})")
+                    prop:value=move || fmt(table[row].get().get(col))
+                    on:change=move |ev| edit(row, col, event_target_value(&ev))
                 />
-                <span class="small">{unit}</span>
-                <button class="btn btn-small" prop:disabled=move || !ctx.idle() on:click=move |_| set_max(i)>
-                    {t!("Set as the maximum ({code})", code = DYNAMICS[i].1)}
-                </button>
-                {(i == 0 && has_travel).then(|| view! {
-                    <button class="btn btn-small" on:click=set_travel>{t!("Set as the travel speed")}</button>
+                {(col == 0).then(|| view! {
+                    <span
+                        class="small verify-dyn-cap"
+                        class:warn-text=move || capped_preset(row)
+                        title=t!("The maximum speed of the board (M203): the test never goes above it")
+                    >
+                        {move || cap(row).map(|max| format!("\u{2264} {}", fmt(max)))}
+                    </span>
                 })}
-            </div>
+            </td>
         }
+    };
+    let table_view = view! {
+        <div class="verify-axis">
+            <label class="small verify-dyn-label" for="verify-speed-profile">{t!("Target speed")}</label>
+            <select id="verify-speed-profile" on:change=move |ev| {
+                if let Some(p) = SpeedProfile::from_id(&event_target_value(&ev)) {
+                    note.set(None);
+                    show_profile(p);
+                }
+            }>
+                {SpeedProfile::ALL
+                    .into_iter()
+                    .map(|p| view! { <option value=p.id() prop:selected=move || profile.get() == p>{profile_label(p)}</option> })
+                    .collect_view()}
+            </select>
+            <span class="small muted">{move || profile_hint(profile.get())}</span>
+        </div>
+        <div class="verify-dyn-wrap">
+            <table class="verify-table verify-dyn-table">
+                <thead>
+                    <tr>
+                        <th></th>
+                        {(0..3)
+                            .map(|col| {
+                                let (label, unit) = dynamics_label(col);
+                                view! { <th>{label}" "<span class="small muted">{unit}</span></th> }
+                            })
+                            .collect_view()}
+                    </tr>
+                </thead>
+                <tbody>
+                    {(0..rows)
+                        .map(|row| view! {
+                            <tr>
+                                <th scope="row">{DYN_AXES[row].to_string()}</th>
+                                {cell(row, 0)}
+                                {cell(row, 1)}
+                                {cell(row, 2)}
+                            </tr>
+                        })
+                        .collect_view()}
+                    {has_e.then(|| view! {
+                        <tr class="verify-dyn-auto" title=t!("Computed by the studio from X and Y: see below")>
+                            <th scope="row">"E"<span class="verify-dyn-badge">{t!("auto")}</span></th>
+                            {(0..3)
+                                .map(|col| view! {
+                                    <td>
+                                        <span class="verify-dyn-value" id=format!("verify-dyn-e-{}", ["speed", "accel", "jerk"][col])>
+                                            {move || fmt(e_limits.get().get(col))}
+                                        </span>
+                                    </td>
+                                })
+                                .collect_view()}
+                        </tr>
+                    })}
+                </tbody>
+            </table>
+        </div>
+        <label class="verify-check small">
+            <input type="checkbox" id="verify-dyn-linked" prop:checked=move || linked.get() on:change=move |ev| link(event_target_checked(&ev)) />
+            {t!("X and Y together (editing one sets both)")}
+        </label>
+        {has_e.then(|| view! {
+            <div class="verify-dyn-e small">
+                <label>
+                    {t!("Nozzle")}" "
+                    <select id="verify-dyn-nozzle" on:change=move |ev| {
+                        if let Ok(n) = event_target_value(&ev).parse::<f64>() {
+                            nozzle.set(n);
+                        }
+                    }>
+                        {NOZZLES
+                            .into_iter()
+                            .map(|n| view! { <option value=n.to_string() prop:selected=move || nozzle.get() == n>{format!("{} mm", fmt(n))}</option> })
+                            .collect_view()}
+                    </select>
+                </label>
+                <span class="muted">
+                    {move || {
+                        let e = Extrusion { nozzle: nozzle.get(), ..extrusion.get() };
+                        t!(
+                            "E follows X and Y: never slower than the largest line of the nozzle ({ratio} mm of {filament} mm filament per mm), nor than the retraction ({length} mm at {speed} mm/s).",
+                            ratio = format!("{:.2}", e.max_ratio()),
+                            filament = fmt(e.filament),
+                            length = fmt(e.retract_length),
+                            speed = fmt(e.retract_speed)
+                        )
+                    }}
+                </span>
+            </div>
+        })}
+        <p class="small muted">{t!("The speeds never go above the maximum of the board; the acceleration and the jerk can take any value. Only for the test: the board gets its limits back after it, unless you keep them.")}</p>
     };
     let body = view! {
         {step("1", t!("Home, then put a small mark (a piece of tape) on the bed right under the nozzle at the center."), view! {
@@ -1379,25 +1611,14 @@ fn SpeedSection(ctx: Ctx) -> impl IntoView {
                 {move || ctx.homed.get().then(|| view! { <span class="ok small">{t!("Homed \u{2713}")}</span> })}
             </div>
         })}
-        {step("2", t!("Run the test: three squares and their diagonals around the center, at half and then at full speed. Watch and listen."), view! {
-            <label class="verify-check">
-                <input type="checkbox" id="verify-speed-custom" prop:checked=move || custom.get() on:change=move |ev| {
-                    let on = event_target_checked(&ev);
-                    if on {
-                        reset_values();
-                    }
-                    custom.set(on);
-                } />
-                {t!("Try other speed, acceleration and jerk (X and Y): only for the test, unless set as the maximum")}
-            </label>
-            <Show when=move || custom.get()>
-                {input(0, "mm/s")}
-                {input(1, "mm/s\u{b2}")}
-                {input(2, "mm/s\u{b3}")}
-            </Show>
+        {step("2", match rows {
+            3 => t!("Pick the target speed and run the test: three squares and their diagonals around the center, then Z up and down, at half and then at full speed. Watch and listen."),
+            _ => t!("Pick the target speed and run the test: three squares and their diagonals around the center, at half and then at full speed. Watch and listen."),
+        }, view! {
+            {table_view}
             <div class="row-actions">
                 <button class="btn" id="verify-speed-50" prop:disabled=move || !ctx.can_move() || !ctx.homed.get() on:click=move |_| run(0.5)>{t!("Run at 50%")}</button>
-                <button class="btn btn-primary" prop:disabled=move || !ctx.can_move() || !ctx.homed.get() on:click=move |_| run(1.0)>{t!("Run at 100%")}</button>
+                <button class="btn btn-primary" id="verify-speed-100" prop:disabled=move || !ctx.can_move() || !ctx.homed.get() on:click=move |_| run(1.0)>{t!("Run at 100%")}</button>
             </div>
         })}
         {step("3", t!("How did it go?"), view! {
@@ -1407,14 +1628,27 @@ fn SpeedSection(ctx: Ctx) -> impl IntoView {
                 <button class="btn btn-small" class:selected=move || answer.get() == Some(2) on:click=move |_| answer.set(Some(2))>{t!("Shaking, knocks at the corners")}</button>
             </div>
             {move || match answer.get() {
-                Some(0) => view! { <p class="ok small">{t!("The motion is fine \u{2713}")}</p> }.into_any(),
+                Some(0) => view! {
+                    <p class="ok small">{t!("The motion is fine \u{2713}")}</p>
+                    <div class="row-actions">
+                        <button class="btn btn-small btn-primary" id="verify-speed-keep" prop:disabled=move || !ctx.idle() on:click=keep>{t!("Keep these limits")}</button>
+                        <label class="verify-check small">
+                            <input type="checkbox" id="verify-speed-keep-speeds" prop:checked=move || keep_speeds.get() on:change=move |ev| keep_speeds.set(event_target_checked(&ev)) />
+                            {t!("The speeds too, as the maximum (M203)")}
+                        </label>
+                        {has_travel.then(|| view! {
+                            <button class="btn btn-small" on:click=set_travel>{t!("Set as the travel speed")}</button>
+                        })}
+                    </div>
+                    <p class="small muted">{t!("Keeps the acceleration and the jerk tried, and the limits of E, on the board (M201, M800, M203 E, then M500) and in the configuration.")}</p>
+                }.into_any(),
                 Some(1) => view! {
                     <p class="small">{t!("Lost steps: the acceleration is too high for the motors (or their current too low).")}</p>
-                    <button class="btn btn-small btn-primary" prop:disabled=move || !ctx.idle() on:click=move |_| reduce("DEFAULT_MAX_ACCEL_PS", "M201", 0.75)>{t!("Acceleration \u{2212}25% (M201)")}</button>
+                    <button class="btn btn-small btn-primary" on:click=move |_| reduce(1, 0.75)>{t!("Acceleration \u{2212}25%")}</button>
                 }.into_any(),
                 Some(2) => view! {
                     <p class="small">{t!("Vibrations: the jerk of the S-curve is too high for the frame.")}</p>
-                    <button class="btn btn-small btn-primary" prop:disabled=move || !ctx.idle() on:click=move |_| reduce("DEFAULT_MAX_JERK_PS", "M800", 0.7)>{t!("Jerk \u{2212}30% (M800)")}</button>
+                    <button class="btn btn-small btn-primary" on:click=move |_| reduce(2, 0.7)>{t!("Jerk \u{2212}30%")}</button>
                 }.into_any(),
                 _ => view! { <span></span> }.into_any(),
             }}

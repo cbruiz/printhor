@@ -115,7 +115,7 @@ The event bus (`printhor-hwa-common/src/event_bus.rs`) holds the machine status 
 |---|---|---|
 | `SYS_BOOTING`, `SYS_READY`, `SYS_BOOT_FAILURE` | Boot progress | `printhor_main` |
 | `SYS_ALARM` | The machine is halted: heaters off, motion discarded, position lost | Set by a heater fault, `M112`, a failed homing or a motion that never got ready; cleared by `M999` |
-| `ATX_ON` | The power supply is on | `M80` / `M81` (`with-ps-on`) |
+| `ATX_ON` | The power supply is on | `M80` / `M81` (`with-ps-on`); set at boot with `with-ps-on-default-on` |
 | `TMC_OK` | Every TMC driver is configured and healthy | `task_trinamic`. Always set without `with-trinamic` (`EventFlags::INITIAL`) |
 | `HOMING`, `MOVING` | Motion in progress | Motion planner, `task_stepper` |
 | `MOV_QUEUE_EMPTY`, `MOV_QUEUE_FULL` | Motion queue level | Motion planner |

@@ -295,7 +295,16 @@ pub async fn task_print_job(
                                 .map_or(0, |parser| parser.get_line());
                             match error {
                                 processing::GCodeLineParserError::EOF => {
-                                    // EOF
+                                    // The end of the file, or a read that failed before it (e.g.
+                                    // the card was taken out): then the job is not completed
+                                    if JOB_PROGRESS.sd_bytes().is_some_and(|(pos, size)| pos < size) {
+                                        hwa::error!(
+                                            "[task-print-job] SD card read failed at line {}",
+                                            current_line
+                                        );
+                                        processor.write(channel, "error; SD card read failed\n").await;
+                                        fatal_error = true;
+                                    }
                                     break;
                                 }
                                 processing::GCodeLineParserError::FatalError => {

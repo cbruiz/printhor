@@ -71,10 +71,26 @@ cfg_if::cfg_if! {
 static COLD_EXTRUSION_MIN_TEMP: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(<Contract as HwiContract>::EXTRUDE_MIN_TEMP.to_bits());
 
-/// Power [0-100] of the extra fan requested with `M106 P1` (the hot-end auto fan may override it)
+/// Power [0-100] of the extra fan requested with `M106 P1` (the hot-end fan may raise it: see
+/// [FAN_EXTRA1_AUTO_POWER])
 #[cfg(feature = "with-fan-extra-1")]
 pub static FAN_EXTRA1_MANUAL_POWER: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(0);
+
+/// Power [0-100] the hot-end fan needs of the extra fan (`task_temperature`): the floor of the
+/// power `M106 P1` sets, so that it can not stop the fan of a hot hot-end, as Klipper and Marlin
+/// do not let `M106` drive their heater fans. 0 without a hot-end
+#[cfg(feature = "with-fan-extra-1")]
+pub static FAN_EXTRA1_AUTO_POWER: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(0);
+
+/// The power of the extra fan for a manual setting (`M106 P1`): not below the hot-end fan. Inlined:
+/// the step ISR calls it, from RAM with `step-isr-in-ram`
+#[cfg(feature = "with-fan-extra-1")]
+#[inline(always)]
+pub fn fan_extra1_power(manual: u8) -> u8 {
+    manual.max(FAN_EXTRA1_AUTO_POWER.load(core::sync::atomic::Ordering::Relaxed))
+}
 
 /// The coolant requested without motion (see [hwa::controllers::coolant_state]). With motion, the
 /// step executor keeps it (see `ToolOutputs`)
@@ -993,7 +1009,7 @@ impl GCodeProcessor {
             #[cfg(feature = "with-fan-extra-1")]
             if let Some(power) = actions.fan_extra1 {
                 FAN_EXTRA1_MANUAL_POWER.store(power, core::sync::atomic::Ordering::Relaxed);
-                self.fan_extra1.lock().await.set_power(power);
+                self.fan_extra1.lock().await.set_power(fan_extra1_power(power));
             }
             #[cfg(feature = "with-laser-or-spindle")]
             if let Some(cutter) = actions.cutter {
@@ -1030,6 +1046,20 @@ impl GCodeProcessor {
             COOLANT_STATE.store(0, core::sync::atomic::Ordering::Relaxed);
             self._coolant.lock().await.set_power(0);
         }
+    }
+
+    /// The power supply on at boot (`with-ps-on-default-on`), as Marlin without `PSU_DEFAULT_OFF`:
+    /// the PS-ON pin active and [EventFlags::ATX_ON] set right after, so that the machine heats and
+    /// moves without an `M80`. `M81` and `M80` switch it off and on as usual. The drivers
+    /// (`with-trinamic`) reset while their supply ramps up: their task configures them after
+    /// [PSU_POWERUP_DELAY_MS], as after an `M80` (the motion waits for them)
+    #[cfg(all(feature = "with-ps-on", feature = "with-ps-on-default-on"))]
+    pub async fn power_on_at_boot(&self) {
+        hwa::info!("[GCodeProcessor] Power supply on at boot (PS-ON)");
+        self.ps_on.apply_mut(|pin| pin.set_high());
+        self.event_bus
+            .publish_event(EventStatus::containing(EventFlags::ATX_ON))
+            .await;
     }
 
     /// Turns every heater off (target = 0)
@@ -1701,149 +1731,164 @@ impl GCodeProcessor {
         result
     }
 
+    /// M104/M140 (`wait` false: sets the target) and M109/M190 (`wait` true: `R` waits for heating
+    /// and cooling, `S` only for heating, none for the current target). One code for both heaters:
+    /// compiled once when they are of the same type (most boards)
+    #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    async fn set_heater_target<HA, HP>(
+        &self,
+        heater: &hwa::StaticAsyncController<
+            hwa::AsyncStandardStrategy<hwa::types::ControllerMutexType, hwa::controllers::HeaterController<HA, HP>>,
+        >,
+        channel: CommChannel,
+        action: DeferAction,
+        reached: EventFlags,
+        s: Option<math::Real>,
+        r: Option<math::Real>,
+        order_num: u32,
+        wait: bool,
+    ) -> CodeExecutionResult
+    where
+        HA: hwa::AsyncMutexStrategy + 'static,
+        HA::Resource: hwa::traits::UnifiedAdc16 + 'static,
+        HP: hwa::SyncMutexStrategy + 'static,
+        HP::Resource: hwa::traits::Pwm + 'static,
+        <HP::Resource as hwa::traits::Pwm>::Channel: Copy,
+        <HP::Resource as hwa::traits::Pwm>::Duty:
+            core::fmt::Debug + Copy + Ord + Into<u32> + From<u16> + TryFrom<u32>,
+    {
+        #[cfg(feature = "with-ps-on")]
+        if !self.event_bus.get_status().await.contains(EventFlags::ATX_ON) {
+            return Err(CodeExecutionFailure::PowerRequired);
+        }
+        let mut h = heater.lock().await;
+        let max = h.max_target_temp();
+        let result = match (wait, s, r) {
+            // M104/M140: the target (0 when not given), nobody waits for it
+            (false, s, _) => h
+                .set_target_temp(CommChannel::Internal, action, s.map_or(0.0, |v| v.to_f64() as f32), order_num, false)
+                .await
+                .map(|_| false),
+            // M109/M190 R: wait for heating and cooling
+            (true, _, Some(r)) => h.set_target_temp(channel, action, r.to_f64() as f32, order_num, true).await,
+            // M109/M190 S: wait only when heating
+            (true, Some(v), None) => h.set_target_temp(channel, action, v.to_f64() as f32, order_num, false).await,
+            // M109/M190: wait for the current target
+            (true, None, None) => Ok(h.ping_subscribe(channel, action, order_num).await),
+        };
+        drop(h);
+        match result {
+            Ok(true) => Ok(CodeExecutionSuccess::DEFERRED(EventStatus::containing(reached))),
+            Ok(false) => Ok(CodeExecutionSuccess::OK),
+            Err(e) => Err(self.report_heater_error(channel, e, max).await),
+        }
+    }
+
+    /// M303: starts the autotune of a heater and, unless deferred, waits (a print job) for its end.
+    /// The error comes with the maximum target of the heater
+    #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+    #[inline(never)]
+    async fn run_autotune<HA, HP>(
+        &self,
+        heater: &hwa::StaticAsyncController<
+            hwa::AsyncStandardStrategy<hwa::types::ControllerMutexType, hwa::controllers::HeaterController<HA, HP>>,
+        >,
+        channel: CommChannel,
+        request: hwa::controllers::AutotuneRequest,
+    ) -> Result<(), (hwa::controllers::HeaterError, f32)>
+    where
+        HA: hwa::AsyncMutexStrategy + 'static,
+        HA::Resource: hwa::traits::UnifiedAdc16 + 'static,
+        HP: hwa::SyncMutexStrategy + 'static,
+        HP::Resource: hwa::traits::Pwm + 'static,
+        <HP::Resource as hwa::traits::Pwm>::Channel: Copy,
+        <HP::Resource as hwa::traits::Pwm>::Duty:
+            core::fmt::Debug + Copy + Ord + Into<u32> + From<u16> + TryFrom<u32>,
+    {
+        let mut h = heater.lock().await;
+        let max = h.max_target_temp();
+        let started = h.start_autotune(request).await.map_err(|e| (e, max));
+        drop(h);
+        if started.is_ok() {
+            self.write(channel, "PID Autotune start\n").await;
+            if !request.deferred {
+                while heater.lock().await.is_autotuning() {
+                    embassy_time::Timer::after_millis(500).await;
+                }
+            }
+        }
+        started
+    }
+
+    /// M802 of a heater: `echo:M802 T R:98765.43 C:24.90 R25:100000.00 beta:3950.00
+    /// pullup:4700.00`, what the ADC measures and the model that turns it into a temperature
+    #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+    #[inline(never)]
+    async fn report_thermistor<HA, HP>(
+        &self,
+        heater: &hwa::StaticAsyncController<
+            hwa::AsyncStandardStrategy<hwa::types::ControllerMutexType, hwa::controllers::HeaterController<HA, HP>>,
+        >,
+        channel: CommChannel,
+        name: &str,
+    ) where
+        HA: hwa::AsyncMutexStrategy + 'static,
+        HA::Resource: hwa::traits::UnifiedAdc16 + 'static,
+        HP: hwa::SyncMutexStrategy + 'static,
+        HP::Resource: hwa::traits::Pwm + 'static,
+        <HP::Resource as hwa::traits::Pwm>::Channel: Copy,
+        <HP::Resource as hwa::traits::Pwm>::Duty:
+            core::fmt::Debug + Copy + Ord + Into<u32> + From<u16> + TryFrom<u32>,
+    {
+        let mut h = heater.lock().await;
+        let (r, t) = (h.get_current_resistance(), h.get_current_temp());
+        let (r25, beta, pull_up) = h.thermistor_model();
+        drop(h);
+        let mut line = LineBuf::<M802_CAPACITY>::new();
+        line.push_str("echo:M802 ");
+        line.push_str(name);
+        for (key, value) in [(" R:", r), (" C:", t), (" R25:", r25), (" beta:", beta), (" pullup:", pull_up)] {
+            line.push_str(key);
+            if value.is_finite() {
+                line.push_fixed2(value);
+            } else {
+                line.push_str("nan");
+            }
+        }
+        line.push_str("\n");
+        self.write(channel, line.as_str()).await;
+    }
+
     /// The heater commands of [Self::execute_here], split from its future: a smaller async state
     /// machine is noticeably smaller code (the Thumb-1 loads and stores reach only small offsets)
     #[inline(never)]
     async fn execute_heaters(&self, channel: CommChannel, gc: &GCodeCmd, _blocking: bool) -> CodeExecutionResult {
         match &gc.value {
-            // Set hotend temperature
-            // An immediate command
+            // Set the hot-end temperature: an immediate command
             #[cfg(feature = "with-hot-end")]
             GCodeValue::M104(s) => {
-                #[cfg(feature = "with-ps-on")]
-                if !self
-                    .event_bus
-                    .get_status()
+                self.set_heater_target(&self.hot_end, channel, DeferAction::HotEndTemperature, EventFlags::HOT_END_TEMP_OK, s.s, None, gc.order_num, false)
                     .await
-                    .contains(EventFlags::ATX_ON)
-                {
-                    return Err(CodeExecutionFailure::PowerRequired);
-                }
-                let val = s.s.map(|v| v.to_f64() as f32).unwrap_or(0.0);
-                let mut h = self.hot_end.lock().await;
-                let max = h.max_target_temp();
-                match h
-                    .set_target_temp(
-                        CommChannel::Internal,
-                        DeferAction::HotEndTemperature,
-                        val,
-                        gc.order_num,
-                        false,
-                    )
-                    .await
-                {
-                    Ok(_) => Ok(CodeExecutionSuccess::OK),
-                    Err(e) => {
-                        drop(h);
-                        Err(self.report_heater_error(channel, e, max).await)
-                    }
-                }
             }
-            // Wait for hot-end temperature
-            // Mostly deferred code
+            // Wait for the hot-end temperature: mostly deferred
             #[cfg(feature = "with-hot-end")]
             GCodeValue::M109(s) => {
-                #[cfg(feature = "with-ps-on")]
-                if !self
-                    .event_bus
-                    .get_status()
+                self.set_heater_target(&self.hot_end, channel, DeferAction::HotEndTemperature, EventFlags::HOT_END_TEMP_OK, s.s, s.r, gc.order_num, true)
                     .await
-                    .contains(EventFlags::ATX_ON)
-                {
-                    return Err(CodeExecutionFailure::PowerRequired);
-                }
-                let mut he = self.hot_end.lock().await;
-                let max = he.max_target_temp();
-                let result = match (s.s, s.r) {
-                    // M109 R: wait for heating and cooling
-                    (_, Some(r)) => he
-                        .set_target_temp(channel, DeferAction::HotEndTemperature, r.to_f64() as f32, gc.order_num, true)
-                        .await,
-                    // M109 S: wait only when heating
-                    (Some(v), None) => he
-                        .set_target_temp(channel, DeferAction::HotEndTemperature, v.to_f64() as f32, gc.order_num, false)
-                        .await,
-                    // M109: wait for the current target
-                    (None, None) => Ok(he
-                        .ping_subscribe(channel, DeferAction::HotEndTemperature, gc.order_num)
-                        .await),
-                };
-                drop(he);
-                match result {
-                    Ok(true) => Ok(CodeExecutionSuccess::DEFERRED(EventStatus::containing(
-                        EventFlags::HOT_END_TEMP_OK,
-                    ))),
-                    Ok(false) => Ok(CodeExecutionSuccess::OK),
-                    Err(e) => Err(self.report_heater_error(channel, e, max).await),
-                }
             }
-            // Set hot-bed temperature
-            // An immediate command
+            // Set the hot-bed temperature: an immediate command
             #[cfg(feature = "with-hot-bed")]
             GCodeValue::M140(s) => {
-                #[cfg(feature = "with-ps-on")]
-                if !self
-                    .event_bus
-                    .get_status()
+                self.set_heater_target(&self.hot_bed, channel, DeferAction::HotBedTemperature, EventFlags::HOT_BED_TEMP_OK, s.s, None, gc.order_num, false)
                     .await
-                    .contains(EventFlags::ATX_ON)
-                {
-                    return Err(CodeExecutionFailure::PowerRequired);
-                }
-                let val = s.s.map(|v| v.to_f64() as f32).unwrap_or(0.0);
-                let mut h = self.hot_bed.lock().await;
-                let max = h.max_target_temp();
-                match h
-                    .set_target_temp(
-                        CommChannel::Internal,
-                        DeferAction::HotBedTemperature,
-                        val,
-                        gc.order_num,
-                        false,
-                    )
-                    .await
-                {
-                    Ok(_) => Ok(CodeExecutionSuccess::OK),
-                    Err(e) => {
-                        drop(h);
-                        Err(self.report_heater_error(channel, e, max).await)
-                    }
-                }
             }
-            // Wait for hot-bed temperature
-            // A normally deferred command
+            // Wait for the hot-bed temperature: normally deferred
             #[cfg(feature = "with-hot-bed")]
             GCodeValue::M190(s) => {
-                #[cfg(feature = "with-ps-on")]
-                if !self
-                    .event_bus
-                    .get_status()
+                self.set_heater_target(&self.hot_bed, channel, DeferAction::HotBedTemperature, EventFlags::HOT_BED_TEMP_OK, s.s, s.r, gc.order_num, true)
                     .await
-                    .contains(EventFlags::ATX_ON)
-                {
-                    return Err(CodeExecutionFailure::PowerRequired);
-                }
-                let mut he = self.hot_bed.lock().await;
-                let max = he.max_target_temp();
-                let result = match (s.s, s.r) {
-                    (_, Some(r)) => he
-                        .set_target_temp(channel, DeferAction::HotBedTemperature, r.to_f64() as f32, gc.order_num, true)
-                        .await,
-                    (Some(v), None) => he
-                        .set_target_temp(channel, DeferAction::HotBedTemperature, v.to_f64() as f32, gc.order_num, false)
-                        .await,
-                    (None, None) => Ok(he
-                        .ping_subscribe(channel, DeferAction::HotBedTemperature, gc.order_num)
-                        .await),
-                };
-                drop(he);
-                match result {
-                    Ok(true) => Ok(CodeExecutionSuccess::DEFERRED(EventStatus::containing(
-                        EventFlags::HOT_BED_TEMP_OK,
-                    ))),
-                    Ok(false) => Ok(CodeExecutionSuccess::OK),
-                    Err(e) => Err(self.report_heater_error(channel, e, max).await),
-                }
             }
             #[cfg(feature = "with-hot-end")]
             GCodeValue::M301(pid) => {
@@ -1902,35 +1947,17 @@ impl GCodeProcessor {
                     deferred: !_blocking && !matches!(channel, CommChannel::Internal | CommChannel::Sink),
                 };
                 let target = |default: f32| p.s.map_or(default, |v| v.to_f64() as f32);
-                // Waits (a print job) for the end of the autotune of the heater
-                macro_rules! run {
-                    ($heater:expr) => {{
-                        let mut h = $heater.lock().await;
-                        let max = h.max_target_temp();
-                        let started = h.start_autotune(request).await.map_err(|e| (e, max));
-                        drop(h);
-                        if started.is_ok() {
-                            self.write(channel, "PID Autotune start\n").await;
-                            if !request.deferred {
-                                while $heater.lock().await.is_autotuning() {
-                                    embassy_time::Timer::after_millis(500).await;
-                                }
-                            }
-                        }
-                        started
-                    }};
-                }
                 let result = match heater {
                     #[cfg(feature = "with-hot-bed")]
                     -1 => {
                         request.target = target(70.0);
                         request.rule = hwa::controllers::TuningRule::NoOvershoot;
-                        run!(self.hot_bed)
+                        self.run_autotune(&self.hot_bed, channel, request).await
                     }
                     #[cfg(feature = "with-hot-end")]
                     0 => {
                         request.target = target(150.0);
-                        run!(self.hot_end)
+                        self.run_autotune(&self.hot_end, channel, request).await
                     }
                     _ => {
                         self.write(channel, "PID Autotune failed! Bad heater id\n").await;
@@ -1951,33 +1978,10 @@ impl GCodeProcessor {
             }
             #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
             GCodeValue::M802 => {
-                // `echo:M802 T R:98765.43 C:24.90 R25:100000.00 beta:3950.00 pullup:4700.00`: what
-                // the ADC measures, and the model that turns it into a temperature
-                macro_rules! report {
-                    ($heater:expr, $name:expr) => {{
-                        let mut h = $heater.lock().await;
-                        let (r, t) = (h.get_current_resistance(), h.get_current_temp());
-                        let (r25, beta, pull_up) = h.thermistor_model();
-                        drop(h);
-                        let mut line = LineBuf::<M802_CAPACITY>::new();
-                        line.push_str("echo:M802 ");
-                        line.push_str($name);
-                        for (key, value) in [(" R:", r), (" C:", t), (" R25:", r25), (" beta:", beta), (" pullup:", pull_up)] {
-                            line.push_str(key);
-                            if value.is_finite() {
-                                line.push_fixed2(value);
-                            } else {
-                                line.push_str("nan");
-                            }
-                        }
-                        line.push_str("\n");
-                        self.write(channel, line.as_str()).await;
-                    }};
-                }
                 #[cfg(feature = "with-hot-end")]
-                report!(self.hot_end, "T");
+                self.report_thermistor(&self.hot_end, channel, "T").await;
                 #[cfg(feature = "with-hot-bed")]
-                report!(self.hot_bed, "B");
+                self.report_thermistor(&self.hot_bed, channel, "B").await;
                 Ok(CodeExecutionSuccess::OK)
             }
             _ => self.execute_machine(channel, gc, _blocking).await,
@@ -2783,16 +2787,25 @@ impl GCodeProcessor {
                 let z_endstop = triggered(hwa::CoordSel::Z);
                 #[cfg(not(feature = "with-z-axis"))]
                 let z_endstop = false;
-                // Marlin format: hosts and displays (BTT TFT) parse it
+                // Marlin format: hosts and displays (BTT TFT) parse it. Each end-stop named after
+                // its side: `x_max`/`y_max` for the ones at the maximum (`X/Y_HOME_TO_MAX`)
                 #[cfg(feature = "marlin-compat")]
                 {
                     let state = |t: bool| if t { "TRIGGERED\n" } else { "open\n" };
+                    #[allow(unused)]
+                    let to_max = <hwa::Contract as hwa::HwiContract>::HOMING_TO_MAX;
                     let mut r = LineBuf::<M119_CAPACITY>::new();
                     r.push_str("Reporting endstop status\n");
                     #[cfg(feature = "with-x-axis")]
-                    { r.push_str("x_min: "); r.push_str(state(x_endstop)); }
+                    {
+                        r.push_str(if to_max.contains(hwa::CoordSel::X) { "x_max: " } else { "x_min: " });
+                        r.push_str(state(x_endstop));
+                    }
                     #[cfg(feature = "with-y-axis")]
-                    { r.push_str("y_min: "); r.push_str(state(y_endstop)); }
+                    {
+                        r.push_str(if to_max.contains(hwa::CoordSel::Y) { "y_max: " } else { "y_min: " });
+                        r.push_str(state(y_endstop));
+                    }
                     #[cfg(feature = "with-z-axis")]
                     { r.push_str("z_min: "); r.push_str(state(z_endstop)); }
                     let _ = self.write(channel, r.as_str()).await;
@@ -3086,16 +3099,17 @@ const M115_CAPABILITIES: &[(&str, bool)] = &[
 #[cfg(feature = "marlin-compat")]
 const M115_CAP_LINE_CAPACITY: usize = 4 + 21 + 3;
 
-/// Wait after turning the power supply on (M80) before configuring the drivers (Marlin's
-/// `PSU_POWERUP_DELAY`). Overridable at build time
+/// Wait after turning the power supply on (M80, or at boot with `with-ps-on-default-on`) before
+/// configuring the drivers (Marlin's `PSU_POWERUP_DELAY`). Overridable at build time
 #[cfg(all(feature = "with-ps-on", not(test)))]
 #[const_env::env_item("PSU_POWERUP_DELAY_MS")]
-const PSU_POWERUP_DELAY_MS: u64 = 500;
+pub(crate) const PSU_POWERUP_DELAY_MS: u64 = 500;
 /// Shorter in the tests: the simulated supply has no ramp up, and every scenario powers on
 #[cfg(all(feature = "with-ps-on", test))]
-const PSU_POWERUP_DELAY_MS: u64 = 50;
+pub(crate) const PSU_POWERUP_DELAY_MS: u64 = 50;
 
-/// `M119` (marlin-compat): "Reporting endstop status\n" + per axis "x_min: TRIGGERED\n"
+/// `M119` (marlin-compat): "Reporting endstop status\n" + per axis "x_min: TRIGGERED\n" (or
+/// "x_max: ", as long)
 #[cfg(all(feature = "with-motion", feature = "marlin-compat"))]
 const M119_CAPACITY: usize = 25 + 3 * 17;
 

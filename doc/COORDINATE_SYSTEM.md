@@ -28,13 +28,47 @@ machine:
 | Axis | Positive direction |
 |------|--------------------|
 | X | to the right |
-| Y | away from you (to the back) |
+| Y | away from you (to the back): the nozzle towards the back of the bed, so a moving bed comes towards you |
 | Z | up: the tool moves away from the bed |
 
 The coordinates are those of the **tool tip** (nozzle, laser spot, spindle) relative to the work
 (the bed). On a bed slinger the bed moves instead of the head, but `Y+` still means "the nozzle ends
-further back on the bed". If an axis moves the wrong way, its motor is wired the other way round:
-fix it with `INVERT_X_DIR`, `INVERT_Y_DIR`, `INVERT_Z_DIR` (build time), not with the coordinates.
+further back on the bed": the bed itself moves **towards you** (to the front). Likewise, on a
+machine whose bed moves in Z, `Z+` lowers the bed.
+
+### Moving bed printers (bed slingers): Y at a glance
+
+Seen from the front, the nozzle stays still in Y and the bed slides under it:
+
+| | The nozzle is at | The bed is |
+|---|---|---|
+| Y minimum (the homing point of the usual end-stop) | the **front** edge of the bed (or a few mm in front of it: the offset to origin, `DEFAULT_WORLD_ORIGIN_WU_Y` < 0) | at the **back** |
+| Y maximum | the **back** edge of the bed | at the **front** (presents the print) |
+| `G1 Y+10` (relative) | 10 mm further back | 10 mm closer to you |
+
+So the usual Y end-stop of a bed slinger (an Ender-3, a Prusa i3, a P3Steel) is at the
+**minimum**, even if the switch sits at the back of the frame: it triggers when the bed reaches the
+back, with the nozzle at the front edge of the bed, and `G28` moves the bed backwards.
+
+### Motor direction or end-stop side?
+
+Two independent settings decide how `G28` moves an axis, and they must not be mixed up:
+
+* **Where the end-stop is** (`X_HOME_TO_MAX`, `Y_HOME_TO_MAX`): read it from where the tool is over
+  the work when the end-stop triggers (table above), never from which way the motor or the bed
+  happened to move.
+* **Which way the motor turns** (`INVERT_X_DIR`, `INVERT_Y_DIR`, `INVERT_Z_DIR`, build time): read
+  it from a short relative move before any homing (the axes about the middle of their travel by
+  hand, then `G92` there, `G91`, `G1 Y10`, `G90`; printhor-studio's *Verify and calibrate*,
+  *Directions*, does the same): `Y+` must take the nozzle towards the back of the bed (a bed
+  slinger brings the bed towards you).
+
+If an axis moves the wrong way, its motor is wired the other way round: fix it with the
+`INVERT_*_DIR` of that axis, not with the coordinates. A `G28` that runs **away** from the end-stop
+is the same mistake: the motor is inverted. Switching the end-stop to the other side
+(`Y_HOME_TO_MAX=true`) makes the homing go the right physical way but **mirrors the axis**: the
+firmware declares the far end of the travel where the switch is, every Y is measured from the wrong
+edge, and the prints come out mirrored (and the probe points land on the wrong side of the bed).
 
 Units are the **world units** (`WORLD_UNIT_MAGNITUDE`, millimetres by default). `F` is in world
 units per minute. `G90` (the default) makes the coordinates absolute and `G91` relative to the last
@@ -76,7 +110,8 @@ All of them are per axis (`<NAME>_X`, `<NAME>_Y`, `<NAME>_Z` at build time, see 
 |-----------|---------|---------|
 | `DEFAULT_WORLD_SIZE_FU` (**S**), *world size* | The travel of each axis, from the minimum to the maximum, which is the **printable** (machinable, engravable) area. The machine bounds | – |
 | `DEFAULT_WORLD_ORIGIN_WU` (**H**), *offset to origin* | The physical distance from the point of **minimum** travel of each axis (the homing point, where the tool is when it touches an end-stop placed at the minimum) to the world origin `(0, 0, 0)` in world units, the corner of the world size: the native coordinate of the homing point. Marlin's `X_MIN_POS`, `Y_MIN_POS`, `Z_MIN_POS`. Default 0 | – |
-| `X_HOME_TO_MAX`, `Y_HOME_TO_MAX` | The end-stop of X/Y is at the **maximum** of the travel (Marlin's `X_HOME_DIR 1`, e.g. a Voron). Z always homes downwards | – |
+| `X_HOME_TO_MAX`, `Y_HOME_TO_MAX` | The end-stop of X/Y is at the **maximum** of the travel (Marlin's `X_HOME_DIR 1`, e.g. a Voron): the tool is at the right end (X) or over the back edge of the bed (Y) when it triggers. Not for a bed slinger whose bed homes to the back: that is the Y minimum (section 1). Z always homes downwards | – |
+| `INVERT_X_DIR`, `INVERT_Y_DIR`, `INVERT_Z_DIR` | The motor turns the other way round (Marlin's `INVERT_X_DIR`...). Right when `X+` moves the head right, `Y+` the nozzle towards the back of the bed, `Z+` the nozzle away from the bed (section 1) | – |
 | `DEFAULT_HOME_OFFSET_FU` (**O**), *home offset* | Where the **logical origin** of the machine is (X0 Y0 Z0 of the G-code, the origin of every Frame Units value), from the world origin (Marlin's `M206`). Applied at boot and by `M502`. Default 0 on every board (`DEFAULT_HOME_OFFSET_FU_<AXIS>`) | `M206`, saved with `M500` |
 | `DEFAULT_PROBE_OFFSET_FU` (**P**) | Where the probe is relative to the tool tip (Marlin's `NOZZLE_TO_PROBE_OFFSET`; a negative Z means the probe triggers below the nozzle) | `M851` |
 | `DEFAULT_Z_PROBE_POINT_FU` | The X, Y of the bed where the probe homes Z (Marlin's `Z_SAFE_HOMING_X/Y_POINT`), in G-code coordinates. Default: the center of the travel (section 5) | – |
@@ -263,6 +298,8 @@ on these kinematics. It is the center of the world size box, `S/2 − O`: printh
 |----------|--------|
 | Where is `X0`? | `−H.x − O.x` world units from the minimum of the X travel (from the X end-stop when it is at the minimum) |
 | Where is the end-stop in G-code coordinates? | `H + O` (minimum), `H + S + O` (`X/Y_HOME_TO_MAX`) |
+| Is my Y end-stop at the minimum? | Yes if the nozzle is over the front edge of the bed when it triggers (a bed slinger: the bed at the back). `M119` names it `y_min` / `y_max` |
+| `G28` runs away from an end-stop? | The motor is inverted: `INVERT_<AXIS>_DIR`. Not `<AXIS>_HOME_TO_MAX`, which would mirror the axis |
 | What is the travel? | `H + O` .. `H + S + O` (Z: no lower limit) |
 | Where is the center? | `H + S/2 + O`: the center of the travel |
 | Where does `G28` leave the tool? | Over the Z probe point (minus the probe offset), `Z_AFTER_HOMING_MM` above the bed |

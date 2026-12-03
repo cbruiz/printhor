@@ -24,7 +24,8 @@
 //! The [super::MicroSegmentInterpolator] still computes the steps of every axis, as without input
 //! shaping (the commanded motion): the positions, the deviation corrections and everything that
 //! depends on them are unchanged. The steps of the shaped axes are then replaced, window by window,
-//! by those of the shaped motion ([InputShaper::advance]):
+//! by those of the shaped motion ([InputShaper::advance]); the interpolator only counts them (their
+//! timing is not computed, see [super::MicroSegmentInterpolator::set_counts_only]):
 //!
 //! * The commanded motion of an axis is kept at the end of every window (position and velocity,
 //!   [ShaperHistory]), in a frame relative to the motor (a `G92` does not move it). The positions
@@ -221,6 +222,28 @@ struct Sample {
 
 /// The recent commanded motion of the shaped axes (positions and velocities at the window ends),
 /// long enough for the longest shaper
+/// The cubic Hermite basis at an instant of the [ShaperHistory] (see [ShaperHistory::basis]):
+/// `p = r_a + h01·Δr + dt·(h10·v_a + h11·v_b)`, `v = c_slope·Δr/dt + c_va·v_a + c_vb·v_b`
+#[derive(Clone, Copy)]
+pub enum HermiteBasis {
+    /// A sample itself (the last one: no delay; or before the oldest: the rest the motion started from)
+    Sample(usize),
+    /// Inside the interval between samples `a` (older) and `b`, at normalized time `tau`; `dt` its
+    /// width (s)
+    Interval {
+        a: usize,
+        b: usize,
+        tau: Real,
+        dt: Real,
+        h01: Real,
+        h10: Real,
+        h11: Real,
+        c_slope: Real,
+        c_va: Real,
+        c_vb: Real,
+    },
+}
+
 pub struct ShaperHistory {
     samples: [Sample; HISTORY_LEN],
     newest: usize,
@@ -311,40 +334,70 @@ impl ShaperHistory {
 
     /// Position and velocity of an axis `delay_us` before `now_us`
     pub fn eval(&self, now_us: u32, delay_us: u32, axis: usize) -> (Real, Real) {
-        let (p, v, _) = self.eval_hermite(now_us, delay_us, axis, false);
+        let (p, v, _) = self.eval_hermite(&self.basis(now_us, delay_us), axis, false);
         (p, v)
     }
 
     /// Position, velocity and acceleration of an axis `delay_us` before `now_us` (the acceleration
     /// of the interpolation, for the analysis)
     pub fn eval_with_acceleration(&self, now_us: u32, delay_us: u32, axis: usize) -> (Real, Real, Real) {
-        self.eval_hermite(now_us, delay_us, axis, true)
+        self.eval_hermite(&self.basis(now_us, delay_us), axis, true)
     }
 
-    fn eval_hermite(&self, now_us: u32, delay_us: u32, axis: usize, with_accel: bool) -> (Real, Real, Real) {
+    /// The interpolation basis at the instant `delay_us` before `now_us`: the same for both axes
+    /// (they share the sample times), so it is computed once per delayed impulse and window (see
+    /// [InputShaper::shape]); it holds the division of the normalized time and most of the
+    /// products, the axes only their own few
+    pub fn basis(&self, now_us: u32, delay_us: u32) -> HermiteBasis {
         let (a, b, x_us, h_us) = match self.interval(now_us, delay_us) {
             Ok(interval) => interval,
-            Err(s) => {
+            Err(s) => return HermiteBasis::Sample(s),
+        };
+        let h = Real::from_lit(h_us as i64, 0);
+        let tau = Real::from_lit(x_us as i64, 0) / h;
+        let one_tau = math::ONE - tau;
+        let tau2 = tau * tau;
+        HermiteBasis::Interval {
+            a,
+            b,
+            tau,
+            dt: h * Real::from_f32(1.0e-6),
+            h01: tau2 * (math::THREE - math::TWO * tau),
+            h10: tau * one_tau * one_tau,
+            h11: tau2 * (tau - math::ONE),
+            c_slope: math::SIX * tau * one_tau,
+            c_va: one_tau * (math::ONE - math::THREE * tau),
+            c_vb: tau * (math::THREE * tau - math::TWO),
+        }
+    }
+
+    /// Position, velocity (and, `with_accel`, acceleration) of an axis at the instant of `basis`
+    pub fn eval_hermite(&self, basis: &HermiteBasis, axis: usize, with_accel: bool) -> (Real, Real, Real) {
+        let (a, b, tau, dt, h01, h10, h11, c_slope, c_va, c_vb) = match *basis {
+            HermiteBasis::Sample(s) => {
                 let s = &self.samples[s];
                 return (s.r[axis], s.v_in[axis], math::ZERO);
             }
+            HermiteBasis::Interval {
+                a,
+                b,
+                tau,
+                dt,
+                h01,
+                h10,
+                h11,
+                c_slope,
+                c_va,
+                c_vb,
+            } => (a, b, tau, dt, h01, h10, h11, c_slope, c_va, c_vb),
         };
         let (sa, sb) = (&self.samples[a], &self.samples[b]);
-        let h = Real::from_lit(h_us as i64, 0);
-        let tau = Real::from_lit(x_us as i64, 0) / h;
-        let dt = h * Real::from_f32(1.0e-6);
         let (va, vb) = (sa.v_out[axis], sb.v_in[axis]);
         let delta = sb.r[axis] - sa.r[axis];
-        let one_tau = math::ONE - tau;
-        // Cubic Hermite basis (positions relative to the older sample)
-        let h01 = tau * tau * (math::THREE - math::TWO * tau);
-        let h10 = tau * one_tau * one_tau;
-        let h11 = tau * tau * (tau - math::ONE);
+        // Cubic Hermite (positions relative to the older sample)
         let p = sa.r[axis] + h01 * delta + dt * (h10 * va + h11 * vb);
         let slope = delta / dt;
-        let v = math::SIX * tau * one_tau * slope
-            + one_tau * (math::ONE - math::THREE * tau) * va
-            + tau * (math::THREE * tau - math::TWO) * vb;
+        let v = c_slope * slope + c_va * va + c_vb * vb;
         let acc = match with_accel {
             true => {
                 ((math::SIX - math::TWELVE * tau) * slope
@@ -402,6 +455,19 @@ impl InputShaper {
             #[cfg(any(test, feature = "assert-motion"))]
             counts: [0; 2],
         }
+    }
+
+    /// The axes whose motion is shaped (their shaper is not the identity): their step timing is
+    /// set by [Self::advance], the interpolator only counts their commanded steps (see
+    /// [super::MicroSegmentInterpolator::set_counts_only])
+    pub fn shaped_axes(&self) -> CoordSel {
+        let mut coords = CoordSel::empty();
+        for (shaper, axis) in self.shapers.iter().zip(SHAPED_AXES.iter()) {
+            if !shaper.is_identity() {
+                coords = coords.union(*axis);
+            }
+        }
+        coords
     }
 
     /// Whether the shaped motion is complete (the motors are where the commanded motion is)
@@ -559,6 +625,9 @@ impl InputShaper {
     /// The shaped steps of the window ending now. `last`: the commanded position is reached
     fn shape(&mut self, multi_timer: &mut MultiTimer, dir_fwd: &mut CoordSel, width_us: u32, last: bool) {
         self.ramps.set_width(width_us);
+        // The bases at the delayed instants, by impulse: computed for the first shaped axis, and
+        // reused by the other when its shaper has the same delays (the usual: one shaper for both)
+        let mut bases: [Option<(u32, HermiteBasis)>; 2] = [None; 2];
         for (k, axis) in SHAPED_AXES.iter().enumerate() {
             let shaper = &self.shapers[k];
             if shaper.is_identity() {
@@ -571,8 +640,16 @@ impl InputShaper {
                 false => {
                     let (r, v) = self.history.newest(k);
                     let (mut p, mut pv) = (r, v);
-                    for (amplitude, delay) in shaper.delayed() {
-                        let (rd, vd) = self.history.eval(self.now_us, *delay, k);
+                    for ((amplitude, delay), cached) in shaper.delayed().iter().zip(bases.iter_mut()) {
+                        let basis = match cached {
+                            Some((d, basis)) if *d == *delay => *basis,
+                            _ => {
+                                let basis = self.history.basis(self.now_us, *delay);
+                                *cached = Some((*delay, basis));
+                                basis
+                            }
+                        };
+                        let (rd, vd, _) = self.history.eval_hermite(&basis, k, false);
                         p += *amplitude * (rd - r);
                         pv += *amplitude * (vd - v);
                     }
@@ -610,6 +687,56 @@ mod tests {
             frequency: real(f),
             damping: real(zeta),
         }
+    }
+
+    /// The basis shared by the axes gives the same positions and velocities, bit for bit, as the
+    /// interpolation computed for each axis from scratch (below, as it was), at any delay: inside
+    /// the history, at its last sample and before its oldest one
+    #[test]
+    fn test_shared_basis_is_exact() {
+        fn per_axis(h: &ShaperHistory, now_us: u32, delay_us: u32, axis: usize) -> (Real, Real) {
+            let (a, b, x_us, h_us) = match h.interval(now_us, delay_us) {
+                Ok(interval) => interval,
+                Err(s) => return (h.samples[s].r[axis], h.samples[s].v_in[axis]),
+            };
+            let (sa, sb) = (&h.samples[a], &h.samples[b]);
+            let hh = Real::from_lit(h_us as i64, 0);
+            let tau = Real::from_lit(x_us as i64, 0) / hh;
+            let dt = hh * Real::from_f32(1.0e-6);
+            let (va, vb) = (sa.v_out[axis], sb.v_in[axis]);
+            let delta = sb.r[axis] - sa.r[axis];
+            let one_tau = math::ONE - tau;
+            let h01 = tau * tau * (math::THREE - math::TWO * tau);
+            let h10 = tau * one_tau * one_tau;
+            let h11 = tau * tau * (tau - math::ONE);
+            let p = sa.r[axis] + h01 * delta + dt * (h10 * va + h11 * vb);
+            let slope = delta / dt;
+            let v = math::SIX * tau * one_tau * slope
+                + one_tau * (math::ONE - math::THREE * tau) * va
+                + tau * (math::THREE * tau - math::TWO) * vb;
+            (p, v)
+        }
+        let mut h = ShaperHistory::new();
+        h.start(0, [real(10.0), real(-3.0)], [real(800.0), real(-120.0)]);
+        let (mut t, mut checked) = (0u32, 0);
+        for k in 1..400u32 {
+            // Windows of 0.3 to 8 ms (the short ones merged), a corner every 37
+            t += 300 + (k * 7919) % 7700;
+            let x = k as f64;
+            h.push(t, [real(10.0 + 3.1 * x), real(-3.0 + 0.7 * x - 0.01 * x * x)], [real(800.0 + x), real(-120.0 + 2.0 * x)]);
+            if k % 37 == 0 {
+                h.junction([real(-400.0), real(90.0)]);
+            }
+            for delay in [0, 1, 999, 6_250, 12_499, 25_000, 40_000, MAX_DURATION_US, 10 * MAX_DURATION_US] {
+                let basis = h.basis(t, delay);
+                for axis in 0..2 {
+                    let (p, v, _) = h.eval_hermite(&basis, axis, false);
+                    assert_eq!((p, v), per_axis(&h, t, delay, axis), "t {} delay {} axis {}", t, delay, axis);
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 399 * 9 * 2);
     }
 
     /// The lag of the shaped motion (what the tool actions are delayed by): the time centroid of
@@ -819,6 +946,10 @@ mod tests {
             let mut interp = MicroSegmentInterpolator::new_with_start_offset(u.abs(), len, spm.with_coord(u.not_negligible_coords().complement(), None), offset);
             let v_start = p.eval_velocity(math::ZERO);
             shaping = shaper.begin(&cfg, &u, &spm, &offset, v_start) || shaping;
+            // As the stepper: the interpolator only counts the steps of the shaped axes
+            if shaping {
+                interp.set_counts_only(shaper.shaped_axes());
+            }
             segments.push((t, ideal, uu, p));
             let p = &segments.last().unwrap().3;
             let mut sampler = SegmentSampler::new_us(p, PERIOD_US);

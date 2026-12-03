@@ -1,7 +1,7 @@
 //! Prebuilt firmwares: the builds that the `Firmwares` workflow of the repository publishes to its
 //! `firmware-builds` branch (see `tools/cicd_build_firmware.sh` and `.github/workflows/firmwares.yml`).
 //!
-//! - [PrebuiltIndex]: `index.json`, the builds published (frame, board, version, channel);
+//! - [PrebuiltIndex]: `index.json`, the builds published (frame, board, version, channel, purpose);
 //! - [BuildInfo]: the `.txt` of a build, what it was built with (features and parameters);
 //! - [spec_from_info]: the configuration of the studio that builds the same firmware, so that every
 //!   step shows the settings of the prebuilt firmware.
@@ -53,6 +53,36 @@ impl Channel {
     }
 }
 
+/// The purpose of a build that does not tell it: the builds published before the purpose was
+/// recorded are all FDM printers
+pub const DEFAULT_PURPOSE: Purpose = Purpose::Fdm;
+
+/// The purpose of a build by its id ([Purpose::id]: `fdm`, `robot-arm`...), also as serde writes
+/// the enum (`robot_arm`). Missing or unknown (a newer studio's purpose): [DEFAULT_PURPOSE]
+pub fn purpose_from_code(code: &str) -> Purpose {
+    let code = code.trim();
+    Purpose::from_id(code).or_else(|| Purpose::from_id(&code.replace('_', "-"))).unwrap_or(DEFAULT_PURPOSE)
+}
+
+/// `purpose` of `index.json` and of the `.json` of a build, as its id. Optional: the builds
+/// published before it was recorded have none ([DEFAULT_PURPOSE])
+mod purpose_code {
+    use super::{DEFAULT_PURPOSE, Purpose, purpose_from_code};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(purpose: &Purpose, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(purpose.id())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Purpose, D::Error> {
+        Ok(Option::<String>::deserialize(deserializer)?.map_or(DEFAULT_PURPOSE, |code| purpose_from_code(&code)))
+    }
+
+    pub fn default() -> Purpose {
+        DEFAULT_PURPOSE
+    }
+}
+
 /// A build published (an entry of `index.json`, the `.json` the build script writes)
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PrebuiltEntry {
@@ -63,6 +93,9 @@ pub struct PrebuiltEntry {
     pub board: String,
     pub version: String,
     pub channel: Channel,
+    /// What the machine does ([DEFAULT_PURPOSE] for the builds that do not tell it)
+    #[serde(default = "purpose_code::default", with = "purpose_code")]
+    pub purpose: Purpose,
     /// The folder of its files in the published branch (`<channel>/<version>`)
     pub dir: String,
     #[serde(default)]
@@ -111,27 +144,61 @@ impl PrebuiltIndex {
         serde_json::from_str(json)
     }
 
-    /// The versions published, newest first
-    pub fn versions(&self) -> Vec<String> {
-        let mut versions: Vec<String> = self.builds.iter().map(|b| b.version.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+    /// The builds that pass `filter`
+    fn matching<'a, 'f>(&'a self, filter: &'f PrebuiltFilter) -> impl Iterator<Item = &'a PrebuiltEntry> + use<'a, 'f> {
+        self.builds.iter().filter(move |b| filter.accepts(b))
+    }
+
+    /// The purposes of the builds of the channels `filter` accepts (whatever its purpose), in the
+    /// order of [Purpose::ALL]
+    pub fn purposes(&self, filter: &PrebuiltFilter) -> Vec<Purpose> {
+        let filter = PrebuiltFilter { purpose: None, ..filter.clone() };
+        let found: BTreeSet<Purpose> = self.matching(&filter).map(|b| b.purpose).collect();
+        Purpose::ALL.into_iter().filter(|p| found.contains(p)).collect()
+    }
+
+    /// The versions published (of the builds `filter` accepts), newest first
+    pub fn versions(&self, filter: &PrebuiltFilter) -> Vec<String> {
+        let mut versions: Vec<String> = self.matching(filter).map(|b| b.version.clone()).collect::<BTreeSet<_>>().into_iter().collect();
         versions.sort_by(|a, b| compare_versions(b, a));
         versions
     }
 
-    /// The channels published for a version
-    pub fn channels(&self, version: &str) -> Vec<Channel> {
-        self.builds.iter().filter(|b| b.version == version).map(|b| b.channel).collect::<BTreeSet<_>>().into_iter().collect()
+    /// The channels published for a version (of the builds `filter` accepts)
+    pub fn channels(&self, version: &str, filter: &PrebuiltFilter) -> Vec<Channel> {
+        self.matching(filter).filter(|b| b.version == version).map(|b| b.channel).collect::<BTreeSet<_>>().into_iter().collect()
     }
 
-    /// The builds of a version and channel, by artifact (frame, board)
-    pub fn builds(&self, version: &str, channel: Channel) -> Vec<&PrebuiltEntry> {
-        let mut builds: Vec<&PrebuiltEntry> = self.builds.iter().filter(|b| b.version == version && b.channel == channel).collect();
+    /// The builds of a version and channel (that `filter` accepts), by artifact (frame, board)
+    pub fn builds(&self, version: &str, channel: Channel, filter: &PrebuiltFilter) -> Vec<&PrebuiltEntry> {
+        let mut builds: Vec<&PrebuiltEntry> =
+            self.matching(filter).filter(|b| b.version == version && b.channel == channel).collect();
         builds.sort_by(|a, b| a.artifact().cmp(&b.artifact()));
         builds
     }
 
     pub fn find(&self, name: &str, channel: Channel, version: &str) -> Option<&PrebuiltEntry> {
         self.builds.iter().find(|b| b.name == name && b.channel == channel && b.version == version)
+    }
+}
+
+/// Which builds are offered: the final ones always, the beta and development ones only when asked
+/// (both off by default), and those of one purpose (any when `None`)
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrebuiltFilter {
+    pub beta: bool,
+    pub dev: bool,
+    pub purpose: Option<Purpose>,
+}
+
+impl PrebuiltFilter {
+    pub fn accepts(&self, build: &PrebuiltEntry) -> bool {
+        let channel = match build.channel {
+            Channel::Final => true,
+            Channel::Beta => self.beta,
+            Channel::Dev => self.dev,
+        };
+        channel && self.purpose.is_none_or(|p| p == build.purpose)
     }
 }
 
@@ -159,6 +226,9 @@ pub struct BuildInfo {
     pub board: String,
     pub version: String,
     pub channel: Option<Channel>,
+    /// What the machine does (`Purpose:`); `None` when the description does not tell it (the
+    /// builds published before it was recorded: [DEFAULT_PURPOSE])
+    pub purpose: Option<Purpose>,
     pub target: String,
     /// The cargo profile (`release-opt`...)
     pub profile: String,
@@ -207,6 +277,7 @@ pub fn parse_info(text: &str) -> Result<BuildInfo, PrebuiltError> {
                 "Board" => info.board = value,
                 "Version" => info.version = value,
                 "Channel" => info.channel = Channel::from_code(&value),
+                "Purpose" => info.purpose = Some(purpose_from_code(&value)),
                 "Target" => info.target = value,
                 "Profile" => info.profile = value,
                 "Commit" => info.commit = value,
@@ -258,7 +329,8 @@ pub fn spec_from_info(catalog: &Catalog, info: &BuildInfo) -> Result<Imported, P
     let requested: Vec<String> = info.features.iter().filter(|f| !AUTOMATIC_FEATURES.contains(&f.as_str())).cloned().collect();
     let wanted = features::resolve(&catalog.crates, FIRMWARE_CRATE, &info.features)
         .map_err(|e| PrebuiltError::Unsupported(crate::t!("The features of the build do not match this studio: {error}", error = e)))?;
-    let purpose = Purpose::infer(&wanted);
+    // The purpose the build declares; a build that does not tell it is an FDM printer
+    let purpose = Some(info.purpose.unwrap_or(DEFAULT_PURPOSE));
 
     // The profile of the purpose first (the one the purpose step picks), then the others
     let mut profiles: Vec<&crate::catalog::Profile> = Vec::new();
@@ -415,7 +487,7 @@ Build-time parameters:
   DEFAULT_PROBE_OFFSET_FU_X=33.0
   TRINAMIC_RUN_CURRENT_MA_E=800
   MACHINE_TYPE=P3Steel
-  Y_HOME_TO_MAX=true
+  INVERT_Y_DIR=true
   SEGMENT_QUEUE_SIZE=40
   NOT_A_PARAMETER=1
 
@@ -456,7 +528,7 @@ Command line:
         let env = r.env().unwrap();
         assert_eq!(env.get("DEFAULT_WORLD_ORIGIN_WU_X").map(String::as_str), Some("-18.2"));
         assert_eq!(env.get("MACHINE_TYPE").map(String::as_str), Some("P3Steel"));
-        assert_eq!(env.get("Y_HOME_TO_MAX").map(String::as_str), Some("true"));
+        assert_eq!(env.get("INVERT_Y_DIR").map(String::as_str), Some("true"));
         assert_eq!(env.get("TRINAMIC_RUN_CURRENT_MA_E").map(String::as_str), Some("800"));
     }
 
@@ -476,6 +548,7 @@ Command line:
             board: "skr_mini_e3_v3".into(),
             version: version.into(),
             channel,
+            purpose: Purpose::Fdm,
             dir: format!("{}/{}", channel.code(), version),
             target: String::new(),
             branch: String::new(),
@@ -494,14 +567,58 @@ Command line:
                 entry("a-0.0.10-dev", "0.0.10", Channel::Dev),
             ],
         };
-        assert_eq!(index.versions(), vec!["0.0.10", "0.0.9"]);
-        assert_eq!(index.channels("0.0.10"), vec![Channel::Beta, Channel::Dev]);
-        assert_eq!(index.builds("0.0.9", Channel::Final).len(), 1);
+        let all = PrebuiltFilter { beta: true, dev: true, purpose: None };
+        assert_eq!(index.versions(&all), vec!["0.0.10", "0.0.9"]);
+        assert_eq!(index.channels("0.0.10", &all), vec![Channel::Beta, Channel::Dev]);
+        assert_eq!(index.builds("0.0.9", Channel::Final, &all).len(), 1);
+        // By default only the final builds
+        let default = PrebuiltFilter::default();
+        assert_eq!(index.versions(&default), vec!["0.0.9"]);
+        assert!(index.channels("0.0.10", &default).is_empty());
+        let beta = PrebuiltFilter { beta: true, ..PrebuiltFilter::default() };
+        assert_eq!(index.channels("0.0.10", &beta), vec![Channel::Beta]);
         assert_eq!(
             index.builds[1].url(PUBLISH_BASE_URL, "elf"),
             "https://raw.githubusercontent.com/cbruiz/printhor/firmware-builds/beta/0.0.10/a-0.0.10-beta.elf"
         );
         let json = r#"{"schema":1,"builds":[{"name":"n","frame":"f","board":"b","version":"1.0","channel":"dev","dir":"dev/1.0","size":3}]}"#;
         assert_eq!(PrebuiltIndex::from_json(json).unwrap().builds[0].channel, Channel::Dev);
+    }
+
+    /// The builds published before the purpose was recorded are FDM printers; the newer ones tell it
+    #[test]
+    fn the_purpose_of_a_build() {
+        let json = r#"{"schema":1,"builds":[
+            {"name":"old","frame":"f","board":"b","version":"1.0","channel":"final","dir":"final/1.0"},
+            {"name":"laser","frame":"f","board":"b","version":"1.1","channel":"final","dir":"final/1.1","purpose":"laser"},
+            {"name":"arm","frame":"f","board":"b","version":"1.1","channel":"dev","dir":"dev/1.1","purpose":"robot-arm"},
+            {"name":"arm2","frame":"f","board":"b","version":"1.1","channel":"beta","dir":"beta/1.1","purpose":"robot_arm"},
+            {"name":"null","frame":"f","board":"b","version":"1.1","channel":"final","dir":"final/1.1","purpose":null},
+            {"name":"new","frame":"f","board":"b","version":"1.1","channel":"final","dir":"final/1.1","purpose":"plotter"}
+        ]}"#;
+        let index = PrebuiltIndex::from_json(json).unwrap();
+        let purposes: Vec<Purpose> = index.builds.iter().map(|b| b.purpose).collect();
+        assert_eq!(
+            purposes,
+            vec![Purpose::Fdm, Purpose::Laser, Purpose::RobotArm, Purpose::RobotArm, Purpose::Fdm, Purpose::Fdm]
+        );
+        // Written back as its id
+        let entry = serde_json::to_value(&index.builds[2]).unwrap();
+        assert_eq!(entry["purpose"], "robot-arm");
+
+        // The purposes offered follow the channels shown
+        assert_eq!(index.purposes(&PrebuiltFilter::default()), vec![Purpose::Fdm, Purpose::Laser]);
+        let all = PrebuiltFilter { beta: true, dev: true, purpose: None };
+        assert_eq!(index.purposes(&all), vec![Purpose::Fdm, Purpose::Laser, Purpose::RobotArm]);
+        let laser = PrebuiltFilter { purpose: Some(Purpose::Laser), ..PrebuiltFilter::default() };
+        assert_eq!(index.versions(&laser), vec!["1.1"]);
+        assert_eq!(index.builds("1.1", Channel::Final, &laser).len(), 1);
+        let fdm = PrebuiltFilter { purpose: Some(Purpose::Fdm), ..PrebuiltFilter::default() };
+        assert_eq!(index.versions(&fdm), vec!["1.1", "1.0"]);
+
+        // The description: `Purpose:` when it tells it, FDM otherwise
+        assert_eq!(parse_info(TXT).unwrap().purpose, None);
+        let laser_txt = TXT.replace("Channel:     beta\n", "Channel:     beta\nPurpose:     laser\n");
+        assert_eq!(parse_info(&laser_txt).unwrap().purpose, Some(Purpose::Laser));
     }
 }

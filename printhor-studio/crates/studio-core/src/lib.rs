@@ -12,6 +12,8 @@
 //! - [verify]: the guided tests and calibrations against a running printhor
 //! - [settings]: the runtime settings script (G-code + `M500`)
 //! - [image]: ELF → BIN / UF2, size report
+//! - [import]: the configuration of another firmware (Klipper's `printer.cfg`, Marlin's
+//!   `Configuration.h`), and its pins checked against the board
 //! - [footprint]: measured flash/RAM of builds, and the estimate of a configuration
 //! - [helper]: the protocol of the local build helper
 //! - [flash]: the flashing assistant steps
@@ -30,6 +32,7 @@ pub mod geometry;
 pub mod helper;
 pub mod i18n;
 pub mod image;
+pub mod import;
 pub mod layout;
 pub mod machine;
 pub mod prebuilt;

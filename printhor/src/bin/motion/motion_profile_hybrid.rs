@@ -591,24 +591,27 @@ fn blend_velocity(b: &[Real; 6], tau: Real) -> Real {
     b[0] + tau * (b[1] + tau * tau * (b[3] + tau * (b[4] + tau * b[5])))
 }
 
-/// Minimum velocity of the blend over `[0, 1]` (sampled)
-fn blend_min_velocity(b: &[Real; 6]) -> Real {
+/// `true` when no sample of the blend velocity at `τ_k = k/n` (`k = 0..=n`) is below `v_floor`:
+/// the sampled minimum is not below it. Stops at the first sample below it (a velocity reversal is
+/// usually found within the first ones), with the same decision as the minimum of all of them
+fn blend_samples_above(b: &[Real; 6], v_floor: Real) -> bool {
+    if !(b[0] >= v_floor) {
+        return false;
+    }
     let inv_n = Real::from_lit(BLEND_ADMISSIBILITY_SAMPLES, 0).recip();
-    let mut v_min = b[0];
     // τ_k = k/n is exact both multiplied and accumulated (n is a power of two)
     let mut tau = math::ZERO;
     for _ in 0..BLEND_ADMISSIBILITY_SAMPLES {
         tau += inv_n;
-        let v = blend_velocity(b, tau);
-        if v < v_min {
-            v_min = v;
+        if blend_velocity(b, tau) < v_floor {
+            return false;
         }
     }
-    v_min
+    true
 }
 
 /// `true` when the blend velocity never drops below `v_floor` on `[0, 1]` (sampled criterion of
-/// [`blend_min_velocity`]).
+/// [`blend_samples_above`]).
 ///
 /// Fast path: the velocity is a quintic, and by the convex-hull property of its Bernstein
 /// (Bézier) form it is bounded below by its smallest control point. With `b_2 == 0` the control
@@ -622,7 +625,7 @@ fn blend_velocity_above(b: &[Real; 6], v_floor: Real) -> bool {
     let c4 = b[0] + b[1] * math::FOUR * math::FIFTH + b[3] * math::FOUR * math::TENTH + b[4] * math::FIFTH;
     let c5 = b[0] + b[1] + b[3] + b[4] + b[5];
     let c_min = b[0].min(c1).min(c2).min(c3).min(c4).min(c5);
-    c_min >= v_floor || blend_min_velocity(b) >= v_floor
+    c_min >= v_floor || blend_samples_above(b, v_floor)
 }
 
 /// Duration and velocity coefficients of the polynomial blend, or `None` when no positive
@@ -1272,6 +1275,7 @@ impl core::fmt::Debug for HybridMotionProfile {
 #[cfg(test)]
 pub mod test {
     use super::{JerkShape, ProfileKind};
+    use super::{BLEND_ADMISSIBILITY_SAMPLES, blend_coefficients, blend_samples_above, blend_velocity, rel_tol};
     use crate::{hwa, motion, processing};
     use hwa::math;
     use math::Real;
@@ -1800,5 +1804,52 @@ pub mod test {
             Real::from_f32(5.0), Real::from_f32(5.0), &c, JerkShape::Smooth,
         ).unwrap();
         assert!(p.end_time() < Real::from_f32(5.0), "{:?}", p);
+    }
+
+    /// The sampled admissibility check stops at the first sample below the floor: the same decision
+    /// as the minimum of every sample (the criterion it replaced), velocity reversals or not
+    #[test]
+    fn test_blend_samples_early_exit_is_exact() {
+        fn min_of_samples(b: &[Real; 6]) -> Real {
+            let inv_n = Real::from_lit(BLEND_ADMISSIBILITY_SAMPLES, 0).recip();
+            let mut v_min = b[0];
+            let mut tau = math::ZERO;
+            for _ in 0..BLEND_ADMISSIBILITY_SAMPLES {
+                tau += inv_n;
+                let v = blend_velocity(b, tau);
+                if v < v_min {
+                    v_min = v;
+                }
+            }
+            v_min
+        }
+        let mut seed: u64 = 0x9E3779B97F4A7C15;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut above, mut below) = (0, 0);
+        for _ in 0..20000 {
+            let s = 0.01 + 30.0 * rnd() * rnd();
+            let v_i = 200.0 * rnd() * rnd();
+            let v_o = 200.0 * rnd() * rnd();
+            let a_i = 4000.0 * (rnd() - 0.5) * rnd();
+            let a_o = 4000.0 * (rnd() - 0.5) * rnd();
+            let r = |x: f64| Real::from_f32(x as f32);
+            let Some((_, b)) = blend_coefficients(r(s), r(v_i), r(v_o), r(a_i), r(a_o)) else {
+                continue;
+            };
+            let floor = -((r(v_i) + r(v_o)) * rel_tol());
+            let expected = min_of_samples(&b) >= floor;
+            assert_eq!(blend_samples_above(&b, floor), expected, "{:?}", (s, v_i, v_o, a_i, a_o));
+            match expected {
+                true => above += 1,
+                false => below += 1,
+            }
+        }
+        // Both outcomes are exercised
+        assert!(above > 1000 && below > 1000, "{} {}", above, below);
     }
 }

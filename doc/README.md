@@ -43,7 +43,8 @@ and the status of each feature are in the [root README](../README.md).
 
 ## The motion and the heaters
 
-* [Coordinate system](COORDINATE_SYSTEM.md): the axes, the logical, native and motor frames, how
+* [Coordinate system](COORDINATE_SYSTEM.md): the axes (Y on a moving bed printer, and how to tell
+  an inverted motor from an end-stop on the other side), the logical, native and motor frames, how
   the homing ties the G-code coordinates to the end-stops (offset to origin, world size, `M206`,
   `M851`), the units convention of the parameters (`_WU` World Units, `_FU` Frame Units), the
   world center and the soft end-stops, with a worked example.

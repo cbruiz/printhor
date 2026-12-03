@@ -873,6 +873,31 @@ mod tests {
     use super::*;
     use crate::catalog::ParamValue;
 
+    /// The SKR Mini E3 has no debug probe attached in use: its default builds (the board alone, and
+    /// each purpose with its defaults) must not compile defmt in (flash, and RTT for nobody)
+    #[test]
+    fn skr_mini_e3_defaults_build_without_defmt() {
+        let catalog = real_catalog();
+        let board = catalog.board("skr_mini_e3_v3").expect("the SKR Mini E3 V3 in the catalog");
+        let mut specs = vec![BuildSpec::new(&board.id, &board.profiles[0].id)];
+        for purpose in Purpose::ALL {
+            let mut spec = BuildSpec::new(&board.id, &board.profiles[0].id);
+            spec.set_purpose(&catalog, purpose);
+            specs.push(spec);
+        }
+        for spec in specs {
+            let resolved = spec.resolve(&catalog).expect("resolves");
+            assert!(!resolved.features.has(FIRMWARE_CRATE, "with-defmt"), "{:?}: with-defmt", spec.purpose);
+            assert!(
+                !resolved.cargo_args().iter().any(|a| a.contains("defmt")),
+                "{:?}: {:?}",
+                spec.purpose,
+                resolved.cargo_args()
+            );
+            assert!(!resolved.env().unwrap_or_default().contains_key("DEFMT_LOG"), "{:?}: DEFMT_LOG", spec.purpose);
+        }
+    }
+
     fn real_catalog() -> Catalog {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../catalog/catalog.json");
         Catalog::from_json(&std::fs::read_to_string(path).expect("catalog.json")).expect("a valid catalog")
@@ -1235,6 +1260,56 @@ mod visibility_tests {
             sd.set_feature(&catalog, "with-sd-card", true);
             let r = sd.resolve(&catalog).unwrap();
             assert!(r.has_feature("with-spi") && r.has_feature("sd-card-uses-spi") && !r.has_feature("with-print-job"), "{board}");
+        }
+    }
+
+    /// The MKS Robin Nano V1.2: the settings in its AT24C16 (`with-eeprom`, a default) and its USB
+    /// port (the CH340 on USART3) as the serial port 1 (the default) or as the serial USB, not both
+    #[test]
+    fn the_robin_nano_v1_2_builds_the_eeprom_and_the_serial_usb() {
+        let catalog = catalog();
+        let errors = |spec: &BuildSpec| -> Vec<String> {
+            crate::validate::validate(&catalog, spec)
+                .into_iter()
+                .filter(|i| i.severity == crate::validate::Severity::Error)
+                .map(|i| i.code.to_string())
+                .collect()
+        };
+        for profile in ["mks_robin_nano_v1_2", "mks_robin_nano_v1_2_fdm"] {
+            let mut spec = BuildSpec::new("mks_robin_nano_v1_2", profile);
+            let r = spec.resolve(&catalog).unwrap();
+            assert!(r.has_feature("with-eeprom") && r.is_profile_default("with-eeprom"), "{profile}");
+            assert!(r.has_feature("with-serial-port-1") && !r.has_feature("with-serial-usb"), "{profile}");
+            assert!(errors(&spec).is_empty(), "{profile}: {:?}", errors(&spec));
+            // The serial USB with the serial port 1: the same port
+            spec.set_feature(&catalog, "with-serial-usb", true);
+            assert!(errors(&spec).contains(&"board-conflict".to_string()), "{profile}");
+            // In its place: it builds
+            spec.set_feature(&catalog, "with-serial-port-1", false);
+            let r = spec.resolve(&catalog).unwrap();
+            assert!(r.has_feature("with-serial-usb") && !r.has_feature("with-serial-port-1"), "{profile}");
+            assert!(errors(&spec).is_empty(), "{profile}: {:?}", errors(&spec));
+            assert!(r.cargo_args().join(" ").contains("with-serial-usb"), "{profile}");
+        }
+    }
+
+    /// `with-ps-on-default-on`: a default of every board, which can be turned off
+    #[test]
+    fn the_power_supply_is_on_at_boot_by_default_on_every_board() {
+        let catalog = catalog();
+        const FEATURE: &str = "with-ps-on-default-on";
+        for board in &catalog.boards {
+            for profile in &board.profiles {
+                let mut spec = BuildSpec::new(&board.id, &profile.id);
+                let r = spec.resolve(&catalog).unwrap();
+                assert!(r.has_feature(FEATURE), "{} {}: on by default", board.id, profile.id);
+                assert!(r.is_profile_default(FEATURE), "{} {}: a default, not required", board.id, profile.id);
+                // It can be turned off: then not in the build
+                spec.set_feature(&catalog, FEATURE, false);
+                let r = spec.resolve(&catalog).unwrap();
+                assert!(!r.has_feature(FEATURE), "{} {}: off", board.id, profile.id);
+                assert!(!r.cargo_args().join(" ").contains(FEATURE), "{} {}", board.id, profile.id);
+            }
         }
     }
 

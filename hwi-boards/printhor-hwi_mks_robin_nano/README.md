@@ -31,22 +31,30 @@ probe-rs download --chip STM32F407VETx --chip-erase --binary-format bin --base-a
 
 The board boots without an SD card: the card is mounted later on demand (`M21`).
 
-### Binary image production (standard with defmt)
+### Binary image production
 
 The `firmware.bin` file, ready to be copied to the SD card, can be produced with the following command line:
 
 ```shell
-DEFMT_LOG=info cargo objcopy --release --no-default-features --features mks_robin_nano_base --target thumbv7em-none-eabihf --bin printhor -- -O binary firmware.bin
+cargo objcopy --profile release-opt --no-default-features --features mks_robin_nano_base --target thumbv7em-none-eabihf --bin printhor -- -O binary firmware.bin
 ```
 
-The firmware size is about 236kB as of now with these settings.
+`release-opt` is the profile of the published firmwares (optimized for size, without debug assertions nor overflow
+checks); `--release` keeps them. Sizes as of 0.1.0 (`firmware.bin`, of the 464 KB of flash behind the bootloader; RAM:
+static data, of 128 KB):
+
+| Build                                            | `release-opt` | `--release` | RAM     |
+|--------------------------------------------------|---------------|-------------|---------|
+| `mks_robin_nano_base` (X/Y motion, no heaters)   | 170.0 KB      | 182.5 KB    | 23.8 KB |
+| `mks_robin_nano_fdm` (FDM printer, below)        | 213.5 KB      | 226.5 KB    | 29.8 KB |
+| `mks_robin_nano_base` + `with-defmt` (logs)      | -             | 242.9 KB    | 24.9 KB |
 
 ### FDM printer
 
 The `mks_robin_nano_fdm` profile enables the hot-end, the hot-bed and the fans:
 
 ```shell
-DEFMT_LOG=info cargo objcopy --release --no-default-features --features mks_robin_nano_fdm --target thumbv7em-none-eabihf --bin printhor -- -O binary firmware.bin
+cargo objcopy --profile release-opt --no-default-features --features mks_robin_nano_fdm --target thumbv7em-none-eabihf --bin printhor -- -O binary firmware.bin
 ```
 
 Wiring (from the MKS Robin Nano V3.1 pinout):
@@ -126,8 +134,8 @@ Other functions:
 
 ### Settings persistence (EEPROM)
 
-With the `with-eeprom` feature (enabled in the `mks_robin_nano` and `mks_robin_nano_fdm` profiles),
-the on-board 24C32 (4KB) EEPROM stores the settings:
+With the `with-eeprom` feature (not in the profiles: add it to the features), the on-board 24C32
+(4KB) EEPROM stores the settings:
 
 | Function   | Pin | Peripheral                                 |
 |------------|-----|--------------------------------------------|
@@ -136,37 +144,70 @@ the on-board 24C32 (4KB) EEPROM stores the settings:
 
 SPI3 (SD card) RX uses DMA1 stream 2, so that stream 0 is free for I2C1.
 
-`M500` stores the steps per unit (`M92`), max feed rates (`M203`), max accelerations (`M201`),
-jerk, `M204`, home offsets (`M206`), firmware retraction (`M207`/`M208`), the PID constants
-(`M301`/`M304`) and the cold extrusion settings (`M302`). They are restored at boot and with `M501`.
-`M502` restores the defaults (in memory: `M500` stores them).
-
-### Minimal-size binary image production
-
-```shell
-DEFMT_LOG=off RUST_BACKTRACE=0 cargo objcopy --profile release-opt --no-default-features --features mks_robin_nano_base --target thumbv7em-none-eabihf --bin printhor -- -O binary firmware.bin
-```
-
-The firmware size is about 195kB as of now with these settings.
+`M500` stores the steps per unit (`M92`), max feed rates (`M203`), max accelerations (`M201`), the
+starting accelerations (`M204`), the corner speed change (`M205`), the S-curve jerk (`M800`), home
+offsets (`M206`), firmware retraction (`M207`/`M208`), the PID constants (`M301`/`M304`), the cold
+extrusion settings (`M302`) and, when built in, the probe offset (`M851`), the motor currents
+(`M907`), pressure advance (`M900`), input shaping (`M593`) and volumetric extrusion (`M200`). They
+are restored at boot and with `M501`. `M502` restores the defaults (in memory: `M500` stores them).
 
 ### Run with a J-Link/SWD probe
 
+The runner (`probe-rs`, selected by the `board` cfg) flashes behind the bootloader, at `0x0800C000`. The logs (defmt
+over RTT) need the `with-defmt` feature; `DEFMT_LOG` sets their level:
+
 ```shell
-DEFMT_LOG=info RUST_BACKTRACE=1 RUSTFLAGS='--cfg board="mks_robin_nano"' cargo run --release --no-default-features --features mks_robin_nano_base --target thumbv7em-none-eabihf --bin printhor
+DEFMT_LOG=info RUST_BACKTRACE=1 RUSTFLAGS='--cfg board="mks_robin_nano"' cargo run --release --no-default-features --features mks_robin_nano_base,with-defmt --target thumbv7em-none-eabihf --bin printhor
 ```
 
 
 ## MKS Robin Nano V1.2
 
 STM32F103VET6: Cortex-M3 at 72 MHz **without FPU** (the motion math is soft-float, as on the SKR Mini E3), 512 KB of flash,
-64 KB of RAM. Target `thumbv7m-none-eabi`:
+64 KB of RAM. Target `thumbv7m-none-eabi`. The clock is set up as Marlin and Klipper do: the 8 MHz crystal (HSE, not
+bypass), PLL ×9 to 72 MHz (the maximum of the F103), APB1 36 MHz, APB2 72 MHz, ADC 12 MHz, the flash at 2 wait states with
+its prefetch buffer, the HSI left on:
 
 ```shell
 rustup target add thumbv7m-none-eabi
 cargo build --profile release-opt --no-default-features --features mks_robin_nano_v1_2_fdm --target thumbv7m-none-eabi --bin printhor
 ```
 
+Sizes as of 0.1.0 (`mks_robin_nano_v1_2_fdm`, of the 484 KB of flash behind the bootloader): 180.3 KB with `release-opt`,
+190.1 KB with `--release`; 23.1 KB of static RAM, of 64 KB. The Sapphire Pro build below (Core-XY, BLTouch, Trinamic):
+215 KB of flash, 25 KB of RAM.
+
 Status: **Incubation**: it builds for FDM, CNC and laser, untested on a board yet.
+
+### Defaults: a Two Trees Sapphire Pro
+
+The defaults of the board are those of the machine it is in, a Two Trees Sapphire Pro, as its Klipper configuration
+(`printer.cfg`): Core-XY, 235 mm on every axis, Y homing to the back, a BLTouch homing Z, the drivers on the WiFi
+header (below). Every one is a build-time parameter: `firmwares/SapphirePro-mks_robin_nano_v1_2.conf` builds it
+(`tools/cicd_build_firmware.sh`), and Printhor Studio imports the `printer.cfg` onto this board with no pin to change.
+
+| Setting                         | Value                                                                  |
+|---------------------------------|------------------------------------------------------------------------|
+| Full steps per mm (X, Y, Z, E)  | 5, 5, 100, 25.01 (GT2 and 20T pulleys, a 2 mm lead screw, a 50:17 geared extruder) |
+| Micro-steps                     | 16 on every axis, interpolated to 256 by the drivers; 8 standalone (MS1, MS2 low) |
+| Top speed / acceleration        | X, Y 130 mm/s, 2500 mm/s²; Z 10 mm/s, 80 mm/s²; E 35 mm/s, 665 mm/s²    |
+| Homing speed                    | X, Y 75 mm/s; Z 5 mm/s                                                 |
+| Directions                      | X, Y and Z inverted (`INVERT_X_DIR`, ...), E not                       |
+| End-stops                       | X and Y triggered low (`X_ENDSTOP_INVERTED`, `Y_ENDSTOP_INVERTED`); the BLTouch high |
+| Probe offset / Z probe point    | (-30, -10, -1.864) mm / (82, 112)                                      |
+| Corner speed change             | 8 mm/s (Klipper's `square_corner_velocity`)                            |
+| Run current (X, Y, Z, E)        | 700, 700, 700, 400 mA; no hold current reduction (`TRINAMIC_HOLD_MULTIPLIER` 1) |
+| PID hot-end / bed               | 13.284, 0.447, 98.636 / 69.370, 1.253, 959.913 (Klipper's, `M301`/`M304` units) |
+| Hot-bed max temperature         | 130 °C                                                                 |
+
+The thermistor pull-ups of the board are 4.7 kΩ to +3V3 (R56 TH1, R55 TB, R57 TH2; then 100 Ω in series to the pin and
+10 µF to ground: schematic and BOM of the V1.2_004), the defaults of `HOT_END_THERM_PULL_UP_RESISTANCE` and
+`HOT_BED_THERM_PULL_UP_RESISTANCE`. The `.conf` of the Sapphire Pro keeps the hot-end at 2 kΩ, Klipper's
+`pullup_resistor` in its printer.cfg: only right if its thermistor is not a 100K 3950. Check it with `M105` at room
+temperature before heating (it must read about the ambient temperature; a 100K 3950 on the board's 4.7 kΩ read with
+2 kΩ shows ~46 °C at 25 °C, and a 200 °C target heats it to ~156 °C: then remove that line of the `.conf`). Klipper's
+128 micro-steps (X, Y) are too many for the 40 kHz step clock: at 130 mm/s a Core-XY motor would step at 117 kHz.
+`M500` keeps the changes in the EEPROM of the board (`with-eeprom`).
 
 ### Flash layout (MKS bootloader)
 
@@ -189,20 +230,31 @@ The `without-bootloader` feature of printhor links it at `0x08000000` instead (i
 | Y STEP / DIR / EN           | PE0 / PB9 / PE1                      |
 | Z STEP / DIR / EN           | PB5 / PB4 / PB8                      |
 | E0 STEP / DIR / EN          | PD6 / PD3 / PB3                      |
-| End-stops X / Y / Z- / Z+   | PA15 / PA12 / PA11 / PC4 (E)         |
+| End-stops X / Y / Z- / Z+   | PA15 / PA12 / PA11 / PC4 (E): pulled up, but Z+ pulled down |
 | Hot-end heater (HEATER1)    | PC3: no timer, a software PWM (10 Hz)|
 | Hot-bed heater              | PA0 (TIM5_CH1)                       |
 | Layer fan (FAN, Marlin's FAN0) | PB1 (TIM3_CH4)                    |
-| Extra fan or coolant (HEATER2, Marlin's FAN1) | PB0 (TIM3_CH3): one or the other |
+| Hot-end fan (the extra fan) or coolant (HEATER2, Marlin's FAN1) | PB0 (TIM3_CH3): one or the other |
 | Thermistors TH1 / TB1       | PC1 / PC0 (ADC1)                     |
 | BLTouch servo / laser TTL   | PA8 (TIM1_CH1): one or the other     |
 | PS-ON (MKS PWC, PW_OFF)     | PB2                                  |
-| Serial port 1 (USB, CH340)  | USART3: PB10 TX, PB11 RX             |
+| USB port (CH340): serial port 1 or serial USB | USART3: PB10 TX, PB11 RX: `with-serial-port-1` or `with-serial-usb` |
+| EEPROM (AT24C16, U4, 2 KB)  | I2C1: PB6 SCL, PB7 SDA (4.7K pull-ups R17, R18), 100 kHz, DMA1 CH6 TX / CH7 RX: `with-eeprom` |
 | Serial port 2 (WiFi header) | USART1: PA9 TX, PA10 RX              |
 | SD card (micro SD slot)     | SDIO: CK PC12, CMD PD2, D0-D3 PC8-PC11 |
+| Display reset / backlight   | PC6 / PD13: held low (the display off) |
 
-JTAG is turned off at boot (SWD stays): PA15, PB3 and PB4 are JTAG pins after the reset. The end-stops read high when
-triggered (as on the V3.1): check them with `M119` before the first homing.
+JTAG is turned off at boot (SWD stays): PA15, PB3 and PB4 are JTAG pins after the reset. The X and Y end-stops of the
+Sapphire Pro pull the line low when triggered, and the BLTouch on Z- has an open-drain output: the inputs are pulled
+up. Check them with `M119` before the first homing (`X_ENDSTOP_INVERTED`, `Y_ENDSTOP_INVERTED` and
+`Z_ENDSTOP_INVERTED` change the level that triggers).
+
+The hot-end fan (PB0, `with-fan-extra-1`, in `mks_robin_nano_v1_2_fdm`) works as Klipper's `heater_fan` and Marlin's
+`E0_AUTO_FAN`: it runs while the hot-end heats (a target) or is at or above `HOT_END_FAN_TEMP` (50 °C), at
+`HOT_END_FAN_POWER` (100 %), and at full power on a fault or `M112`. `M106 P1` can raise it, not lower it.
+
+The touch screen (FSMC) is not driven: printhor holds it in reset with its backlight off (PC6 and PD13 low), as the
+`static_digital_output` of the Sapphire Pro's Klipper configuration.
 
 ### SD card (SDIO)
 
@@ -216,25 +268,30 @@ hardware flow control broken (errata ES0340), so the FIFO is filled and drained 
 The card is identified at 400 kHz on the first access (`M21`, a print job) and again when it is replaced. FAT volumes
 as on the other boards.
 
-### TMC2209 in UART mode (`with-trinamic`)
+### TMC2208 / TMC2209 in UART mode (`with-trinamic`)
 
 The driver sockets of the V1.2 have no UART line (the drivers run standalone, their microsteps set by the jumpers under
-the sockets). For `with-trinamic`, the PDN_UART pin of each TMC2209 is wired to a free pin of the board; printhor talks to
-each one on its own wire (single-wire software UART at 9600 baud, `TRINAMIC_UART_BAUD_RATE`, every driver at address 0),
-as on the V3.1:
+the sockets). For `with-trinamic`, the PDN_UART pin of each driver is wired to the WiFi header, as the Two Trees
+Sapphire Pro does; printhor talks to each one on its own wire (single-wire software UART at 9600 baud,
+`TRINAMIC_UART_BAUD_RATE`, every driver at address 0: MS1 and MS2 low, no jumpers):
 
-| Driver | Pin  | Where on the board                       |
-|--------|------|------------------------------------------|
-| X      | PA6  | E1 socket, STEP (E1 is not supported)    |
-| Y      | PA1  | E1 socket, DIR                           |
-| Z      | PA3  | E1 socket, EN                            |
-| E0     | PE6  | MT_DET2 header (Marlin's second runout)  |
+| Driver | Pin  | WiFi header                                     |
+|--------|------|-------------------------------------------------|
+| X      | PA10 | RX (USART1)                                     |
+| Y      | PA9  | TX (USART1)                                     |
+| Z      | PC7  | WIFI_IO1                                        |
+| E0     | PC13 | WIFI_IO0                                        |
 
-Marlin defines no TMC UART pins for this board: these are pins it only uses with a second extruder (the E1 socket and
-its runout sensor, MT_DET2), so MT_DET1 (PA4) stays the filament runout sensor. The TMC2209 is the only Trinamic driver
-supported. Other pins need a change in `board_stm32f1/mod.rs`.
+The serial port 2 (USART1) is on the same pins: `with-trinamic` and `with-serial-port-2` do not build together. PC13
+sinks 3 mA at most and switches slowly (it is in the backup domain): enough for a 9600 baud UART. TMC2208 and TMC2209
+take the same set-up (the registers printhor writes and reads back are the same; StallGuard, which only the TMC2209
+has, is not used). The run currents are set at boot (`TRINAMIC_RUN_CURRENT_MA`, `M907` at runtime). Other pins need a
+change in `board_stm32f1/mod.rs`.
 
-Not available (the build stops with a message): native USB (the USB port is a CH340 on serial port 1), SPI, EEPROM,
-I2C, and the parallel (FSMC) touch screen, which printhor does not drive. The second extruder (E1) is not supported yet.
-Marlin's SD detect (PD12), beeper (PC5), WiFi control pins (PC13, PC7, PA5) and SPI flash (SPI2, PB12-PB15) are not
-used.
+The USB port is a CH340 on USART3, not the native USB of the MCU (its pins, PA11 and PA12, are end-stops here): as the
+serial port 1 (`with-serial-port-1`, the default) or under the name of the USB port (`with-serial-usb`, at
+`SERIAL_USB_BAUD_RATE`), one or the other. The settings (`M500`) go to the AT24C16 of the board, as Marlin's I2C EEPROM.
+
+Not available (the build stops with a message): SPI, I2C for other devices (`with-i2c`), and the parallel (FSMC) touch
+screen, which printhor does not drive. The second extruder (E1) is not supported yet.
+Marlin's SD detect (PD12), beeper (PC5), the WiFi reset (PA5) and SPI flash (SPI2, PB12-PB15) are not used.

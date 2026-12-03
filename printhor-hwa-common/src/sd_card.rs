@@ -112,7 +112,9 @@ pub enum Entry {
 struct RefCounts {
     ref_count: u8,
     parent_idx: u8,
-    entry_name: alloc::string::String,
+    /// The short (8.3) name of the entry; empty for the root directory. No heap: a small heap
+    /// could not hold it (a failed allocation panics)
+    entry_name: ShortName,
 }
 
 impl RefCounts {
@@ -120,14 +122,22 @@ impl RefCounts {
         Self {
             ref_count: 0,
             parent_idx: 0,
-            entry_name: alloc::string::String::new(),
+            entry_name: ShortName::new(),
         }
     }
-    const fn new(parent_idx: u8, entry_name: alloc::string::String) -> Self {
+    /// `entry_name`: a short name (at most 12 bytes, else truncated: never empty, which is the
+    /// root's)
+    fn new(parent_idx: u8, entry_name: &str) -> Self {
+        let mut name = ShortName::new();
+        for c in entry_name.chars() {
+            if name.push(c).is_err() {
+                break;
+            }
+        }
         Self {
             ref_count: 1,
             parent_idx,
-            entry_name,
+            entry_name: name,
         }
     }
 }
@@ -147,6 +157,9 @@ pub struct SDStateManager<
     partition: usize,
     /// Why the volume could not be opened (empty when it is, or was not tried yet)
     mount_error: heapless::String<MOUNT_ERROR_LEN>,
+    /// An access to the card failed while the volume was open: the card may have been taken out
+    /// or replaced, so the volume is opened again as soon as nothing is open on it
+    stale: bool,
     opened_entries: heapless::Vec<Option<Entry>, MAX_OPENED_ENTRIES>,
     opened_entries_ref_counts: heapless::Vec<RefCounts, MAX_OPENED_ENTRIES>,
 }
@@ -172,6 +185,7 @@ where
             vol: None,
             partition,
             mount_error: heapless::String::new(),
+            stale: false,
             opened_entries: opened_dirs,
             opened_entries_ref_counts: opened_dirs_ref_counts,
         };
@@ -182,8 +196,9 @@ where
 
     /// Opens the volume when it is not open yet: the card is initialized again (it may have been
     /// inserted or replaced after the start). On failure, [Self::mount_error] tells why.
+    /// A volume made stale by a failed access (see [Self::recover]) is opened again first.
     pub async fn mount(&mut self) -> Result<(), SDCardError> {
-        if self.vol.is_some() {
+        if self.vol.is_some() && !self.recover() {
             return Ok(());
         }
         self.mgr.device(|d| d.reset_card());
@@ -196,6 +211,8 @@ where
             Ok(vol) => {
                 hwa::info!("[sd_card] Volume {} opened", self.partition);
                 self.vol = Some(vol);
+                self.stale = false;
+                let _ = self.mgr.device(|d| d.take_fault());
                 Ok(())
             }
             Err(_e) => {
@@ -207,6 +224,55 @@ where
         }
     }
 
+    /// After a failed access to the card (it may have been taken out, or replaced by another one):
+    /// closes the volume when nothing is open on it, so that the next [Self::mount] initializes the
+    /// card and opens it again. While entries are open (e.g. the file of a print job, which then
+    /// fails), the volume is kept stale until they are closed. Returns whether it was closed.
+    pub fn recover(&mut self) -> bool {
+        if self.mgr.device(|d| d.take_fault()) {
+            self.stale = true;
+        }
+        match self.vol {
+            Some(vol) if self.stale && self.opened_entries_count() == 0 => {
+                hwa::warn!("[sd_card] Card access failed: the volume is opened again");
+                // Only the state kept in memory: the card is not accessed
+                let _ = self.mgr.close_volume(vol);
+                self.vol = None;
+                self.stale = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Initializes the card and opens the volume again (M21), as after a card change. Refused
+    /// while entries are open.
+    pub async fn remount(&mut self) -> Result<(), SDCardError> {
+        self.unmount()?;
+        self.mount().await
+    }
+
+    /// Runs `op` on the volume (mounted first if needed), with the device retained. When the card
+    /// fails (taken out and inserted again, or replaced) and nothing else is open on it, the card
+    /// is initialized and the volume opened again, and `op` is retried once.
+    pub async fn run<T>(
+        &mut self,
+        mut op: impl FnMut(&mut Self) -> Result<T, SDCardError>,
+    ) -> Result<T, SDCardError> {
+        let mut retry = true;
+        loop {
+            let _ = self.mount().await;
+            let _ = self.retain_device().await;
+            let result = op(self);
+            let _ = self.release_device();
+            if result.is_err() && retry && self.recover() {
+                retry = false;
+                continue;
+            }
+            return result;
+        }
+    }
+
     /// Closes the volume (M22: the card can then be removed). Refused while entries are open.
     pub fn unmount(&mut self) -> Result<(), SDCardError> {
         match self.vol {
@@ -215,6 +281,7 @@ where
             Some(vol) => {
                 let result = self.mgr.close_volume(vol).map_err(|_| SDCardError::InternalError);
                 self.vol = None;
+                self.stale = false;
                 self.mount_error.clear();
                 result
             }
@@ -372,7 +439,7 @@ where
                                 self.opened_entries[new_idx as usize] =
                                     Some(Entry::Directory(directory));
                                 self.opened_entries_ref_counts[new_idx as usize] =
-                                    RefCounts::new(new_idx, alloc::string::String::new());
+                                    RefCounts::new(new_idx, "");
                                 Ok(EntryRef(new_idx))
                             } else {
                                 let _ = self.mgr.close_dir(directory);
@@ -440,10 +507,7 @@ where
                                             self.opened_entries[new_idx as usize] =
                                                 Some(Entry::Directory(directory));
                                             self.opened_entries_ref_counts[new_idx as usize] =
-                                                RefCounts::new(
-                                                    parent_ref.0,
-                                                    alloc::string::String::from(entry_name),
-                                                );
+                                                RefCounts::new(parent_ref.0, entry_name);
                                             Ok(EntryRef(new_idx))
                                         } else {
                                             let _ = self.mgr.close_dir(directory);
@@ -465,10 +529,7 @@ where
                                             self.opened_entries[new_idx as usize] =
                                                 Some(Entry::File(file));
                                             self.opened_entries_ref_counts[new_idx as usize] =
-                                                RefCounts::new(
-                                                    parent_ref.0,
-                                                    alloc::string::String::from(entry_name),
-                                                );
+                                                RefCounts::new(parent_ref.0, entry_name);
                                             Ok(EntryRef(new_idx))
                                         } else {
                                             let _ = self.mgr.close_file(file);
@@ -683,7 +744,7 @@ where
             Ok(file) => {
                 self.opened_entries[new_idx] = Some(Entry::File(file));
                 self.opened_entries_ref_counts[new_idx] =
-                    RefCounts::new(parent.0, alloc::string::String::from(name));
+                    RefCounts::new(parent.0, name);
                 if let Err(entry) = path_stack.push(EntryRef(new_idx as u8)) {
                     self.close_entry(entry);
                     self.release_path(&mut path_stack);

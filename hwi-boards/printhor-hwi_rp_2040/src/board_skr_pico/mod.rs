@@ -286,6 +286,9 @@ impl HwiContract for Contract {
             #[const_env::env_item("HOT_END_THERM_NOMINAL_RESISTANCE")]
             const HOT_END_THERM_NOMINAL_RESISTANCE: f32 = 100000.0;
 
+            /// The pull-up of TH0 on the board: R25, 4.7 kΩ to ADC_VREF (schematic of the BTT SKR Pico
+            /// V1.0; R59 and R26, 2.37 kΩ, in series to GPIO27, C29, 0.1 µF, to ground and a BAV99
+            /// clamp). Not the internal pull-up of the MCU: an analog input has none
             #[const_env::env_item("HOT_END_THERM_PULL_UP_RESISTANCE")]
             const HOT_END_THERM_PULL_UP_RESISTANCE: f32 = 4700.0;
         }
@@ -307,6 +310,8 @@ impl HwiContract for Contract {
             #[const_env::env_item("HOT_BED_THERM_NOMINAL_RESISTANCE")]
             const HOT_BED_THERM_NOMINAL_RESISTANCE: f32 = 100000.0;
 
+            /// The pull-up of THB on the board: R11, 4.7 kΩ to ADC_VREF (schematic of the BTT SKR Pico
+            /// V1.0; R58 and R12, 2.37 kΩ, in series to GPIO26, C24, 0.1 µF, to ground)
             #[const_env::env_item("HOT_BED_THERM_PULL_UP_RESISTANCE")]
             const HOT_BED_THERM_PULL_UP_RESISTANCE: f32 = 4700.0;
         }

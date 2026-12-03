@@ -11,7 +11,10 @@ pub use gcode_processor::LineBuf;
 #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
 pub(crate) use gcode_processor::M105_CAPACITY;
 #[cfg(feature = "with-fan-extra-1")]
-pub use gcode_processor::FAN_EXTRA1_MANUAL_POWER;
+pub use gcode_processor::{fan_extra1_power, FAN_EXTRA1_AUTO_POWER, FAN_EXTRA1_MANUAL_POWER};
+/// The drivers wait it after the power on at boot (see `task_trinamic`)
+#[cfg(all(feature = "with-ps-on", feature = "with-ps-on-default-on", feature = "with-motion", feature = "with-trinamic"))]
+pub(crate) use gcode_processor::PSU_POWERUP_DELAY_MS;
 
 pub use gcode_multiplexed_io::{GCodeMultiplexedInputStream, InputEvent};
 #[cfg(any(

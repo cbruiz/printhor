@@ -31,6 +31,8 @@ struct RamDisk {
     /// Number of `reset_card` calls
     resets: Arc<AtomicUsize>,
     bad_block: u32,
+    /// An access failed since the last `take_fault`
+    fault: core::cell::Cell<bool>,
     retained: Arc<AtomicUsize>,
     released: Arc<AtomicUsize>,
 }
@@ -40,6 +42,7 @@ impl BlockDevice for RamDisk {
 
     fn read(&self, blocks: &mut [Block], start_block_idx: BlockIdx) -> Result<(), Self::Error> {
         if !self.present.load(Ordering::SeqCst) {
+            self.fault.set(true);
             return Err(SDCardError::NotFound);
         }
         for (i, b) in blocks.iter_mut().enumerate() {
@@ -58,6 +61,7 @@ impl BlockDevice for RamDisk {
 
     fn write(&self, blocks: &[Block], start_block_idx: BlockIdx) -> Result<(), Self::Error> {
         if !self.present.load(Ordering::SeqCst) {
+            self.fault.set(true);
             return Err(SDCardError::NotFound);
         }
         let mut disk = self.blocks.borrow_mut();
@@ -91,6 +95,10 @@ impl hwa::traits::AsyncSDBlockDevice for RamDisk {
 
     fn reset_card(&mut self) {
         self.resets.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn take_fault(&mut self) -> bool {
+        self.fault.replace(false)
     }
 }
 
@@ -173,6 +181,7 @@ fn disk(with_mbr: bool) -> RamDisk {
         present: Arc::new(core::sync::atomic::AtomicBool::new(true)),
         resets: Arc::new(AtomicUsize::new(0)),
         bad_block: cluster_block(6),
+        fault: core::cell::Cell::new(false),
         retained: Arc::new(AtomicUsize::new(0)),
         released: Arc::new(AtomicUsize::new(0)),
     }
@@ -418,6 +427,69 @@ async fn the_volume_is_mounted_on_demand_and_reports_why_it_is_not() {
     // An unsupported format tells it (no MBR)
     let blank: SDStateManager<_, 4, 4, 8> = SDStateManager::new(disk(false), 0).await;
     assert!(blank.mount_error().contains("MBR"), "{}", blank.mount_error());
+}
+
+/// A card taken out while mounted (and put back, or replaced): the failed access makes the volume
+/// stale; it is kept while entries are open on it, and opened again (the card initialized again)
+/// once they are closed. A failed operation is retried once on the volume opened again
+#[futures_test::test]
+async fn a_card_taken_out_and_back_is_mounted_again() {
+    crate::info!("Expecting Err: the card is taken out while the volume is open");
+    let d = disk(true);
+    let (present, resets) = (d.present.clone(), d.resets.clone());
+    let mut card: SDStateManager<_, 4, 4, 8> = SDStateManager::new(d, 0).await;
+    assert!(card.is_mounted());
+    let mounted = resets.load(Ordering::SeqCst);
+
+    // Nothing failed: nothing to recover, an operation runs once
+    assert!(!card.recover());
+    let mut stack = card.run(|c| c.open_file_path("/BENCHY.GCO")).await.unwrap();
+    assert_eq!(resets.load(Ordering::SeqCst), mounted);
+
+    // Taken out while a file is open (a print job): its reads fail, the volume is kept (stale)
+    present.store(false, Ordering::SeqCst);
+    let mut buffer = [0u8; 512];
+    let file = *stack.last().unwrap();
+    assert!(card.read(file, &mut buffer).is_err());
+    assert!(!card.recover() && card.is_mounted(), "kept while the file is open");
+    assert!(card.mount().await.is_ok(), "mount keeps it while the file is open");
+    assert_eq!(resets.load(Ordering::SeqCst), mounted);
+    card.release_path(&mut stack);
+    assert_eq!(total_refs(&card), 0);
+
+    // Still out: the operation fails (volume opened again, then the card is not found)
+    let failed = card.run(|c| c.open_file_path("/BENCHY.GCO")).await;
+    assert!(matches!(failed, Err(SDCardError::NoSuchVolume)), "{:?}", failed.err());
+    assert!(!card.is_mounted() && card.mount_error().contains("NotFound"), "{}", card.mount_error());
+    let after_out = resets.load(Ordering::SeqCst);
+    assert!(after_out > mounted, "the card is initialized again");
+
+    // Back: the next operation mounts it by itself and works
+    present.store(true, Ordering::SeqCst);
+    let mut stack = card.run(|c| c.open_file_path("/BENCHY.GCO")).await.unwrap();
+    assert!(card.is_mounted() && card.mount_error().is_empty());
+    assert_eq!(read_all(&mut card, *stack.last().unwrap()), BENCHY);
+    card.release_path(&mut stack);
+
+    // Out and back between two operations, with the volume open: the first access fails and the
+    // operation is retried once on the volume opened again
+    present.store(false, Ordering::SeqCst);
+    assert!(card.open_path("/GCODE").is_err());
+    present.store(true, Ordering::SeqCst);
+    let before = resets.load(Ordering::SeqCst);
+    let mut stack = card.run(|c| c.open_file_path("/GCODE/PART.GCO")).await.unwrap();
+    assert_eq!(resets.load(Ordering::SeqCst), before + 1, "opened again once");
+    assert_eq!(read_all(&mut card, *stack.last().unwrap()), PART);
+    card.release_path(&mut stack);
+
+    // M21 (remount): initializes the card again when nothing is open, refused otherwise
+    let before = resets.load(Ordering::SeqCst);
+    assert!(card.remount().await.is_ok());
+    assert_eq!(resets.load(Ordering::SeqCst), before + 1);
+    let mut stack = card.open_file_path("/BENCHY.GCO").unwrap();
+    assert!(matches!(card.remount().await, Err(SDCardError::Busy)));
+    card.release_path(&mut stack);
+    assert_eq!(total_refs(&card), 0);
 }
 
 #[test]

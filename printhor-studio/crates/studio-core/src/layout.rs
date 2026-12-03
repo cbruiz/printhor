@@ -97,7 +97,10 @@ const MIN_MAX: Option<(&str, &str)> = Some((crate::n!("min"), crate::n!("max")))
 const SIGNAL: Option<(&str, &str)> = Some((crate::n!("normal"), crate::n!("inverted")));
 const DIRECTION: Option<(&str, &str)> = Some((crate::n!("normal"), crate::n!("inverted")));
 const HEATERS: &[(&str, &str)] = &[("hot_end", crate::n!("Hot end")), ("hot_bed", crate::n!("Hot bed"))];
-const PORTS: &[(&str, &str)] = &[("port1", crate::n!("Serial port 1")), ("port2", crate::n!("Serial port 2"))];
+/// The USB port: its baud rate and buffer, where it is a USB to serial converter (the CH340 of the
+/// MKS Robin Nano V1.2)
+const PORTS: &[(&str, &str)] =
+    &[("port1", crate::n!("Serial port 1")), ("port2", crate::n!("Serial port 2")), ("usb", crate::n!("USB port"))];
 
 /// The id of the panel collecting the parameters no other panel lists
 pub const OTHER: &str = "other";
@@ -223,7 +226,7 @@ pub const PANELS: &[Panel] = &[
     Panel {
         id: "heaters",
         title: crate::n!("Heaters and thermistors"),
-        intro: crate::n!("The thermistor of each heater (beta model) and its voltage divider."),
+        intro: crate::n!("The thermistor of each heater (beta model) and its voltage divider, and the fan of the hot-end heat sink."),
         columns: Columns::Fixed(HEATERS),
         rows: &[
             Row::Cells {
@@ -257,7 +260,7 @@ pub const PANELS: &[Panel] = &[
                 notes: &[],
             },
         ],
-        scalars: &[],
+        scalars: &["HOT_END_FAN_TEMP", "HOT_END_FAN_POWER"],
     },
     Panel {
         id: "extrusion",
@@ -296,13 +299,17 @@ pub const PANELS: &[Panel] = &[
         rows: &[
             Row::Cells {
                 label: crate::n!("Baud rate"),
-                cells: &[("port1", "SERIAL_PORT1_BAUD_RATE"), ("port2", "SERIAL_PORT2_BAUD_RATE")],
+                cells: &[("port1", "SERIAL_PORT1_BAUD_RATE"), ("port2", "SERIAL_PORT2_BAUD_RATE"), ("usb", "SERIAL_USB_BAUD_RATE")],
                 choices: None,
                 notes: &[],
             },
             Row::Cells {
                 label: crate::n!("RX buffer"),
-                cells: &[("port1", "SERIAL_PORT1_RX_BUFFER_SIZE"), ("port2", "SERIAL_PORT2_RX_BUFFER_SIZE")],
+                cells: &[
+                    ("port1", "SERIAL_PORT1_RX_BUFFER_SIZE"),
+                    ("port2", "SERIAL_PORT2_RX_BUFFER_SIZE"),
+                    ("usb", "SERIAL_USB_RX_BUFFER_SIZE"),
+                ],
                 choices: None,
                 notes: &[],
             },

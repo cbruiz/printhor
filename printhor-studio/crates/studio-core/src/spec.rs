@@ -577,7 +577,7 @@ impl<'a> ResolvedSpec<'a> {
             match (&param.kind, value) {
                 (ParamKind::Scalar { ty }, ParamValue::Scalar(text)) => {
                     check_value(ty, name, text)?;
-                    env.insert(name.clone(), text.trim().to_string());
+                    env.insert(name.clone(), env_literal(ty, text));
                 }
                 (ParamKind::Vector { ty }, ParamValue::Vector(values)) => {
                     for (axis, text) in values {
@@ -593,10 +593,10 @@ impl<'a> ResolvedSpec<'a> {
                         if axis == "all" {
                             for axis in self.axes() {
                                 env.entry(format!("{}_{}", name, axis.to_uppercase()))
-                                    .or_insert_with(|| text.trim().to_string());
+                                    .or_insert_with(|| env_literal(ty, text));
                             }
                         } else {
-                            env.insert(var, text.trim().to_string());
+                            env.insert(var, env_literal(ty, text));
                         }
                     }
                 }
@@ -733,6 +733,19 @@ pub fn parse_number(text: &str) -> Option<f64> {
     cleaned.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+/// A value as the build reads it (`const_env` parses it as a literal of the type of the parameter): a
+/// number of a float type (`f32`, `f64`, `Real`) with its decimal point, `2000` as `2000.0`, which
+/// `const_env` would take as an integer and fail
+pub fn env_literal(ty: &str, text: &str) -> String {
+    let text = text.trim();
+    let float = matches!(ty.trim(), "f32" | "f64" | "Real");
+    let integer = {
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit() || c == '_')
+    };
+    if float && integer { format!("{text}.0") } else { text.to_string() }
+}
+
 /// Checks that a value fits the Rust type of a parameter
 pub fn check_value(ty: &str, name: &str, text: &str) -> Result<(), SpecError> {
     let invalid = |reason: String| SpecError::InvalidValue { name: name.to_string(), value: text.to_string(), reason };
@@ -823,6 +836,17 @@ pub(crate) mod tests {
     use super::*;
     use crate::catalog::*;
     use crate::cfg::CfgExpr;
+
+    /// The floats keep their decimal point: `const_env` reads `2000` as an integer
+    #[test]
+    fn float_parameters_are_exported_as_float_literals() {
+        assert_eq!(env_literal("f32", "2000"), "2000.0");
+        assert_eq!(env_literal("Real", "-30"), "-30.0");
+        assert_eq!(env_literal("f32", "25.01"), "25.01");
+        assert_eq!(env_literal("f32", "1e3"), "1e3");
+        assert_eq!(env_literal("u16", "700"), "700");
+        assert_eq!(env_literal("bool", "true"), "true");
+    }
 
     fn table(features: &[(&str, &[&str])], optional: &[&str]) -> CrateFeatures {
         CrateFeatures {
@@ -1154,7 +1178,8 @@ pub(crate) mod tests {
         let speed = r.vector("DEFAULT_MAX_SPEED_PS");
         assert_eq!((speed["x"], speed["y"]), (450.0, 500.0));
         let env = r.env().unwrap();
-        assert_eq!(env["DEFAULT_MAX_SPEED_PS_X"], "450");
+        // A float, with its decimal point (const_env reads `450` as an integer)
+        assert_eq!(env["DEFAULT_MAX_SPEED_PS_X"], "450.0");
         // The other axes with their default: the build does not depend on the checkout's
         assert_eq!(env["DEFAULT_MAX_SPEED_PS_Y"], "500.0");
         assert_eq!(env["STEP_PLANNER_CLOCK_FREQUENCY"], "50000");

@@ -14,6 +14,9 @@ pub mod test_hooks {
         trinamic_set_fault, trinamic_set_mute,
     };
     use crate::board::mocked_peripherals::{SERIAL_PIPE, SERIAL_PORT_1_CAPTURE};
+    /// Takes the simulated SD card out (`false`) or puts it back in (`true`)
+    #[cfg(feature = "with-sd-card")]
+    pub use crate::board::mocked_peripherals::sd_card_set_inserted;
 
     /// Feeds bytes to serial port 1, as if they were typed on the standard input.
     pub async fn serial_port_1_input(bytes: &[u8]) {

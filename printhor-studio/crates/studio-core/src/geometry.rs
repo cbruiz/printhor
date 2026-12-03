@@ -20,9 +20,10 @@
 //! **margin after the area**, how far an axis may travel towards a coordinate beyond the world size
 //! (the soft bounds, not used by the firmware yet).
 //!
-//! Coordinates are ENU (East, North, Up), right-handed, seen from the front of the machine: X+ to
-//! the right, Y+ away (to the back), Z+ up. So the travel minimum is on the left (X), at the front
-//! (Y) and at the bottom (Z).
+//! Coordinates are ENU (East, North, Up), right-handed, seen from the front of the machine, of the
+//! tool over the work: X+ to the right, Y+ towards the back of the bed, Z+ up. So the travel minimum
+//! is on the left (X), at the front edge of the bed (Y) and at the bottom (Z). On a moving bed
+//! printer Y+ brings the bed towards the front, and the Y minimum is the bed at the back.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

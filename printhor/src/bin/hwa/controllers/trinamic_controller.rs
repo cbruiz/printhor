@@ -137,6 +137,90 @@ fn chop_conf(micro_steps_pow_of_2: u32, intpol: bool, vsense: Option<bool>) -> t
     chop_conf
 }
 
+/// A register of a write sequence (see [RegWrites])
+#[derive(Clone, Copy)]
+enum Reg {
+    /// CHOPCONF: [RegWrites::chop]
+    Chop,
+    /// IHOLD_IRUN: [RegWrites::scales]
+    Scales,
+    /// TPOWERDOWN: the standstill delay [TMC_TPOWERDOWN]
+    PowerDown,
+    /// GCONF: [RegWrites::global]
+    Global,
+    /// GSTAT: the latched status flags cleared ([GSTAT_CLEAR_ALL])
+    ClearStatus,
+}
+
+/// The orders of the register writes (see [RegWrites])
+#[derive(Clone, Copy)]
+enum Sequence {
+    /// The configuration of a driver: the range and the current registers before GCONF (it
+    /// switches to the internal current reference, where the power-on IRUN, 31 or full scale,
+    /// would drive ~1.8 A RMS with 0.11 Ω until IHOLD_IRUN was written), then the latched status
+    /// flags (reset, drv_err) cleared: from now on, a reset reported by GSTAT means the
+    /// configuration is lost (see [TrinamicController::check])
+    Configure,
+    /// [Sequence::Configure] of a driver whose current is set by its VREF pin: no current registers
+    ConfigureVref,
+    /// A run current on a driver whose current is unknown (or set by its VREF pin until now): the
+    /// whole current configuration, with the internal current reference
+    Current,
+    /// A run current in the same range: the scales alone
+    Scales,
+    /// A run current in the higher range (lower currents): the range first, then the scales
+    RangeUp,
+    /// A run current in the lower range: the scales first, then the range
+    RangeDown,
+}
+
+impl Sequence {
+    /// The registers written, in order
+    fn registers(self) -> &'static [Reg] {
+        match self {
+            Sequence::Configure => &[Reg::Chop, Reg::Scales, Reg::PowerDown, Reg::Global, Reg::ClearStatus],
+            Sequence::ConfigureVref => &[Reg::Chop, Reg::Global, Reg::ClearStatus],
+            Sequence::Current => &[Reg::Chop, Reg::Scales, Reg::PowerDown, Reg::Global],
+            Sequence::Scales => &[Reg::Scales],
+            Sequence::RangeUp => &[Reg::Chop, Reg::Scales],
+            Sequence::RangeDown => &[Reg::Scales, Reg::Chop],
+        }
+    }
+}
+
+/// The register writes of a configuration: the values of the registers written and their order.
+/// The registers are written and read by address (see [TrinamicController::write_registers],
+/// [TrinamicController::read_raw]): the async code is not instantiated once per register type.
+/// Kept along the writes (in the future of the task: RAM), so it holds the few values that
+/// change (12 bytes), not a datagram (nor an address and value) per write
+struct RegWrites {
+    /// CHOPCONF
+    chop: u32,
+    /// IHOLD_IRUN
+    scales: u32,
+    /// The current reference of GCONF: internal (else the VREF pin)
+    internal_reference: bool,
+    sequence: Sequence,
+}
+
+impl RegWrites {
+    /// The `k`-th write: the address of the register and its value. `None` past the last one
+    fn get(&self, k: usize) -> Option<(tmc2209::reg::Address, u32)> {
+        use tmc2209::reg::Address;
+        Some(match self.sequence.registers().get(k)? {
+            Reg::Chop => (Address::CHOPCONF, self.chop),
+            Reg::Scales => (Address::IHOLD_IRUN, self.scales),
+            Reg::PowerDown => {
+                let mut power_down = tmc2209::reg::TPOWERDOWN::default();
+                power_down.set(TMC_TPOWERDOWN);
+                (Address::TPOWERDOWN, power_down.into())
+            }
+            Reg::Global => (Address::GCONF, g_conf(self.internal_reference).into()),
+            Reg::ClearStatus => (Address::GSTAT, GSTAT_CLEAR_ALL),
+        })
+    }
+}
+
 /// The run and standstill current scales (IHOLD_IRUN) of a run current
 fn ihold_irun(c: CurrentScale) -> tmc2209::reg::IHOLD_IRUN {
     let mut ihold_irun = tmc2209::reg::IHOLD_IRUN::default();
@@ -202,104 +286,34 @@ impl TrinamicController {
     pub async fn init(&mut self) -> Result<(), TrinamicError> {
         hwa::debug!("[TrinamicController] Init");
 
+        use hwa::traits::TrinamicUartTrait;
         let mut failed = hwa::CoordSel::empty();
-
-        // TODO: 1- Right now, [hwa::CoordSel] is still not feature based, but will be
-        // TODO: 2- Right now, stepper directions are hard-coded, but will be [cfg_env] conf based
 
         // 1. Get the micro_steps setting from shared config
         let micro_steps_setting = self.motion_config.get_micro_steps();
         // The run currents (`M907`, the defaults of the board)
-        #[allow(unused)]
         let currents = self.motion_config.get_motor_current_ma();
         // Unknown until each driver is configured
         self.applied = [None; 4];
 
-        #[cfg(feature = "with-x-axis")]
-        {
-            use hwa::traits::TrinamicUartTrait;
+        // One driver after the other, in the order of [TMC_AXES] (X, Y, Z, E): a single await
+        // (one state of the future) for all of them. By index: smaller than an iterator, kept
+        // along the await (RAM)
+        let mut next = 0;
+        while let Some(&axis) = TMC_AXES.get(next) {
+            next += 1;
             let address = self
                 .uart
-                .get_tmc_address(CoordSel::X)
+                .get_tmc_address(axis)
                 .map_err(|_| TrinamicError::BadSettings)?;
-
-            if Self::init_channel(
-                &mut self.uart,
-                CoordSel::X,
-                address,
-                micro_steps_setting.x.ok_or(TrinamicError::BadSettings)?,
-                currents.get_coord(CoordSel::X),
-            )
-            .await
-            .is_err()
+            let micro_steps = micro_steps_setting
+                .get_coord(axis)
+                .ok_or(TrinamicError::BadSettings)?;
+            if Self::init_channel(&mut self.uart, axis, address, micro_steps, currents.get_coord(axis))
+                .await
+                .is_err()
             {
-                failed.set(CoordSel::X, true);
-            }
-        }
-
-        #[cfg(feature = "with-y-axis")]
-        {
-            use hwa::traits::TrinamicUartTrait;
-            let address = self
-                .uart
-                .get_tmc_address(CoordSel::Y)
-                .map_err(|_| TrinamicError::BadSettings)?;
-
-            if Self::init_channel(
-                &mut self.uart,
-                CoordSel::Y,
-                address,
-                micro_steps_setting.y.ok_or(TrinamicError::BadSettings)?,
-                currents.get_coord(CoordSel::Y),
-            )
-            .await
-            .is_err()
-            {
-                failed.set(CoordSel::Y, true);
-            }
-        }
-
-        #[cfg(feature = "with-z-axis")]
-        {
-            use hwa::traits::TrinamicUartTrait;
-            let address = self
-                .uart
-                .get_tmc_address(CoordSel::Z)
-                .map_err(|_| TrinamicError::BadSettings)?;
-
-            if Self::init_channel(
-                &mut self.uart,
-                CoordSel::Z,
-                address,
-                micro_steps_setting.z.ok_or(TrinamicError::BadSettings)?,
-                currents.get_coord(CoordSel::Z),
-            )
-            .await
-            .is_err()
-            {
-                failed.set(CoordSel::Z, true);
-            }
-        }
-
-        #[cfg(feature = "with-e-axis")]
-        {
-            use hwa::traits::TrinamicUartTrait;
-            let address = self
-                .uart
-                .get_tmc_address(CoordSel::E)
-                .map_err(|_| TrinamicError::BadSettings)?;
-
-            if Self::init_channel(
-                &mut self.uart,
-                CoordSel::E,
-                address,
-                micro_steps_setting.e.ok_or(TrinamicError::BadSettings)?,
-                currents.get_coord(CoordSel::E),
-            )
-            .await
-            .is_err()
-            {
-                failed.set(CoordSel::E, true);
+                failed.set(axis, true);
             }
         }
 
@@ -365,31 +379,20 @@ impl TrinamicController {
                 failed.set(axis, true);
                 continue;
             }
-            let intpol = interpolates(axis);
-            let uart = &mut self.uart;
-            let result = async {
-                match former {
-                    Some(f) if f.vsense == current.vsense => Self::write_register(uart, address, ihold_irun(current)).await,
-                    Some(_) if current.vsense => {
-                        Self::write_register(uart, address, chop_conf(mres, intpol, Some(true))).await?;
-                        Self::write_register(uart, address, ihold_irun(current)).await
-                    }
-                    Some(_) => {
-                        Self::write_register(uart, address, ihold_irun(current)).await?;
-                        Self::write_register(uart, address, chop_conf(mres, intpol, Some(false))).await
-                    }
-                    None => {
-                        Self::write_register(uart, address, chop_conf(mres, intpol, Some(current.vsense))).await?;
-                        Self::write_register(uart, address, ihold_irun(current)).await?;
-                        let mut power_down = tmc2209::reg::TPOWERDOWN::default();
-                        power_down.set(TMC_TPOWERDOWN);
-                        Self::write_register(uart, address, power_down).await?;
-                        // The internal current reference (a driver that used the VREF pin until now)
-                        Self::write_register(uart, address, g_conf(true)).await
-                    }
-                }
-            }
-            .await;
+            // The writes, in order. The range (CHOPCONF) is the one of the new current in every
+            // case
+            let writes = RegWrites {
+                chop: chop_conf(mres, interpolates(axis), Some(current.vsense)).into(),
+                scales: ihold_irun(current).into(),
+                internal_reference: true,
+                sequence: match former {
+                    Some(f) if f.vsense == current.vsense => Sequence::Scales,
+                    Some(_) if current.vsense => Sequence::RangeUp,
+                    Some(_) => Sequence::RangeDown,
+                    None => Sequence::Current,
+                },
+            };
+            let result = Self::write_registers(&mut self.uart, address, &writes).await;
             hwa::debug!(
                 "[TrinamicController] {:?}: run current {:?} mA RMS (IRUN {}, IHOLD {}, vsense {}): {}",
                 axis,
@@ -440,7 +443,8 @@ impl TrinamicController {
                 health.unanswered.set(axis, true);
                 continue;
             }
-            match Self::read_register::<tmc2209::reg::GSTAT>(&mut self.uart, address).await {
+            let gstat = Self::read_raw(&mut self.uart, address, tmc2209::reg::Address::GSTAT).await;
+            match gstat.map(tmc2209::reg::GSTAT::from) {
                 Ok(gstat) => {
                     if gstat.reset() || gstat.uv_cp() {
                         hwa::warn!(
@@ -453,7 +457,8 @@ impl TrinamicController {
                     }
                     if gstat.drv_err() {
                         health.fault.set(axis, true);
-                        match Self::read_register::<tmc2209::reg::DRV_STATUS>(&mut self.uart, address).await {
+                        let drv = Self::read_raw(&mut self.uart, address, tmc2209::reg::Address::DRV_STATUS).await;
+                        match drv.map(tmc2209::reg::DRV_STATUS::from) {
                             Ok(_drv) => hwa::error!(
                                 "[TrinamicController] {:?} driver fault: ot: {} s2ga: {} s2gb: {} s2vsa: {} s2vsb: {}",
                                 axis,
@@ -550,35 +555,31 @@ impl TrinamicController {
         intpol: bool,
         current: Option<CurrentScale>,
     ) -> Result<(), TrinamicError> {
-        // The current registers are written before GCONF: GCONF switches to the internal current
-        // reference, where the power-on IRUN (31, full scale) would drive ~1.8 A RMS (0.11 Ω)
-        // until IHOLD_IRUN was written
         #[cfg(feature = "trace-commands")]
-        hwa::info!("[TrinamicController] applying chopconf on addr {}", addr);
-        Self::write_register(uart, addr, chop_conf(micro_steps_pow_of_2, intpol, current.map(|c| c.vsense))).await?;
-
-        if let Some(c) = current {
-            #[cfg(feature = "trace-commands")]
-            hwa::info!("[TrinamicController] applying ihold_irun on addr {}", addr);
-            Self::write_register(uart, addr, ihold_irun(c)).await?;
-            let mut power_down = tmc2209::reg::TPOWERDOWN::default();
-            power_down.set(TMC_TPOWERDOWN);
-            Self::write_register(uart, addr, power_down).await?;
+        hwa::info!("[TrinamicController] configuring the driver on addr {}", addr);
+        // In a block of its own: the writes do not take room in the future (RAM) beyond them
+        // (e.g. along the read below)
+        {
+            let writes = RegWrites {
+                chop: chop_conf(micro_steps_pow_of_2, intpol, current.map(|c| c.vsense)).into(),
+                scales: current.map_or(0, |c| ihold_irun(c).into()),
+                internal_reference: current.is_some(),
+                sequence: match current {
+                    Some(_) => Sequence::Configure,
+                    None => Sequence::ConfigureVref,
+                },
+            };
+            Self::write_registers(uart, addr, &writes).await?;
         }
-
-        #[cfg(feature = "trace-commands")]
-        hwa::info!("[TrinamicController] applying gconf on {}", addr);
-        Self::write_register(uart, addr, g_conf(current.is_some())).await?;
-        // Clear the latched status flags (reset, drv_err): from now on, a reset reported by GSTAT
-        // means the configuration is lost (see [TrinamicController::check])
-        Self::write_register(uart, addr, tmc2209::reg::GSTAT::from(GSTAT_CLEAR_ALL)).await?;
 
         // The configuration is only trusted once read back: a write is not acknowledged (a driver
         // without VM, or a noisy line, silently drops it)
         if !TMC_INIT_VERIFY {
             return Ok(());
         }
-        let chop_conf = Self::read_register::<tmc2209::reg::CHOPCONF>(uart, addr).await?;
+        let chop_conf = tmc2209::reg::CHOPCONF::from(
+            Self::read_raw(uart, addr, tmc2209::reg::Address::CHOPCONF).await?,
+        );
         #[allow(unused_mut)]
         let mut matches = chop_conf.intpol() == intpol
             && u32::from(chop_conf.mres()) == micro_steps_pow_of_2
@@ -597,22 +598,37 @@ impl TrinamicController {
         }
     }
 
-    async fn write_register<T: tmc2209::WritableRegister>(
-        uart: &mut hwa::types::TrinamicUart,
+    /// Writes the registers `writes`, in order, to the driver `slave_addr`: a datagram each. Stops
+    /// at the first failure.
+    ///
+    /// An `async move` block rather than an `async fn`: the arguments are kept once in the future
+    /// (an `async fn` keeps them twice), which is kept along the writes (RAM, in the task)
+    fn write_registers<'a>(
+        uart: &'a mut hwa::types::TrinamicUart,
         slave_addr: u8,
-        reg: T,
-    ) -> Result<(), TrinamicError> {
-        Self::raw_write(uart, tmc2209::WriteRequest::new(slave_addr, reg).bytes()).await
+        writes: &'a RegWrites,
+    ) -> impl core::future::Future<Output = Result<(), TrinamicError>> + 'a {
+        async move {
+            let mut next = 0;
+            while let Some((register, data)) = writes.get(next) {
+                next += 1;
+                let request = tmc2209::WriteRequest::from_raw_data(slave_addr, register, data);
+                Self::raw_write(uart, request.bytes()).await?;
+            }
+            Ok(())
+        }
     }
 
-    #[allow(unused)]
-    async fn read_register<T: tmc2209::ReadableRegister + core::fmt::Debug>(
+    /// Reads the register `register` of the driver `slave_addr`: its value (to convert to the
+    /// register type with `From<u32>`). Not generic, so its code is not repeated per register
+    async fn read_raw(
         uart: &mut hwa::types::TrinamicUart,
         slave_addr: u8,
-    ) -> Result<T, TrinamicError> {
+        register: tmc2209::reg::Address,
+    ) -> Result<u32, TrinamicError> {
         #[cfg(feature = "trace-commands")]
         hwa::debug!("[TrinamicController] Send read request");
-        Self::raw_write(uart, tmc2209::read_request::<T>(slave_addr).bytes()).await?;
+        Self::raw_write(uart, tmc2209::ReadRequest::from_addr(slave_addr, register).bytes()).await?;
 
         #[cfg(feature = "trace-commands")]
         hwa::debug!("[TrinamicController] Now reading response...");
@@ -632,26 +648,31 @@ impl TrinamicController {
                         hwa::debug!("[TrinamicController] UART read {} bytes", num_bytes_read);
                         match reader.read_response(&buff[0..num_bytes_read]) {
                             (_n, Some(response)) => {
-                                return match response.register::<T>() {
-                                    Ok(r) => {
-                                        // Heap-free: a register Debug can be long
+                                // The answer of the register asked (as `ReadResponse::register`)
+                                return match response.reg_addr() {
+                                    Ok(answered) if answered == register => {
                                         #[cfg(feature = "native")]
-                                        hwa::debug!("response[0]. l={} : {:?}", _n, r);
-                                        Ok(r)
+                                        hwa::debug!("response[0]. l={} : {:?} = {:#010x}", _n, register, response.data_u32());
+                                        Ok(response.data_u32())
                                     }
                                     _ => Err(TrinamicError::ReadError),
                                 };
                             }
-                            (n, None) => {
-                                use core::fmt::Write;
-                                let mut x = crate::processing::LineBuf::<48>::new();
-                                let _ = write!(x, "{:?}", reader.awaiting());
-                                hwa::warn!(
-                                    "[TrinamicController] Uncompleted. (readed {}: {:?}) awaiting {}",
-                                    n,
-                                    &buff[0..num_bytes_read],
-                                    x.as_str()
-                                );
+                            (_n, None) => {
+                                // Only formatted when it is logged: the formatting of `awaiting`
+                                // is code (flash) for nothing otherwise
+                                #[cfg(any(feature = "with-log", feature = "with-defmt"))]
+                                {
+                                    use core::fmt::Write;
+                                    let mut x = crate::processing::LineBuf::<48>::new();
+                                    let _ = write!(x, "{:?}", reader.awaiting());
+                                    hwa::warn!(
+                                        "[TrinamicController] Uncompleted. (readed {}: {:?}) awaiting {}",
+                                        _n,
+                                        &buff[0..num_bytes_read],
+                                        x.as_str()
+                                    );
+                                }
                             }
                         }
                     }
@@ -661,10 +682,10 @@ impl TrinamicController {
                     // Lost one frame.
                     // Continue until [reception_timeout]
                 }
-                Err(err) => {
+                Err(_err) => {
                     hwa::error!(
                         "[TrinamicController] Read error reading trinamic: {:?}",
-                        err
+                        _err
                     );
                     return Err(TrinamicError::ReadError);
                 }
@@ -672,18 +693,21 @@ impl TrinamicController {
         }
     }
 
-    pub async fn raw_write(
-        uart: &mut hwa::types::TrinamicUart,
-        bytes: &[u8],
-    ) -> Result<(), TrinamicError> {
-        #[cfg(feature = "trace-commands")]
-        hwa::debug!("[TrinamicController] sending {:?}", bytes);
-        use hwa::traits::TrinamicUartTrait;
-        uart.write(bytes)
-            .await
-            .map_err(|_| TrinamicError::WriteError)?;
-        let _ = uart.flush().await.map_err(|_| TrinamicError::WriteError)?;
-        Ok(())
+    /// Writes the datagram `bytes`. An `async move` block (see [Self::write_registers])
+    pub fn raw_write<'a>(
+        uart: &'a mut hwa::types::TrinamicUart,
+        bytes: &'a [u8],
+    ) -> impl core::future::Future<Output = Result<(), TrinamicError>> + 'a {
+        async move {
+            #[cfg(feature = "trace-commands")]
+            hwa::debug!("[TrinamicController] sending {:?}", bytes);
+            use hwa::traits::TrinamicUartTrait;
+            uart.write(bytes)
+                .await
+                .map_err(|_| TrinamicError::WriteError)?;
+            let _ = uart.flush().await.map_err(|_| TrinamicError::WriteError)?;
+            Ok(())
+        }
     }
 }
 
@@ -713,7 +737,9 @@ mod tests {
         use hwa::traits::TrinamicUartTrait;
         let address = tmc.uart.get_tmc_address(CoordSel::X).unwrap();
         tmc.uart.select_stepper_of_axis(CoordSel::X).unwrap();
-        let ifcnt = TrinamicController::read_register::<tmc2209::reg::IFCNT>(&mut tmc.uart, address).await.unwrap();
+        let ifcnt = tmc2209::reg::IFCNT::from(
+            TrinamicController::read_raw(&mut tmc.uart, address, tmc2209::reg::Address::IFCNT).await.unwrap(),
+        );
         let _ = tmc.uart.select_stepper_of_axis(CoordSel::empty());
         ifcnt.get()
     }

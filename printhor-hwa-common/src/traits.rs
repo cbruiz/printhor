@@ -145,6 +145,12 @@ cfg_if::cfg_if! {
             /// Forgets the card state, so that the next access initializes the card again (a card
             /// inserted, replaced or not ready when the firmware started). No-op by default.
             fn reset_card(&mut self) {}
+            /// Whether an access failed since the last call (and forgets it): the card may have
+            /// been taken out, or replaced. The volume opened on it is then stale, and is opened
+            /// again (see `SDStateManager::recover`). `false` by default.
+            fn take_fault(&mut self) -> bool {
+                false
+            }
         }
     }
 }

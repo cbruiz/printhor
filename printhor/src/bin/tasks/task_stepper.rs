@@ -469,11 +469,8 @@ pub async fn task_stepper(
                             }
                         }
 
-                        // Steps per world unit ratio
-                        let steps_per_su: TVector<Real> = motion_planner
-                            .motion_config()
-                            .get_units_per_space_magnitude()
-                            * motion_planner.motion_config().get_micro_steps_as_vector();
+                        // Steps per world unit ratio (the one the deviation was measured with)
+                        let steps_per_su: TVector<Real> = deviation_spu;
 
                         #[cfg(feature = "with-motion-broadcast")]
                         let mut delta = hwa::MotionDelta::new();
@@ -551,6 +548,11 @@ pub async fn task_stepper(
                             &start_offset_steps,
                             trajectory.eval_velocity(math::ZERO),
                         );
+                        // The shaper times the steps of its axes: the interpolator only counts them
+                        #[cfg(feature = "with-input-shaping")]
+                        if shaping {
+                            micro_segment_interpolator.set_counts_only(input_shaper.shaped_axes());
+                        }
                         // The tool actions follow the head, which lags behind the commanded motion
                         // while shaping (see `SoftTimer::set_tool_delay_us`)
                         #[cfg(feature = "with-input-shaping")]

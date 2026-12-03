@@ -6,15 +6,14 @@
 
 ## Heater and bed configuration (thermistor based) ##
 
-# [Depends on the board] the pull-up resistance of hot-end sensor circuit in ohms
-HOT_END_THERM_PULL_UP_RESISTANCE = "4685.0"
+# The pull-up resistances of the sensors (HOT_END_THERM_PULL_UP_RESISTANCE,
+# HOT_BED_THERM_PULL_UP_RESISTANCE) depend on the board: the default of each board crate, from its
+# schematic. Set them here (or in the shell) only to override them
 # Nominal resistance of hot-end NTC thermistor at 25ºC
 HOT_END_THERM_NOMINAL_RESISTANCE = "100000.0"
 # BETA value of hot-end NTC thermistor
 HOT_END_THERM_BETA = "3950.0"
 
-# [Depends on the board] the pull-up resistance of hot-bed sensor circuit in ohms
-HOT_BED_THERM_PULL_UP_RESISTANCE = "4685.0"
 # Nominal resistance of hot-bed NTC thermistor at 25ºC
 HOT_BED_THERM_NOMINAL_RESISTANCE = "100000.0"
 # BETA value of hot-bed NTC thermistor

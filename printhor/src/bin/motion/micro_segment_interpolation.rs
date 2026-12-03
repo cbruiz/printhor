@@ -32,6 +32,11 @@ pub struct MicroSegmentInterpolator {
     /// An instance to hold and manage the stepping
     multi_timer: MultiTimer,
 
+        /// Axes whose steps are only counted: their timing is set by the input shaper (see
+    /// [Self::set_counts_only])
+    #[cfg(feature = "with-input-shaping")]
+    counts_only: CoordSel,
+
     /// The carried delta steps, for debugging
     #[cfg(any(test, feature = "assert-motion"))]
     pub delta: TVector<u32>,
@@ -103,9 +108,19 @@ impl MicroSegmentInterpolator {
             last_step_pos: start_offset,
             start_offset,
             multi_timer: MultiTimer::new(),
+            #[cfg(feature = "with-input-shaping")]
+            counts_only: CoordSel::empty(),
             #[cfg(any(test, feature = "assert-motion"))]
             delta: TVector::zero(),
         }
+    }
+
+    /// The axes whose step timing is replaced by the input shaper (see
+    /// [super::InputShaper::advance]): their steps are still counted every window (the commanded
+    /// motion it shapes), but their DDA is not computed (it would be overwritten)
+    #[cfg(feature = "with-input-shaping")]
+    pub fn set_counts_only(&mut self, coords: CoordSel) {
+        self.counts_only = coords;
     }
 
     /// Advances the position to the given estimated position, distributing the steps of the
@@ -197,11 +212,10 @@ impl MicroSegmentInterpolator {
         mt.set_max_count(&step_increment);
         let v_dir_abs = self.v_dir_abs;
         let spm = self.u_steps_per_space_magnitude;
-        // Per-window constants, hoisted out of the per-axis computation
-        let ramp = velocities.map(|(v_start, v_end)| {
-            let tick_s = Real::from_lit(tick_us as i64, 6);
-            (v_start.max(math::ZERO) * tick_s, v_end.max(math::ZERO) * tick_s, RampWindow::new(n_ticks))
-        });
+        #[cfg(feature = "with-input-shaping")]
+        let counts_only = self.counts_only;
+        // Per-window constants of the ramps, computed once (when an axis needs one)
+        let mut ramp = None;
         step_increment.foreach(|coord, steps| {
             let coord: CoordSel = coord.into();
             let n = match steps {
@@ -211,9 +225,18 @@ impl MicroSegmentInterpolator {
                     return;
                 }
             };
-            let dda = match &ramp {
+            #[cfg(feature = "with-input-shaping")]
+            if counts_only.contains(coord) {
+                mt.set_channel_dda(coord, None);
+                return;
+            }
+            let dda = match velocities {
                 None => uniform_dda(n, numerator, tick_us),
-                Some((v_start_tick, v_end_tick, window)) => {
+                Some((v_start, v_end)) => {
+                    let (v_start_tick, v_end_tick, window) = ramp.get_or_insert_with(|| {
+                        let tick_s = Real::from_lit(tick_us as i64, 6);
+                        (v_start.max(math::ZERO) * tick_s, v_end.max(math::ZERO) * tick_s, RampWindow::new(n_ticks))
+                    });
                     let scale = v_dir_abs.get_coord(coord).unwrap_or(math::ZERO)
                         * spm.get_coord(coord).unwrap_or(math::ZERO);
                     window.dda(

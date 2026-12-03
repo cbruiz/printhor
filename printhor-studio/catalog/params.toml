@@ -85,7 +85,7 @@ help = "Frame Units (FU): where the logical origin of the machine (X0 Y0 Z0 of t
 [params.X_HOME_TO_MAX]
 label = "X end-stop at the maximum"
 group = "homing"
-help = "The X end-stop sits at the maximum of the travel and X homes towards it (Marlin's X_HOME_DIR 1). Off: at the minimum (the homing point)."
+help = "Where the X end-stop is, told by where the head is when it triggers. Max: at the right end of the travel, and X homes towards it (Marlin's X_HOME_DIR 1). Min: at the left end (the homing point). A homing that runs away from the end-stop is the X motor turning the wrong way (Motor direction, in Stepper drivers), not an end-stop on the other side."
 
 [params.X_ENDSTOP_INVERTED]
 label = "X end-stop signal"
@@ -105,7 +105,19 @@ help = "Inverted: the Z end-stop reads as triggered on a low level (a normally c
 [params.Y_HOME_TO_MAX]
 label = "Y end-stop at the maximum"
 group = "homing"
-help = "The Y end-stop sits at the maximum of the travel and Y homes towards it (Marlin's Y_HOME_DIR 1, e.g. a Voron). Off: at the minimum (the homing point). Z always homes downwards."
+help = "Where the Y end-stop is, told by where the nozzle is over the bed when it triggers (not by which way the bed moves). Min: over the front edge of the bed, the homing point; on a moving bed printer (an Ender-3, a Prusa i3), the bed is then at the back. Max: over the back edge, and Y homes towards it (Marlin's Y_HOME_DIR 1, e.g. a Voron); a moving bed is then at the front. A homing that runs away from the end-stop is the Y motor turning the wrong way (Motor direction, in Stepper drivers): switching the end-stop to the other side instead would mirror Y. Z always homes downwards."
+
+[params.INVERT_X_DIR]
+help = "Inverted: the X motor turns the other way (Marlin's INVERT_X_DIR), for a motor wired the other way round. Right when G1 X+ moves the head to the right. On Core-XY it is the motor A (X + Y). Check it before the first homing (Verify and calibrate, Directions): with the motor inverted, the homing runs away from the end-stop."
+
+[params.INVERT_Y_DIR]
+help = "Inverted: the Y motor turns the other way (Marlin's INVERT_Y_DIR), for a motor wired the other way round. Right when G1 Y+ moves the nozzle towards the back of the bed: on a moving bed printer, the bed comes towards you. On Core-XY it is the motor B (X - Y). Check it before the first homing (Verify and calibrate, Directions): with the motor inverted, the homing runs away from the end-stop. Fix it here, not by switching the end-stop to the other side."
+
+[params.INVERT_Z_DIR]
+help = "Inverted: the Z motor turns the other way (Marlin's INVERT_Z_DIR), for a motor wired the other way round. Right when G1 Z+ moves the nozzle away from the bed (the head up, or a moving bed down). Check it before the first homing (Verify and calibrate, Directions)."
+
+[params.INVERT_E_DIR]
+help = "Inverted: the extruder motor turns the other way (Marlin's INVERT_E0_DIR). Right when G1 E+ pushes the filament into the hot-end. Check it in Verify and calibrate (Extrusion), with the hot-end hot."
 
 [params.HOMING_FEED_RATE_PS]
 help = "Homing speed of each axis (Marlin's HOMING_FEEDRATE_MM_M divided by 60): the fast approach to the end-stop; the slow approach is this speed divided by 2 (X, Y) or 4 (Z). Without a value, the axis homes at fixed step rates. The homing moves have no acceleration ramp: keep it within what the motor starts at once."
@@ -125,6 +137,30 @@ label = "Z probe point"
 unit = "mm"
 group = "geometry"
 help = "The X, Y of the bed where the probe touches to home Z, and where G28 leaves the head (Marlin's Z_SAFE_HOMING_X_POINT / Y_POINT): the head goes to this point minus the tool to probe offset, within the travel. In G-code coordinates. Empty: the center of the travel (the value shown)."
+
+# Thermal
+
+[params.HOT_END_THERM_PULL_UP_RESISTANCE]
+help = "The resistor of the board between 3.3 V and the thermistor input: the top of the voltage divider, from the board schematic (4.7 kΩ on most boards, as Klipper's and Marlin's default). Not the internal pull-up of the MCU (an analog input has none) nor a correction of the reading: the temperature comes from the resistance that this value gives and the thermistor model (nominal resistance and beta)."
+
+[params.HOT_BED_THERM_PULL_UP_RESISTANCE]
+help = "The resistor of the board between 3.3 V and the thermistor input: the top of the voltage divider, from the board schematic (4.7 kΩ on most boards, as Klipper's and Marlin's default). Not the internal pull-up of the MCU (an analog input has none) nor a correction of the reading: the temperature comes from the resistance that this value gives and the thermistor model (nominal resistance and beta)."
+
+[params.HOT_END_FAN_TEMP]
+label = "Hot-end fan temperature"
+unit = "°C"
+group = "thermal"
+min = 30
+max = 100
+help = "The fan of the hot-end heat sink (the extra fan) runs while the hot-end heats (it has a target) or is at or above this temperature, as Klipper's heater_fan (heater_temp) and Marlin's E0_AUTO_FAN (EXTRUDER_AUTO_FAN_TEMPERATURE). It keeps the heat break cold: stopped, the heat creeps up and the filament jams. On a fault or M112 it runs at full power."
+
+[params.HOT_END_FAN_POWER]
+label = "Hot-end fan power"
+unit = "%"
+group = "thermal"
+min = 1
+max = 100
+help = "The power of the hot-end fan while it runs (Klipper's fan_speed × 100, Marlin's EXTRUDER_AUTO_FAN_SPEED × 100 / 255). Below 100 it starts at full power for half a second, to spin up. M106 P1 can raise it, not lower it."
 
 # Drivers
 
@@ -185,6 +221,20 @@ advanced = true
 min = 400000
 max = 12000000
 help = "The SDIO clock of the SD card once initialized (MKS Robin Nano V1.2), on 4 data lines. The FIFO is filled and drained by polling (the F103 SDIO has no working flow control): 2.4 MHz (~1.2 MB/s) leaves the CPU room for the interrupts. Raise it only if the reads hold up the print."
+
+[params.SERIAL_USB_BAUD_RATE]
+label = "Serial USB baud rate"
+unit = "baud"
+group = "communication"
+help = "The baud rate of the USB port on the boards whose USB port is a USB to serial converter (the CH340 of the MKS Robin Nano V1.2): the host opens the port at it. A native USB has none."
+
+[params.SERIAL_USB_RX_BUFFER_SIZE]
+label = "Serial USB RX buffer size"
+unit = "bytes"
+group = "communication"
+advanced = true
+footprint = true
+help = "The receive buffer of the USB port on the boards whose USB port is a USB to serial converter (the CH340 of the MKS Robin Nano V1.2), filled by DMA."
 
 [params.SERIAL_USB_PACKET_SIZE]
 advanced = true

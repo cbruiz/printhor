@@ -22,7 +22,7 @@ targets = ["thumbv6m-none-eabi"]
 default = [
     "rp-2040",
     "float-point-f32-impl",
-    "with-defmt",
+    #"with-defmt",
     "with-serial-usb",
     "with-serial-port-1",
     "with-serial-port-2",

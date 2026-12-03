@@ -1859,6 +1859,40 @@ input.value.invalid {
 .meter.over strong {
   color: var(--error);
 }
+.meter-indicator + .meter-indicator {
+  margin-top: 6px;
+}
+.meter-indicator .meter-text {
+  font-size: 0.8rem;
+  margin-bottom: 2px;
+}
+.meter-kind {
+  color: var(--muted);
+}
+.meter-indicator.estimated .meter-fill {
+  background: linear-gradient(90deg, rgba(61, 139, 255, 0.45), rgba(90, 169, 255, 0.45));
+}
+.meter-indicator.warn .meter-fill {
+  background: linear-gradient(90deg, #d68910, var(--warn));
+}
+.meter-indicator.estimated.warn .meter-fill {
+  opacity: 0.55;
+}
+.meter-indicator.warn strong {
+  color: var(--warn);
+}
+.meter-indicator.over .meter-fill {
+  background: var(--error);
+}
+.meter-indicator.over strong {
+  color: var(--error);
+}
+.meter-pending {
+  margin-top: 4px;
+}
+.breakdown .real-row td {
+  font-weight: 600;
+}
 .meter-mark {
   position: absolute;
   top: 0;
@@ -2047,7 +2081,9 @@ input.value.invalid {
     border-bottom: 1px solid var(--border);
     scrollbar-width: none;
   }
+  /* Their whole names: the row scrolls (shrunk, they overlapped) */
   .section-index a {
+    flex: 0 0 auto;
     white-space: nowrap;
     border-left: none;
     border-bottom: 2px solid transparent;
@@ -2447,7 +2483,8 @@ input.value.invalid {
    fading strip) */
 /* Start over: under the brand */
 .start-over-row .start-over,
-.start-over-row .prebuilt-open {
+.start-over-row .prebuilt-open,
+.start-over-row .import-open {
   flex: 0 0 auto;
   height: 26px;
   padding: 0 10px;
@@ -2696,6 +2733,69 @@ button.info-btn::before {
 .verify-dyn-label {
   min-width: 6.5rem;
 }
+/* The table of the speed test: the target speed, acceleration and jerk of each axis */
+.verify-dyn-wrap {
+  overflow-x: auto;
+}
+.verify-dyn-table {
+  width: auto;
+}
+.verify-dyn-table th + th,
+.verify-dyn-table td + td {
+  padding-left: 18px;
+}
+.verify-dyn-table th,
+.verify-dyn-table td {
+  padding: 4px 6px;
+  white-space: nowrap;
+}
+.verify-dyn-table thead th {
+  font-weight: 600;
+  font-size: 0.85rem;
+}
+.verify-dyn-table .verify-number {
+  width: 6rem;
+}
+.verify-dyn-cap {
+  margin-left: 6px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.verify-dyn-cap.warn-text {
+  color: var(--warn);
+}
+/* E: computed, not edited */
+.verify-dyn-auto th,
+.verify-dyn-auto td {
+  color: var(--muted);
+}
+.verify-dyn-value {
+  display: inline-block;
+  min-width: 6rem;
+  padding: 4px 9px;
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  font-variant-numeric: tabular-nums;
+}
+.verify-dyn-badge {
+  margin-left: 6px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 400;
+  vertical-align: middle;
+}
+.verify-dyn-e {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin: 2px 0 8px;
+}
+.verify-dyn-e select {
+  width: auto;
+}
 .verify-export {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto auto;
@@ -2751,9 +2851,15 @@ button.info-btn::before {
   margin: 0;
   font-size: 1.05rem;
 }
+.prebuilt-channels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  margin: 10px 0 4px;
+}
 .prebuilt-form {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
   margin: 10px 0 12px;
 }
@@ -2781,5 +2887,283 @@ button.info-btn::before {
 @media (max-width: 560px) {
   .prebuilt-form {
     grid-template-columns: 1fr;
+  }
+}
+
+/* The import dialog (Klipper / Marlin): wider, its tables scroll sideways. Never taller than the
+   window: the head (with its close button) and the foot (Import / Cancel) stay in view, the content
+   between them scrolls */
+.modal.import-modal {
+  width: min(980px, 100%);
+  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.import-modal .modal-head,
+.import-modal .modal-foot {
+  flex: 0 0 auto;
+}
+.import-modal .import-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.import-modal .modal-foot {
+  padding: 10px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+.import-modal .modal-foot .modal-actions {
+  margin-top: 0;
+}
+.import-form {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.import-pick {
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  margin: 6px 0 10px;
+}
+.import-pick input[type="file"] {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+.import-pick:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.import-facts {
+  margin: 6px 0 4px;
+}
+.import-section {
+  margin: 14px 0 0;
+}
+.import-section h3,
+.import-section summary {
+  margin: 0 0 6px;
+  font-size: 0.95rem;
+  font-weight: 600;
+}
+.import-section summary {
+  cursor: pointer;
+}
+.import-alert {
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.import-alert.field-error {
+  background: var(--error-soft);
+}
+.import-section .table-scroll {
+  overflow-x: auto;
+}
+.import-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+}
+.import-table th,
+.import-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+}
+.import-table th {
+  color: var(--faint);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.import-table code {
+  white-space: nowrap;
+}
+.import-pins td:nth-child(5) {
+  min-width: 260px;
+}
+.import-pins .pin-mark {
+  width: 1.6em;
+  font-weight: 700;
+  text-align: center;
+}
+.import-pins tr.pin-ok .pin-mark {
+  color: var(--ok);
+}
+.import-pins tr.pin-info .pin-mark {
+  color: var(--info);
+}
+.import-pins tr.pin-warn {
+  background: var(--warn-soft);
+}
+.import-pins tr.pin-warn .pin-mark {
+  color: var(--warn);
+}
+.import-pins tr.pin-bad {
+  background: var(--error-soft);
+}
+.import-pins tr.pin-bad .pin-mark {
+  color: var(--error);
+}
+.import-list {
+  margin: 4px 0;
+  padding-left: 18px;
+}
+.import-list li {
+  margin: 3px 0;
+}
+.import-list li.import-warn {
+  color: var(--warn);
+}
+@media (max-width: 720px) {
+  .import-form {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ---------- Phones: the page and the 3D schematic on two tabs, swiped between ---------- */
+
+/* The tabs side by side in a track twice as wide as the screen, the one shown in the window. While
+   swiped, the track and the bar under the tabs follow the finger (--swipe: the fraction of the width
+   moved, see glue.js); then they slide to the tab */
+.app.phone {
+  --tab: 0;
+  --swipe: 0;
+}
+.app.phone[data-tab="1"] {
+  --tab: 1;
+}
+.phone-tabs {
+  position: relative;
+  z-index: 31;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  padding: env(safe-area-inset-top) max(8px, env(safe-area-inset-right)) 0 max(8px, env(safe-area-inset-left));
+  background: var(--bg-head);
+  border-bottom: 1px solid var(--border);
+}
+.phone-tab {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 8px;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-weight: 600;
+  font-size: 0.92rem;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.phone-tab[aria-selected="true"] {
+  color: var(--accent);
+}
+.phone-tab-icon {
+  width: 19px;
+  height: 19px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.phone-tab-icon circle {
+  fill: var(--bg-head);
+}
+.phone-tab-indicator {
+  position: absolute;
+  left: max(8px, env(safe-area-inset-left));
+  bottom: -1px;
+  width: calc((100% - max(8px, env(safe-area-inset-left)) - max(8px, env(safe-area-inset-right))) / 2);
+  height: 3px;
+  border-radius: 3px 3px 0 0;
+  background: var(--accent);
+  transform: translateX(calc((var(--tab) - var(--swipe)) * 100%));
+  transition: transform 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.pager {
+  min-height: 0;
+  /* Not a scroll container: focusing something in the other tab never scrolls it into view */
+  overflow: hidden;
+  overflow: clip;
+}
+.pager-track {
+  display: flex;
+  width: 200%;
+  height: 100%;
+  transform: translateX(calc((var(--swipe) - var(--tab)) * 50%));
+  transition: transform 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  will-change: transform;
+}
+.app.swiping .pager-track,
+.app.swiping .phone-tab-indicator {
+  transition: none;
+}
+.pane {
+  flex: 0 0 50%;
+  min-width: 0;
+  height: 100%;
+}
+.pane-config {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+.pane-3d {
+  padding: 10px max(10px, env(safe-area-inset-right)) 10px max(10px, env(safe-area-inset-left));
+}
+/* The schematic fills its tab */
+.schematic-frame {
+  position: relative;
+  height: 100%;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background:
+    radial-gradient(ellipse at 50% 65%, rgba(90, 169, 255, 0.07), transparent 70%),
+    linear-gradient(180deg, #0f1623, #0b1019);
+  overflow: hidden;
+}
+.phone .topbar {
+  grid-template-columns: minmax(0, 1fr);
+}
+/* Its size is the tab's; the controls are big enough for a finger */
+.phone .schematic-size {
+  display: none;
+}
+.phone .schematic-tools {
+  top: 8px;
+  left: 8px;
+  gap: 6px;
+  width: 64px;
+}
+.phone .schematic-zoom {
+  gap: 6px;
+}
+.phone .schematic-tools .btn.btn-tiny {
+  height: 36px;
+  line-height: 34px;
+  font-size: 13px;
+  border-radius: 7px;
+}
+.phone .schematic-zoom .btn.btn-tiny {
+  font-size: 17px;
+}
+.phone .schematic-caption {
+  font-size: 0.8rem;
+}
+@media (prefers-reduced-motion: reduce) {
+  .pager-track,
+  .phone-tab-indicator {
+    transition: none;
   }
 }

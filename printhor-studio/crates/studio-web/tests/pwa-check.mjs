@@ -5,7 +5,8 @@
 // - the 3D schematic (it follows the overrides, its parts link to their inputs);
 // - the fixed header and the sticky page/panel heads while scrolling;
 // - the dark theme, the service worker, the manifest and installability, an offline reload and the
-//   phone width;
+//   phone width, and the phone layout (a phone user agent: the page and the 3D schematic on two tabs,
+//   swiped between);
 // - with HELPER_URL and HELPER_TOKEN, the local helper: a wrong token, connecting, a real build with
 //   its live log, the ELF on the Flash step, a stale build and a cancelled one, and reconnecting
 //   after a reload. The helper must allow this page (`--allow-origin <origin of url>`);
@@ -675,18 +676,47 @@ try {
     expect("thermistors read (M802)", await evaluate("document.querySelector('.verify-table tbody')?.textContent"),
       /\d+ \u03a9/.test(await evaluate("document.querySelector('.verify-table tbody')?.textContent || ''")));
     await shot("09d-verify");
-    // The speed test with another speed: set for the test, the limits of the board back after it
+    // The speed test: a target speed (its speeds never above the maxima of the board, read with
+    // M503), any acceleration and jerk, E computed; the limits of the board back after the test,
+    // then kept on the board (M500) when asked
     await waitFor(idle, 10000);
-    await click("document.getElementById('verify-speed-custom')");
-    await waitFor("!!document.getElementById('verify-dyn-0')", 3000);
-    await setValue("document.getElementById('verify-dyn-0')", "200");
+    await setValue("document.getElementById('verify-speed-profile')", "high");
+    await sleep(200);
+    // The maxima of X and Y (the board may differ from the configuration: M203 X123 above)
+    const caps = await evaluate("[...document.querySelectorAll('#section-speed .verify-dyn-cap')].map(c => c.textContent.replace(/[^\\d.]/g, '')).join(' ')");
+    const [cap, capY] = caps.split(" ");
+    const speedsNow = () => evaluate("['x', 'y'].map(a => document.getElementById(`verify-dyn-${a}-speed`).value).join(' ')");
+    const high = await speedsNow();
+    expect("a target speed: the speeds within the maxima of the board, X and Y linked", `${high} (≤ ${caps})`,
+      !!cap && high.split(" ").every((v, i) => Number(v) <= Number(caps.split(" ")[i])) && (await evaluate("document.getElementById('verify-dyn-linked').checked")));
+    await setValue("document.getElementById('verify-dyn-x-speed')", "100000");
+    await sleep(200);
+    const speeds = await speedsNow();
+    expect("a speed above the maximum is capped, each axis by its own, X and Y together, the profile custom", `${speeds} (≤ ${caps})`,
+      speeds === `${cap} ${capY}` && (await evaluate("document.getElementById('verify-speed-profile').value")) === "custom");
+    await setValue("document.getElementById('verify-dyn-x-accel')", "1234");
+    const e = await evaluate("[...document.querySelectorAll('.verify-dyn-auto .verify-dyn-value')].map(v => v.textContent).join(' / ')");
+    expect("E computed from X and Y (read-only)", e, /^[\d.]+ \/ [\d.]+ \/ [\d.]+$/.test(e) && !(await evaluate("!!document.querySelector('.verify-dyn-auto input')")));
+    await evaluate("document.getElementById('section-speed').scrollIntoView({ block: 'start' })");
+    await sleep(300);
+    await shot("09d2-verify-speed");
     await click("document.getElementById('verify-speed-50')");
     await waitFor("!!document.querySelector('.verify-running')", 5000);
     await waitFor(idle, 120000);
     const tried = (await consoleText()).split("M503").pop();
-    expect("speed test with the values tried, then the board limits back", tried.split("\n").filter(l => /M203|M201|M800/.test(l)).join(" / "),
-      /M203 X200 Y200/.test(tried) && /G1 X[\d.]+ Y[\d.]+ F6000/.test(tried) && /M203 X(?!200 )[\d.]+ Y[\d.]+[\s\S]*$/.test(tried.split("M400").pop()));
-    await click("document.getElementById('verify-speed-custom')");
+    // The feed rate of the X sides at 50%, as the studio writes it (gcode_number)
+    const half = (Number(cap) * 30).toFixed(4).replace(/0+$/, "").replace(/\.$/, "");
+    expect("speed test with the values tried (X, Y, Z), then the board limits back", tried.split("\n").filter(l => /M203|M201|M800/.test(l)).join(" / "),
+      /M201 X1234 Y1234 Z[\d.]+/.test(tried) && /M800 X[\d.]+ Y[\d.]+ Z[\d.]+/.test(tried) && !/^> ?M203/m.test(tried)
+        && tried.includes(` F${half}\n`) && (tried.match(/G1 Z[\d.]+ F\d+/g) || []).length >= 7
+        && /M201 X(?!1234 )[\d.]+ Y[\d.]+ Z[\d.]+/.test(tried.split("M400").pop()));
+    await click(`${byText("#section-speed button", "Smooth")}`);
+    await waitFor("!!document.getElementById('verify-speed-keep')", 3000);
+    await click("document.getElementById('verify-speed-keep')");
+    await waitFor(idle, 15000);
+    const kept = (await consoleText()).split("M400").pop();
+    expect("the limits kept with E computed (M201, M800, M203 E, M500)", kept.split("\n").filter(l => /M20[13]|M800|M500/.test(l)).join(" / "),
+      /M201 X1234 Y1234 Z[\d.]+ E[\d.]+/.test(kept) && /M800 X[\d.]+ Y[\d.]+ Z[\d.]+ E[\d.]+/.test(kept) && /^> ?M203 E[\d.]+$/m.test(kept) && /M500/.test(kept));
     // STOP while the speed test runs: everything halts at once, then resume and the queue is in step
     await waitFor(idle, 10000);
     await click("document.getElementById('verify-speed-50')");
@@ -797,6 +827,70 @@ try {
     expect("the helper reconnects once back online", back, back);
   }
   await shot("12-phone-build");
+
+  // The phone layout: only on a phone (its user agent), whatever the width. The page and the 3D
+  // schematic on two tabs, swiped between
+  expect("a narrow window of a computer keeps the schematic in the header",
+    await evaluate("!!document.querySelector('.topbar-schematic .schematic') && !document.querySelector('.app.phone')"),
+    await evaluate("!!document.querySelector('.topbar-schematic .schematic') && !document.querySelector('.app.phone')"));
+  const desktopUa = await evaluate("navigator.userAgent");
+  const PHONE_UA = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+  await send("Emulation.setUserAgentOverride", { userAgent: PHONE_UA });
+  await send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+  await evaluate("location.hash = '#/board'");
+  await send("Page.reload", {});
+  const phoneOk = await waitFor("!!document.querySelector('.app.phone #scroller .card.board') && !!document.querySelector('#pane-3d .schematic-svg')", 10000);
+  const phoneLayout = await evaluate(`JSON.stringify({ tabs: [...document.querySelectorAll('.phone-tab')].map(t => t.textContent.trim()),
+    headerSchematic: !!document.querySelector('.topbar-schematic'), sizeSlider: getComputedStyle(document.querySelector('.schematic-size')).display })`);
+  expect("phone: two tabs, the schematic in the second one", phoneLayout,
+    phoneOk && /"tabs":\["Configuration","3D view"\]/.test(phoneLayout) && /"headerSchematic":false/.test(phoneLayout) && /"sizeSlider":"none"/.test(phoneLayout));
+  const phoneTab = () => evaluate("document.querySelector('.app.phone')?.dataset.tab");
+  const paneLeft = (id) => evaluate(`Math.round(document.getElementById(${JSON.stringify(id)}).getBoundingClientRect().left)`);
+  expect("phone: starts on the page", `${await phoneTab()} @${await paneLeft("pane-config")}`, (await phoneTab()) === "0" && (await paneLeft("pane-config")) === 0);
+  expect("phone: no horizontal overflow", await evaluate("document.documentElement.scrollWidth"), (await evaluate("document.documentElement.scrollWidth")) <= 390);
+  await shot("13-phone-tab-page");
+  // A swipe made of touch events, then the slide of the panes
+  const swipe = async (x0, y0, x1, y1, steps = 8) => {
+    await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: x0, y: y0 }] });
+    for (let i = 1; i <= steps; i++) {
+      await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: x0 + ((x1 - x0) * i) / steps, y: y0 + ((y1 - y0) * i) / steps }] });
+      await sleep(16);
+    }
+    await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await sleep(500);
+  };
+  await swipe(200, 640, 210, 300);
+  expect("phone: a vertical swipe scrolls the page (the tab stays)", await phoneTab(), (await phoneTab()) === "0");
+  await swipe(60, 560, 330, 565);
+  expect("phone: a swipe to the right on the first tab resists (the tab stays)", `${await phoneTab()} @${await paneLeft("pane-config")}`,
+    (await phoneTab()) === "0" && (await paneLeft("pane-config")) === 0);
+  await swipe(330, 560, 70, 570);
+  expect("phone: a swipe to the left on the page shows the 3D tab", `${await phoneTab()} @${await paneLeft("pane-3d")}`,
+    (await phoneTab()) === "1" && (await paneLeft("pane-3d")) === 0);
+  expect("phone: the page is inert behind the 3D tab", await evaluate("document.getElementById('pane-config').inert"), await evaluate("document.getElementById('pane-config').inert"));
+  await shot("14-phone-tab-3d");
+  const drawing = () => evaluate("document.querySelector('#pane-3d .schematic-svg').innerHTML.slice(0, 3000)");
+  const drawn = await drawing();
+  await swipe(120, 420, 330, 430);
+  expect("phone: a drag on the 3D drawing rotates it (the tab stays)", await phoneTab(), (await phoneTab()) === "1" && (await drawing()) !== drawn);
+  await swipe(60, 22, 330, 26);
+  expect("phone: a swipe to the right on the tabs goes back to the page", `${await phoneTab()} @${await paneLeft("pane-config")}`,
+    (await phoneTab()) === "0" && (await paneLeft("pane-config")) === 0);
+  await click("document.getElementById('tab-3d')");
+  await sleep(500);
+  expect("phone: the 3D tab", `${await phoneTab()} @${await paneLeft("pane-3d")}`, (await phoneTab()) === "1" && (await paneLeft("pane-3d")) === 0);
+  await mouseClick("[...document.querySelectorAll('#pane-3d .schematic-svg .sx-dimension text')].find(t => t.textContent.startsWith('X '))");
+  await waitFor("location.hash.endsWith('DEFAULT_WORLD_SIZE_FU/x')");
+  await sleep(800);
+  expect("phone: a part of the schematic → its input, on the page", `${await phoneTab()} ${await evaluate("document.activeElement?.id")}`,
+    (await phoneTab()) === "0" && (await paneLeft("pane-config")) === 0 && (await evaluate("document.activeElement?.id")) === "param-DEFAULT_WORLD_SIZE_FU-x");
+  expect("phone: the tabs never scroll", await evaluate("document.querySelector('.pager').scrollLeft"), (await evaluate("document.querySelector('.pager').scrollLeft")) === 0);
+  await shot("15-phone-schematic-link");
+  // Back to the browser of a computer (still 390 px wide)
+  await send("Emulation.setTouchEmulationEnabled", { enabled: false });
+  await send("Emulation.setUserAgentOverride", { userAgent: desktopUa });
+  await send("Page.reload", {});
+  await waitFor("!!document.querySelector('.app') && !document.querySelector('.app.phone') && !!document.querySelector('.topbar-schematic')", 10000);
 
   // Fine-grained features: the build names the board alone and the explicit kinematics
   await evaluate("location.hash = '#/review/build'");
@@ -956,8 +1050,76 @@ try {
     await shot("14-rp2040-picotool");
   }
 
-  // Start over: a second click forgets the configuration, back to the board step
+  // Import a Klipper configuration (header button): the board named in its comments and its
+  // kinematics proposed, its pins against the board's (wired otherwise here: a BLTouch pulled down,
+  // against the pull-up of the Robin Nano V1.2, the X driver UART on another pin), the dialog within
+  // the window, then the configuration replaced
   await send("Emulation.clearDeviceMetricsOverride");
+  const cfgPath = join(profile, "printer.cfg");
+  writeFileSync(cfgPath, [
+    "# Two Trees Sapphire Pro (Robin Nano 1.2)",
+    "[printer]", "kinematics: corexy", "max_velocity: 130", "max_accel: 2500",
+    "[stepper_x]", "step_pin: PE3", "dir_pin: !PE2", "enable_pin: !PE4", "microsteps: 16", "rotation_distance: 40",
+    "endstop_pin: !PA15", "position_endstop: 0", "position_max: 235",
+    "[stepper_y]", "step_pin: PE0", "dir_pin: !PB9", "enable_pin: !PE1", "microsteps: 16", "rotation_distance: 40",
+    "endstop_pin: !PA12", "position_endstop: 0", "position_max: 235",
+    "[stepper_z]", "step_pin: PB5", "dir_pin: !PB4", "enable_pin: !PB8", "microsteps: 16", "rotation_distance: 4",
+    "endstop_pin: probe:z_virtual_endstop", "position_max: 235",
+    "[extruder]", "step_pin: PD6", "dir_pin: PD3", "enable_pin: !PB3", "microsteps: 16", "rotation_distance: 23.52",
+    "heater_pin: PC3", "sensor_type: Generic 3950", "sensor_pin: PC1", "control: pid", "pid_kp: 13.284", "pid_ki: 0.447", "pid_kd: 98.636",
+    "[tmc2209 stepper_x]", "uart_pin: PA6", "run_current: 0.7",
+    "[bltouch]", "sensor_pin: ~PA11", "control_pin: PA8", "x_offset: -30", "y_offset: -10",
+    "[heater_bed]", "heater_pin: PA0", "sensor_type: EPCOS 100K B57560G104F", "sensor_pin: PC0",
+    "[fan]", "pin: PB1", "",
+  ].join("\n"));
+  await waitFor("document.getElementById('import-open')", 10000);
+  await click("document.getElementById('import-open')");
+  await waitFor("document.getElementById('import-files')", 10000);
+  const { root: importRoot } = await send("DOM.getDocument", {});
+  const { nodeId: importInput } = await send("DOM.querySelector", { nodeId: importRoot.nodeId, selector: "#import-files" });
+  await send("DOM.setFileInputFiles", { nodeId: importInput, files: [cfgPath] });
+  await waitFor("document.querySelector('#import-pins tbody tr')", 10000);
+  const proposed = `${await evaluate("document.getElementById('import-board')?.value")} ${await evaluate("document.getElementById('import-kinematics')?.value")}`;
+  expect("import: the board of the comments and the kinematics proposed", proposed, proposed === "mks_robin_nano_v1_2 core-xy");
+  const badPins = await evaluate("[...document.querySelectorAll('#import-pins tr.pin-bad')].map(r => r.textContent)") || [];
+  expect("import: the BLTouch pull-down and the driver UART flagged", badPins.join(" | "),
+    badPins.some((t) => t.includes("~PA11") && t.includes("pull-up")) && badPins.some((t) => t.includes("PA6") && t.includes("PA10")));
+  // The run current is the board's default (700 mA): no M907
+  expect("import: the PID at runtime (M301), no M907", "",
+    await evaluate("(() => { const t = document.getElementById('import-dialog')?.textContent ?? ''; return t.includes('M301 P13.284') && !t.includes('M907'); })()"));
+  // Within the window: the head (its close button) and the foot (Import, Cancel) in view, the
+  // content between them scrolls; also scrolled to its end
+  await send("Emulation.setDeviceMetricsOverride", { width: 1000, height: 600, deviceScaleFactor: 1, mobile: false });
+  await sleep(300);
+  // In view: within the window and on top (nothing over it, as the footer bar of the page)
+  const importFit = `(() => {
+    const box = (sel) => document.querySelector(sel)?.getBoundingClientRect();
+    const inView = (r) => !!r && r.height > 0 && r.top >= 0 && r.bottom <= innerHeight;
+    const onTop = (sel) => {
+      const el = document.querySelector(sel), r = el?.getBoundingClientRect();
+      return inView(r) && el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+    };
+    const body = document.querySelector('#import-dialog .import-body');
+    return { dialog: inView(box('#import-dialog')), close: onTop('#import-dialog .modal-head button'),
+      apply: onTop('#import-apply'), scrolls: !!body && body.scrollHeight > body.clientHeight };
+  })()`;
+  const fitTop = await evaluate(importFit);
+  await evaluate("document.querySelector('#import-dialog .import-body').scrollTop = 1e6");
+  await sleep(200);
+  const fitEnd = await evaluate(importFit);
+  expect("import: the dialog within the window, its head and foot in view, the content scrolling", JSON.stringify([fitTop, fitEnd]),
+    [fitTop, fitEnd].every((f) => f?.dialog && f?.close && f?.apply) && fitTop?.scrolls);
+  await shot("15-import");
+  await send("Emulation.clearDeviceMetricsOverride");
+  await click("document.getElementById('import-apply')");
+  await sleep(500);
+  const imported = await evaluate(`(() => { const s = JSON.parse(localStorage.getItem(${JSON.stringify(CURRENT_KEY)}) || 'null');
+    return s && { board: s.board, steps: s.overrides?.DEFAULT_UNITS_PER_WU?.z, home: s.overrides?.Y_HOME_TO_MAX } })()`);
+  expect("import: applied, to the checks of the review", `${await hash()} ${JSON.stringify(imported)}`,
+    (await hash()) === "#/review/checks" && !(await evaluate("!!document.getElementById('import-dialog')"))
+      && imported?.board === "mks_robin_nano_v1_2" && imported?.steps === "50" && imported?.home === "false");
+
+  // Start over: a second click forgets the configuration, back to the board step
   await waitFor("document.getElementById('start-over')", 10000);
   await click("document.getElementById('start-over')");
   const asks = await evaluate("document.getElementById('start-over').textContent");

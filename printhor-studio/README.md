@@ -12,6 +12,11 @@ The header always shows the steps, a summary of the choices and a 3D schematic o
 and each part of it links to the input that sets it. Every part of the app has its own address
 (`#/parameters/geometry/DEFAULT_WORLD_SIZE_FU/x`), so links and the back button work.
 
+On a phone (told by the browser, not by the width of the window: a narrow window of a computer keeps
+the desktop layout) the 3D schematic has a tab of its own. Swipe sideways anywhere on the screen, or
+tap the tabs, to go between the page and the schematic; a drag on the drawing itself rotates it, and
+a part of it still leads to its input, on the page.
+
 It installs like a desktop app and works offline. Configurations, the workspace and flashing don't
 need a network. Building needs the local helper (below), a small program that runs cargo on this
 checkout for the app.
@@ -70,20 +75,30 @@ cargo run -p studio-extract -- --check   # fails if it is stale or the sources h
 ```
 
 The flash and RAM estimates come from `catalog/footprint.json`: real builds of this checkout,
-measured by `studio-footprint` (every profile alone, plus each feature that can be added, the
-purpose and kinematics combinations, and the parameters that size a buffer or a queue at a second
-value). It builds in `target/studio-footprint/` of the checkout, with 3 workers by default, and a
-second run only measures what is missing (`--fresh` measures everything again, `--profiles a,b`
-limits it). A full run takes about 40 minutes:
+measured by `studio-footprint`. Per board, from its bare profile (a clean base, no feature): the
+motion stack as one block, each feature with the block it needs and enables (`with-print-job` with
+the SD card and its bus, `with-probe` with the homing and the endstops) and that block alone, the
+default machine of each purpose, and the parameters that size a buffer or a queue at a second
+value. The features that do not depend on the board (motion, kinematics, precision...) and the
+parameters are measured on one board per target; the diagnostics are not measured. About 180
+builds. The measurements carry a fingerprint of the sources: on other sources everything is
+measured again (`--resume` keeps them).
+
+Before each release, `tools/release_footprint.sh` (in the printhor checkout) regenerates the
+catalog, measures everything again and checks the estimate of every `firmwares/*.conf` against its
+real build (fails beyond 3 %):
 
 ```shell
-cargo run --release -p studio-extract --bin studio-footprint -- --dry-run   # what it would build
-cargo run --release -p studio-extract --bin studio-footprint                 # writes catalog/footprint.json
+tools/release_footprint.sh                                                     # all of it
+cargo run --release -p studio-extract --bin studio-footprint -- --dry-run      # what it would build
+cargo run --release -p studio-extract --bin studio-footprint -- --check dist/*.txt   # estimates vs builds
 ```
 
-The app estimates a configuration from the closest measured build plus the measured cost of each
-other feature and parameter change, and warns when the flash or the RAM gets tight. A build that
-failed when measured is reported as "does not build here".
+The app estimates a configuration from the measured build closest to it (adding the measured cost
+of what it lacks and taking away what it has of more) and warns when the flash or the RAM gets
+tight. Once the configuration is built (or a prebuilt firmware loaded), the real size is shown
+beside the estimate and prevails over it: the warnings are the real build's. A build that failed
+when measured is reported as "does not build here".
 
 Tests:
 
@@ -121,6 +136,8 @@ relative to the frame origin `X0 Y0 Z0` or its center. Both in mm.
 | Margin after the area | (studio only) | How far an axis may travel towards a coordinate beyond the world size: the future soft bounds, not used by the firmware yet |
 | Tool to probe offset (Offsets panel) | `DEFAULT_PROBE_OFFSET_FU` | The default `M851` |
 | Z probe point (Offsets panel) | `DEFAULT_Z_PROBE_POINT_FU` | Where the probe homes Z (the center of the travel by default) |
+| End-stop at (End-stops and homing panel) | `X_HOME_TO_MAX`, `Y_HOME_TO_MAX` | The side of each end-stop, told by where the tool is when it triggers: Y min is the nozzle over the front edge of the bed (a moving bed at the back), Y max over the back edge (a moving bed at the front) |
+| Motor direction (Stepper drivers panel) | `INVERT_X_DIR`... | Right when X+ moves the head right, Y+ the nozzle towards the back of the bed (a moving bed comes towards you), Z+ the nozzle away from the bed. A homing that runs away from its end-stop is an inverted motor, not an end-stop on the other side (that would mirror the axis) |
 
 ## Fine-grained features
 
@@ -314,8 +331,12 @@ The "Review & build" step also gives the exact command, run from the `printhor/`
 
 ```shell
 DEFAULT_MAX_SPEED_PS_X=450 cargo build --profile release-opt --no-default-features \
-  --features skr_mini_e3_v3_fdm,with-input-shaping --target thumbv6m-none-eabi --bin printhor
+  --features skr_mini_e3_v3,with-serial-usb,with-motion,with-motion-stepper,with-motion-cartessian-kinematics,...,with-input-shaping \
+  --target thumbv6m-none-eabi --bin printhor
 ```
+
+(the board alone plus the explicit list of fine-grained features, see
+[Fine-grained features](#fine-grained-features)).
 
 Then load `target/<triple>/<profile>/printhor` on the "Flash" step. The in-browser toolchain
 (phase 7, experimental) may one day build without either.

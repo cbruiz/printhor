@@ -152,52 +152,18 @@ async fn start_writing(
     }
 }
 
-/// A line of the channel writing a file (M28): stored, or M29 (ends the file)
+/// A line of the channel writing a file (M28): stored, or M29 (ends the file). A line that could
+/// not be read is not stored: it is answered by the task loop, as any line with errors (the
+/// host resends it)
 #[cfg(feature = "with-sd-card")]
 async fn handle_raw_line(
     processor: &mut processing::GCodeProcessor,
     channel: hwa::CommChannel,
-    line: Result<core::ops::Range<usize>, processing::GCodeLineParserError>,
+    range: core::ops::Range<usize>,
     gcode_input_stream: &mut processing::GCodeMultiplexedInputStream,
     card_controller: &mut hwa::types::SDCardController,
     writing: &mut Option<SDWriting>,
 ) {
-    let range = match line {
-        Ok(range) => range,
-        Err(processing::GCodeLineParserError::LineNumberMismatch(last_line)) => {
-            hwa::warn!("[{:?}] Line number out of sequence: line not stored", channel);
-            let s = processing::LineBuf::<128>::from_fmt(format_args!(
-                "Error:Line Number is not Last Line Number+1, Last Line: {}\nResend: {}\n",
-                last_line as i32,
-                last_line.wrapping_add(1)
-            ));
-            processor.write(channel, s.as_str()).await;
-            processor.write_ok(channel).await;
-            return;
-        }
-        Err(processing::GCodeLineParserError::EOF) => return,
-        Err(processing::GCodeLineParserError::BadChecksum(_ln, _computed, _received)) => {
-            hwa::warn!(
-                "[{:?}] Checksum mismatch (received {}, computed {}): line not stored",
-                channel,
-                _received,
-                _computed
-            );
-            report_bad_checksum(processor, channel, gcode_input_stream).await;
-            return;
-        }
-        Err(processing::GCodeLineParserError::ParseError(_ln, _why)) => {
-            // Longer than a line can be, or unreadable: the host resends it
-            hwa::warn!("[{:?}] Parse error: {}: line not stored", channel, _why);
-            report_parse_error(processor, channel, gcode_input_stream).await;
-            return;
-        }
-        Err(_other) => {
-            hwa::warn!("[{:?}] Unexpected error: line not stored", channel);
-            report_parse_error(processor, channel, gcode_input_stream).await;
-            return;
-        }
-    };
     if range.is_empty() {
         // An empty line: nothing to store, and no answer (as when executing)
         return;
@@ -282,11 +248,19 @@ pub async fn task_control(
         let input = match do_with_timeout(Duration::from_secs(30), gcode_input_stream.next_gcode()).await {
             Err(e) => Err(e),
             #[cfg(feature = "with-sd-card")]
-            Ok((processing::InputEvent::Raw(line), channel)) => {
+            Ok((processing::InputEvent::Raw(Ok(range)), channel)) => {
                 stream_start.start(channel);
-                handle_raw_line(&mut processor, channel, line, &mut gcode_input_stream,
+                handle_raw_line(&mut processor, channel, range, &mut gcode_input_stream,
                     &mut card_controller, &mut writing).await;
                 continue;
+            }
+            // A line of a file being written (M28) that could not be read (EOF, checksum, line
+            // number, parse error): answered as the lines executed (it is not stored), the
+            // channel already started
+            #[cfg(feature = "with-sd-card")]
+            Ok((processing::InputEvent::Raw(Err(e)), channel)) => {
+                stream_start.start(channel);
+                Ok((Err(e), channel))
             }
             Ok((processing::InputEvent::GCode(result), channel)) => Ok((result, channel)),
         };
@@ -608,11 +582,12 @@ pub async fn execute(
         }
         #[cfg(feature = "with-print-job")]
         processing::GCodeValue::M23(file) => {
-            let file_name = file.clone().unwrap_or_default();
+            // Borrowed: the name is copied (once) only for the print job task
+            let file_name = file.as_deref().unwrap_or("");
             // Only checks that it can be opened. Reduced to its closer before awaiting, so the
             // stream (~0.5 KB) is not part of the task state
             let opened = _card_controller
-                .new_stream(file_name.as_str())
+                .new_stream(file_name)
                 .await
                 .map(|stream| stream.into_closer());
             match opened {
@@ -623,14 +598,15 @@ pub async fn execute(
                     return Err(processing::CodeExecutionFailure::ERR);
                 }
             }
+            // A fallible copy: a failed allocation in the (small) heap would panic
+            let mut owned = alloc::string::String::new();
+            if owned.try_reserve_exact(file_name.len()).is_err() {
+                processor.write(channel, "error; M23: out of memory\n").await;
+                return Err(processing::CodeExecutionFailure::ERR);
+            }
+            owned.push_str(file_name);
             match _printer_controller
-                .set(hwa::controllers::PrinterControllerEvent::SetFile(
-                    channel,
-                    match file {
-                        None => alloc::string::String::new(),
-                        Some(str) => str.clone(),
-                    },
-                ))
+                .set(hwa::controllers::PrinterControllerEvent::SetFile(channel, owned))
                 .await
             {
                 Ok(()) => {
