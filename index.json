@@ -1,0 +1,83 @@
+{
+  "schema": 1,
+  "updated": "2026-12-04T20:28:13Z",
+  "builds": [
+    {
+      "name": "SapphirePro-mks_robin_nano_v1_2-0.1.0-dev",
+      "frame": "SapphirePro",
+      "board": "mks_robin_nano_v1_2",
+      "purpose": "fdm",
+      "version": "0.1.0",
+      "channel": "dev",
+      "dir": "dev/0.1.0",
+      "target": "thumbv7m-none-eabi",
+      "branch": "dev/0.1.0",
+      "revision": "0.0.4-8-ga5f79e6",
+      "commit": "a5f79e69a62865b0623372a6b775417a2b041768",
+      "built": "2026-12-04T20:27:23Z",
+      "size": 223084,
+      "sha256": "081dfcf55339218b9ba7f70f427523488654e3ee1a90106a702e566c74dc53a8"
+    },
+    {
+      "name": "P3Steel-skr_mini_e3_v3-0.1.0-dev",
+      "frame": "P3Steel",
+      "board": "skr_mini_e3_v3",
+      "purpose": "fdm",
+      "version": "0.1.0",
+      "channel": "dev",
+      "dir": "dev/0.1.0",
+      "target": "thumbv6m-none-eabi",
+      "branch": "dev/0.1.0",
+      "revision": "0.0.4-8-ga5f79e6",
+      "commit": "a5f79e69a62865b0623372a6b775417a2b041768",
+      "built": "2026-12-04T20:27:16Z",
+      "size": 249996,
+      "sha256": "aa28b3fbc27aed3512dd8589f29d0c8c9c59a003f8c8b5f03f286673fda02f5c"
+    },
+    {
+      "name": "P3Steel-skr_mini_e3_v3-0.0.5",
+      "frame": "P3Steel",
+      "board": "skr_mini_e3_v3",
+      "version": "0.0.5",
+      "channel": "final",
+      "dir": "final/0.0.5",
+      "target": "thumbv6m-none-eabi",
+      "branch": "release/0.0.5",
+      "revision": "0.0.4-1-g0c247cd",
+      "commit": "0c247cd490da89f61eb451b0fe4df2cb08430215",
+      "built": "2026-12-02T22:48:15Z",
+      "size": 252988,
+      "sha256": "8d3989827dab2065676fcb3ef2bd67e95f238616671a9c9ca6f56e38a3e3376c"
+    },
+    {
+      "name": "P3Steel-skr_mini_e3_v3-0.0.5-beta",
+      "frame": "P3Steel",
+      "board": "skr_mini_e3_v3",
+      "version": "0.0.5",
+      "channel": "beta",
+      "dir": "beta/0.0.5",
+      "target": "thumbv6m-none-eabi",
+      "branch": "beta/0.0.5",
+      "revision": "0.0.4-1-g0c247cd",
+      "commit": "0c247cd490da89f61eb451b0fe4df2cb08430215",
+      "built": "2026-12-02T22:39:10Z",
+      "size": 252988,
+      "sha256": "8d3989827dab2065676fcb3ef2bd67e95f238616671a9c9ca6f56e38a3e3376c"
+    },
+    {
+      "name": "P3Steel-skr_mini_e3_v3-0.0.5-dev",
+      "frame": "P3Steel",
+      "board": "skr_mini_e3_v3",
+      "version": "0.0.5",
+      "channel": "dev",
+      "dir": "dev/0.0.5",
+      "target": "thumbv6m-none-eabi",
+      "branch": "dev/0.0.5",
+      "revision": "0.0.4-1-g077592a",
+      "commit": "077592ace10cebbf46320389fc18166d73c4840b",
+      "built": "2026-12-02T22:32:41Z",
+      "size": 252988,
+      "sha256": "8d3989827dab2065676fcb3ef2bd67e95f238616671a9c9ca6f56e38a3e3376c"
+    }
+  ]
+}

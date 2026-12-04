@@ -1,0 +1,16 @@
+{
+  "name": "SapphirePro-mks_robin_nano_v1_2-0.1.0-dev",
+  "frame": "SapphirePro",
+  "board": "mks_robin_nano_v1_2",
+  "purpose": "fdm",
+  "version": "0.1.0",
+  "channel": "dev",
+  "dir": "dev/0.1.0",
+  "target": "thumbv7m-none-eabi",
+  "branch": "dev/0.1.0",
+  "revision": "0.0.4-8-ga5f79e6",
+  "commit": "a5f79e69a62865b0623372a6b775417a2b041768",
+  "built": "2026-12-04T20:27:23Z",
+  "size": 223084,
+  "sha256": "081dfcf55339218b9ba7f70f427523488654e3ee1a90106a702e566c74dc53a8"
+}
