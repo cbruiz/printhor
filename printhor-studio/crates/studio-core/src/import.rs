@@ -3141,6 +3141,45 @@ gcode:
         assert!(crate::validate::validate(&catalog, &applied.spec).iter().all(|i| i.code != "step-rate"));
     }
 
+    /// The published firmware of the Sapphire Pro (`firmwares/SapphirePro-mks_robin_nano_v1_2.conf`,
+    /// built by `tools/cicd_build_firmware.sh`) is the import of its printer.cfg on the MKS Robin
+    /// Nano V1.2, as the studio builds it: the same cargo arguments, every parameter with the same
+    /// value, no other
+    #[test]
+    fn the_sapphire_pro_firmware_is_the_import_of_its_printer_cfg() {
+        const CONF: &str = include_str!("../../../../firmwares/SapphirePro-mks_robin_nano_v1_2.conf");
+        let catalog = real_catalog();
+        let m = parse(&catalog, &[file("printer.cfg", SAPPHIRE_PRO)]).unwrap();
+        let applied = apply(&catalog, &m, "mks_robin_nano_v1_2", m.purpose, m.kinematics).unwrap();
+        let r = applied.spec.resolve(&catalog).unwrap();
+        let mut conf: BTreeMap<&str, &str> = CONF
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .filter_map(|l| l.split_once('='))
+            .collect();
+        let mut meta = |key: &str| conf.remove(key).unwrap_or_else(|| panic!("{key} not in the conf"));
+        let args = format!(
+            "build --profile {} --no-default-features --features {} --target {} --bin printhor",
+            meta("PROFILE"),
+            meta("FEATURES"),
+            meta("TARGET")
+        );
+        assert_eq!(r.cargo_args().join(" "), args);
+        assert_eq!(meta("BOARD"), "mks_robin_nano_v1_2");
+        assert_eq!(meta("PURPOSE"), "fdm");
+        meta("FRAME");
+        let env = r.env().unwrap();
+        let env: BTreeMap<&str, &str> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let keys: BTreeSet<&str> = conf.keys().chain(env.keys()).copied().collect();
+        let differ: Vec<String> = keys
+            .into_iter()
+            .filter(|k| conf.get(k) != env.get(k))
+            .map(|k| format!("{k}: the conf {:?}, the import {:?}", conf.get(k), env.get(k)))
+            .collect();
+        assert!(differ.is_empty(), "the conf is not the import of the printer.cfg: {differ:#?}");
+    }
+
     const MARLIN: &str = r#"
 #pragma once
 #define CONFIGURATION_H_VERSION 02010300
