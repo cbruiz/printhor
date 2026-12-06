@@ -173,12 +173,12 @@ const M503_LINE_CAPACITY: usize = {
 
 /// M220 `B`/`R`: the backed up feed rate percentage (100 until the first `B`, as Marlin)
 #[cfg(feature = "with-motion")]
-static M220_BACKUP: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(100);
+static M220_BACKUP: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(100);
 
-/// M220/M221 percentages are kept in a `u8`: clamped to [10, 255]
+/// M220/M221 percentages: clamped to [10, 999], as Marlin
 #[cfg(feature = "with-motion")]
-fn clamp_rate(v: i32) -> u8 {
-    v.clamp(10, 255) as u8
+fn clamp_rate(v: i32) -> u16 {
+    v.clamp(10, 999) as u16
 }
 
 /// Longest `M503` section title (77 chars). Longer ones are truncated

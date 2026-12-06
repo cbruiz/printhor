@@ -85,7 +85,7 @@ impl MotionConfig {
             Contract::SPACE_UNIT_MAGNITUDE
         );
     }
-    pub fn set_flow_rate(&self, rate: u8) {
+    pub fn set_flow_rate(&self, rate: u16) {
         self.cfg.apply_mut(|m| {
             m.flow_rate = rate;
         });
@@ -102,7 +102,7 @@ impl MotionConfig {
         );
     }
 
-    pub fn set_speed_rate(&self, rate: u8) {
+    pub fn set_speed_rate(&self, rate: u16) {
         self.cfg.apply_mut(|m| {
             m.speed_rate = rate;
         });
@@ -361,11 +361,11 @@ impl MotionConfig {
         self.get_units_per_space_magnitude() * self.get_micro_steps_as_vector()
     }
 
-    pub fn get_flow_rate(&self) -> u8 {
+    pub fn get_flow_rate(&self) -> u16 {
         self.cfg.apply(|m| m.flow_rate)
     }
 
-    pub fn get_speed_rate(&self) -> u8 {
+    pub fn get_speed_rate(&self) -> u16 {
         self.cfg.apply(|m| m.speed_rate)
     }
 
@@ -751,10 +751,10 @@ pub struct MotionConfigContent {
     /// The home offsets (M206): logical position = native position + offset
     home_offset_fu: TVector<Real>,
 
-    /// The flow rate for the motion, represented as a percentage.
-    flow_rate: u8,
-    /// The speed rate for the motion, represented as a percentage.
-    pub speed_rate: u8,
+    /// The flow rate for the motion, represented as a percentage (M221: up to 999, as Marlin).
+    flow_rate: u16,
+    /// The speed rate for the motion, represented as a percentage (M220: up to 999, as Marlin).
+    pub speed_rate: u16,
 
     /// Acceleration limit along the path for extruding moves (M204 P)
     print_accel_su: Option<Real>,

@@ -1933,7 +1933,7 @@ pub async fn task_integration(
         let initial_flow_rate = cfg.get_flow_rate();
         let default_pid = processor.hot_end.lock().await.get_config().pid;
 
-        // M220/M221: speed and flow overrides, clamped to [10, 255] %
+        // M220/M221: speed and flow overrides, clamped to [10, 999] %
         let fr = alloc::format!("FR:{}%", initial_speed_rate);
         check!("M220\n", &[fr.as_str()]);
         check!("M220 S150\n", &["ok"]);
@@ -1941,14 +1941,23 @@ pub async fn task_integration(
         check!("M220 S5\n", &["ok"]);
         ensure!(cfg.get_speed_rate() == 10, "M220 S5 not clamped to 10");
         check!("M220 S999\n", &["ok"]);
-        ensure!(cfg.get_speed_rate() == 255, "M220 S999 not clamped to 255");
+        ensure!(cfg.get_speed_rate() == 999, "M220 S999 not applied");
+        check!("M220 S1500\n", &["ok"]);
+        ensure!(cfg.get_speed_rate() == 999, "M220 S1500 not clamped to 999");
         let flow = alloc::format!("E0 Flow: {}%", initial_flow_rate);
         check!("M221\n", &[flow.as_str()]);
         check!("M221 S95\n", &["ok"]);
         ensure!(cfg.get_flow_rate() == 95, "M221 S95 not applied");
+        check!("M221 S300\n", &["ok"]);
+        ensure!(cfg.get_flow_rate() == 300, "M221 S300 not applied");
+        check!("M221 S1500\n", &["ok"]);
+        ensure!(cfg.get_flow_rate() == 999, "M221 S1500 not clamped to 999");
+        check!("M221 S5\n", &["ok"]);
+        ensure!(cfg.get_flow_rate() == 10, "M221 S5 not clamped to 10");
+        check!("M221 S95\n", &["ok"]);
         // Marlin formats: `FR:` without `echo:`, `echo:E0 Flow:`
         let out = serial_exchange("M220\n").await;
-        ensure!(out.lines().any(|l| l == "FR:255%"), "M220 report not in Marlin format");
+        ensure!(out.lines().any(|l| l == "FR:999%"), "M220 report not in Marlin format");
         let out = serial_exchange("M221\n").await;
         ensure!(out.lines().any(|l| l == "echo:E0 Flow: 95%"), "M221 report not in Marlin format");
         // M220 B backs up, R restores (R first, then B saves the percentage there was before)

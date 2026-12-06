@@ -405,8 +405,8 @@ recoverable with `M999`.
 | M206 | `with-motion` | Home offsets (applied on the next homing, as Marlin). Default: the board's `DEFAULT_HOME_OFFSET_FU` (0) | DONE |
 | M207 / M208 | `with-motion + with-e-axis` | Firmware retraction / recover settings | DONE |
 | M211 | * | Soft end-stops: `S1`/`S0` enables/disables clipping the moves to the travel of the axes (on by default). Reports the state and the bounds in the Marlin format | DONE |
-| M220 | * | Feed rate percentage (`S`, 10-255 %), applied to the moves planned from then on (G0/G1, arcs, splines). `B` backs up the current one, `R` restores it (Marlin order: `R`, then `B`, then `S`). Without words, reports `FR:<n>%`. Without `with-motion`, accepted without effect | DONE |
-| M221 | * | Flow percentage of the extruder (`S`, 10-255 %), applied to the E displacement of the moves planned from then on. Only `T0` (single extruder). Without `S`, reports `echo:E0 Flow: <n>%`. Without `with-motion`, accepted without effect | DONE |
+| M220 | * | Feed rate percentage (`S`, 10-999 %, as Marlin), applied to the moves planned from then on (G0/G1, arcs, splines). `B` backs up the current one, `R` restores it (Marlin order: `R`, then `B`, then `S`). Without words, reports `FR:<n>%`. Without `with-motion`, accepted without effect | DONE |
+| M221 | * | Flow percentage of the extruder (`S`, 10-999 %, as Marlin), applied to the E displacement of the moves planned from then on. Only `T0` (single extruder). Without `S`, reports `echo:E0 Flow: <n>%`. Without `with-motion`, accepted without effect | DONE |
 | M280 | `with-probe` | Servo position (`P0 S<angle>`, 0-180). Without `S`, reports the PWM state | DONE |
 | M301 / M304 | `with-hot-end / with-hot-bed` | Hot-end / bed PID constants | DONE |
 | M302 | `with-hot-end + with-e-axis` | Cold extrusion prevention | DONE |
