@@ -43,6 +43,14 @@ footprint = true
 advanced = true
 footprint = true
 
+[params.ARC_CHORD_TOLERANCE_STEPS]
+label = "Arc chordal tolerance"
+unit = "steps"
+group = "motion_timing"
+min = 0.05
+max = 8
+help = "How far the straight segments that approximate the arcs (G2/G3) and the Bézier curves (G5) may stray from the curve, in steps of the finest XY axis. 0.2 keeps the path within one step of the curve, but splits the arcs of small radius into many short moves, more than a board without FPU can plan in arc-fitted G-code (gyroid infill at 80 mm/s): the printer then slows down. 1 step (12.5 µm at 80 steps/mm, PrusaSlicer's default resolution) plans about 2.2 times fewer moves on them, still finer than Marlin's 1 mm segments: the default of the SKR Mini E3 V3 and the MKS Robin Nano V1.2."
+
 # Dynamics and geometry
 
 [params.DEFAULT_UNITS_PER_WU]
@@ -161,6 +169,14 @@ group = "thermal"
 min = 1
 max = 100
 help = "The power of the hot-end fan while it runs (Klipper's fan_speed × 100, Marlin's EXTRUDER_AUTO_FAN_SPEED × 100 / 255). Below 100 it starts at full power for half a second, to spin up. M106 P1 can raise it, not lower it."
+
+[params.FAN_LAYER_FULL_POWER_SPEED_PS]
+label = "Layer fan full-power speed"
+unit = "mm/s"
+group = "thermal"
+min = 1
+max = 1000
+help = "With the layer fan in dynamic mode (M106 D1), the M106 power is its minimum: kept over the travel, the retractions and while stopped. Along the moves that extrude it rises linearly with the speed of the head, up to full power at this speed and above: M106 S13 D1 (5 %) gives 29 % at 50 mm/s and 52 % at 100 mm/s with 200 mm/s. The faster the plastic is laid, the more air it gets, and slow moves (arcs, short perimeters) never stop the fan. S0 and M107 still turn it off."
 
 # Drivers
 

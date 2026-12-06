@@ -374,6 +374,22 @@ pub async fn task_control(
 /// Without host channels it is not used. Only `dead_code` is allowed: the whole `unused` group
 /// would also silence `unused_must_use`, which reports a future not awaited (such as a `reset`)
 #[allow(dead_code)]
+/// The parser state as its derived `Debug` writes it (`Start(true)`, `Segment`...), without it: the
+/// generic tuple formatting it needs (`debug_tuple` and its pad adapter) is ~0.8 KB on the
+/// Cortex-M0+, only for this message
+fn parser_state_name(state: AsyncParserState) -> &'static str {
+    match state {
+        AsyncParserState::Start(true) => "Start(true)",
+        AsyncParserState::Start(false) => "Start(false)",
+        AsyncParserState::LineNumberOrSegment => "LineNumberOrSegment",
+        AsyncParserState::TextMode => "TextMode",
+        AsyncParserState::Segment => "Segment",
+        AsyncParserState::ErrorRecovery => "ErrorRecovery",
+        AsyncParserState::EoLOrTrailingComment => "EoLOrTrailingComment",
+        AsyncParserState::EndOfLine => "EndOfLine",
+    }
+}
+
 async fn manage_timeout<M>(
     processor: &mut processing::GCodeProcessor,
     subscriber: &mut hwa::EventBusSubscriber<'static, M>,
@@ -417,9 +433,9 @@ async fn manage_timeout<M>(
             let mut z = processing::LineBuf::<192>::new();
             let _ = write!(
                 z,
-                "echo: Will reset channel: {:?} state was: {:?}\n",
+                "echo: Will reset channel: {:?} state was: {}\n",
                 comm_channel,
-                current_parser_state
+                parser_state_name(current_parser_state)
             );
             processor
                 .write(hwa::CommChannel::Internal, z.as_str())

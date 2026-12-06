@@ -36,15 +36,25 @@ with-motion-chaining = []
 # for machines whose moves are samples of a joint (or any non-geometric) trajectory. Always on
 # with the anthropomorphic kinematics. See `motion::corner_speed_factor`
 with-joint-space-corners = []
-# G2/G3 arc moves in the XY plane (segmented into linear moves). Incompatible with I/J axis
-with-arcs = []
-# G5 cubic Bézier spline moves in the XY plane (segmented into linear moves)
-with-beziers = []
+# G2/G3 arc moves in the XY plane (segmented into linear moves). Incompatible with I/J axis. Within
+# the chordal tolerance of the board (ARC_CHORD_TOLERANCE_STEPS)
+with-arcs = ["printhor-hwa-common/with-arcs", "printhor-hwi_native?/with-arcs", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-arcs", "printhor-hwi_skr_mini_e3?/with-arcs", "printhor-hwi_mks_robin_nano?/with-arcs", "printhor-hwi_rp_2040?/with-arcs"]
+# G5 cubic Bézier spline moves in the XY plane (segmented into linear moves). Within the chordal
+# tolerance of the board (ARC_CHORD_TOLERANCE_STEPS)
+with-beziers = ["printhor-hwa-common/with-beziers", "printhor-hwi_native?/with-beziers", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-beziers", "printhor-hwi_skr_mini_e3?/with-beziers", "printhor-hwi_mks_robin_nano?/with-beziers", "printhor-hwi_rp_2040?/with-beziers"]
 # Bilinear mesh bed leveling (G29/M420). Requires a Z probe acting as Z endstop
 with-mesh-leveling = []
 # Pressure advance (Marlin's linear advance): the extruder leads its nominal position by K times
 # its speed (M900 K<seconds>, 0 by default: off). Requires with-e-axis. See motion::pressure_advance
 with-pressure-advance = []
+# Volumetric extrusion (Marlin's VOLUMETRIC_EXTRUSION with VOLUMETRIC_DEFAULT_ON): the E words are
+# volumes (mm³) from the boot, with the filament diameter DEFAULT_FILAMENT_DIAMETER_MM (1.75 mm), as
+# PrusaSlicer writes them with use_volumetric_e (without M200); M200 D/S/L changes it, M200 D0 or S0
+# turns it off. On by default in the FDM profiles: disable it for G-code in filament lengths that
+# does not turn it off (Cura, PrusaSlicer by default), which would extrude 42% of its plastic.
+# Without it (Marlin's NO_VOLUMETRICS) the E words are filament lengths and M200 is not supported.
+# Requires with-e-axis
+with-volumetric-extrusion = []
 # Input shaping (Marlin's M593, Klipper's input shaper): the X and Y motion is convolved with a ZV,
 # EI, MZV or ZVD shaper to cancel the ringing of the frame resonance (M593 F<Hz> D<damping> T<type>).
 # Off by default; disabled, it adds no code. Requires with-x-axis and with-y-axis. See
@@ -273,6 +283,7 @@ cartessian-fdm = [
     "with-hot-end",
     "with-hot-bed", # default
     "with-fan-layer", # default
+    "with-volumetric-extrusion", # default
 ]
 
 # A CNC mill or router (or a laser), cartesian: the tool output drives the spindle or the laser
@@ -291,6 +302,7 @@ core-xy-fdm = [
     "with-hot-end",
     "with-hot-bed", # default
     "with-fan-layer", # default
+    "with-volumetric-extrusion", # default
 ]
 
 # A CNC mill or router (or a laser), Core-XY

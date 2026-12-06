@@ -381,7 +381,7 @@ pub async fn task_integration(
                     &processing::GCodeCmd::new(
                         0,
                         None,
-                        processing::GCodeValue::M106(processing::SP::new()),
+                        processing::GCodeValue::M106(processing::SPD::new()),
                     ),
                     false,
                 )
@@ -2576,15 +2576,16 @@ pub async fn task_integration(
     }
 
     // Path accuracy of the curves: every position the motors actually reach (the step lattice,
-    // as pulsed by the step plan executor) must be less than one step away from the ideal curve
-    // (not from the linear segments that approximate it), and the curve must end exactly at the
-    // lattice point of its target.
+    // as pulsed by the step plan executor) must be less than the chordal tolerance of the board
+    // (`HwiContract::ARC_CHORD_TOLERANCE_STEPS`) + 0.8 steps away from the ideal curve (not from the
+    // linear segments that approximate it): one step with the default tolerance (0.2). And the curve must end exactly at the lattice point of its
+    // target.
     //
     // Both criteria must hold: the Euclidean distance to the curve, and the per-motor (Chebyshev)
-    // one, i.e. there is a point of the ideal curve that no motor is one step or more away from.
-    // The error budget: chordal tolerance (0.2 step) + step lattice (√½ step Euclidean, ½ step per
-    // axis). It relies on the interpolator following the ideal segments, not segments shifted to
-    // the step the previous one ended at (see `MicroSegmentInterpolator::new_with_start_offset`).
+    // one, i.e. there is a point of the ideal curve that no motor is that far away from.
+    // The error budget: chordal tolerance + step lattice (√½ step Euclidean, ½ step per axis). It
+    // relies on the interpolator following the ideal segments, not segments shifted to the step
+    // the previous one ended at (see `MicroSegmentInterpolator::new_with_start_offset`).
     #[cfg(all(
         test,
         feature = "native",
@@ -2672,7 +2673,12 @@ pub async fn task_integration(
         }
         // One step: the largest of both axes (the tolerance must hold for each of them)
         let step = (1.0 / spm_x).max(1.0 / spm_y);
-        hwa::info!("{}: steps/unit X={} Y={} (1 step = {} units)", test_name, spm_x, spm_y, step);
+        // The deviation allowed, in steps: the chordal tolerance plus the step lattice
+        let bound = hwa::Contract::ARC_CHORD_TOLERANCE_STEPS as f64 + 0.8;
+        hwa::info!(
+            "{}: steps/unit X={} Y={} (1 step = {} units), chordal tolerance {} steps, bound {:.2} steps",
+            test_name, spm_x, spm_y, step, hwa::Contract::ARC_CHORD_TOLERANCE_STEPS, bound
+        );
 
         #[cfg(feature = "with-ps-on")]
         send!("M80\n");
@@ -2776,10 +2782,13 @@ pub async fn task_integration(
         }
         let failed: alloc::vec::Vec<_> = report
             .iter()
-            .filter(|(_, euclidean, axis, end)| !(*euclidean < 1.0) || !(*axis < 1.0) || !(*end <= 0.5))
+            .filter(|(_, euclidean, axis, end)| !(*euclidean < bound) || !(*axis < bound) || !(*end <= 0.5))
             .collect();
         if !failed.is_empty() {
-            fail!("deviation >= 1 step (or wrong end point) [case, Euclidean, per-axis, end]: {:?}", failed);
+            fail!(
+                "deviation >= {:.2} steps (or wrong end point) [case, Euclidean, per-axis, end]: {:?}",
+                bound, failed
+            );
         }
         #[cfg(feature = "with-input-shaping")]
         processor.motion_planner.motion_config().set_input_shaping(shaping);
@@ -3084,8 +3093,8 @@ pub async fn task_integration(
         check!("M206 Z-0.5\n", &["ok"]);
         check!("M205 X9.5 Y9.5\n", &["ok"]);
         check!("M301 P11 I0.5 D33\n", &["ok"]);
-        #[cfg(feature = "with-e-axis")]
-        check!("M200 D2.85 L4\n", &["ok"]);
+        #[cfg(feature = "with-volumetric-extrusion")]
+        check!("M200 S0 D2.85 L4\n", &["ok"]);
         #[cfg(feature = "with-pressure-advance")]
         check!("M900 K0.07\n", &["ok"]);
         check!("M500\n", &["Settings Stored"]);
@@ -3098,8 +3107,8 @@ pub async fn task_integration(
             "M502 did not reset the settings",
             out
         );
-        #[cfg(feature = "with-e-axis")]
-        ensure!(out.contains("M200 S0 D1.75 L0.00"), "M502 did not reset the volumetric extrusion", out);
+        #[cfg(feature = "with-volumetric-extrusion")]
+        ensure!(out.contains("M200 S1 D1.75 L0.00"), "M502 did not reset the volumetric extrusion", out);
         #[cfg(feature = "with-pressure-advance")]
         ensure!(out.contains("M900 K0.5\n"), "M502 did not reset the pressure advance", out);
         let out = check!("M501\n", &["Stored settings retrieved"]);
@@ -3112,10 +3121,10 @@ pub async fn task_integration(
             "M501 did not restore the stored settings",
             out
         );
-        #[cfg(feature = "with-e-axis")]
-        ensure!(out.contains("M200 S1 D2.85 L4.00"), "M501 did not restore the volumetric extrusion", out);
-        #[cfg(feature = "with-e-axis")]
-        check!("M200 S0 D1.75 L0\n", &["ok"]);
+        #[cfg(feature = "with-volumetric-extrusion")]
+        ensure!(out.contains("M200 S0 D2.85 L4.00"), "M501 did not restore the volumetric extrusion", out);
+        #[cfg(feature = "with-volumetric-extrusion")]
+        check!("M200 S1 D1.75 L0\n", &["ok"]);
         #[cfg(feature = "with-pressure-advance")]
         {
             ensure!(out.contains("M900 K0.07"), "M501 did not restore the pressure advance", out);
@@ -4451,13 +4460,13 @@ pub async fn task_integration(
         exchange!("M8\n");
         exchange!("M400\n");
         let state = STEP_DRIVER.applied_tools();
-        if laser_power!() != 0.0 || state.coolant_mist != Some(true) || state.coolant_flood != Some(true) {
+        if laser_power!() != 0.0 || state.coolant_mist != Some(hwa::controllers::Switch::On) || state.coolant_flood != Some(hwa::controllers::Switch::On) {
             fail!("M5/M7/M8 not applied", (laser_power!(), state));
         }
         exchange!("M9\n");
         exchange!("M400\n");
         let state = STEP_DRIVER.applied_tools();
-        if state.coolant_mist != Some(false) || state.coolant_flood != Some(false) {
+        if state.coolant_mist != Some(hwa::controllers::Switch::Off) || state.coolant_flood != Some(hwa::controllers::Switch::Off) {
             fail!("M9 not applied", state);
         }
 
@@ -4849,15 +4858,16 @@ pub async fn task_integration(
     // Separator
     hwa::info!("##");
 
-    // T36: volumetric extrusion (M200, Marlin's semantics): off by default; `D` sets the filament
-    // diameter and enables it (`D0` disables it), `S` enables or disables it, `L` limits the
-    // volumetric flow; reported by M200 and M503, reset by M502
+    // T36: volumetric extrusion (M200, Marlin's semantics): on by default with a 1.75 mm filament
+    // (with-volumetric-extrusion, Marlin's VOLUMETRIC_DEFAULT_ON); `D` sets the filament diameter
+    // and enables it (`D0` disables it), `S` enables or disables it, `L` limits the volumetric
+    // flow; reported by M200 and M503, reset by M502
     #[cfg(all(
         test,
         feature = "native",
         feature = "with-serial-port-1",
         feature = "with-motion",
-        feature = "with-e-axis"
+        feature = "with-volumetric-extrusion"
     ))]
     {
         let test_name = "T36 [Volumetric extrusion (M200)]";
@@ -4885,9 +4895,13 @@ pub async fn task_integration(
         let area = |d: f64| core::f64::consts::PI * d * d / 4.0;
         let e_factor = |expected: f64| (cfg.get_e_factor().to_f64() - expected).abs() < 1e-4 * expected;
         check!("M221 S100\n", &["ok"]);
-        // Off by default
-        check!("M200\n", &["M200 S0 D1.75 L0.00", "ok"]);
-        ensure!(!cfg.get_volumetric().enabled && e_factor(1.0), "volumetric extrusion on by default");
+        // On by default (an earlier scenario may have changed it: M502 restores it), and supported
+        // as Marlin reports it
+        check!("M502\n", &["ok"]);
+        check!("M200\n", &["M200 S1 D1.75 L0.00", "ok"]);
+        ensure!(cfg.get_volumetric().enabled && e_factor(1.0 / area(1.75)), "volumetric extrusion off by default");
+        #[cfg(feature = "marlin-compat")]
+        check!("M115\n", &["Cap:VOLUMETRIC:1"]);
         // D: diameter, enabled
         check!("M200 D2.85\n", &["ok"]);
         ensure!(cfg.get_volumetric().enabled && e_factor(1.0 / area(2.85)), "M200 D2.85");
@@ -4917,10 +4931,16 @@ pub async fn task_integration(
         check!("M503\n", &["Filament settings:", "M200 S1 D1.75 L5.00"]);
         check!("M502\n", &["ok"]);
         ensure!(
-            !cfg.get_volumetric().enabled && cfg.get_volumetric().limit.is_zero() && e_factor(1.0),
+            cfg.get_volumetric().enabled && cfg.get_volumetric().limit.is_zero() && e_factor(1.0 / area(1.75)),
             "M502 did not reset the volumetric extrusion"
         );
+        check!("M503\n", &["Filament settings:", "M200 S1 D1.75 L0.00"]);
+        // Disabled, it is still supported
+        check!("M200 S0\n", &["ok"]);
         check!("M503\n", &["Filament settings (Disabled):", "M200 S0 D1.75 L0.00"]);
+        #[cfg(feature = "marlin-compat")]
+        check!("M115\n", &["Cap:VOLUMETRIC:1"]);
+        check!("M200 S1\n", &["ok"]);
         end_test(test_name);
     }
 
@@ -5102,6 +5122,9 @@ pub async fn task_integration(
         check!("M302 P1\n", &["ok"]);
         check!("M83\n", &["ok"]);
         check!("M221 S100\n", &["ok"]);
+        // E in filament lengths (volumetric extrusion is on by default)
+        #[cfg(feature = "with-volumetric-extrusion")]
+        check!("M200 S0\n", &["ok"]);
         check!("G90\n", &["ok"]);
         let out = serial_oks("G1 X20 Y20 F6000\nM400\n", 2, Duration::from_secs(20)).await;
         ensure!(out.lines().filter(|l| l.starts_with("ok")).count() == 2, "move to the start", out);
@@ -5161,6 +5184,8 @@ pub async fn task_integration(
         check!("M572 S11\n", &["?S value out of range (0-10)."]);
         ensure!(k_is(0.08), "an M572 out of range changed K", cfg.get_pressure_advance());
         check!("M900 K0\n", &["ok"]);
+        #[cfg(feature = "with-volumetric-extrusion")]
+        check!("M200 S1\n", &["ok"]);
         #[cfg(feature = "with-hot-end")]
         check!("M302 P0\n", &["ok"]);
         let (without, with) = (&runs[0], &runs[1]);
@@ -5349,6 +5374,9 @@ pub async fn task_integration(
         ensure!(out.lines().any(|l| l.starts_with("ok")), "G28 failed", out);
         #[cfg(feature = "with-hot-end")]
         run!("M302 P1\n", 1);
+        // E in filament lengths (volumetric extrusion is on by default)
+        #[cfg(feature = "with-volumetric-extrusion")]
+        run!("M200 S0\n", 1);
         run!("M83\nM221 S100\nG90\nG1 X20 Y20 F6000\nM400\n", 5);
         let spm_e = processor
             .motion_planner
@@ -5380,6 +5408,8 @@ pub async fn task_integration(
         // carried from the moves before, and the one left): less than a step apart. Each move
         // rounded alone, the 0.44 steps ones extruded nothing (22 steps short)
         ensure!((steps as f64 - nominal).abs() < 1.0, "the extruder steps are not the nominal ones (steps, nominal)", (steps, nominal));
+        #[cfg(feature = "with-volumetric-extrusion")]
+        run!("M200 S1\n", 1);
         #[cfg(feature = "with-hot-end")]
         run!("M302 P0\n", 1);
         end_test(test_name);
@@ -5791,6 +5821,9 @@ pub async fn task_integration(
         ensure!(out.lines().any(|l| l.starts_with("ok")), "G28 failed", out);
         #[cfg(feature = "with-hot-end")]
         run!("M302 P1\n");
+        // E in filament lengths (volumetric extrusion is on by default)
+        #[cfg(feature = "with-volumetric-extrusion")]
+        run!("M200 S0\n");
         run!("M83\nM221 S100\nG90\n");
         #[cfg(feature = "with-pressure-advance")]
         run!("M900 K0.05\n");

@@ -2,8 +2,8 @@
 # Builds a firmware image from a build description (firmwares/*.conf) and writes, in the output
 # directory (default: dist/), with NAME = <FRAME>-<BOARD>-<VERSION>[-beta|-dev]:
 #
-#   NAME.bin    the binary image (to copy to the SD card / flash)
-#   NAME.elf    the ELF without symbols nor debug info: what Printhor Studio loads to flash
+#   NAME.bin    the binary image, from the application base of the board: what Printhor Studio
+#               flashes (it places it at that base, from its catalog) and what the SD card takes
 #   NAME.txt    what was built: version, channel, target, features and parameters (Studio reads it)
 #   NAME.json   the same metadata for the index of published builds
 #
@@ -153,10 +153,17 @@ else
     [ -n "$objcopy" ] || { echo "error: no objcopy: rustup component add llvm-tools" >&2; exit 1; }
 fi
 "$objcopy" -O binary "$elf" "$out.bin"
-# Only the loadable segments matter to flash it: no symbols, no debug info
-"$objcopy" --strip-all "$elf" "$out.elf"
 
 size=$(wc -c < "$out.bin" | tr -d ' ')
+# The static RAM (.data, .bss...: the sections that live in RAM, 0x20000000 to 0x40000000 on the
+# supported MCUs), which the binary image does not tell: Printhor Studio shows it (no ELF published)
+if command -v rust-size >/dev/null 2>&1; then
+    sizetool=rust-size
+else
+    sizetool=$(find "$(rustc --print sysroot)/lib/rustlib" -name llvm-size -type f | head -1)
+    [ -n "$sizetool" ] || { echo "error: no llvm-size: rustup component add llvm-tools" >&2; exit 1; }
+fi
+ram=$("$sizetool" -A -d "$elf" | awk '$3 >= 536870912 && $3 < 1073741824 { ram += $2 } END { print ram + 0 }')
 sha256=$( (sha256sum "$out.bin" 2>/dev/null || shasum -a 256 "$out.bin") | cut -d' ' -f1)
 
 # Read by Printhor Studio (studio-core `prebuilt`): `Key: value` lines, then the sections, their
@@ -177,6 +184,7 @@ sha256=$( (sha256sum "$out.bin" 2>/dev/null || shasum -a 256 "$out.bin") | cut -
     echo "Built:       $built"
     echo "Toolchain:   $(rustc --version)"
     echo "Size:        $size bytes"
+    echo "Static RAM:  $ram bytes"
     echo "SHA-256:     $sha256"
     echo "Description: $(basename "$conf")"
     echo
@@ -211,8 +219,9 @@ cat > "$out.json" <<EOF
   "commit": "$commit",
   "built": "$built",
   "size": $size,
+  "ram": $ram,
   "sha256": "$sha256"
 }
 EOF
 
-echo "Wrote $out.bin, $out.elf, $out.txt and $out.json"
+echo "Wrote $out.bin, $out.txt and $out.json"

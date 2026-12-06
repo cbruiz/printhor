@@ -97,8 +97,9 @@ cargo run --release -p studio-extract --bin studio-footprint -- --check dist/*.t
 The app estimates a configuration from the measured build closest to it (adding the measured cost
 of what it lacks and taking away what it has of more) and warns when the flash or the RAM gets
 tight. Once the configuration is built (or a prebuilt firmware loaded), the real size is shown
-beside the estimate and prevails over it: the warnings are the real build's. A build that failed
-when measured is reported as "does not build here".
+beside the estimate and prevails over it: the warnings are the real build's (a prebuilt firmware
+is its BIN image, with the static RAM its `.txt` tells; those published before it did leave the RAM
+to the estimate). A build that failed when measured is reported as "does not build here".
 
 Tests:
 

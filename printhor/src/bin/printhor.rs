@@ -248,7 +248,7 @@ async fn init_controllers_and_spawn_tasks(
                 probe_controller
                     .lock()
                     .await
-                    .probe_pin_up(hwa::drivers::motion_driver::PROBE_SETTLE_US)
+                    .probe_pin_up(hwa::controllers::PROBE_SETTLE_US)
                     .await;
             }
         }

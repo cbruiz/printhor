@@ -238,6 +238,32 @@ pub fn e_steps(current: f64, requested: f64, extruded: f64) -> Option<f64> {
     (current > 0.0 && requested > 0.0 && extruded > 0.0 && extruded < 2.0 * requested).then(|| current * requested / extruded)
 }
 
+/// The query of the extrusion mode before the extruder tests: `M200` without words reports
+/// `M200 S<0/1> D<diameter> L<limit>`
+pub const VOLUMETRIC_QUERY: &str = "M200";
+/// The volumetric extrusion back on after an extruder test that turned it off ([extrude])
+pub const VOLUMETRIC_ON: &str = "M200 S1";
+
+/// Whether the reply to [VOLUMETRIC_QUERY] reports the volumetric extrusion enabled (`S1`): the E
+/// words are then volumes (mm³), as printhor boots with `with-volumetric-extrusion` (Marlin's
+/// `VOLUMETRIC_DEFAULT_ON`). A firmware without it (Marlin's `NO_VOLUMETRICS`) does not know `M200`
+/// (`Unknown command`, an error): disabled
+pub fn volumetric_enabled<S: AsRef<str>>(reply: &[S]) -> bool {
+    crate::console::parse_report(reply).get("M200").and_then(|words| words.get(&'S').copied()).is_some_and(|s| s != 0.0)
+}
+
+/// The commands that feed `mm` of filament at `feed` mm/min and wait for it: relative E (`M83`),
+/// the move, `M400`. With the volumetric extrusion enabled (`volumetric`, [volumetric_enabled])
+/// its E words would be mm³, 2.4 times less filament of 1.75 mm (the extruder calibration would
+/// suggest 2.4 times its steps per mm): it is turned off for the move (`M200 S0`, the diameter
+/// kept), and back on after it with [VOLUMETRIC_ON], also when the move fails
+pub fn extrude(mm: f64, feed: f64, volumetric: bool) -> Vec<String> {
+    let off = volumetric.then(|| "M200 S0".to_string());
+    off.into_iter()
+        .chain(["M83".to_string(), format!("G1 E{} F{}", crate::settings::gcode_number(mm), crate::settings::gcode_number(feed)), "M400".to_string()])
+        .collect()
+}
+
 /// The probe Z offset after the paper test: the nozzle touched the paper at `touch_z` (it should
 /// have been 0), as Marlin's `M851 Z` adjustment
 pub fn probe_z_after_paper(offset_z: f64, touch_z: f64) -> f64 {
@@ -544,6 +570,20 @@ pub fn parse_probe_z<S: AsRef<str>>(lines: &[S]) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_extruder_tests_feed_filament_lengths_whatever_the_extrusion_mode() {
+        // printhor with with-volumetric-extrusion, enabled (as it boots) or not
+        assert!(super::volumetric_enabled(&["echo:  M200 S1 D1.75 L0.00", "ok"]));
+        assert!(!super::volumetric_enabled(&["echo:  M200 S0 D1.75 L0.00", "ok"]));
+        // Without it (Marlin's NO_VOLUMETRICS): unknown, with marlin-compat or without
+        assert!(!super::volumetric_enabled(&["echo:Unknown command: \"M200\"", "ok"]));
+        assert!(!super::volumetric_enabled(&["error; M200 (NotImplemented)", "ok"]));
+        assert_eq!(super::extrude(100.0, 120.0, false), ["M83", "G1 E100 F120", "M400"]);
+        // Enabled: off for the move (its E would be mm³), back on by the page after it
+        assert_eq!(super::extrude(100.0, 120.0, true), ["M200 S0", "M83", "G1 E100 F120", "M400"]);
+        assert_eq!(super::VOLUMETRIC_ON, "M200 S1");
+    }
+
     use super::*;
 
     #[test]

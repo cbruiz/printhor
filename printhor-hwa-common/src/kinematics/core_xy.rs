@@ -5,6 +5,11 @@
 //! X = (A + B) / 2 and Y = (A − B) / 2: a move of the head along X turns both motors the same way,
 //! a move along Y turns them opposite.
 //!
+//! The feed rate (`F`) and the path accelerations (`M204`) are of the head along its path (the
+//! motion planner measures the path in the world, see `prepare_displacement`): the motors move √2
+//! times as much as the head along X and Y. The per-axis limits (max speed, acceleration, jerk) are
+//! of the motors.
+//!
 //! # End-stops and homing
 //!
 //! The end-stops are **head axes**, not motors: the X end-stop is triggered by the X of the head

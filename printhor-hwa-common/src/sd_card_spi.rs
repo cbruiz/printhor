@@ -84,6 +84,8 @@ where
     card_type: RefCell<Option<CardType>>,
     /// An access failed (see [hwa::traits::AsyncSDBlockDevice::take_fault])
     fault: core::cell::Cell<bool>,
+    /// The accesses are refused (see [hwa::traits::AsyncSDBlockDevice::set_offline])
+    offline: core::cell::Cell<bool>,
     options: AcquireOpts,
     /// Sets the SPI clock (Hz) of the bus, and the clock to use once the card is initialized (see
     /// [Self::with_frequency_control])
@@ -103,6 +105,7 @@ where
             cs: RefCell::new(cs),
             card_type: RefCell::new(None),
             fault: core::cell::Cell::new(false),
+            offline: core::cell::Cell::new(false),
             options: AcquireOpts::default(),
             frequency: None,
         }
@@ -448,6 +451,15 @@ where
         )
     }
 
+    /// Refuses the access while offline (see [hwa::traits::AsyncSDBlockDevice::set_offline]):
+    /// before touching the bus, and not noted as a fault
+    fn online(&self) -> Result<(), Error> {
+        match self.offline.get() {
+            true => Err(Error::CardNotFound),
+            false => Ok(()),
+        }
+    }
+
     /// Notes a failed access: the card may have been taken out or replaced, so it is identified
     /// again on the next access (a new card starts in SD mode: it ignores the commands until CMD0),
     /// and the volume opened on it becomes stale (see [hwa::traits::AsyncSDBlockDevice::take_fault])
@@ -489,6 +501,7 @@ where
         blocks: &mut [Block],
         start_block_idx: BlockIdx,
     ) -> Result<(), Self::Error> {
+        self.online()?;
         let start_idx = self.checked(self.start_index(start_block_idx))?;
         let result = self.with_chip_select(|s| {
             if blocks.len() == 1 {
@@ -512,6 +525,7 @@ where
     /// Writes the blocks (as embedded-sdmmc's `SdCard`): CMD24 for one block, ACMD23 + CMD25
     /// for several
     fn write(&self, blocks: &[Block], start_block_idx: BlockIdx) -> Result<(), Self::Error> {
+        self.online()?;
         let start_idx = self.checked(self.start_index(start_block_idx))?;
         let result = self.with_chip_select(|s| {
             if blocks.len() == 1 {
@@ -542,6 +556,7 @@ where
     }
 
     fn num_blocks(&self) -> Result<BlockCount, Self::Error> {
+        self.online()?;
         let num_blocks = self.checked(self.with_chip_select(|s| {
             let csd = s.read_csd()?;
             //debug!("CSD: {:?}", csd);
@@ -586,6 +601,10 @@ where
 
     fn take_fault(&mut self) -> bool {
         self.fault.replace(false)
+    }
+
+    fn set_offline(&mut self, offline: bool) {
+        self.offline.set(offline);
     }
 }
 

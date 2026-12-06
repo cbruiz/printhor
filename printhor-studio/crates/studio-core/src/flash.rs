@@ -96,6 +96,23 @@ pub fn plan(board: &Board, method: &FlashMethod, firmware: &Firmware, sd_image: 
             steps.push(crate::t!("Connect with the board console below: it checks the version (`M115`)."));
             FlashPlan { file_name, bytes, action: BrowserAction::WriteToFolder, steps }
         }
+        // A raw binary (a published build, no ELF): probe-rs places it at the application base
+        FlashMethod::Probe { chip, .. } if firmware.raw => {
+            let command = format!(
+                "probe-rs download --chip {chip} --binary-format bin --base-address {base:#010x} firmware.bin",
+                base = memory.app_base()
+            );
+            FlashPlan {
+                file_name: "firmware.bin".into(),
+                bytes: firmware.to_bin(memory)?,
+                action: BrowserAction::None,
+                steps: vec![
+                    crate::t!("Connect the debug probe (ST-Link, CMSIS-DAP...) to the {chip}.", chip = chip),
+                    crate::t!("Download `{file}` (the button below).", file = "firmware.bin"),
+                    crate::t!("On a computer with probe-rs, run: `{command}`", command = command),
+                ],
+            }
+        }
         FlashMethod::Probe { chip, command } => FlashPlan {
             file_name: "printhor.elf".into(),
             bytes: Vec::new(),
@@ -184,8 +201,18 @@ mod tests {
         assert_eq!(uf2.file_name, "firmware.uf2");
         assert_eq!(uf2.bytes.len(), 512);
 
-        let probe = plan(&board, &FlashMethod::Probe { chip: "STM32G0B1RETx".into(), command: "probe-rs run".into() }, &fw, None).unwrap();
+        let probe_method = FlashMethod::Probe { chip: "STM32G0B1RETx".into(), command: "probe-rs run".into() };
+        let probe = plan(&board, &probe_method, &fw, None).unwrap();
         assert_eq!(probe.action, BrowserAction::None);
+        assert!(probe.bytes.is_empty() && probe.steps.iter().any(|s| s.contains("probe-rs run")));
+        // A published build (a raw binary): its image and where it goes
+        let mut bin = 0x2002_0000u32.to_le_bytes().to_vec();
+        bin.extend_from_slice(&0x0800_2009u32.to_le_bytes());
+        bin.extend_from_slice(&[7; 8]);
+        let raw = Firmware::from_bin(&bin, &board.memory, None).unwrap();
+        let probe = plan(&board, &probe_method, &raw, None).unwrap();
+        assert_eq!((probe.file_name.as_str(), probe.bytes.as_slice()), ("firmware.bin", bin.as_slice()));
+        assert!(probe.steps.iter().any(|s| s.contains("--binary-format bin --base-address 0x08002000 firmware.bin")), "{:?}", probe.steps);
         assert_eq!(method_label(&board.flash[0]), "SD card (board bootloader)");
     }
 

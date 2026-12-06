@@ -43,6 +43,8 @@ pub struct MockedSDCardBlockDevice {
     written: RefCell<std::collections::HashMap<u32, [u8; 512]>>,
     /// An access failed (see [AsyncSDBlockDevice::take_fault])
     fault: std::cell::Cell<bool>,
+    /// The accesses are refused (see [AsyncSDBlockDevice::set_offline])
+    offline: std::cell::Cell<bool>,
 }
 
 impl MockedSDCardBlockDevice {
@@ -62,6 +64,7 @@ impl MockedSDCardBlockDevice {
             file: RefCell::new(file),
             written: RefCell::new(Default::default()),
             fault: std::cell::Cell::new(false),
+            offline: std::cell::Cell::new(false),
         }
     }
 
@@ -69,8 +72,12 @@ impl MockedSDCardBlockDevice {
         std::io::Error::new(std::io::ErrorKind::NotFound, "no card")
     }
 
-    /// Fails when the card is taken out (see [sd_card_set_inserted]), and notes any failure
+    /// Fails when the card is taken out (see [sd_card_set_inserted]), and notes any failure. While
+    /// offline, fails without accessing the card nor noting it
     fn checked<T>(&self, access: impl FnOnce() -> Result<T, std::io::Error>) -> Result<T, std::io::Error> {
+        if self.offline.get() {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "offline"));
+        }
         let result = match CARD_REMOVED.load(std::sync::atomic::Ordering::Relaxed) {
             true => Err(Self::no_card()),
             false => access(),
@@ -96,6 +103,9 @@ impl AsyncSDBlockDevice for MockedSDCardBlockDevice {
     }
     fn take_fault(&mut self) -> bool {
         self.fault.replace(false)
+    }
+    fn set_offline(&mut self, offline: bool) {
+        self.offline.set(offline);
     }
 }
 

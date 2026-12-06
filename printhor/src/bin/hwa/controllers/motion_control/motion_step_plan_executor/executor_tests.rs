@@ -63,9 +63,9 @@ fn with_executor<R>(timer: &SoftTimer, f: impl FnOnce(&mut StepPlanExecutor) -> 
     critical_section::with(|cs| f(&mut timer.0.borrow_ref_mut(cs)))
 }
 
-/// Number of occupied queue slots. It must always match `num_queued`.
-fn occupied_slots(ex: &StepPlanExecutor) -> usize {
-    ex.queue.iter().filter(|slot| slot.is_some()).count()
+/// The order numbers of the queued plans, from the head
+fn queued_orders(ex: &StepPlanExecutor) -> Vec<u32> {
+    (0..ex.num_queued as usize).map(|i| ex.queue[(ex.head as usize + i) % TIMER_QUEUE_SIZE]._order_num).collect()
 }
 
 fn x_pulses(pulses: &FlushResult) -> u32 {
@@ -80,7 +80,7 @@ fn a_new_timer_is_idle_empty_and_flushes_at_once() {
         assert!(ex.state == StepPlannerExecutorState::Idle);
         assert_eq!((ex.head, ex.tail, ex.num_queued), (0, 0, 0));
         assert_eq!(ex.tick_count, 0);
-        assert_eq!(occupied_slots(ex), 0);
+        assert!(queued_orders(ex).is_empty());
         assert!(ex.actuator.is_none());
         assert!(ex.current_stepper_enable_flags.is_empty());
         assert!(ex.current_stepper_dir_fwd_flags.is_empty());
@@ -118,7 +118,7 @@ fn the_ring_fills_up_wraps_and_then_blocks_the_producer() {
     }
     with_executor(&timer, |ex| {
         assert_eq!(ex.num_queued as usize, TIMER_QUEUE_SIZE);
-        assert_eq!(occupied_slots(ex), TIMER_QUEUE_SIZE);
+        assert_eq!(queued_orders(ex), (0..TIMER_QUEUE_SIZE as u32).collect::<Vec<_>>());
         assert_eq!(ex.tail, 0, "the tail must wrap around after the last slot");
         assert_eq!(ex.head, 0);
     });
@@ -127,7 +127,7 @@ fn the_ring_fills_up_wraps_and_then_blocks_the_producer() {
     assert!(push_once(&timer, 99, &mut cx).is_pending());
     with_executor(&timer, |ex| {
         assert_eq!(ex.num_queued as usize, TIMER_QUEUE_SIZE);
-        assert_eq!(ex.queue[0].as_ref().map(|p| p._order_num), Some(0));
+        assert_eq!(ex.queue[0]._order_num, 0);
     });
 
     // Nothing is flushed while plans are queued.
@@ -139,7 +139,7 @@ fn the_ring_fills_up_wraps_and_then_blocks_the_producer() {
 
     // ...but it must as soon as one slot is released.
     with_executor(&timer, |ex| {
-        ex.queue[ex.head as usize] = None;
+        ex.queue[ex.head as usize] = StepPlan::VACANT;
         ex.head += 1;
         ex.num_queued -= 1;
         ex.notify();
@@ -148,7 +148,7 @@ fn the_ring_fills_up_wraps_and_then_blocks_the_producer() {
     assert!(push_once(&timer, 99, &mut cx).is_ready());
     with_executor(&timer, |ex| {
         assert_eq!(ex.num_queued as usize, TIMER_QUEUE_SIZE);
-        assert_eq!(ex.queue[0].as_ref().map(|p| p._order_num), Some(99));
+        assert_eq!(ex.queue[0]._order_num, 99);
         assert_eq!(ex.tail, 1);
     });
 }
@@ -183,20 +183,23 @@ fn a_failed_consume_keeps_the_plan_queued() {
         ex.on_interrupt();
         ex.on_interrupt();
         assert_eq!(ex.num_queued, 1);
-        assert_eq!(occupied_slots(ex), 1);
-        assert_eq!(ex.queue[ex.head as usize].as_ref().map(|p| p._order_num), Some(1));
+        assert_eq!(queued_orders(ex), [1]);
+        assert_eq!(ex.queue[ex.head as usize]._order_num, 1);
     });
 }
 
+/// The slots hold plans, not options (see [StepPlan::VACANT]): `num_queued` is the only count. A
+/// vacant slot counted as queued is an empty plan, consumed without effect (no step, no tool), and
+/// the queue does not wedge
 #[test]
-fn an_inconsistent_queue_is_not_consumed() {
+fn a_vacant_slot_counted_as_queued_is_consumed_without_effect() {
     let timer = SoftTimer::new();
     with_executor(&timer, |ex| {
-        // Counted as queued, but the slot at head is empty.
         ex.num_queued = 1;
         assert!(!ex.try_consume());
         assert!(ex.state == StepPlannerExecutorState::Idle);
-        assert_eq!((ex.head, ex.num_queued), (0, 1));
+        assert_eq!((ex.head, ex.num_queued), (1, 0));
+        assert!(ex.applied_tools.is_empty());
 
         // The interrupt survives it too (no panic, no tick).
         ex.on_interrupt();
@@ -295,7 +298,7 @@ fn tool_actions_are_applied_in_queue_order() {
             1,
             ToolActions {
                 cutter: Some(CutterState::Clockwise(40)),
-                coolant_mist: Some(true),
+                coolant_mist: Some(hwa::controllers::Switch::On),
                 ..ToolActions::NONE
             },
         ),
@@ -313,11 +316,11 @@ fn tool_actions_are_applied_in_queue_order() {
     with_executor(&timer, |ex| {
         ex.on_interrupt();
         assert_eq!(ex.num_queued, 2, "the window and the marker behind it stay queued");
-        assert_eq!(ex.queue[ex.head as usize].as_ref().map(|p| p._order_num), Some(3));
+        assert_eq!(ex.queue[ex.head as usize]._order_num, 3);
     });
     let applied = timer.applied_tools();
     assert_eq!(applied.cutter, Some(CutterState::Off), "the newest cutter request wins");
-    assert_eq!(applied.coolant_mist, Some(true));
+    assert_eq!(applied.coolant_mist, Some(hwa::controllers::Switch::On));
     assert_eq!(applied.fan_extra1, None, "the marker behind the window is not applied yet");
 }
 
@@ -329,7 +332,7 @@ fn tool_actions_applied_now_skip_the_queue() {
     timer.apply_tools_now(&ToolActions::CUTTER_AND_COOLANT_OFF);
     let applied = timer.applied_tools();
     assert_eq!(applied.cutter, Some(CutterState::Off));
-    assert_eq!(applied.coolant_flood, Some(false));
+    assert_eq!(applied.coolant_flood, Some(hwa::controllers::Switch::Off));
     with_executor(&timer, |ex| assert_eq!(ex.num_queued, 1));
 }
 
@@ -375,7 +378,8 @@ fn pushed_tool_actions_are_queued_as_a_marker() {
     let mut push = core::pin::pin!(timer.push_tools(7, laser));
     assert!(push.as_mut().poll(&mut cx).is_ready());
     with_executor(&timer, |ex| {
-        let plan = ex.queue[ex.head as usize].as_ref().expect("queued");
+        assert_eq!(ex.num_queued, 1, "queued");
+        let plan = &ex.queue[ex.head as usize];
         assert!(plan.is_marker());
         assert_eq!(plan.tools, laser);
         assert_eq!(plan._order_num, 7);
@@ -392,17 +396,17 @@ fn the_constant_laser_power_is_off_only_during_the_rapids() {
     let timer = SoftTimer::new();
     timer.apply_tools_now(&ToolActions { cutter: Some(CutterState::Clockwise(80)), ..ToolActions::NONE });
     with_executor(&timer, |ex| {
-        assert_eq!(ex.laser_permille, 800, "M3: on at once");
+        assert_eq!(ex.laser_thousandths, 800, "M3: on at once");
         ex.apply_laser_power(Some(500), false);
-        assert_eq!(ex.laser_permille, 800, "not scaled by the speed");
+        assert_eq!(ex.laser_thousandths, 800, "not scaled by the speed");
         ex.apply_laser_power(None, false);
-        assert_eq!(ex.laser_permille, 0, "a rapid (or homing) window: off");
+        assert_eq!(ex.laser_thousandths, 0, "a rapid (or homing) window: off");
         assert!(ex.on_interrupt(), "nothing queued: an idle tick");
-        assert_eq!(ex.laser_permille, 0, "still off after the rapid");
+        assert_eq!(ex.laser_thousandths, 0, "still off after the rapid");
         ex.apply_laser_power(Some(1000), false);
-        assert_eq!(ex.laser_permille, 800, "back on with the next cutting move");
+        assert_eq!(ex.laser_thousandths, 800, "back on with the next cutting move");
         assert!(ex.on_interrupt(), "nothing queued: an idle tick");
-        assert_eq!(ex.laser_permille, 800, "kept while stopped (a dwell burns)");
+        assert_eq!(ex.laser_thousandths, 800, "kept while stopped (a dwell burns)");
     });
 }
 
@@ -417,21 +421,78 @@ fn the_dynamic_laser_power_follows_the_windows_and_stops_with_the_motion() {
         ..ToolActions::NONE
     });
     with_executor(&timer, |ex| {
-        assert_eq!(ex.laser_permille, 0, "M4: off until the motion sets it");
+        assert_eq!(ex.laser_thousandths, 0, "M4: off until the motion sets it");
         ex.apply_laser_power(Some(500), false);
-        assert_eq!(ex.laser_permille, 400);
+        assert_eq!(ex.laser_thousandths, 400);
         ex.apply_laser_power(Some(1000), false);
-        assert_eq!(ex.laser_permille, 800);
+        assert_eq!(ex.laser_thousandths, 800);
         ex.apply_laser_power(None, false);
-        assert_eq!(ex.laser_permille, 0, "rapids and homing: off");
+        assert_eq!(ex.laser_thousandths, 0, "rapids and homing: off");
         ex.apply_laser_power(Some(1000), false);
         assert!(ex.on_interrupt(), "nothing queued: an idle tick");
-        assert_eq!(ex.laser_permille, 0, "the motion stopped: off");
+        assert_eq!(ex.laser_thousandths, 0, "the motion stopped: off");
     });
     timer.apply_tools_now(&ToolActions { cutter: Some(CutterState::Off), ..ToolActions::NONE });
     with_executor(&timer, |ex| {
         ex.apply_laser_power(Some(1000), false);
-        assert_eq!(ex.laser_permille, 0, "M5: the windows do not turn it on");
+        assert_eq!(ex.laser_thousandths, 0, "M5: the windows do not turn it on");
+    });
+}
+
+/// Layer fan in dynamic mode (`M106 D1`): its M106 power is the minimum (until the motion raises
+/// it, over the windows that do not extrude, and once stopped), every window that starts raises it
+/// with its fan speed ratio up to full power. A new M106 power keeps the mode (`S0`: off); `D0`
+/// ends it (back at the M106 power, then the windows do not change it)
+#[cfg(feature = "with-fan-layer")]
+#[test]
+fn the_dynamic_fan_rises_with_the_windows_from_its_minimum() {
+    let fan = |power: Option<u8>, dynamic: Option<bool>| ToolActions {
+        fan_layer: power,
+        fan_layer_dynamic: dynamic.map(hwa::controllers::Switch::from_bool),
+        ..ToolActions::NONE
+    };
+    let timer = SoftTimer::new();
+    timer.apply_tools_now(&fan(Some(5), None));
+    with_executor(&timer, |ex| {
+        assert!(!ex.fan_dynamic(), "M106 S alone: constant power");
+        assert_eq!(ex.fan_thousandths, 0, "the windows do not set it");
+    });
+    timer.apply_tools_now(&fan(None, Some(true)));
+    with_executor(&timer, |ex| {
+        assert!(ex.fan_dynamic());
+        assert_eq!(ex.applied_tools.fan_layer, Some(5), "M106 D1 alone keeps the power");
+        assert_eq!(ex.fan_thousandths, 50, "at its minimum until the motion raises it");
+        ex.apply_fan_power(0);
+        assert_eq!(ex.fan_thousandths, 50, "a window that does not extrude: the minimum");
+        ex.apply_fan_power(500);
+        assert_eq!(ex.fan_thousandths, 525, "half the speed of full power: halfway up");
+        ex.apply_fan_power(2000);
+        assert_eq!(ex.fan_thousandths, 1000, "faster than the speed of full power: full power");
+        assert!(ex.on_interrupt(), "nothing queued: an idle tick");
+        assert_eq!(ex.fan_thousandths, 50, "the motion stopped: back at the minimum");
+    });
+    // A new power (M106 S, as the slicers send) keeps the mode
+    timer.apply_tools_now(&fan(Some(50), None));
+    with_executor(&timer, |ex| {
+        assert!(ex.fan_dynamic(), "M106 S keeps the dynamic mode");
+        assert_eq!(ex.fan_thousandths, 500, "the new minimum");
+        ex.apply_fan_power(1000);
+        assert_eq!(ex.fan_thousandths, 1000);
+    });
+    // M107 (S0) in dynamic mode: off, whatever the speed
+    timer.apply_tools_now(&fan(Some(0), None));
+    with_executor(&timer, |ex| {
+        assert!(ex.fan_dynamic());
+        ex.apply_fan_power(1000);
+        assert_eq!(ex.fan_thousandths, 0, "M107: off");
+    });
+    // D0: back at the M106 power
+    timer.apply_tools_now(&fan(Some(50), Some(false)));
+    with_executor(&timer, |ex| {
+        assert!(!ex.fan_dynamic());
+        assert_eq!(ex.applied_tools.fan_layer, Some(50));
+        assert!(ex.on_interrupt(), "nothing queued: an idle tick");
+        assert_eq!(ex.fan_thousandths, 0, "not changed by the motion stopping");
     });
 }
 
@@ -452,18 +513,18 @@ fn delayed_tool_changes_follow_the_head() {
     timer.apply_tools_now(&ToolActions { cutter: Some(CutterState::CounterClockwise(80)), ..ToolActions::NONE });
     with_executor(&timer, |ex| {
         let lag = 12_500u16;
-        ex.schedule(ToolChange::Laser(Some(1000)), lag);
+        ex.schedule(ToolChange::Window(Some(1000)), lag);
         ex.schedule(ToolChange::Tools(ToolActions { fan_layer: Some(60), ..ToolActions::NONE }), lag);
         // Queued later with a shorter delay (the lag of a new motion): never before the others
-        ex.schedule(ToolChange::Laser(Some(500)), 0);
+        ex.schedule(ToolChange::Window(Some(500)), 0);
         for _ in 0..ticks_of(lag.into()) - 1 {
             ex.tick_tool_delay();
         }
-        assert_eq!(ex.laser_permille, 0, "not before the head gets there");
+        assert_eq!(ex.laser_thousandths, 0, "not before the head gets there");
         assert_eq!(ex.applied_tools.fan_layer, None, "not before the head gets there");
         ex.tick_tool_delay();
         assert_eq!(ex.applied_tools.fan_layer, Some(60), "due with the head");
-        assert_eq!(ex.laser_permille, 400, "the three changes, in their order");
+        assert_eq!(ex.laser_thousandths, 400, "the three changes, in their order");
         assert!(ex.tool_delay.is_empty());
         // Without a lag and nothing pending: at once
         ex.schedule(ToolChange::Tools(ToolActions { fan_layer: Some(0), ..ToolActions::NONE }), 0);
@@ -514,8 +575,8 @@ fn the_lag_of_the_head_is_stamped_on_the_queued_plans() {
     timer.set_tool_delay_us(0);
     queue_plan(&timer, StepPlan::marker(2, fan));
     with_executor(&timer, |ex| {
-        assert_eq!(ex.queue[0].as_ref().map(|p| p.tool_delay_us), Some(12_500));
-        assert_eq!(ex.queue[1].as_ref().map(|p| p.tool_delay_us), Some(0));
+        assert_eq!(ex.queue[0].tool_delay_us, 12_500);
+        assert_eq!(ex.queue[1].tool_delay_us, 0);
     });
 }
 

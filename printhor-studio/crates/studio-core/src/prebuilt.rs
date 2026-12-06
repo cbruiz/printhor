@@ -239,6 +239,9 @@ pub struct BuildInfo {
     pub features: Vec<String>,
     /// The build-time parameters, `NAME` → value, as in the environment of the build
     pub params: BTreeMap<String, String>,
+    /// The static RAM of the firmware (`Static RAM:`, bytes: `.data` and `.bss`), which its binary
+    /// image does not tell; `None` in the builds published before it was recorded
+    pub static_ram: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
@@ -283,6 +286,7 @@ pub fn parse_info(text: &str) -> Result<BuildInfo, PrebuiltError> {
                 "Commit" => info.commit = value,
                 "Revision" => info.revision = value,
                 "Built" => info.built = value,
+                "Static RAM" => info.static_ram = value.split_whitespace().next().and_then(|n| n.parse().ok()),
                 _ => {}
             }
             continue;
@@ -448,6 +452,7 @@ Profile:     release-opt
 Commit:      bb810f87567be38c3322b3a9e1dbe4c6920c00fe
 Built:       2026-12-02T19:06:41Z
 Size:        253268 bytes
+Static RAM:  35872 bytes
 
 Features:
   skr_mini_e3_v3
@@ -507,6 +512,9 @@ Command line:
         assert_eq!(info.features[0], "skr_mini_e3_v3");
         assert_eq!(info.params.get("DEFAULT_WORLD_ORIGIN_WU_X").map(String::as_str), Some("-18.2"));
         assert_eq!(info.params.len(), 10);
+        assert_eq!(info.static_ram, Some(35872));
+        // Published before it was recorded
+        assert_eq!(parse_info(&TXT.replace("Static RAM:  35872 bytes\n", "")).unwrap().static_ram, None);
         assert!(parse_info("Frame: x\n").is_err());
     }
 

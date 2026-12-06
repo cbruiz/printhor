@@ -22,15 +22,21 @@
 //! # Junctions
 //!
 //! The lead is continuous across a junction when both segments extrude at the same ratio (same
-//! `u_e`: the path speed is continuous). When they do not (an extrusion followed by a travel, a
-//! change of line width...), the mismatch `Δ` (the lead carried from the previous segment minus the
-//! lead `κ·v₀` at the start of this one) is spread along the segment, proportionally to the path:
-//! the target of the motor, relative to where it is when the segment starts, is
+//! `u_e`: the path speed is continuous). When they do not (an extrusion that starts after a travel
+//! or a retraction, an extrusion followed by a travel, a change of line width...), the mismatch `Δ`
+//! (the lead carried from the previous segment minus the lead `κ·v₀` at the start of this one) is
+//! built (or released) at the start of the segment, along the path `d_b` covered in the build time
+//! `T_b` (a couple of sampling windows) at its start speed, `d_b = min(v₀·T_b, D)`: the target of
+//! the motor, relative to where it is when the segment starts, is
 //!
-//! `p(s, v) = (u_e·spm − Δ/D)·s + κ·(v − v₀)`
+//! `p(s, v) = u_e·spm·s − Δ·min(s/d_b, 1) + κ·(v − v₀)`
 //!
-//! continuous at both ends (`0` at the start, the lead `κ·v` of the segment at its end): the
-//! extrusion ratio of the segment is changed by `−Δ/D`, nothing else.
+//! continuous (`0` at the start, the lead `κ·v` of the segment from `d_b` on). The motion never
+//! starts from a standstill (the speed of a segment is at least one step per sampling window, see
+//! `MotionConfig::compute_min_speed`): an extrusion starts at `v₀ > 0`, and its lead `κ·v₀` has to
+//! be built at once. Built along the whole segment instead, the start of every extrusion after a
+//! travel would be short of plastic (up to `κ·v₀`) until its end; built in `T_b`, only that long.
+//! Without a start speed (`v₀ = 0`) it is spread along the whole segment (`d_b = D`).
 //!
 //! # Exactness
 //!
@@ -115,6 +121,9 @@ impl PressureAdvance {
     /// * `steps_per_su`: extruder steps per space unit.
     /// * `v0`, `a0`: speed and acceleration of the motion profile at its start.
     /// * `tick_us`: the period of the step executor tick.
+    /// * `build_s`: the time (s) the lead mismatch is built (or released) in at the start of the
+    ///   segment (see the module documentation). A constant: converted once by the caller.
+    #[allow(clippy::too_many_arguments)]
     pub fn begin(
         &mut self,
         k: Real,
@@ -124,6 +133,7 @@ impl PressureAdvance {
         v0: Real,
         a0: Real,
         tick_us: u32,
+        build_s: Real,
     ) -> Option<ExtruderAdvance> {
         let advanced = Self::is_advanced(k, unit_vector_dir);
         if !(advanced || self.is_leading())
@@ -137,15 +147,30 @@ impl PressureAdvance {
             true => k * nominal,
             false => math::ZERO,
         };
-        // The lead mismatch, spread along the segment
-        let ratio = nominal - (self.lead_steps - kappa * v0) / displacement_su;
+        // The lead mismatch, built along the path covered in `build_us` at the start speed (at most
+        // the whole segment). None: the ratio is the nominal one from the start
+        let mismatch = self.lead_steps - kappa * v0;
+        let (ratio, build_su) = match mismatch.is_negligible() {
+            true => (nominal, math::ZERO),
+            false => {
+                let build_su = v0 * build_s;
+                let build_su = match build_su.is_defined_positive() && build_su < displacement_su {
+                    true => build_su,
+                    false => displacement_su,
+                };
+                (nominal - mismatch / build_su, build_su)
+            }
+        };
         let tick_s = Real::from_lit(tick_us.max(1) as i64, 0) * Real::from_f32(1.0e-6);
         let mut channel = SignedChannel::new(0, nominal.is_positive());
         channel.rate = (ratio * v0 + kappa * a0) * tick_s;
         Some(ExtruderAdvance {
             ratio,
             kappa,
-            v0,
+            offset: -kappa * v0,
+            building: build_su.is_defined_positive(),
+            build_su,
+            built_offset: -kappa * v0 - mismatch,
             nominal,
             lead_start: self.lead_steps,
             tick_s,
@@ -189,13 +214,20 @@ impl PressureAdvance {
 /// documentation), window by window, alongside the [super::MicroSegmentInterpolator] (which then
 /// moves the other axes only)
 pub struct ExtruderAdvance {
-    /// Extruder steps per space unit along the path (the lead mismatch spread included)
+    /// Extruder steps per space unit along the path (the lead mismatch included while it is being
+    /// built)
     ratio: Real,
     /// The lead per unit of path speed (steps · s / space unit): `K·u_e·spm`. Zero when the
-    /// segment is not advanced (a lead carried from the previous segment is being spread)
+    /// segment is not advanced (a lead carried from the previous segment is being released)
     kappa: Real,
-    /// Path speed at the start of the segment
-    v0: Real,
+    /// The constant term of the target: `−κ·v₀`, and `−κ·v₀ − Δ` once the mismatch is built
+    offset: Real,
+    /// Whether the lead mismatch is being built (until the path reaches `build_su`)
+    building: bool,
+    /// The path along which the lead mismatch is built
+    build_su: Real,
+    /// [Self::offset] once the mismatch is built
+    built_offset: Real,
     /// Nominal extruder steps per space unit along the path (`u_e·spm`)
     nominal: Real,
     /// Lead (steps) when the segment started
@@ -217,7 +249,13 @@ impl ExtruderAdvance {
     /// acceleration `a` (as the profile gives them), `width_us` wide, to `multi_timer` (the window
     /// of the other axes). Its direction is then [Self::forward].
     pub fn advance(&mut self, multi_timer: &mut MultiTimer, s: Real, v: Real, a: Real, width_us: u32) {
-        let target = self.ratio * s + self.kappa * (v - self.v0);
+        // The lead mismatch is built: the nominal ratio from here on (continuous target)
+        if self.building && s >= self.build_su {
+            self.building = false;
+            self.ratio = self.nominal;
+            self.offset = self.built_offset;
+        }
+        let target = self.ratio * s + self.kappa * v + self.offset;
         let rate = (self.ratio * v + self.kappa * a) * self.tick_s;
         self.ramps.set_width(width_us);
         let _n = self.channel.advance(multi_timer, CoordSel::E, target, rate, &mut self.ramps);
@@ -243,6 +281,12 @@ mod tests {
 
     const TICK_US: u32 = 10;
     const PERIOD_US: u64 = 2500;
+    /// The lead mismatch is built in two windows (as `task_stepper::PRESSURE_ADVANCE_BUILD_US`)
+    const BUILD_US: u32 = 2 * PERIOD_US as u32;
+
+    fn build_s() -> Real {
+        real(BUILD_US as f64 * 1.0e-6)
+    }
     /// Extruder steps per mm
     const SPM: f32 = 400.0;
 
@@ -290,6 +334,9 @@ mod tests {
         backwards: i64,
         /// Max |motor − (nominal + κ·(v − v₀))| at the window ends (steps, relative to the start)
         max_tracking_error: f64,
+        /// Max |motor − (nominal + κ·v − lead at the start)| at the window ends once the lead
+        /// mismatch is built (steps, relative to the start)
+        max_built_error: f64,
     }
 
     /// Executes a segment through the generator (and the real [StepPlan], tick by tick): the
@@ -302,6 +349,7 @@ mod tests {
     ) -> Option<Run> {
         let (dir, d) = direction(xy, e);
         let p = profile(d, v0, v1);
+        let lead_start = pa.lead_steps().to_f64();
         let mut advance = pa.begin(
             real(k),
             &dir,
@@ -310,11 +358,18 @@ mod tests {
             p.eval_velocity(math::ZERO),
             p.eval_acceleration(math::ZERO),
             TICK_US,
+            build_s(),
         )?;
         let u_e = dir.get_coord(CoordSel::E).unwrap_or(math::ZERO).to_f64();
         let kappa = match PressureAdvance::is_advanced(real(k), &dir) {
             true => k * u_e * SPM as f64,
             false => 0.0,
+        };
+        // The path along which the lead mismatch is built (see `PressureAdvance::begin`)
+        let v_start = p.eval_velocity(math::ZERO).to_f64();
+        let build = match v_start > 0.0 {
+            true => (v_start * BUILD_US as f64 * 1.0e-6).min(d.to_f64()),
+            false => d.to_f64(),
         };
         let mut sampler = SegmentSampler::new_us(&p, PERIOD_US);
         let mut run = Run::default();
@@ -345,9 +400,15 @@ mod tests {
             if signed < 0 {
                 run.backwards += emitted;
             }
-            // Motor ≈ nominal + lead (plus the mismatch being spread)
+            // Motor ≈ nominal + lead (plus the mismatch being built)
             let expected = u_e * SPM as f64 * s.to_f64() + kappa * (sampler.current_speed().to_f64() - v0);
             run.max_tracking_error = run.max_tracking_error.max((run.steps as f64 - expected).abs());
+            // Once built: the motor (relative to where it started, `lead_start` ahead) is at the
+            // nominal position plus the lead of the segment
+            if s.to_f64() >= build - 1.0e-6 {
+                let built = u_e * SPM as f64 * s.to_f64() + kappa * sampler.current_speed().to_f64() - lead_start;
+                run.max_built_error = run.max_built_error.max((run.steps as f64 - built).abs());
+            }
         }
         pa.end(&advance);
         Some(run)
@@ -406,11 +467,11 @@ mod tests {
     }
 
     /// A chain of extrusions (same ratio) through junctions at speed, then a travel at speed and a
-    /// stop: the lead is carried (continuous) through the junctions, spread along the travel, and
-    /// no step is lost: the steps add up to the nominal extrusion and the residue is dropped only
-    /// once nothing leads (within half a step)
+    /// stop: the lead is carried (continuous) through the junctions, released at the start of the
+    /// travel, and no step is lost: the steps add up to the nominal extrusion and the residue is
+    /// dropped only once nothing leads (within half a step)
     #[test]
-    fn the_lead_is_carried_through_junctions_and_spread_along_a_travel() {
+    fn the_lead_is_carried_through_junctions_and_released_at_the_start_of_a_travel() {
         let k = 0.05;
         let mut pa = PressureAdvance::new();
         let mut steps = 0i64;
@@ -424,10 +485,11 @@ mod tests {
         let (dir, _) = direction(3.0, 0.1234);
         let expected_lead = k * dir.get_coord(CoordSel::E).unwrap().to_f64() * SPM as f64 * 40.0;
         assert!((lead - expected_lead).abs() <= 0.5 + 1e-3, "lead {} expected {}", lead, expected_lead);
-        // A travel at speed: not advanced, the lead is spread along it
+        // A travel at speed: not advanced, the lead is released at its start
         let run = run_segment(&mut pa, k, (5.0, 0.0), (40.0, 0.0)).unwrap();
         steps += run.steps;
         assert!(run.steps < 0, "the travel retracts the lead");
+        assert!(run.max_built_error <= 0.5 + 1e-2, "released in the build time: {}", run.max_built_error);
         assert!(!pa.is_leading(), "the lead is gone after the travel: {:?}", pa.lead_steps());
         // Exact up to the last residue
         let nominal = 4.0 * 0.1234 * SPM as f64;
@@ -438,17 +500,38 @@ mod tests {
         assert_eq!(pa.lead_steps(), residue);
     }
 
-    /// A segment starting with a lead mismatch (a ratio change at speed) reaches the lead of its
-    /// own ratio at its end
+    /// A segment starting with a lead mismatch (a ratio change at speed) builds the lead of its own
+    /// ratio at its start (in the build time), then tracks it to the step, up to its end
     #[test]
-    fn a_ratio_change_is_spread_along_the_segment() {
+    fn a_ratio_change_is_built_at_the_start_of_the_segment() {
         let k = 0.05;
         let mut pa = PressureAdvance::new();
         run_segment(&mut pa, k, (3.0, 0.1), (0.0, 50.0)).unwrap();
-        run_segment(&mut pa, k, (3.0, 0.2), (50.0, 50.0)).unwrap();
+        let run = run_segment(&mut pa, k, (3.0, 0.2), (50.0, 50.0)).unwrap();
+        assert!(run.max_built_error <= 0.5 + 1e-2, "tracked once built: {}", run.max_built_error);
         let (dir, _) = direction(3.0, 0.2);
         let expected = k * dir.get_coord(CoordSel::E).unwrap().to_f64() * SPM as f64 * 50.0;
         assert!((pa.lead_steps().to_f64() - expected).abs() <= 0.5 + 1e-3, "{:?} vs {}", pa.lead_steps(), expected);
+    }
+
+    /// An extrusion starting at speed after a travel (or at the lowest speed, after a stop): its
+    /// lead is built in the build time, not along the whole move (which left its start short of
+    /// plastic up to its end). Same steps in total
+    #[test]
+    fn an_extrusion_starting_at_speed_builds_its_lead_at_once() {
+        let k = 0.04;
+        let mut pa = PressureAdvance::new();
+        // A travel at speed (not advanced: nothing generated), then the extrusion at that speed
+        assert!(run_segment(&mut pa, k, (20.0, 0.0), (0.0, 10.0)).is_none());
+        let run = run_segment(&mut pa, k, (30.0, 1.56), (10.0, 0.0)).unwrap();
+        assert!(run.max_built_error <= 0.5 + 1e-2, "tracked once built: {}", run.max_built_error);
+        // Released at the stop: the motor back at its nominal position
+        let lead = pa.lead_steps();
+        let forward = pa.release(2500, TICK_US).map(|(_, forward)| forward);
+        let released = (lead - pa.lead_steps()).to_f64().round() as i64;
+        assert_eq!(forward, (released != 0).then_some(released < 0));
+        let nominal = 1.56 * SPM as f64;
+        assert!(((run.steps - released) as f64 - nominal).abs() <= 0.5, "{} steps, nominal {}", run.steps - released, nominal);
     }
 
     /// The lead is released at a stop by an extruder-only window that leaves the motor at its
@@ -500,7 +583,7 @@ mod tests {
         let (dir, d) = direction(30.0, 1.0);
         let p = profile(d, 0.0, 0.0);
         let mut advance = pa
-            .begin(real(k), &dir, d, real(SPM as f64), math::ZERO, math::ZERO, TICK_US)
+            .begin(real(k), &dir, d, real(SPM as f64), math::ZERO, math::ZERO, TICK_US, build_s())
             .unwrap();
         let mut sampler = SegmentSampler::new_us(&p, PERIOD_US);
         let mut motor = 0i64;
@@ -529,7 +612,7 @@ mod tests {
         let p = profile(d, 0.0, 0.0);
         let u_e = dir.get_coord(CoordSel::E).unwrap().to_f64();
         let mut advance = pa
-            .begin(real(k), &dir, d, real(SPM as f64), math::ZERO, math::ZERO, TICK_US)
+            .begin(real(k), &dir, d, real(SPM as f64), math::ZERO, math::ZERO, TICK_US, build_s())
             .unwrap();
         let mut sampler = SegmentSampler::new_us(&p, PERIOD_US);
         let (mut t_us, mut motor) = (0u64, 0i64);

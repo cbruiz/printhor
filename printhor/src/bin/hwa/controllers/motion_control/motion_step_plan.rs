@@ -215,11 +215,19 @@ pub struct StepPlan {
     /// when empty). Their steps are counted by the executor, and they stop as soon as one of the
     /// end-stops triggers (see `SoftTimer::begin_watch`). `None` for the regular motion.
     pub watch: Option<CoordSel>,
-    /// The mean speed of the window relative to the speed programmed for its move, per mille: the
-    /// scale of the laser dynamic power (`M4`), applied when the window starts (see
-    /// [hwa::controllers::dynamic_power_permille]). `None` when there is no programmed cutting
-    /// speed (rapids, homing): the laser is off over the window (`M3` and `M4`).
+    /// The mean speed of the window relative to the speed programmed for its move, in thousandths:
+    /// the scale of the laser dynamic power (`M4`), applied when the window starts (see
+    /// [hwa::controllers::dynamic_power_thousandths]). `None` when there is no programmed speed
+    /// (rapids, homing): the laser is off over the window (`M3` and `M4`). Always `None` on a
+    /// machine without a laser (nobody reads it: not computed).
     pub speed_ratio: Option<u16>,
+    /// The mean speed of the window relative to the speed at which the layer fan in dynamic mode
+    /// (`M106 D1`) reaches full power, in thousandths (see
+    /// [hwa::controllers::adaptive_fan_thousandths]), applied when the window starts. Zero when
+    /// the window does not extrude (travel, retraction, rapids, homing): the fan stays at its
+    /// minimum. Also zero while the fan is not in dynamic mode (nobody reads it: not computed)
+    #[cfg(feature = "with-fan-layer")]
+    pub fan_speed_ratio: u16,
     /// With input shaping, how long (µs) the head lags behind the commanded motion of the plan
     /// (zero at rest): its tool actions and the laser power of its window are applied that much
     /// later, where the head is (see `SoftTimer::set_tool_delay_us`)
@@ -247,6 +255,8 @@ impl StepPlan {
             tools: hwa::controllers::ToolActions::NONE,
             watch: None,
             speed_ratio: None,
+            #[cfg(feature = "with-fan-layer")]
+            fan_speed_ratio: 0,
             #[cfg(feature = "with-input-shaping")]
             tool_delay_us: 0,
         }
@@ -255,6 +265,19 @@ impl StepPlan {
     /// A plan without steps nor time that only carries tool actions: the executor applies them
     /// when it reaches the plan, right after the windows queued before it, and goes on with the
     /// next plan in the same tick (nothing is added to the motion time)
+    /// A free slot of the queue of the step executor, and its plan before the first one: no plan,
+    /// all zeros (the flags of [Self::new] are `UNSET`, a bit), so that the executor static is
+    /// zero-initialized: in `.bss`, not an image in flash as large as its queue (see
+    /// [hwa::controllers::Switch])
+    pub(crate) const VACANT: Self = Self {
+        stepper_enable_flags: CoordSel::empty(),
+        stepper_dir_fwd_flags: CoordSel::empty(),
+        ..Self::new(
+            #[cfg(feature = "with-motion-broadcast")]
+            hwa::MotionDelta::new(),
+        )
+    };
+
     pub fn marker(_order_num: u32, tools: hwa::controllers::ToolActions) -> Self {
         Self {
             _order_num,
@@ -339,6 +362,8 @@ impl StepPlan {
             tools: hwa::controllers::ToolActions::NONE,
             watch: None,
             speed_ratio: None,
+            #[cfg(feature = "with-fan-layer")]
+            fan_speed_ratio: 0,
             #[cfg(feature = "with-input-shaping")]
             tool_delay_us: 0,
         };

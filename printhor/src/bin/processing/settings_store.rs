@@ -46,7 +46,8 @@ const PAYLOAD_LEN: usize = {
         // accel, corner speed change
         len += 5 * CoordSel::num_axis() * 4 + 4 * 4;
         // retraction: length, feed rate, z hop, recover extra, recover feed rate; volumetric
-        // extrusion: enabled, diameter, flow limit
+        // extrusion: enabled, diameter, flow limit (empty without with-volumetric-extrusion: the
+        // same layout, an image is restored whether the feature is built or not)
         #[cfg(feature = "with-e-axis")]
         {
             len += 5 * 4 + 3 * 4;
@@ -273,8 +274,9 @@ struct MotionSettings {
     probe_offset: TVector<Real>,
     #[cfg(feature = "with-e-axis")]
     retraction: [Option<Real>; 5],
-    /// Enabled (1/0), diameter, flow limit
+    /// Enabled (1/0), diameter, flow limit (`None` without `with-volumetric-extrusion`)
     #[cfg(feature = "with-e-axis")]
+    #[cfg_attr(not(feature = "with-volumetric-extrusion"), allow(dead_code))]
     volumetric: [Option<Real>; 3],
     #[cfg(feature = "with-pressure-advance")]
     pressure_advance: Option<Real>,
@@ -289,6 +291,8 @@ struct MotionSettings {
 /// Encodes the current settings. Returns the payload and the length written (`PAYLOAD_LEN`)
 async fn encode(processor: &processing::GCodeProcessor) -> ([u8; PAYLOAD_LEN], usize) {
     let _ = processor;
+    // Nothing to write without the motion and the heaters
+    #[allow(unused_mut)]
     let mut w = Writer {
         buf: [0u8; PAYLOAD_LEN],
         len: 0,
@@ -313,10 +317,18 @@ async fn encode(processor: &processing::GCodeProcessor) -> ([u8; PAYLOAD_LEN], u
             for v in [r.length, r.feed_rate, r.z_hop, r.recover_extra, r.recover_feed_rate] {
                 w.real(Some(v));
             }
-            let v = cfg.get_volumetric();
-            w.f32(v.enabled as u8 as f32);
-            w.real(Some(v.diameter));
-            w.real(Some(v.limit));
+            #[cfg(feature = "with-volumetric-extrusion")]
+            {
+                let v = cfg.get_volumetric();
+                w.f32(v.enabled as u8 as f32);
+                w.real(Some(v.diameter));
+                w.real(Some(v.limit));
+            }
+            // Empty: a firmware with the feature keeps its defaults when it restores this image
+            #[cfg(not(feature = "with-volumetric-extrusion"))]
+            for _ in 0..3 {
+                w.real(None);
+            }
         }
         #[cfg(feature = "with-pressure-advance")]
         w.real(Some(cfg.get_pressure_advance()));
@@ -399,7 +411,7 @@ fn decode(payload: &[u8]) -> Settings {
 }
 
 async fn apply(processor: &processing::GCodeProcessor, s: Settings) {
-    let _ = processor;
+    let _ = (processor, &s);
     // The axes whose stored run current is written to their driver, at the end
     #[cfg(all(feature = "with-motion", feature = "with-trinamic"))]
     #[allow(unused_mut, unused_assignments)]
@@ -436,12 +448,15 @@ async fn apply(processor: &processing::GCodeProcessor, s: Settings) {
                 .filter(|x| x.is_defined_positive())
                 .unwrap_or(r.recover_feed_rate);
             cfg.set_retraction(r);
-            let mut v = cfg.get_volumetric();
-            let [enabled, diameter, limit] = m.volumetric;
-            v.enabled = enabled.map_or(v.enabled, |e| !e.is_zero());
-            v.diameter = diameter.filter(|d| d.is_positive()).unwrap_or(v.diameter);
-            v.limit = limit.filter(|l| l.is_positive()).unwrap_or(v.limit);
-            cfg.set_volumetric(v);
+            #[cfg(feature = "with-volumetric-extrusion")]
+            {
+                let mut v = cfg.get_volumetric();
+                let [enabled, diameter, limit] = m.volumetric;
+                v.enabled = enabled.map_or(v.enabled, |e| !e.is_zero());
+                v.diameter = diameter.filter(|d| d.is_positive()).unwrap_or(v.diameter);
+                v.limit = limit.filter(|l| l.is_positive()).unwrap_or(v.limit);
+                cfg.set_volumetric(v);
+            }
         }
         #[cfg(feature = "with-pressure-advance")]
         if let Some(k) = m.pressure_advance.filter(|k| k.is_positive()) {

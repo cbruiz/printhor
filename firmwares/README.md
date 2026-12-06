@@ -4,9 +4,9 @@ Each `*.conf` file here describes one compiled firmware. The
 [Firmwares workflow](../.github/workflows/firmwares.yml) builds every one of them with
 `tools/cicd_build_firmware.sh` into `<FRAME>-<BOARD>-<VERSION>[-beta|-dev]`:
 
-- `.bin`: the binary image;
-- `.elf`: the ELF without symbols (what Printhor Studio loads to flash);
-- `.txt`: version, channel, commit, toolchain, size, SHA-256, the enabled features, the build-time
+- `.bin`: the binary image, from the application base of the board (what Printhor Studio flashes,
+  placed at that base from its catalog; no ELF is published);
+- `.txt`: version, channel, commit, toolchain, size, static RAM, SHA-256, the enabled features, the build-time
   parameters and the full command line that reproduces it (Studio rebuilds its configuration from it);
 - `.json`: its entry in the index of published builds.
 

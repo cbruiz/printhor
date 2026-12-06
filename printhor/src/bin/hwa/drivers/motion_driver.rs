@@ -14,13 +14,8 @@ use math::ArithmeticOps;
 #[allow(unused_imports)]
 use math::{CoordSel, Real, TVector};
 
-/// Time for the probe pin to deploy or stow before moving (a BLTouch needs a few hundred ms)
 #[cfg(feature = "with-probe")]
-pub const PROBE_SETTLE_US: u64 = 500_000;
-
-/// Time for a BLTouch to decode the SW mode (latched output) command after the deploy
-#[cfg(feature = "with-probe")]
-pub const PROBE_SW_MODE_SETTLE_US: u64 = 200_000;
+use hwa::controllers::{PROBE_SETTLE_US, PROBE_SW_MODE_SETTLE_US};
 
 // ── Homing configuration (world units, mm), as Marlin's. Overridable at build time ─────────
 

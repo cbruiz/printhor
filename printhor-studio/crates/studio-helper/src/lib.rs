@@ -33,10 +33,10 @@ use axum::routing::get;
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream, StreamExt};
 use serde::Deserialize;
-use studio_core::catalog::{FlashMethod, ImageFormat, UsbDevice};
+use studio_core::catalog::{FlashMethod, ImageFormat, Memory, UsbDevice};
 use studio_core::helper::{API_VERSION, ApiError, BuildStatus, CCompiler, Health, PicotoolRun, SANDBOX_PARTS, SandboxUsage};
 use studio_core::i18n::{self, Lang};
-use studio_core::image::{FileKind, detect};
+use studio_core::image::{FileKind, Firmware, detect};
 use studio_core::{n, t};
 use studio_core::{BuildSpec, Catalog};
 
@@ -390,7 +390,8 @@ struct BoardQuery {
 }
 
 /// The USB device of an RP2040 board of the catalog (what picotool reboots)
-async fn rp2040_board(state: &AppState, id: &str, lang: Lang) -> Result<Option<UsbDevice>, Failure> {
+/// An RP2040 board of the catalog: its USB device (to reboot it into BOOTSEL) and its memory
+async fn rp2040_board(state: &AppState, id: &str, lang: Lang) -> Result<(Option<UsbDevice>, Memory), Failure> {
     let catalog = state.catalog().await?;
     let invalid = |message: String| Failure::new(StatusCode::BAD_REQUEST, ApiError::new("invalid-spec", message));
     let text = |f: &dyn Fn() -> String| i18n::with_lang(lang, f);
@@ -399,7 +400,31 @@ async fn rp2040_board(state: &AppState, id: &str, lang: Lang) -> Result<Option<U
     if !uf2 {
         return Err(invalid(text(&|| t!("picotool flashes RP2040 boards; the {board} ({mcu}) is not one", board = board.label, mcu = board.mcu))));
     }
-    Ok(board.usb)
+    Ok((board.usb, board.memory))
+}
+
+/// The firmware a board operation takes: the ELF of a build, or a raw binary (a published build:
+/// no ELF) placed at the application base of the board, checked against it (its vector table
+/// there). `Some(base)` for a binary
+fn firmware_image(body: &[u8], memory: &Memory, lang: Lang) -> Result<Option<u32>, Failure> {
+    let invalid = |message: String| Failure::new(StatusCode::BAD_REQUEST, ApiError::new("invalid-spec", message));
+    match detect(body) {
+        FileKind::Elf => Ok(None),
+        FileKind::Bin => Firmware::from_bin(body, memory, None).map(|_| Some(memory.app_base())).map_err(|e| {
+            invalid(i18n::with_lang(lang, || t!("Not a firmware for this board: {error}", error = e.to_string())))
+        }),
+        FileKind::Uf2 => Err(invalid(i18n::with_lang(lang, || t!("send the firmware ELF or its BIN image (not a UF2 image)")))),
+    }
+}
+
+/// Where a firmware is written for a board operation (removed after it): `.elf` or `.bin`
+fn flash_file(state: &AppState, bin: bool) -> PathBuf {
+    let dir = match &state.config.sandbox {
+        Some(sandbox) => sandbox.root().join("downloads"),
+        None => std::env::temp_dir(),
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join(format!("printhor-studio-flash-{}.{}", &security::new_token()[..8], if bin { "bin" } else { "elf" }))
 }
 
 /// Runs a picotool operation: downloads picotool into the sandbox first if needed, one operation
@@ -456,7 +481,8 @@ async fn run_picotool(
     }))
 }
 
-/// Writes a firmware ELF into an RP2040 board over USB, verifies it and starts it
+/// Writes a firmware (its ELF, or the binary of a published build) into an RP2040 board over USB,
+/// verifies it and starts it
 async fn picotool_load(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -464,30 +490,21 @@ async fn picotool_load(
     body: Bytes,
 ) -> Result<Json<PicotoolRun>, Failure> {
     let lang = request_lang(&headers);
-    let usb = rp2040_board(&state, &query.board, lang).await?;
-    if detect(&body) != FileKind::Elf {
-        return Err(Failure::new(
-            StatusCode::BAD_REQUEST,
-            ApiError::new("invalid-spec", i18n::with_lang(lang, || t!("send the firmware ELF (not a BIN or UF2 image)"))),
-        ));
-    }
-    let dir = match &state.config.sandbox {
-        Some(sandbox) => sandbox.root().join("downloads"),
-        None => std::env::temp_dir(),
-    };
-    let elf = dir.join(format!("printhor-studio-flash-{}.elf", &security::new_token()[..8]));
-    tokio::fs::write(&elf, &body).await.map_err(|e| Failure::internal(format!("cannot write {}: {e}", elf.display())))?;
-    let file = elf.clone();
+    let (usb, memory) = rp2040_board(&state, &query.board, lang).await?;
+    let bin_base = firmware_image(&body, &memory, lang)?;
+    let image = flash_file(&state, bin_base.is_some());
+    tokio::fs::write(&image, &body).await.map_err(|e| Failure::internal(format!("cannot write {}: {e}", image.display())))?;
+    let file = image.clone();
     let run = run_picotool(&state, lang, n!("Flashed: the board runs the new firmware."), move |picotool, log| {
-        picotool.load(&file, usb, log)
+        picotool.load(&file, bin_base, usb, log)
     })
     .await;
-    let _ = tokio::fs::remove_file(&elf).await;
+    let _ = tokio::fs::remove_file(&image).await;
     run
 }
 
-/// Writes a firmware ELF into a board through a debug probe (probe-rs), verifies it and starts it.
-/// One board operation at a time (shared with picotool)
+/// Writes a firmware (its ELF, or the binary of a published build) into a board through a debug
+/// probe (probe-rs), verifies it and starts it. One board operation at a time (shared with picotool)
 async fn probe_rs_download(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -505,19 +522,12 @@ async fn probe_rs_download(
     }) else {
         return Err(invalid(text(&|| t!("the {board} is not flashed through a debug probe", board = board.label.clone()))));
     };
-    if detect(&body) != FileKind::Elf {
-        return Err(invalid(text(&|| t!("send the firmware ELF (not a BIN or UF2 image)"))));
-    }
+    let bin_base = firmware_image(&body, &board.memory, lang)?;
     let Ok(running) = state.picotool.clone().try_lock_owned() else {
         return Err(Failure::new(StatusCode::CONFLICT, ApiError::new("busy", text(&|| t!("another board operation is running: wait for it")))));
     };
-    let dir = match &state.config.sandbox {
-        Some(sandbox) => sandbox.root().join("downloads"),
-        None => std::env::temp_dir(),
-    };
-    let _ = tokio::fs::create_dir_all(&dir).await;
-    let elf = dir.join(format!("printhor-studio-flash-{}.elf", &security::new_token()[..8]));
-    tokio::fs::write(&elf, &body).await.map_err(|e| Failure::internal(format!("cannot write {}: {e}", elf.display())))?;
+    let image = flash_file(&state, bin_base.is_some());
+    tokio::fs::write(&image, &body).await.map_err(|e| Failure::internal(format!("cannot write {}: {e}", image.display())))?;
     let lines = Arc::new(Mutex::new(Vec::<String>::new()));
     let log: crate::sandbox::Log = {
         let lines = lines.clone();
@@ -526,15 +536,15 @@ async fn probe_rs_download(
             lines.lock().unwrap_or_else(|e| e.into_inner()).push(line.to_string());
         })
     };
-    let file = elf.clone();
+    let file = image.clone();
     let result = tokio::task::spawn_blocking(move || i18n::with_lang(lang, || {
         let _running = running;
         let probe_rs = crate::probe_rs::ProbeRs::find().ok_or_else(crate::probe_rs::install_hint)?;
-        probe_rs.download(&chip, &file, &log)
+        probe_rs.download(&chip, &file, bin_base, &log)
     }))
     .await
     .map_err(|e| Failure::internal(e.to_string()))?;
-    let _ = tokio::fs::remove_file(&elf).await;
+    let _ = tokio::fs::remove_file(&image).await;
     let log = std::mem::take(&mut *lines.lock().unwrap_or_else(|e| e.into_inner()));
     Ok(Json(match result {
         Ok(()) => PicotoolRun { ok: true, message: text(&|| t!("Flashed: the board runs the new firmware.")), log },
@@ -549,7 +559,7 @@ async fn picotool_reboot(
     Query(query): Query<BoardQuery>,
 ) -> Result<Json<PicotoolRun>, Failure> {
     let lang = request_lang(&headers);
-    let usb = rp2040_board(&state, &query.board, lang).await?;
+    let (usb, _) = rp2040_board(&state, &query.board, lang).await?;
     let Some(usb) = usb else {
         return Err(Failure::new(
             StatusCode::BAD_REQUEST,

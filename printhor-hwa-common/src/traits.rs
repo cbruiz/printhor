@@ -151,6 +151,12 @@ cfg_if::cfg_if! {
             fn take_fault(&mut self) -> bool {
                 false
             }
+            /// While offline, every access fails at once, without reaching the card nor noting a
+            /// fault. The volume is closed offline: embedded-sdmmc would write the FSInfo sector of
+            /// a FAT32 volume, and the card may be another one by then (see
+            /// `SDStateManager::close_volume`). Not defaulted: a device that ignored it could write
+            /// the FSInfo of a card taken out on the one put in its place
+            fn set_offline(&mut self, offline: bool);
         }
     }
 }

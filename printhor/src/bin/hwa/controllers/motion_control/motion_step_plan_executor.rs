@@ -21,10 +21,11 @@ const TOOL_DELAY_SLOTS: usize = 8;
 #[cfg(feature = "with-input-shaping")]
 #[derive(Clone, Copy)]
 enum ToolChange {
-    /// Tool actions (a marker, see [StepPlan::marker])
+    /// Tool actions (a marker, see [StepPlan::marker]). The first variant: `Tools(NONE)` is all
+    /// zeros, the free slots of [ToolDelayLine]
     Tools(hwa::controllers::ToolActions),
     /// The laser power of a window (see [StepPlan::speed_ratio])
-    Laser(Option<u16>),
+    Window(Option<u16>),
 }
 
 /// With input shaping, the head follows the commanded motion with a lag: the time centroid of the
@@ -48,7 +49,7 @@ impl ToolDelayLine {
     const fn new() -> Self {
         Self {
             clock_us: 0,
-            slots: [(0, ToolChange::Laser(None)); TOOL_DELAY_SLOTS],
+            slots: [(0, ToolChange::Tools(hwa::controllers::ToolActions::NONE)); TOOL_DELAY_SLOTS],
             head: 0,
             len: 0,
         }
@@ -106,6 +107,25 @@ impl ToolDelayLine {
 }
 
 /// Represents the state of the soft timer driver.
+/// The tool outputs, once set up ([SoftTimer::setup_tools]). An explicit tag instead of an
+/// `Option`: its `None` would be a niche value of the PWM channel (255), and the executor static
+/// an image in flash as large as its queue (see [StepPlan::VACANT]). `Vacant` is all zeros
+#[repr(u8)]
+enum ToolOutputsSlot {
+    Vacant = 0,
+    Set(hwa::controllers::ToolOutputs) = 1,
+}
+
+impl ToolOutputsSlot {
+    #[inline(always)]
+    fn as_mut(&mut self) -> Option<&mut hwa::controllers::ToolOutputs> {
+        match self {
+            ToolOutputsSlot::Set(outputs) => Some(outputs),
+            ToolOutputsSlot::Vacant => None,
+        }
+    }
+}
+
 #[derive(PartialEq)]
 pub enum StepPlannerExecutorState {
     Idle,
@@ -123,8 +143,10 @@ pub struct StepPlanExecutor {
     /// The tick count for the current timer.
     tick_count: u32,
 
-    /// The queue of step planners to be executed.
-    queue: [Option<StepPlan>; TIMER_QUEUE_SIZE],
+    /// The queue of step planners to be executed: `num_queued` plans from `head` (the other slots
+    /// are vacant, never read). Not `Option`s: `None` would be a niche value (not zero), and the
+    /// executor static an image in flash as large as the queue (see [StepPlan::VACANT])
+    queue: [StepPlan; TIMER_QUEUE_SIZE],
 
     /// The head index of the queue.
     head: u8,
@@ -152,7 +174,7 @@ pub struct StepPlanExecutor {
     pub pulses: hwa::math::TVector<u32>,
 
     /// The tool outputs (see [SoftTimer::setup_tools])
-    tool_outputs: Option<hwa::controllers::ToolOutputs>,
+    tool_outputs: ToolOutputsSlot,
 
     /// The state of the tool outputs: every tool action applied so far
     applied_tools: hwa::controllers::ToolActions,
@@ -163,8 +185,14 @@ pub struct StepPlanExecutor {
     /// Steps emitted by the watched plans, per motor (see [SoftTimer::begin_watch])
     watch_steps: hwa::math::TVector<u32>,
 
-    /// The laser power (per mille) last set by the executor (see `apply_laser_power`)
-    laser_permille: u16,
+    /// The laser power (thousandths of full power) last set by the executor (see
+    /// `apply_laser_power`)
+    laser_thousandths: u16,
+
+    /// The layer fan power (thousandths of full power) last set by the executor in dynamic mode
+    /// (see `apply_fan_power`)
+    #[cfg(feature = "with-fan-layer")]
+    fan_thousandths: u16,
 
     /// The tool changes of the shaped motion, delayed (see [ToolDelayLine])
     #[cfg(feature = "with-input-shaping")]
@@ -217,15 +245,17 @@ impl StepPlanExecutor {
                         self.apply_change(change);
                     }
                 }
-                // The motion stopped: so does the laser in dynamic mode (M4)
+                // The motion stopped: so does the laser in dynamic mode (M4). The layer fan in
+                // dynamic mode (M106 D1) goes back to its minimum
                 self.apply_laser_power(None, true);
+                #[cfg(feature = "with-fan-layer")]
+                if self.fan_dynamic() {
+                    self.apply_fan_power(0);
+                }
                 // Quickly return as there is no work to do
                 return false;
             }
-            let Some(next) = self.queue[self.head as usize].as_ref() else {
-                hwa::error!("try_consume: queue slot at head={} is empty with num_queued={}", self.head, self.num_queued);
-                return false;
-            };
+            let next = &self.queue[self.head as usize];
             // Plans without steps (tool actions, the rest of a move stopped by its end-stop) need
             // no actuator
             let steps_nothing = next.is_marker() || (next.watch.is_some() && self.watch_triggered);
@@ -235,9 +265,7 @@ impl StepPlanExecutor {
                 hwa::error!("try_consume: actuator not initialized");
                 return false;
             }
-            let Some(plan) = self.queue[self.head as usize].take() else {
-                return false;
-            };
+            let plan = self.queue[self.head as usize];
             self.head += 1;
             if self.head as usize == self.queue.len() {
                 self.head = 0;
@@ -304,14 +332,20 @@ impl StepPlanExecutor {
             }
             // The laser power of the window (rapids off, M4 dynamic), with its first step (where
             // the head is, with input shaping). Only when it can change something (the laser on,
-            // or tool actions still delayed that may turn it on): otherwise, without a laser (an
-            // FDM printer), every window would keep the delay line busy for nothing
+            // or tool actions still delayed that may turn it on): otherwise, without a laser, every
+            // window would keep the delay line busy for nothing
             #[cfg(feature = "with-input-shaping")]
             if self.cutter_on() || !self.tool_delay.is_empty() {
-                self.schedule(ToolChange::Laser(self.current.speed_ratio), self.current.tool_delay_us);
+                self.schedule(ToolChange::Window(self.current.speed_ratio), self.current.tool_delay_us);
             }
             #[cfg(not(feature = "with-input-shaping"))]
             self.apply_laser_power(self.current.speed_ratio, false);
+            // The layer fan power in dynamic mode (M106 D1), at once: its inertia (tenths of a
+            // second) dwarfs the lag of the shaped motion
+            #[cfg(feature = "with-fan-layer")]
+            if self.fan_dynamic() {
+                self.apply_fan_power(self.current.fan_speed_ratio);
+            }
             hwa::trace!("u-segment dequeued");
             self.state = StepPlannerExecutorState::Duty;
             return true;
@@ -363,12 +397,20 @@ impl StepPlanExecutor {
         )
     }
 
+    /// Whether the layer fan is in dynamic mode (`M106 D1`): the speed of the windows matters. A
+    /// comparison, inlined: the only cost of the dynamic fan per window while it is not used
+    #[cfg(feature = "with-fan-layer")]
+    #[inline(always)]
+    fn fan_dynamic(&self) -> bool {
+        matches!(self.applied_tools.fan_layer_dynamic, Some(hwa::controllers::Switch::On))
+    }
+
     #[cfg(feature = "with-input-shaping")]
     #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
     fn apply_change(&mut self, change: ToolChange) {
         match change {
             ToolChange::Tools(actions) => self.apply_tools(&actions),
-            ToolChange::Laser(speed_ratio) => self.apply_laser_power(speed_ratio, false),
+            ToolChange::Window(speed_ratio) => self.apply_laser_power(speed_ratio, false),
         }
     }
 
@@ -381,13 +423,49 @@ impl StepPlanExecutor {
         }
         if let Some(cutter) = actions.cutter {
             // As set by `ToolOutputs::apply`: off in dynamic mode (M4) until a window sets it
-            self.laser_permille = match cutter {
+            self.laser_thousandths = match cutter {
                 hwa::controllers::CutterState::Clockwise(power) => u16::from(power) * 10,
                 _ => 0,
             };
         }
+        // The layer fan in dynamic mode (M106 D1): at its minimum (the M106 power) until a window
+        // raises it (`ToolOutputs::apply` has just set its M106 power: written again). Back at its
+        // M106 power when the mode ends (D0). Only on M106 (rare)
+        #[cfg(feature = "with-fan-layer")]
+        if actions.fan_layer.is_some() || actions.fan_layer_dynamic.is_some() {
+            if self.fan_dynamic() {
+                self.fan_thousandths = u16::MAX;
+                self.apply_fan_power(0);
+            } else if actions.fan_layer_dynamic == Some(hwa::controllers::Switch::Off) {
+                let thousandths = u16::from(self.applied_tools.fan_layer.unwrap_or(0)) * 10;
+                if let Some(outputs) = self.tool_outputs.as_mut() {
+                    outputs.set_fan_layer_thousandths(thousandths);
+                }
+            }
+        }
         #[cfg(all(test, feature = "native"))]
         hwa::controllers::tool_trace::record(actions);
+    }
+
+    /// The layer fan power along the motion in dynamic mode (`M106 D1`, see
+    /// [hwa::controllers::adaptive_fan_thousandths]), when a window starts (`speed_ratio` of the
+    /// window, see [StepPlan::fan_speed_ratio]) or the motion stops (zero): its M106 power at
+    /// least, rising with the speed of the window up to full power; the minimum over the windows
+    /// that do not extrude and while stopped. Called only in dynamic mode (see `fan_dynamic`): an
+    /// integer product and a comparison per window, the PWM written only when it changes
+    #[cfg(feature = "with-fan-layer")]
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
+    fn apply_fan_power(&mut self, speed_ratio: u16) {
+        let Some(thousandths) = hwa::controllers::dynamic_fan_thousandths(&self.applied_tools, speed_ratio)
+        else {
+            return;
+        };
+        if thousandths != self.fan_thousandths {
+            self.fan_thousandths = thousandths;
+            if let Some(outputs) = self.tool_outputs.as_mut() {
+                outputs.set_fan_layer_thousandths(thousandths);
+            }
+        }
     }
 
     /// The laser power along the motion (as GRBL laser mode), when a window starts (`stopped`
@@ -395,7 +473,7 @@ impl StepPlanExecutor {
     /// * `M3` (constant power): the programmed power over the cutting moves, off over the
     ///   windows without a programmed speed (rapids, homing). Kept while stopped (a dwell burns).
     /// * `M4` (dynamic power): scaled by the speed ratio of the window (see
-    ///   [hwa::controllers::dynamic_power_permille]), off over the rapids and homing, and off
+    ///   [hwa::controllers::dynamic_power_thousandths]), off over the rapids and homing, and off
     ///   while stopped.
     /// * Off (`M5`): nothing.
     ///
@@ -403,10 +481,10 @@ impl StepPlanExecutor {
     #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
     fn apply_laser_power(&mut self, speed_ratio: Option<u16>, stopped: bool) {
         use hwa::controllers::CutterState;
-        let permille = match (self.applied_tools.cutter, stopped) {
+        let thousandths = match (self.applied_tools.cutter, stopped) {
             (Some(CutterState::CounterClockwise(_)), true) => 0,
             (Some(CutterState::CounterClockwise(power)), false) => {
-                hwa::controllers::dynamic_power_permille(power, speed_ratio)
+                hwa::controllers::dynamic_power_thousandths(power, speed_ratio)
             }
             (Some(CutterState::Clockwise(power)), false) => match speed_ratio {
                 Some(_) => u16::from(power) * 10,
@@ -414,13 +492,13 @@ impl StepPlanExecutor {
             },
             _ => return,
         };
-        if permille != self.laser_permille {
-            self.laser_permille = permille;
+        if thousandths != self.laser_thousandths {
+            self.laser_thousandths = thousandths;
             if let Some(outputs) = self.tool_outputs.as_mut() {
-                outputs.set_laser_permille(permille);
+                outputs.set_laser_thousandths(thousandths);
             }
             #[cfg(all(test, feature = "native"))]
-            hwa::controllers::tool_trace::record_laser(permille);
+            hwa::controllers::tool_trace::record_laser(thousandths);
         }
     }
 
@@ -690,12 +768,9 @@ impl SoftTimer {
     /// ```
     pub const fn new() -> Self {
         Self(CsMutex::new(RefCell::new(StepPlanExecutor {
-            current: StepPlan::new(
-                #[cfg(feature = "with-motion-broadcast")]
-                hwa::MotionDelta::new(),
-            ),
+            current: StepPlan::VACANT,
             state: StepPlannerExecutorState::Idle,
-            queue: [None; TIMER_QUEUE_SIZE],
+            queue: [StepPlan::VACANT; TIMER_QUEUE_SIZE],
             head: 0,
             tick_count: 0,
             waker: WakerRegistration::new(),
@@ -706,11 +781,13 @@ impl SoftTimer {
             current_stepper_dir_fwd_flags: hwa::CoordSel::empty(),
             #[cfg(any(feature = "assert-motion", test))]
             pulses: hwa::math::TVector::new(),
-            tool_outputs: None,
+            tool_outputs: ToolOutputsSlot::Vacant,
             applied_tools: hwa::controllers::ToolActions::NONE,
             watch_triggered: false,
             watch_steps: hwa::math::TVector::new(),
-            laser_permille: 0,
+            laser_thousandths: 0,
+            #[cfg(feature = "with-fan-layer")]
+            fan_thousandths: 0,
             #[cfg(feature = "with-input-shaping")]
             tool_delay: ToolDelayLine::new(),
             #[cfg(feature = "with-input-shaping")]
@@ -749,7 +826,7 @@ impl SoftTimer {
     /// Sets up the tool outputs the executor switches (see [hwa::controllers::ToolActions])
     pub fn setup_tools(&self, outputs: hwa::controllers::ToolOutputs) {
         critical_section::with(|cs| {
-            self.0.borrow_ref_mut(cs).tool_outputs.replace(outputs);
+            self.0.borrow_ref_mut(cs).tool_outputs = ToolOutputsSlot::Set(outputs);
         })
     }
 
@@ -836,7 +913,7 @@ impl SoftTimer {
                 {
                     plan.tool_delay_us = r.tool_delay_stamp_us;
                 }
-                r.queue[current_tail as usize] = Some(plan);
+                r.queue[current_tail as usize] = plan;
                 r.tail = if (r.tail + 1) as usize == r.queue.len() {
                     0
                 } else {
@@ -863,8 +940,10 @@ impl SoftTimer {
     /// - `stepper_enable_flags`: Flags indicating which stepper motor channels are enabled.
     /// - `stepper_dir_fwd_flags`: Flags indicating the forward direction for the
     ///   stepper motor channels.
-    /// - `speed_ratio`: The speed of the window relative to the programmed one, per mille (laser
-    ///   dynamic power, see [StepPlan::speed_ratio]).
+    /// - `speed_ratio`: The speed of the window relative to the programmed one, in thousandths
+    ///   (laser dynamic power, see [StepPlan::speed_ratio]).
+    /// - `fan_speed_ratio`: The speed of the window relative to the one of the full power of the
+    ///   layer fan in dynamic mode, in thousandths (see [StepPlan::fan_speed_ratio]).
     ///
     /// # Example
     ///
@@ -889,6 +968,7 @@ impl SoftTimer {
         stepper_enable_flags: hwa::CoordSel,
         stepper_dir_fwd_flags: hwa::CoordSel,
         speed_ratio: Option<u16>,
+        #[cfg(feature = "with-fan-layer")] fan_speed_ratio: u16,
     ) -> impl Future<Output = ()> + '_ {
         // Built once, not on every poll while the queue is full
         let mut plan = StepPlan::from(
@@ -900,6 +980,10 @@ impl SoftTimer {
             stepper_dir_fwd_flags,
         );
         plan.speed_ratio = speed_ratio;
+        #[cfg(feature = "with-fan-layer")]
+        {
+            plan.fan_speed_ratio = fan_speed_ratio;
+        }
         self.push_plan(plan)
     }
 

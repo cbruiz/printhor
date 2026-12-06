@@ -33,8 +33,9 @@ pub struct BuiltSize {
     pub fingerprint: String,
     /// The image from the application base (as the estimate)
     pub flash: u64,
-    /// Static RAM (data + bss)
-    pub ram: u64,
+    /// Static RAM (data + bss): `None` for a BIN image without its build description (a prebuilt
+    /// firmware published before they told it)
+    pub ram: Option<u64>,
     /// The firmware (its file name)
     pub name: String,
 }
@@ -124,21 +125,19 @@ impl Studio {
         footprint::estimate(&footprint, &r)
     }
 
-    /// Records the size of a real build (an ELF) of the configuration with this fingerprint
-    pub fn record_build(&self, fingerprint: String, name: &str, elf: &[u8]) {
+    /// Records the size of a real build (its firmware, `None` if not valid) of the configuration
+    /// with this fingerprint
+    pub fn record_build(&self, fingerprint: String, name: &str, firmware: Option<&studio_core::image::Firmware>) {
         let Some(memory) = self.with_resolved(|r| r.board.memory) else { return };
-        match studio_core::image::Firmware::from_elf(elf) {
-            Ok(fw) => {
-                let report = fw.size_report(&memory);
-                self.built.set(Some(BuiltSize {
-                    fingerprint,
-                    flash: u64::from(report.flash_bytes),
-                    ram: u64::from(report.ram_bytes),
-                    name: name.to_string(),
-                }))
+        self.built.set(firmware.map(|fw| {
+            let report = fw.size_report(&memory);
+            BuiltSize {
+                fingerprint,
+                flash: u64::from(report.flash_bytes),
+                ram: fw.static_ram_known().then_some(u64::from(report.ram_bytes)),
+                name: name.to_string(),
             }
-            Err(_) => self.built.set(None),
-        }
+        }));
     }
 
     /// The size of the real build of the configuration being edited (tracks both): `None` without
@@ -162,7 +161,8 @@ impl Studio {
         let (flash, mut issues) = match (estimate, &built) {
             (Some(mut e), Some(b)) => {
                 e.flash = b.flash;
-                e.ram = b.ram;
+                // The estimate of the static RAM stands when the build does not tell it
+                e.ram = b.ram.unwrap_or(e.ram);
                 e.exact = true;
                 // Not what the measured builds tell any more: the real one built
                 e.failing.clear();
@@ -171,7 +171,7 @@ impl Studio {
             (Some(e), None) => (e.flash, footprint::issues(&e)),
             (None, Some(b)) => {
                 let Some((flash_capacity, ram_capacity)) = self.capacity() else { return Vec::new() };
-                (b.flash, footprint::real_issues(&footprint::Estimate::built(b.flash, b.ram, flash_capacity, ram_capacity)))
+                (b.flash, footprint::real_issues(&footprint::Estimate::built(b.flash, b.ram.unwrap_or(0), flash_capacity, ram_capacity)))
             }
             (None, None) => return Vec::new(),
         };

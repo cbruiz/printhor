@@ -128,8 +128,8 @@ impl Purpose {
     /// drivers on every purpose with steppers; the EEPROM settings on the FDM, the CNC and the laser;
     /// Marlin compatibility (hosts and displays) on the FDM and the CNC; the print jobs from the SD
     /// card on the FDM, the CNC and the laser (the SD card brings SPI and the SD over SPI; a board
-    /// without them goes without SPI too); the asynchronous ADC, the pressure advance and the input
-    /// shaping on the FDM
+    /// without them goes without SPI too); the asynchronous ADC, the pressure advance, the input
+    /// shaping and the volumetric extrusion on the FDM
     pub fn defaults(&self) -> &'static [&'static str] {
         match self {
             Purpose::Fdm => &[
@@ -137,7 +137,7 @@ impl Purpose {
                 "with-hot-bed", "with-fan-layer", "marlin-compat",
                 "with-print-job", "with-sd-card",
                 "with-arcs", "with-trinamic", "with-eeprom",
-                "adc-is-async", "with-pressure-advance", "with-input-shaping",
+                "adc-is-async", "with-pressure-advance", "with-input-shaping", "with-volumetric-extrusion",
             ],
             Purpose::Cnc => &[
                 "with-motion-chaining", "with-ps-on", "with-probe", "with-homing", "with-endstops",

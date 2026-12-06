@@ -196,8 +196,8 @@ struct Settings {
     modes: Vec<SpindleMode>,
     /// `S` of a pen job, [0, 255]
     speed: u32,
-    /// Lowest spindle speed in M4 (per mille of the full speed)
-    min_permille: u16,
+    /// Lowest spindle speed in M4 (thousandths of the full speed)
+    min_thousandths: u16,
     /// Time constant of the spindle (s), 0: it follows its command at once
     tau: f64,
     /// Full speed of the spindle (rpm) and teeth of the tool
@@ -230,7 +230,7 @@ impl Settings {
         Self {
             modes,
             speed: num("MILLING_PLOT_SPEED").map_or(255, |v| v.clamp(0.0, 255.0) as u32),
-            min_permille: (num("MILLING_PLOT_MIN_SPEED").unwrap_or(30.0).clamp(0.0, 100.0) * 10.0) as u16,
+            min_thousandths: (num("MILLING_PLOT_MIN_SPEED").unwrap_or(30.0).clamp(0.0, 100.0) * 10.0) as u16,
             tau: num("MILLING_PLOT_SPINDLE_TAU_S").filter(|v| *v >= 0.0).unwrap_or(0.05),
             max_rpm: num("MILLING_PLOT_MAX_RPM").filter(|v| *v > 0.0).unwrap_or(24000.0),
             teeth: num("MILLING_PLOT_TEETH").filter(|v| *v >= 1.0).unwrap_or(2.0),
@@ -401,15 +401,16 @@ fn speed_percent(s: Option<Real>) -> u8 {
 
 // ── The spindle ──────────────────────────────────────────────────────────────────────────────
 
-/// The adaptive spindle speed (`M4` at `speed` percent, per mille of the full speed) over a step
-/// window whose speed is `speed_ratio` per mille of the programmed one: the speed that keeps the
-/// chip load constant, `speed · speed_ratio` (as the laser dynamic power, see
-/// [controllers::dynamic_power_permille]), never below the lowest one (`min_permille`, capped at
-/// `speed`). At the lowest one without a programmed speed (`None`: rapids, homing, stopped)
-const fn adaptive_spindle_permille(speed: u8, speed_ratio: Option<u16>, min_permille: u16) -> u16 {
+/// The adaptive spindle speed (`M4` at `speed` percent, in thousandths of the full speed) over a
+/// step window whose speed is `speed_ratio` thousandths of the programmed one: the speed that keeps
+/// the chip load constant, `speed · speed_ratio` (as the laser dynamic power, see
+/// [controllers::dynamic_power_thousandths]), never below the lowest one (`min_thousandths`,
+/// capped at `speed`). At the lowest one without a programmed speed (`None`: rapids, homing,
+/// stopped)
+const fn adaptive_spindle_thousandths(speed: u8, speed_ratio: Option<u16>, min_thousandths: u16) -> u16 {
     let full = speed as u16 * 10;
-    let floor = if min_permille < full { min_permille } else { full };
-    let follow = controllers::dynamic_power_permille(speed, speed_ratio);
+    let floor = if min_thousandths < full { min_thousandths } else { full };
+    let follow = controllers::dynamic_power_thousandths(speed, speed_ratio);
     if follow > floor { follow } else { floor }
 }
 
@@ -417,18 +418,18 @@ const fn adaptive_spindle_permille(speed: u8, speed_ratio: Option<u16>, min_perm
 struct Spindle {
     /// The spindle state applied (`M3`, `M4`, `M5`), None before any
     cutter: Option<CutterState>,
-    /// The speed commanded (per mille of the full speed)
+    /// The speed commanded (thousandths of the full speed)
     command: u16,
     /// The speed reached (% of the full speed)
     speed: f64,
-    /// Lowest speed in M4 (per mille), time constant (s)
-    min_permille: u16,
+    /// Lowest speed in M4 (thousandths), time constant (s)
+    min_thousandths: u16,
     tau: f64,
 }
 
 impl Spindle {
     fn new(settings: &Settings) -> Self {
-        Self { cutter: None, command: 0, speed: 0.0, min_permille: settings.min_permille, tau: settings.tau }
+        Self { cutter: None, command: 0, speed: 0.0, min_thousandths: settings.min_thousandths, tau: settings.tau }
     }
 
     /// A tool action: `M3` at its speed, `M4` from its lowest speed until a window sets it
@@ -436,7 +437,7 @@ impl Spindle {
         self.cutter = Some(cutter);
         self.command = match cutter {
             CutterState::Clockwise(speed) => u16::from(speed) * 10,
-            CutterState::CounterClockwise(speed) => adaptive_spindle_permille(speed, None, self.min_permille),
+            CutterState::CounterClockwise(speed) => adaptive_spindle_thousandths(speed, None, self.min_thousandths),
             CutterState::Off => 0,
         };
     }
@@ -445,7 +446,7 @@ impl Spindle {
     /// the motion stops (None). `M3` keeps its speed
     fn window(&mut self, speed_ratio: Option<u16>) {
         if let Some(CutterState::CounterClockwise(speed)) = self.cutter {
-            self.command = adaptive_spindle_permille(speed, speed_ratio, self.min_permille);
+            self.command = adaptive_spindle_thousandths(speed, speed_ratio, self.min_thousandths);
         }
     }
 
@@ -680,22 +681,16 @@ async fn run_job(c: &instrumentation::machinery::SplotContext, job: &MillingJob,
                             };
                             let dir = axes.map(|c| segment.unit_vector_dir.get_coord(c).map_or(0.0, |v| v.to_f64()));
                             // As the stepper task: the mean speed of each window relative to the
-                            // programmed one, per mille. None without a programmed speed (G0)
+                            // programmed one, in thousandths. None without a programmed speed (G0)
                             let feed = segment.speed_programmed_su_s;
-                            let ratio_scale = match feed.is_defined_positive() {
-                                true => Some(Real::from_lit(500, 0) / feed),
-                                false => None,
-                            };
+                            let ratio_scale = controllers::speed_ratio_scale(feed);
                             let mut sampler = SegmentSampler::new(&trajectory, period);
                             let mut v_window_start = trajectory.eval_velocity(hwa::math::ZERO);
                             let mut s_prev = 0.0f64;
                             while sampler.next().is_some() {
                                 let v_window_end = sampler.current_speed();
-                                let speed_ratio = ratio_scale.map(|scale| {
-                                    ((v_window_start + v_window_end) * scale)
-                                        .int()
-                                        .clamp(0, u16::MAX as i64) as u16
-                                });
+                                let speed_ratio = ratio_scale
+                                    .map(|scale| controllers::window_speed_ratio(scale, v_window_start, v_window_end));
                                 spindle.window(speed_ratio);
                                 let (t_end, dt) = (sampler.current_time().to_f64(), sampler.dt().to_f64());
                                 let s_end = sampler.current_position().to_f64();
@@ -1222,7 +1217,7 @@ fn time_figure(samples: &[Sample], windows: &[Window], summary: &Summary, mode: 
         fg.set_multiplot_layout(layout.rows(), layout.columns()).set_title(&format!(
             "Milling, {}: {:.1} % of the milled length within ±{}% of the programmed chip load{}\n{:.1} {} milled in {:.2} s; spindle off the uniform speed (S·v/F) by {:.1} points at most (time constant {} s, lowest speed {} %)",
             mode.title(), summary.within_tolerance, tol, chip, summary.length, unit, summary.milling_time, summary.speed_error,
-            settings.tau, settings.min_permille as f64 / 10.0
+            settings.tau, settings.min_thousandths as f64 / 10.0
         ));
         let x_label = "time (s)";
         {
@@ -1309,7 +1304,7 @@ mod tests {
         Settings {
             modes: vec![SpindleMode::Adaptive],
             speed: 255,
-            min_permille: 300,
+            min_thousandths: 300,
             tau: 0.05,
             max_rpm: 24000.0,
             teeth: 2.0,
@@ -1353,12 +1348,12 @@ mod tests {
     /// M4: the speed follows the motion from the lowest one; M3: the speed all along
     #[test]
     fn the_spindle_speed_follows_the_motion_from_its_lowest_speed() {
-        assert_eq!(adaptive_spindle_permille(80, Some(1000), 300), 800, "at the programmed feed: S");
-        assert_eq!(adaptive_spindle_permille(80, Some(500), 300), 400, "half the feed: half the speed");
-        assert_eq!(adaptive_spindle_permille(80, Some(200), 300), 300, "never below the lowest speed");
-        assert_eq!(adaptive_spindle_permille(80, None, 300), 300, "rapids and stops: the lowest speed");
-        assert_eq!(adaptive_spindle_permille(20, None, 300), 200, "the lowest speed is capped at S");
-        assert_eq!(adaptive_spindle_permille(80, Some(1500), 300), 1000, "capped at full speed");
+        assert_eq!(adaptive_spindle_thousandths(80, Some(1000), 300), 800, "at the programmed feed: S");
+        assert_eq!(adaptive_spindle_thousandths(80, Some(500), 300), 400, "half the feed: half the speed");
+        assert_eq!(adaptive_spindle_thousandths(80, Some(200), 300), 300, "never below the lowest speed");
+        assert_eq!(adaptive_spindle_thousandths(80, None, 300), 300, "rapids and stops: the lowest speed");
+        assert_eq!(adaptive_spindle_thousandths(20, None, 300), 200, "the lowest speed is capped at S");
+        assert_eq!(adaptive_spindle_thousandths(80, Some(1500), 300), 1000, "capped at full speed");
 
         let mut spindle = Spindle::new(&Settings { tau: 0.0, ..settings() });
         spindle.window(Some(1000));

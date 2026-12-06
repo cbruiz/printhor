@@ -2,6 +2,12 @@
 use crate::hwa;
 use embedded_hal_0::Pwm;
 
+/// Time for the probe pin to deploy or stow before moving (a BLTouch needs a few hundred ms)
+pub const PROBE_SETTLE_US: u64 = 500_000;
+
+/// Time for a BLTouch to decode the SW mode (latched output) command after the deploy
+pub const PROBE_SW_MODE_SETTLE_US: u64 = 200_000;
+
 /// The `ProbeTrait` defines a set of asynchronous methods for controlling the probe.
 /// Each method represents a specific probe action, with a customizable sleep duration.
 ///

@@ -24,6 +24,17 @@ mod op_cost;
 /// Step timing regularity of the executed step train (host)
 #[cfg(test)]
 mod step_timing_tests;
+/// FDM extrusion along ironing and bridging sequences, planned and executed (see the module doc).
+/// Cartesian and Core-XY: `F` is the speed of the head along its path in both
+#[cfg(all(
+    test,
+    feature = "native",
+    any(feature = "with-motion-cartessian-kinematics", feature = "with-motion-core-xy-kinematics"),
+    not(any(feature = "with-motion-anthropomorphic-kinematics", feature = "with-motion-delta-kinematics")),
+    feature = "with-e-axis",
+    feature = "with-fan-layer"
+))]
+mod extrusion_tests;
 // Re-exports
 
 pub use micro_segment_interpolation::*;

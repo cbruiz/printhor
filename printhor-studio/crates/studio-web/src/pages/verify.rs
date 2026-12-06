@@ -852,9 +852,15 @@ fn ExtrusionSection(ctx: Ctx) -> impl IntoView {
     };
     let extrude = move |mm: f64, feed: f64| {
         act(ctx, t!("Extruding {mm} mm", mm = mm), note, move || async move {
-            send_all(studio, &powered(studio, vec!["M83".into(), format!("G1 E{} F{}", gcode_number(mm), gcode_number(feed)), "M400".into()]), LONG_MS)
-                .await
-                .map(|_| String::new())
+            // Millimetres of filament whatever the mode: a volumetric extrusion enabled (printhor
+            // boots with it) is turned off for the move and back on after it, also when it fails
+            let volumetric = send(studio, verify::VOLUMETRIC_QUERY, SHORT_MS).await.is_ok_and(|reply| verify::volumetric_enabled(&reply));
+            let fed = send_all(studio, &powered(studio, verify::extrude(mm, feed, volumetric)), LONG_MS).await;
+            let restored = match volumetric {
+                true => send_all(studio, &[verify::VOLUMETRIC_ON.to_string()], SHORT_MS).await.map(|_| ()),
+                false => Ok(()),
+            };
+            fed.and(restored).map(|_| String::new())
         })
     };
     let micro = move || axis_value(studio, "DEFAULT_MICRO_STEPS_PER_AXIS", "e");

@@ -212,10 +212,10 @@ fn m503_section(
 }
 
 /// The `M200` setting (`M200 S<enabled> D<diameter> L<flow limit>`), for its report and `M503`
-#[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
+#[cfg(all(feature = "with-motion", feature = "with-volumetric-extrusion"))]
 struct M200Setting(hwa::controllers::VolumetricConfig);
 
-#[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
+#[cfg(all(feature = "with-motion", feature = "with-volumetric-extrusion"))]
 impl core::fmt::Display for M200Setting {
     /// As Marlin: two decimals (`M200 S0 D1.75 L0.00`)
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -227,7 +227,7 @@ impl core::fmt::Display for M200Setting {
         write!(
             f,
             "M200 S{} D{} L{}",
-            self.0.enabled as u8,
+            u32::from(self.0.enabled),
             fixed2(self.0.diameter),
             fixed2(self.0.limit)
         )
@@ -247,7 +247,7 @@ impl core::fmt::Display for M593Setting {
             self.0,
             self.1.frequency.rdp(2),
             self.1.damping.rdp(3),
-            self.1.kind.index()
+            u32::from(self.1.kind.index())
         )
     }
 }
@@ -363,14 +363,14 @@ impl GCodeProcessor {
             use hwa::controllers::motion_control::motion_metrics as mm;
             let m = mm::snapshot();
             let avg = |sum: u64, n: u32| if n > 0 { sum / n as u64 } else { 0 };
-            // Per mille, written as a percentage with one decimal
-            let permille = |part: u64, total: u64| if total > 0 { part * 1000 / total } else { 0 };
+            // Thousandths, written as a percentage with one decimal
+            let thousandths = |part: u64, total: u64| if total > 0 { part * 1000 / total } else { 0 };
             let window_us = mm::now_us().saturating_sub(m.since_us);
             let stall_ms = m.stall_ticks as u64
                 * crate::tasks::task_stepper::STEPPER_PLANNER_CLOCK_PERIOD_US as u64
                 / 1000;
-            let isr_load = permille(m.isr_busy_us, window_us);
-            let efficiency = permille(m.planned_us, m.wall_us);
+            let isr_load = thousandths(m.isr_busy_us, window_us);
+            let efficiency = thousandths(m.planned_us, m.wall_us);
             let avg_speed = if m.wall_us > 0 { m.distance_um * 1000 / m.wall_us } else { 0 };
             // One line at a time: only one buffer is alive across each write
             self.write_line(channel, LineBuf::<128>::from_fmt(format_args!(
@@ -984,6 +984,37 @@ impl GCodeProcessor {
         ((s * 100 + 127) / 255) as u8
     }
 
+    /// The tool actions of `M106`: `S` in [0, 255] (full power without `S`, as Marlin) mapped to
+    /// the PWM scale [0, 100] of the fan `P` (0, the layer fan, by default). `D` switches the
+    /// dynamic power of the layer fan (`D1` on, `D0` off, see
+    /// [hwa::controllers::dynamic_fan_thousandths]): it persists until changed, so the plain `M106
+    /// S` of a sliced file only change its power. `M106 D1` alone switches the mode without
+    /// changing the power. `None`: an unknown fan index. The layer fan (P0) of a machine without it
+    /// is ignored (sliced files always set it)
+    #[cfg(any(feature = "with-fan-layer", feature = "with-fan-extra-1"))]
+    pub(crate) fn fan_actions(fan: &crate::processing::SPD) -> Option<hwa::controllers::ToolActions> {
+        let percent = match (fan.s, fan.d) {
+            (None, Some(_)) => None,
+            (s, _) => Some(Self::power_percent(s)),
+        };
+        #[allow(unused_mut)]
+        let mut actions = hwa::controllers::ToolActions::NONE;
+        match fan.p.and_then(|v| v.to_i32()).unwrap_or(0) {
+            #[cfg(feature = "with-fan-layer")]
+            0 => {
+                actions.fan_layer = percent;
+                actions.fan_layer_dynamic = fan.d.map(|d| hwa::controllers::Switch::from_bool(!d.is_zero()));
+            }
+            #[cfg(not(feature = "with-fan-layer"))]
+            0 => hwa::debug!("M106: no layer fan (ignored)"),
+            #[cfg(feature = "with-fan-extra-1")]
+            1 => actions.fan_extra1 = percent,
+            _ => return None,
+        }
+        let _ = percent;
+        Some(actions)
+    }
+
     /// Tool actions (fans, laser/spindle, coolant). With motion, they are queued with it: they
     /// take effect right after the motion queued before them and right before the motion queued
     /// after them, without breaking the motion chaining nor delaying the motion (see
@@ -1148,9 +1179,9 @@ impl GCodeProcessor {
         let min_temp = self.cold_extrusion_min_temp();
         let e = match &gc.value {
             GCodeValue::G1(t) => t.e,
-            #[cfg(feature = "with-arcs")]
+            #[cfg(all(feature = "with-arcs", feature = "with-motion"))]
             GCodeValue::G2(arc) | GCodeValue::G3(arc) => arc.coords.e,
-            #[cfg(feature = "with-beziers")]
+            #[cfg(all(feature = "with-beziers", feature = "with-motion"))]
             GCodeValue::G5(bz) => bz.coords.e,
             GCodeValue::G11 => Some(math::ONE),
             _ => None,
@@ -1178,9 +1209,9 @@ impl GCodeProcessor {
         let mut cmd = GCodeCmd::new(gc.order_num, gc.line_tag, gc.value.clone());
         match &mut cmd.value {
             GCodeValue::G1(t) => t.e = None,
-            #[cfg(feature = "with-arcs")]
+            #[cfg(all(feature = "with-arcs", feature = "with-motion"))]
             GCodeValue::G2(arc) | GCodeValue::G3(arc) => arc.coords.e = None,
-            #[cfg(feature = "with-beziers")]
+            #[cfg(all(feature = "with-beziers", feature = "with-motion"))]
             GCodeValue::G5(bz) => bz.coords.e = None,
             _ => cmd.value = GCodeValue::Nop,
         }
@@ -1386,14 +1417,17 @@ impl GCodeProcessor {
                         (r.recover_feed_rate * math::Real::from_lit(60, 0)).rdp(2)
                     ),
                 ).as_str()).await;
-                let v = cfg.get_volumetric();
-                self.write(channel, m503_section(detailed,
-                    match v.enabled {
-                        true => "Filament settings:",
-                        false => "Filament settings (Disabled):",
-                    },
-                    format_args!("{}", M200Setting(v)),
-                ).as_str()).await;
+                #[cfg(feature = "with-volumetric-extrusion")]
+                {
+                    let v = cfg.get_volumetric();
+                    self.write(channel, m503_section(detailed,
+                        match v.enabled {
+                            true => "Filament settings:",
+                            false => "Filament settings (Disabled):",
+                        },
+                        format_args!("{}", M200Setting(v)),
+                    ).as_str()).await;
+                }
                 #[cfg(feature = "with-pressure-advance")]
                 self.write(channel, m503_section(detailed,
                     "Linear Advance:",
@@ -1453,7 +1487,7 @@ impl GCodeProcessor {
                 math::Real::from_f32(f32::from_bits(
                     COLD_EXTRUSION_MIN_TEMP.load(core::sync::atomic::Ordering::Relaxed)
                 )),
-                COLD_EXTRUSION_ALLOWED.load(core::sync::atomic::Ordering::Relaxed) as u8
+                u32::from(COLD_EXTRUSION_ALLOWED.load(core::sync::atomic::Ordering::Relaxed))
             ),
         ).as_str()).await;
     }
@@ -1487,7 +1521,7 @@ impl GCodeProcessor {
                     .plan(channel, &gc, _blocking, &self.event_bus)
                     .await?)
             }
-            #[cfg(feature = "with-arcs")]
+            #[cfg(all(feature = "with-arcs", feature = "with-motion"))]
             GCodeValue::G2(_) | GCodeValue::G3(_) => {
                 self.require_motion_ready(channel).await?;
                 Ok(self
@@ -1495,7 +1529,7 @@ impl GCodeProcessor {
                     .plan(channel, &gc, _blocking, &self.event_bus)
                     .await?)
             }
-            #[cfg(feature = "with-beziers")]
+            #[cfg(all(feature = "with-beziers", feature = "with-motion"))]
             GCodeValue::G5(_) => {
                 self.require_motion_ready(channel).await?;
                 Ok(self
@@ -1600,22 +1634,22 @@ impl GCodeProcessor {
             }
             GCodeValue::M7 => {
                 self.queue_tool_actions(channel, gc.order_num, hwa::controllers::ToolActions {
-                    coolant_mist: Some(true),
+                    coolant_mist: Some(hwa::controllers::Switch::On),
                     ..hwa::controllers::ToolActions::NONE
                 })
                 .await
             }
             GCodeValue::M8 => {
                 self.queue_tool_actions(channel, gc.order_num, hwa::controllers::ToolActions {
-                    coolant_flood: Some(true),
+                    coolant_flood: Some(hwa::controllers::Switch::On),
                     ..hwa::controllers::ToolActions::NONE
                 })
                 .await
             }
             GCodeValue::M9 => {
                 self.queue_tool_actions(channel, gc.order_num, hwa::controllers::ToolActions {
-                    coolant_mist: Some(false),
-                    coolant_flood: Some(false),
+                    coolant_mist: Some(hwa::controllers::Switch::Off),
+                    coolant_flood: Some(hwa::controllers::Switch::Off),
                     ..hwa::controllers::ToolActions::NONE
                 })
                 .await
@@ -1665,23 +1699,13 @@ impl GCodeProcessor {
             GCodeValue::M106(_fan) => {
                 // No power required (as Marlin): only the duty is set, the fan spins once the ATX
                 // power is on
-                // S in [0, 255] (default: full power) mapped to the PWM scale [0, 100]
-                let _percent = Self::power_percent(_fan.s);
-                #[allow(unused_mut)]
-                let mut actions = hwa::controllers::ToolActions::NONE;
-                match _fan.p.and_then(|v| v.to_i32()).unwrap_or(0) {
-                    #[cfg(feature = "with-fan-layer")]
-                    0 => actions.fan_layer = Some(_percent),
-                    #[cfg(not(feature = "with-fan-layer"))]
-                    0 => hwa::debug!("M106: no layer fan (ignored)"),
-                    #[cfg(feature = "with-fan-extra-1")]
-                    1 => actions.fan_extra1 = Some(_percent),
-                    _ => {
+                match Self::fan_actions(_fan) {
+                    Some(actions) => self.queue_tool_actions(channel, gc.order_num, actions).await,
+                    None => {
                         self.write(channel, "echo: M106: unknown fan index\n").await;
-                        return Err(CodeExecutionFailure::ERR);
+                        Err(CodeExecutionFailure::ERR)
                     }
                 }
-                self.queue_tool_actions(channel, gc.order_num, actions).await
             }
             #[cfg(any(feature = "with-fan-layer", feature = "with-fan-extra-1"))]
             GCodeValue::M107 => {
@@ -2030,11 +2054,12 @@ impl GCodeProcessor {
                 if self.event_bus.has_flags(EventFlags::HOMING).await {
                     Err(CodeExecutionFailure::BUSY)
                 } else {
+                    #[cfg(feature = "with-motion")]
                     self.require_motion_ready(channel).await?;
                     self.probe
                         .lock()
                         .await
-                        .probe_pin_up(hwa::drivers::motion_driver::PROBE_SETTLE_US)
+                        .probe_pin_up(hwa::controllers::PROBE_SETTLE_US)
                         .await;
                     Ok(CodeExecutionSuccess::OK)
                 }
@@ -2044,11 +2069,12 @@ impl GCodeProcessor {
                 if self.event_bus.has_flags(EventFlags::HOMING).await {
                     Err(CodeExecutionFailure::BUSY)
                 } else {
+                    #[cfg(feature = "with-motion")]
                     self.require_motion_ready(channel).await?;
                     let mut md = self.probe.lock().await;
                     md.probe_deploy_latched(
-                        hwa::drivers::motion_driver::PROBE_SETTLE_US,
-                        hwa::drivers::motion_driver::PROBE_SW_MODE_SETTLE_US,
+                        hwa::controllers::PROBE_SETTLE_US,
+                        hwa::controllers::PROBE_SW_MODE_SETTLE_US,
                     ).await;
                     Ok(CodeExecutionSuccess::OK)
                 }
@@ -2072,7 +2098,8 @@ impl GCodeProcessor {
                             "echo: M280 P0 duty: {} max: {} pulse: {}us\n",
                             duty,
                             max,
-                            duty as u64 * 20_000 / max.max(1) as u64
+                            // Formatted as u32 (at most 20000): no u64 formatting code just for it
+                            (duty as u64 * 20_000 / max.max(1) as u64) as u32
                         ));
                         self.write(channel, msg.as_str()).await;
                         Ok(CodeExecutionSuccess::OK)
@@ -2089,8 +2116,8 @@ impl GCodeProcessor {
                     .lock()
                     .await
                     .probe_deploy_latched(
-                        hwa::drivers::motion_driver::PROBE_SETTLE_US,
-                        hwa::drivers::motion_driver::PROBE_SW_MODE_SETTLE_US,
+                        hwa::controllers::PROBE_SETTLE_US,
+                        hwa::controllers::PROBE_SW_MODE_SETTLE_US,
                     )
                     .await;
                 Ok(CodeExecutionSuccess::OK)
@@ -2100,7 +2127,7 @@ impl GCodeProcessor {
                 self.probe
                     .lock()
                     .await
-                    .probe_pin_up(hwa::drivers::motion_driver::PROBE_SETTLE_US)
+                    .probe_pin_up(hwa::controllers::PROBE_SETTLE_US)
                     .await;
                 Ok(CodeExecutionSuccess::OK)
             }
@@ -2253,8 +2280,9 @@ impl GCodeProcessor {
             }
             // Volumetric extrusion (Marlin semantics): `D` sets the filament diameter and enables
             // it (`D0` disables it), `S` enables or disables it, `L` limits the volumetric flow.
-            // Without words, the settings are reported
-            #[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
+            // Without words, the settings are reported. Without `with-volumetric-extrusion` (Marlin's
+            // `NO_VOLUMETRICS`) it is not supported
+            #[cfg(all(feature = "with-motion", feature = "with-volumetric-extrusion"))]
             GCodeValue::M200(p) => {
                 let cfg = self.motion_planner.motion_config();
                 if p.d.is_none() && p.s.is_none() && p.l.is_none() {
@@ -2732,12 +2760,6 @@ impl GCodeProcessor {
                 }
                 // One line per capability, from the enabled features (no heap)
                 for (name, enabled) in M115_CAPABILITIES {
-                    // Volumetric extrusion: whether it is enabled now (M200), off by default
-                    #[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
-                    let enabled = &match *name {
-                        "VOLUMETRIC" => self.motion_planner.motion_config().get_volumetric().enabled,
-                        _ => *enabled,
-                    };
                     let mut line = LineBuf::<M115_CAP_LINE_CAPACITY>::new();
                     line.push_str("Cap:");
                     line.push_str(name);
@@ -3050,8 +3072,8 @@ const M115_CAPABILITIES: &[(&str, bool)] = &[
     ("PROMPT_SUPPORT", false),
     // M500/M501
     ("EEPROM", cfg!(feature = "with-eeprom")),
-    // M200: reported as enabled only while the volumetric extrusion is on (off by default)
-    ("VOLUMETRIC", false),
+    // M200 (as Marlin: the support, whether it is enabled now or not)
+    ("VOLUMETRIC", cfg!(all(feature = "with-motion", feature = "with-volumetric-extrusion"))),
     // No M154/M155
     ("AUTOREPORT_POS", false),
     ("AUTOREPORT_TEMP", false),
@@ -3088,7 +3110,7 @@ const M115_CAPABILITIES: &[(&str, bool)] = &[
     // G80 is accepted only
     ("MOTION_MODES", false),
     // G2/G3
-    ("ARCS", cfg!(feature = "with-arcs")),
+    ("ARCS", cfg!(all(feature = "with-arcs", feature = "with-motion"))),
     ("BABYSTEPPING", false),
     ("CHAMBER_TEMPERATURE", false),
     ("COOLER_TEMPERATURE", false),

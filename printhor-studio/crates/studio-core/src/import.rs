@@ -941,6 +941,8 @@ mod klipper {
             if let Some(v) = ini.num(e, "filament_diameter") {
                 m.set_num("DEFAULT_FILAMENT_DIAMETER_MM", None, v, from(e, "filament_diameter", &number(v)));
             }
+            // Klipper has no volumetric extrusion (M200): its G-code is in filament lengths
+            m.feature("with-volumetric-extrusion", false, crate::t!("Klipper has no volumetric extrusion (M200)"));
             if let Some(v) = ini.num(e, "max_extrude_only_velocity") {
                 m.set_num("DEFAULT_MAX_SPEED_PS", Some("e"), v, from(e, "max_extrude_only_velocity", &number(v)));
             }
@@ -2037,6 +2039,14 @@ mod marlin {
         // Temperatures
         if let Some(v) = d.num("DEFAULT_NOMINAL_FILAMENT_DIA") {
             m.set_num("DEFAULT_FILAMENT_DIAMETER_MM", None, v, defv(&d, "DEFAULT_NOMINAL_FILAMENT_DIA"));
+        }
+        // Volumetric extrusion from the boot: Marlin's is off unless VOLUMETRIC_DEFAULT_ON (and
+        // NO_VOLUMETRICS leaves M200 out). Without it the G-code in filament lengths prints as there
+        if m.purpose == Purpose::Fdm {
+            match d.enabled("VOLUMETRIC_DEFAULT_ON") && !d.enabled("NO_VOLUMETRICS") {
+                true => m.feature("with-volumetric-extrusion", true, def("VOLUMETRIC_DEFAULT_ON", "")),
+                false => m.feature("with-volumetric-extrusion", false, crate::t!("VOLUMETRIC_DEFAULT_ON not enabled")),
+            }
         }
         thermistor(&mut m, &d, "TEMP_SENSOR_0", "HOTEND0", true);
         match d.num("TEMP_SENSOR_BED") {

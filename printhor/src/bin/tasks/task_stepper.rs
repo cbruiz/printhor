@@ -128,6 +128,12 @@ pub const STEPPER_PLANNER_MICROSEGMENT_PERIOD_US: u32 =
 /// ```
 pub const STEPPER_PLANNER_CLOCK_PERIOD_US: u32 = 1_000_000 / Contract::STEP_PLANNER_CLOCK_FREQUENCY;
 
+/// The time the pressure advance builds (or releases) the lead mismatch of a segment in, at its
+/// start: two sampling windows (see `motion::PressureAdvance::begin`). The start of an extrusion
+/// after a travel or a retraction gets its lead that soon, instead of along the whole move
+#[cfg(feature = "with-pressure-advance")]
+pub const PRESSURE_ADVANCE_BUILD_US: u32 = 2 * STEPPER_PLANNER_MICROSEGMENT_PERIOD_US;
+
 /// This asynchronous task manages the steps of the stepper motors
 /// based on motion segments from the motion queue.
 ///
@@ -154,9 +160,21 @@ pub async fn task_stepper(
     _watchdog: hwa::types::WatchDogController,
 ) {
     let mut steppers_off = true;
+    // The layer fan in dynamic mode (M106 D1), as delivered to the step executor (in G-code order,
+    // see `deliver_tools`): only then do the windows carry their fan speed ratio (see `fan_scale`).
+    // Its cost (a product and a conversion per window: ~8 µs on the SKR soft-float) is paid only
+    // while the mode is on
+    #[cfg(feature = "with-fan-layer")]
+    let mut fan_dynamic = false;
+    // The scale of the fan speed ratio of the windows (the speed of its full power), converted once
+    #[cfg(feature = "with-fan-layer")]
+    let fan_ratio_scale = hwa::controllers::fan_speed_ratio_scale();
 
     let micro_segment_period_secs: Real =
         Real::from_lit(STEPPER_PLANNER_MICROSEGMENT_PERIOD_US as i64, 6).rdp(6);
+    // The pressure advance build time (s), converted once
+    #[cfg(feature = "with-pressure-advance")]
+    let pressure_advance_build_s = Real::from_lit(PRESSURE_ADVANCE_BUILD_US as i64, 6);
 
     let _sampling_time: Real = Real::from_lit(STEPPER_PLANNER_CLOCK_PERIOD_US as i64, 6).rdp(6);
 
@@ -487,6 +505,7 @@ pub async fn task_stepper(
                             trajectory.eval_velocity(math::ZERO),
                             trajectory.eval_acceleration(math::ZERO),
                             STEPPER_PLANNER_CLOCK_PERIOD_US,
+                            pressure_advance_build_s,
                         );
                         // The axes moved by the interpolator, and the steppers enabled
                         #[cfg(feature = "with-pressure-advance")]
@@ -612,11 +631,22 @@ pub async fn task_stepper(
                         let mut v_window_start = trajectory.eval_velocity(math::ZERO);
 
                         // Laser dynamic power (M4): the mean speed of each window relative to the
-                        // programmed one, per mille (`(v_start + v_end) · 500 / v_programmed`).
-                        // None for the moves without a programmed cutting speed (G0)
+                        // programmed one, in thousandths (`(v_start + v_end) · 500 / v_programmed`).
+                        // None for the moves without a programmed speed (G0)
                         #[cfg(feature = "with-laser-or-spindle")]
-                        let laser_ratio_scale = match segment.speed_programmed_su_s.is_defined_positive() {
-                            true => Some(Real::from_lit(500, 0) / segment.speed_programmed_su_s),
+                        let tool_ratio_scale = hwa::controllers::speed_ratio_scale(segment.speed_programmed_su_s);
+                        // Layer fan dynamic power (M106 D1): the mean speed of each window
+                        // relative to the speed of its full power, along the moves that extrude
+                        // (the plastic it cools). None over the others (travel, retraction,
+                        // rapids: the fan stays at its minimum), and while the fan is not in
+                        // dynamic mode (nobody reads it)
+                        #[cfg(all(feature = "with-fan-layer", feature = "with-e-axis"))]
+                        let extruding = segment.unit_vector_dir.get_coord(CoordSel::E).is_some_and(|u| u > math::ZERO);
+                        #[cfg(all(feature = "with-fan-layer", not(feature = "with-e-axis")))]
+                        let extruding = segment.speed_programmed_su_s.is_defined_positive();
+                        #[cfg(feature = "with-fan-layer")]
+                        let fan_scale = match fan_dynamic && extruding {
+                            true => fan_ratio_scale,
                             false => None,
                         };
 
@@ -671,13 +701,15 @@ pub async fn task_stepper(
                                 // of the window to the one at its end (continuous motor velocity).
                                 let v_window_end = segment_iterator.current_speed();
                                 #[cfg(feature = "with-laser-or-spindle")]
-                                let speed_ratio = laser_ratio_scale.map(|scale| {
-                                    ((v_window_start + v_window_end) * scale)
-                                        .int()
-                                        .clamp(0, u16::MAX as i64) as u16
+                                let speed_ratio = tool_ratio_scale.map(|scale| {
+                                    hwa::controllers::window_speed_ratio(scale, v_window_start, v_window_end)
                                 });
                                 #[cfg(not(feature = "with-laser-or-spindle"))]
                                 let speed_ratio = None;
+                                #[cfg(feature = "with-fan-layer")]
+                                let fan_speed_ratio = fan_scale.map_or(0, |scale| {
+                                    hwa::controllers::window_speed_ratio(scale, v_window_start, v_window_end)
+                                });
                                 let _has_more = match micro_segment_interpolator
                                     .advance_to_with_velocity(
                                         estimated_position,
@@ -771,6 +803,8 @@ pub async fn task_stepper(
                                             stepper_enable_flags,
                                             dir_fwd,
                                             speed_ratio,
+                                            #[cfg(feature = "with-fan-layer")]
+                                            fan_speed_ratio,
                                         )
                                         .await;
                                 }
@@ -1113,7 +1147,12 @@ pub async fn task_stepper(
         hwa::trace!("Moves left: {}", consumed.moves_left);
         // The tool actions requested right after the consumed entry
         if !consumed.tools.is_empty() {
-            deliver_tools(&event_bus, consumed.tools, consumed.order_num, steppers_off).await;
+            let _delivered = deliver_tools(&event_bus, consumed.tools, consumed.order_num, steppers_off).await;
+            // Only the delivered ones: the mode follows the one of the step executor
+            #[cfg(feature = "with-fan-layer")]
+            if let (true, Some(dynamic)) = (_delivered, consumed.tools.fan_layer_dynamic) {
+                fan_dynamic = dynamic.is_on();
+            }
         }
     }
 }
@@ -1122,7 +1161,7 @@ pub async fn task_stepper(
 /// [motion::PressureAdvance::release]): an extruder-only window queued after the motion, so that
 /// the extruder is at its nominal position while stopped. Not on abort (M410/M112), nor with the
 /// steppers parked, nor with the motion broadcast (a window without a position): the lead is then
-/// kept, and spread along the next move
+/// kept, and built at the start of the next move
 #[cfg(feature = "with-pressure-advance")]
 async fn release_pressure(
     pressure_advance: &mut motion::PressureAdvance,
@@ -1157,6 +1196,8 @@ async fn release_pressure(
                     false => CoordSel::empty(),
                 },
                 None,
+                #[cfg(feature = "with-fan-layer")]
+                0,
             )
             .await;
         // Not part of the next segment (whose steps are checked by its own)
@@ -1193,7 +1234,15 @@ async fn flush_shaping(
         };
         if !virtual_motion {
             STEP_DRIVER
-                .push(order_num, multi_timer, CoordSel::X | CoordSel::Y, dir_fwd, None)
+                .push(
+                    order_num,
+                    multi_timer,
+                    CoordSel::X | CoordSel::Y,
+                    dir_fwd,
+                    None,
+                    #[cfg(feature = "with-fan-layer")]
+                    0,
+                )
                 .await;
         }
     }
@@ -1236,16 +1285,17 @@ fn abort_shaping(input_shaper: &mut motion::InputShaper, motion_planner: &hwa::c
 /// before the windows of the next motion, which is not delayed (see
 /// [hwa::controllers::StepPlan::marker]). Applied at once when nothing moves (the steppers are
 /// parked: the step executor is idle and its ticker paused) or the motion is virtual (dry run, no
-/// step actuator), and discarded with the motion on abort (M410/M112) or alarm.
+/// step actuator), and discarded with the motion on abort (M410/M112) or alarm. Returns whether
+/// they were delivered (not discarded).
 async fn deliver_tools(
     event_bus: &hwa::types::EventBus,
     tools: hwa::controllers::ToolActions,
     order_num: u32,
     steppers_off: bool,
-) {
+) -> bool {
     if motion_aborted() || event_bus.has_flags(EventFlags::SYS_ALARM).await {
         hwa::debug!("[task_stepper] order_num:{:?} Tool actions discarded", order_num);
-        return;
+        return false;
     }
     let dry_run = event_bus.has_flags(EventFlags::DRY_RUN).await;
     let tools = if dry_run { tools.for_dry_run() } else { tools };
@@ -1254,6 +1304,7 @@ async fn deliver_tools(
     } else {
         STEP_DRIVER.push_tools(order_num, tools).await;
     }
+    true
 }
 
 /// The tool outputs the step executor switches: the PWM of the fans and the laser (shared with

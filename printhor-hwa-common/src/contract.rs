@@ -411,6 +411,28 @@ pub trait HwiContract: Sized {
             #[const_env::env_item("CLAMP_MAX_FEED_RATE")]
             const CLAMP_MAX_FEED_RATE: bool = true;
 
+            /// Max distance between a curve (G2/G3/G5) and the linear segments approximating it, in
+            /// steps of the finest XY axis (overridable at build time). The step lattice itself adds
+            /// up to ~0.71 steps (half a step per axis), so 0.2 keeps the path within one step of the
+            /// curve. The number of segments of the arcs below `1 / (8 · tolerance)` of radius (50 mm
+            /// at 0.2 step of 12.5 µm; above it, the 1 mm segments already fit) goes as
+            /// `1 / √tolerance`: the boards without FPU, whose planner cannot keep up with arc-fitted
+            /// G-code, take 1 step (~2.2 times fewer moves; 12.5 µm at 80 steps/mm, as PrusaSlicer's
+            /// `gcode_resolution`, still finer than Marlin's and Klipper's fixed 1 mm segments). The
+            /// path stays within `tolerance + 0.8` steps of the curve (integration test T29)
+            #[cfg(any(feature = "with-arcs", feature = "with-beziers"))]
+            #[const_env::env_item("ARC_CHORD_TOLERANCE_STEPS")]
+            const ARC_CHORD_TOLERANCE_STEPS: f32 = 0.2;
+
+            /// The speed of the head (mm/s) at which the layer fan in dynamic mode (`M106 D1`)
+            /// reaches full power (overridable at build time). Its `M106` power is the minimum, and
+            /// along the moves that extrude it rises linearly with the speed of the head, up to full
+            /// power at this speed and above. 200 mm/s: the top print speed of PrusaSlicer's
+            /// profiles for the MK3 (its infill)
+            #[cfg(feature = "with-fan-layer")]
+            #[const_env::env_item("FAN_LAYER_FULL_POWER_SPEED_PS")]
+            const FAN_LAYER_FULL_POWER_SPEED_PS: f32 = 200.0;
+
             /// Default max speed in Physical Units / second
             const DEFAULT_MAX_SPEED_PS: hwa::math::TVector<hwa::math::Real>;
             /// Default max speed in physical units by second

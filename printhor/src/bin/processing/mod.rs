@@ -124,9 +124,16 @@ macro_rules! gcode_args {
 }
 
 gcode_args!(
-    /// `S` and `P` words. Used by G4 (S=seconds, P=milliseconds), M106 (S=power, P=fan index)
-    /// and M302 (S=min temp, P=allow cold extrusion)
+    /// `S` and `P` words. Used by G4 (S=seconds, P=milliseconds) and M302 (S=min temp, P=allow
+    /// cold extrusion)
     SP { s, p }
+);
+
+gcode_args!(
+    /// M106 words: `S`=power [0-255], `P`=fan index, `D`=dynamic power of the layer fan (`D1` on:
+    /// `S` is then its minimum, rising with the speed; `D0` off. It persists until changed, see
+    /// `hwa::controllers::adaptive_fan_thousandths`)
+    SPD { s, p, d }
 );
 
 gcode_args!(
@@ -203,7 +210,7 @@ gcode_args!(
 /// `I`, `J` and `K` are the center offsets along X, Y and Z relative to the start point (those of
 /// the axes of the plane: I/J, K/I or J/K). `R` is the radius (alternative form). The coordinate of
 /// the axis normal to the plane, when given, makes it a helix
-#[cfg(feature = "with-arcs")]
+#[cfg(all(feature = "with-arcs", feature = "with-motion"))]
 #[derive(Clone, Debug)]
 #[cfg_attr(test, derive(PartialEq))]
 pub struct ARC {
@@ -214,7 +221,7 @@ pub struct ARC {
     pub r: Option<Real>,
 }
 
-#[cfg(feature = "with-arcs")]
+#[cfg(all(feature = "with-arcs", feature = "with-motion"))]
 impl ARC {
     pub const fn new() -> Self {
         Self {
@@ -231,7 +238,7 @@ impl ARC {
 ///
 /// `I`/`J`: offset of the first control point relative to the start point. `P`/`Q`: offset of the
 /// second control point relative to the end point.
-#[cfg(feature = "with-beziers")]
+#[cfg(all(feature = "with-beziers", feature = "with-motion"))]
 #[derive(Clone, Debug)]
 #[cfg_attr(test, derive(PartialEq))]
 pub struct BEZIER {
@@ -242,7 +249,7 @@ pub struct BEZIER {
     pub q: Option<Real>,
 }
 
-#[cfg(feature = "with-beziers")]
+#[cfg(all(feature = "with-beziers", feature = "with-motion"))]
 impl BEZIER {
     pub const fn new() -> Self {
         Self {
@@ -754,16 +761,17 @@ pub enum GCodeValue {
     #[cfg(feature = "with-motion")]
     G1(EFSXYZ),
 
-    /// Clockwise arc move
-    #[cfg(feature = "with-arcs")]
+    /// Clockwise arc move. The arcs and the splines (G2, G3, G5) need the motion, as G0/G1: without
+    /// it they are not implemented, whatever `with-arcs`/`with-beziers` say
+    #[cfg(all(feature = "with-arcs", feature = "with-motion"))]
     G2(ARC),
 
     /// Counter-clockwise arc move
-    #[cfg(feature = "with-arcs")]
+    #[cfg(all(feature = "with-arcs", feature = "with-motion"))]
     G3(ARC),
 
     /// Cubic Bézier spline move
-    #[cfg(feature = "with-beziers")]
+    #[cfg(all(feature = "with-beziers", feature = "with-motion"))]
     G5(BEZIER),
 
     /// Dwell (S=seconds, P=milliseconds)
@@ -1019,10 +1027,10 @@ pub enum GCodeValue {
     /// Get HotEnd and/or HotBed Temperature
     M105,
 
-    /// Fan On (S=power [0-255], P=fan index: 0 the layer fan, 1 the extra fan). Queued with the
-    /// motion
+    /// Fan On (S=power [0-255], P=fan index: 0 the layer fan, 1 the extra fan, D=dynamic power of
+    /// the layer fan, 1 on and 0 off). Queued with the motion
     #[cfg(any(feature = "with-fan-layer", feature = "with-fan-extra-1"))]
-    M106(SP),
+    M106(SPD),
 
     /// Fan Off (the layer fan). Queued with the motion
     #[cfg(any(feature = "with-fan-layer", feature = "with-fan-extra-1"))]
@@ -1086,7 +1094,7 @@ pub enum GCodeValue {
     M190(SR),
 
     /// Volumetric extrusion (filament diameter, enable, flow limit)
-    #[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
+    #[cfg(all(feature = "with-motion", feature = "with-volumetric-extrusion"))]
     M200(DSLT),
 
     /// Set max acceleration per axis (world units/s²)

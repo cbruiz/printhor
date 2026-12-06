@@ -39,7 +39,7 @@ pub fn FootprintMeters(#[prop(optional)] compact: bool) -> impl IntoView {
                 {meter(
                     t!("Static RAM"),
                     estimate.as_ref().map(|e| e.ram),
-                    built.as_ref().map(|b| b.ram),
+                    built.as_ref().and_then(|b| b.ram),
                     ram_capacity as u64,
                     footprint::RAM_WARN,
                     exact,
@@ -299,7 +299,12 @@ pub fn FootprintBreakdown() -> impl IntoView {
                                     <span class="muted small">{t!(" \u{b7} estimate off by")}</span>
                                 </td>
                                 <td class="num">{kb(b.flash as i64)}<span class="muted small">{diff(b.flash, e.flash)}</span></td>
-                                <td class="num">{kb(b.ram as i64)}<span class="muted small">{diff(b.ram, e.ram)}</span></td>
+                                <td class="num">
+                                    {match b.ram {
+                                        Some(ram) => view! { {kb(ram as i64)}<span class="muted small">{diff(ram, e.ram)}</span> }.into_any(),
+                                        None => view! { <span class="muted" title=t!("Not told by the build description of this firmware")>"?"</span> }.into_any(),
+                                    }}
+                                </td>
                             </tr>
                         }
                     })}

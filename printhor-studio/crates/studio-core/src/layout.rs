@@ -170,19 +170,6 @@ pub const PANELS: &[Panel] = &[
         scalars: &[],
     },
     Panel {
-        id: "dynamics",
-        title: crate::n!("Speed, acceleration and jerk"),
-        intro: crate::n!("The limits of the motion planner (double S-curve): the top speed, acceleration and jerk of each axis."),
-        columns: Columns::Axes,
-        rows: &[
-            Row::Vector("DEFAULT_MAX_SPEED_PS"),
-            Row::Derived(Derived::StepRateSpeed),
-            Row::Vector("DEFAULT_MAX_ACCEL_PS"),
-            Row::Vector("DEFAULT_MAX_JERK_PS"),
-        ],
-        scalars: &["DEFAULT_TRAVEL_SPEED_PS", "DEFAULT_CORNER_SPEED_CHANGE_PS", "CLAMP_MAX_FEED_RATE"],
-    },
-    Panel {
         id: "timing",
         title: crate::n!("Motion timing"),
         intro: crate::n!("The step clock and the sampling of the motion profile: the CPU budget of the motion."),
@@ -194,7 +181,21 @@ pub const PANELS: &[Panel] = &[
             "SEGMENT_QUEUE_SIZE",
             "U_SEGMENT_QUEUE_SIZE",
             "MOTION_BROADCAST_CHANNEL_SIZE",
+            "ARC_CHORD_TOLERANCE_STEPS",
         ],
+    },
+    Panel {
+        id: "dynamics",
+        title: crate::n!("Speed, acceleration and jerk"),
+        intro: crate::n!("The limits of the motion planner (double S-curve): the top speed, acceleration and jerk of each axis."),
+        columns: Columns::Axes,
+        rows: &[
+            Row::Vector("DEFAULT_MAX_SPEED_PS"),
+            Row::Derived(Derived::StepRateSpeed),
+            Row::Vector("DEFAULT_MAX_ACCEL_PS"),
+            Row::Vector("DEFAULT_MAX_JERK_PS"),
+        ],
+        scalars: &["DEFAULT_TRAVEL_SPEED_PS", "DEFAULT_CORNER_SPEED_CHANGE_PS", "CLAMP_MAX_FEED_RATE"],
     },
     Panel {
         id: "drivers",

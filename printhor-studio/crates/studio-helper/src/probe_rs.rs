@@ -57,8 +57,9 @@ impl ProbeRs {
         String::from_utf8_lossy(&output.stdout).lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string)
     }
 
-    /// Writes the ELF into the chip, verifies it and starts it
-    pub fn download(&self, chip: &str, elf: &Path, log: &Log) -> Result<(), String> {
+    /// Writes, verifies and starts a firmware: its ELF, or a raw binary at `bin_base` (a published
+    /// build)
+    pub fn download(&self, chip: &str, image: &Path, bin_base: Option<u32>, log: &Log) -> Result<(), String> {
         // What probe-rs said, to explain a failure (the error is its exit status)
         let said = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let log: Log = {
@@ -71,9 +72,15 @@ impl ProbeRs {
             })
         };
         let fail = |e: String| explain(&format!("{e}: {}", said.lock().unwrap_or_else(|e| e.into_inner())));
-        let path = elf.to_string_lossy();
-        log(&format!("$ probe-rs download --verify --chip {chip} {path}"));
-        run_logged_for(self.command(&["download", "--verify", "--chip", chip, &path]), &log, Some(DOWNLOAD_TIMEOUT)).map_err(fail)?;
+        let path = image.to_string_lossy();
+        let base = bin_base.map(|base| format!("{base:#010x}"));
+        let mut args = vec!["download", "--verify", "--chip", chip];
+        if let Some(base) = &base {
+            args.extend(["--binary-format", "bin", "--base-address", base]);
+        }
+        args.push(&path);
+        log(&format!("$ probe-rs {}", args.join(" ")));
+        run_logged_for(self.command(&args), &log, Some(DOWNLOAD_TIMEOUT)).map_err(fail)?;
         log(&format!("$ probe-rs reset --chip {chip}"));
         run_logged_for(self.command(&["reset", "--chip", chip]), &log, Some(RESET_TIMEOUT)).map_err(fail)
     }

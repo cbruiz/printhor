@@ -49,6 +49,9 @@ with-i2c = ["printhor-hwa-common/with-i2c", "pwm-pca9685/async", "dep:embedded-h
 with-hot-end = ["printhor-hwa-common/with-hot-end"]
 with-hot-bed = ["printhor-hwa-common/with-hot-bed"]
 with-motion = ["printhor-hwa-common/with-motion"]
+# The curves of the motion (G2/G3, G5): the chordal tolerance of this board (ARC_CHORD_TOLERANCE_STEPS)
+with-arcs = ["printhor-hwa-common/with-arcs"]
+with-beziers = ["printhor-hwa-common/with-beziers"]
 # SKR Pico: the motion planning and the stepping on core 1, the rest on core 0 (see README.md)
 with-motion-core = ["with-motion", "printhor-hwa-common/with-motion-core"]
 # The broadcast task runs on core 1 (its own executor) and sends the motion through I2C

@@ -279,7 +279,9 @@ the homing declares those coordinates when they trigger, and `G0 X0 Y0` goes 350
 **Core-XY**: the coordinates and the end-stops are those of the **head** (the X end-stop is
 triggered by the X of the head), exactly as above. Only the last stage differs: motor A turns
 X + Y and motor B X − Y (see `printhor-hwa-common/src/kinematics/core_xy.rs`, which also explains
-how to check the wiring).
+how to check the wiring). The feed rate (`F`) and the path accelerations (`M204`) are those of the
+head along its path too, as in Marlin and Klipper: the motors move up to √2 times faster (a move
+along X or Y turns both). The per-axis limits (`M203`, `M201`, the jerk) are those of the motors.
 
 **Anthropomorphic (the robot legs of the native simulator)**: X, Y, Z are those of the foot, and
 here `DEFAULT_WORLD_CENTER_FU` **is** used (this is what it is for): the G-code coordinates are relative to it, so the

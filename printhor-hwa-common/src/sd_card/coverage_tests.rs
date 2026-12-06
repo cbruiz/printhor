@@ -35,16 +35,37 @@ struct RamDisk {
     fault: core::cell::Cell<bool>,
     retained: Arc<AtomicUsize>,
     released: Arc<AtomicUsize>,
+    /// The accesses fail unless the device is retained, as through the SPI adapter (its bus must
+    /// be held: otherwise every transfer fails)
+    bus: bool,
+    /// Retained (between `do_hold` and `do_release`)
+    held: core::cell::Cell<bool>,
+    /// Accesses (reads and writes) that reached the card
+    accesses: Arc<AtomicUsize>,
+    /// See [hwa::traits::AsyncSDBlockDevice::set_offline]
+    offline: core::cell::Cell<bool>,
+}
+
+impl RamDisk {
+    /// Whether an access reaches the card; a failed one is noted as a fault (as the devices do)
+    fn reachable(&self) -> Result<(), SDCardError> {
+        if self.offline.get() {
+            return Err(SDCardError::NotFound);
+        }
+        if !self.present.load(Ordering::SeqCst) || (self.bus && !self.held.get()) {
+            self.fault.set(true);
+            return Err(SDCardError::NotFound);
+        }
+        self.accesses.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
 }
 
 impl BlockDevice for RamDisk {
     type Error = SDCardError;
 
     fn read(&self, blocks: &mut [Block], start_block_idx: BlockIdx) -> Result<(), Self::Error> {
-        if !self.present.load(Ordering::SeqCst) {
-            self.fault.set(true);
-            return Err(SDCardError::NotFound);
-        }
+        self.reachable()?;
         for (i, b) in blocks.iter_mut().enumerate() {
             if start_block_idx.0 + i as u32 == self.bad_block {
                 return Err(SDCardError::InternalError);
@@ -60,10 +81,7 @@ impl BlockDevice for RamDisk {
     }
 
     fn write(&self, blocks: &[Block], start_block_idx: BlockIdx) -> Result<(), Self::Error> {
-        if !self.present.load(Ordering::SeqCst) {
-            self.fault.set(true);
-            return Err(SDCardError::NotFound);
-        }
+        self.reachable()?;
         let mut disk = self.blocks.borrow_mut();
         for (i, b) in blocks.iter().enumerate() {
             disk.insert(start_block_idx.0 + i as u32, b.contents);
@@ -85,11 +103,13 @@ impl hwa::traits::AsyncSDBlockDevice for RamDisk {
 
     fn do_hold(&self, _lock: ()) -> Result<(), ()> {
         self.retained.fetch_add(1, Ordering::SeqCst);
+        self.held.set(true);
         Ok(())
     }
 
     fn do_release(&self) -> Result<(), ()> {
         self.released.fetch_add(1, Ordering::SeqCst);
+        self.held.set(false);
         Ok(())
     }
 
@@ -99,6 +119,10 @@ impl hwa::traits::AsyncSDBlockDevice for RamDisk {
 
     fn take_fault(&mut self) -> bool {
         self.fault.replace(false)
+    }
+
+    fn set_offline(&mut self, offline: bool) {
+        self.offline.set(offline);
     }
 }
 
@@ -176,15 +200,86 @@ fn disk(with_mbr: bool) -> RamDisk {
         part[..PART.len()].copy_from_slice(PART);
         blocks.insert(cluster_block(4), part);
     }
+    ram_disk(blocks, cluster_block(6), false)
+}
+
+fn ram_disk(blocks: BTreeMap<u32, [u8; 512]>, bad_block: u32, bus: bool) -> RamDisk {
     RamDisk {
         blocks: core::cell::RefCell::new(blocks),
         present: Arc::new(core::sync::atomic::AtomicBool::new(true)),
         resets: Arc::new(AtomicUsize::new(0)),
-        bad_block: cluster_block(6),
+        bad_block,
         fault: core::cell::Cell::new(false),
         retained: Arc::new(AtomicUsize::new(0)),
         released: Arc::new(AtomicUsize::new(0)),
+        bus,
+        held: core::cell::Cell::new(false),
+        accesses: Arc::new(AtomicUsize::new(0)),
+        offline: core::cell::Cell::new(false),
     }
+}
+
+/// The clusters of [fat32_disk] (one block each): the least of a FAT32 volume is 65525
+const FAT32_CLUSTERS: u32 = 65_600;
+const FAT32_RESERVED_BLOCKS: u32 = 32;
+const FAT32_FAT_BLOCKS: u32 = (FAT32_CLUSTERS + 2) * 4 / 512 + 1;
+/// The FSInfo sector of [fat32_disk] (the block after the BPB)
+const FAT32_INFO_BLOCK: u32 = LBA_START + 1;
+
+/// A FAT32 volume holding `/BENCHY.GCO`, with an FSInfo sector that tells the free clusters (as
+/// the cards formatted by a computer). Accessed as through the SPI adapter (see [RamDisk::bus])
+fn fat32_disk() -> RamDisk {
+    let volume_blocks = FAT32_RESERVED_BLOCKS + FAT32_FAT_BLOCKS + FAT32_CLUSTERS;
+    let fat_start = LBA_START + FAT32_RESERVED_BLOCKS;
+    let data_start = fat_start + FAT32_FAT_BLOCKS;
+    let mut blocks = BTreeMap::new();
+
+    let mut mbr = [0u8; 512];
+    mbr[446 + 4] = 0x0C; // FAT32 (LBA)
+    put_u32(&mut mbr, 446 + 8, LBA_START);
+    put_u32(&mut mbr, 446 + 12, volume_blocks);
+    put_u16(&mut mbr, 510, 0xAA55);
+    blocks.insert(0, mbr);
+
+    let mut bpb = [0u8; 512];
+    bpb[..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
+    bpb[3..11].copy_from_slice(b"PRINTHOR");
+    put_u16(&mut bpb, 11, 512); // bytes per block
+    bpb[13] = 1; // blocks per cluster
+    put_u16(&mut bpb, 14, FAT32_RESERVED_BLOCKS as u16);
+    bpb[16] = 1; // number of FATs
+    bpb[21] = 0xF8; // media
+    put_u32(&mut bpb, 32, volume_blocks);
+    put_u32(&mut bpb, 36, FAT32_FAT_BLOCKS);
+    put_u32(&mut bpb, 44, 2); // root directory cluster
+    put_u16(&mut bpb, 48, (FAT32_INFO_BLOCK - LBA_START) as u16);
+    bpb[71..82].copy_from_slice(b"PRINTHOR   ");
+    put_u16(&mut bpb, 510, 0xAA55);
+    blocks.insert(LBA_START, bpb);
+
+    let mut info = [0u8; 512];
+    put_u32(&mut info, 0, 0x4161_5252);
+    put_u32(&mut info, 484, 0x6141_7272);
+    put_u32(&mut info, 488, FAT32_CLUSTERS - 2); // free clusters
+    put_u32(&mut info, 492, 4); // next free cluster
+    put_u32(&mut info, 508, 0xAA55_0000);
+    blocks.insert(FAT32_INFO_BLOCK, info);
+
+    let mut fat = [0u8; 512];
+    for (cluster, value) in [(0, 0x0FFF_FFF8u32), (1, 0x0FFF_FFFF), (2, 0x0FFF_FFFF), (3, 0x0FFF_FFFF)] {
+        put_u32(&mut fat, cluster * 4, value);
+    }
+    blocks.insert(fat_start, fat);
+
+    let mut root = [0u8; 512];
+    dir_entry(&mut root, 0, b"BENCHY  GCO", 0x20, 3, BENCHY.len() as u32);
+    blocks.insert(data_start, root);
+
+    let mut benchy = [0u8; 512];
+    benchy[..BENCHY.len()].copy_from_slice(BENCHY);
+    blocks.insert(data_start + 1, benchy);
+
+    ram_disk(blocks, u32::MAX, true)
 }
 
 fn read_all<const D: usize, const F: usize, const E: usize>(
@@ -489,6 +584,67 @@ async fn a_card_taken_out_and_back_is_mounted_again() {
     let mut stack = card.open_file_path("/BENCHY.GCO").unwrap();
     assert!(matches!(card.remount().await, Err(SDCardError::Busy)));
     card.release_path(&mut stack);
+    assert_eq!(total_refs(&card), 0);
+}
+
+/// The BTT TFT sends M21 whenever its onboard media menu is opened (then M20), and M21 opens the
+/// volume again (the card may have been changed). embedded-sdmmc writes the FSInfo sector of a
+/// FAT32 volume when it closes it: through the SPI adapter that access failed (the bus is not held
+/// while closing), so M21 failed every other time (`SD init fail`: the TFT beeped) and M22
+/// reported the card in use. The volume is closed without accessing the card: it may be another
+/// one by then (the FSInfo of the old one would be written on it), and its free cluster count is
+/// only a hint (FAT spec; Marlin does not write it either)
+#[futures_test::test]
+async fn a_fat32_volume_is_closed_without_accessing_the_card() {
+    type Card = SDStateManager<RamDisk, 4, 4, 8>;
+    let d = fat32_disk();
+    let (accesses, resets, present) = (d.accesses.clone(), d.resets.clone(), d.present.clone());
+    let mut card: Card = SDStateManager::new(d, 0).await;
+    assert!(card.is_mounted(), "{}", card.mount_error());
+    let fs_info = |card: &Card| card.mgr.device(|d| d.blocks.borrow().get(&FAT32_INFO_BLOCK).copied());
+    let initial_fs_info = fs_info(&card);
+    // The root directory listed as the controller does (M20): the device retained
+    async fn list_root(card: &mut Card) -> Vec<String> {
+        let mut root = card.run(|c| c.open_path("/")).await.expect("the root directory opens");
+        let _ = card.retain_device().await;
+        let names = names_in(card, *root.last().expect("the root directory"));
+        card.release_path(&mut root);
+        let _ = card.release_device();
+        names
+    }
+
+    // The menu opened over and over: M21 (the card initialized again), then M20
+    for opened in 0..3 {
+        let before = resets.load(Ordering::SeqCst);
+        let result = card.remount().await;
+        assert!(result.is_ok(), "M21 #{}: {:?} {}", opened, result.err(), card.mount_error());
+        assert_eq!(resets.load(Ordering::SeqCst), before + 1, "M21 initializes the card again");
+        assert_eq!(list_root(&mut card).await, ["BENCHY.GCO"]);
+        assert!(!card.mgr.device(|d| hwa::traits::AsyncSDBlockDevice::take_fault(d)), "no access failed");
+    }
+
+    // M22: released without accessing the card
+    let before = accesses.load(Ordering::SeqCst);
+    assert!(card.unmount().is_ok());
+    assert!(!card.is_mounted() && card.mount_error().is_empty());
+    assert_eq!(accesses.load(Ordering::SeqCst), before, "M22 accessed the card");
+    assert!(!card.mgr.device(|d| hwa::traits::AsyncSDBlockDevice::take_fault(d)));
+
+    // Taken out and back between two listings: the volume closed after the failure does not access
+    // the card either, and the listing is retried on the volume opened again
+    assert_eq!(list_root(&mut card).await, ["BENCHY.GCO"]);
+    present.store(false, Ordering::SeqCst);
+    let _ = card.retain_device().await;
+    assert!(card.open_file_path("/BENCHY.GCO").is_err(), "the card is out");
+    assert_eq!(total_refs(&card), 0);
+    let _ = card.release_device();
+    present.store(true, Ordering::SeqCst);
+    let before = accesses.load(Ordering::SeqCst);
+    assert!(card.recover(), "the stale volume is closed");
+    assert_eq!(accesses.load(Ordering::SeqCst), before, "closing the stale volume accessed the card");
+    assert_eq!(list_root(&mut card).await, ["BENCHY.GCO"]);
+
+    assert_eq!(fs_info(&card), initial_fs_info, "the FSInfo sector was written");
     assert_eq!(total_refs(&card), 0);
 }
 

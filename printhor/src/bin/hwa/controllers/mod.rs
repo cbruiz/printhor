@@ -59,3 +59,6 @@ pub use servo_controller::GenericServoController;
 
 #[cfg(feature = "with-probe")]
 pub use servo_controller::ProbeTrait;
+
+#[cfg(feature = "with-probe")]
+pub use servo_controller::{PROBE_SETTLE_US, PROBE_SW_MODE_SETTLE_US};

@@ -211,7 +211,7 @@ pub mod soft_pwm {
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use printhor_hwa_common as hwa;
 
-    /// The resolution of the duty (per mille)
+    /// The resolution of the duty (thousandths)
     const MAX_DUTY: u32 = 1000;
     /// The period: 100 ms
     const PERIOD_US: u64 = 100_000;
@@ -622,6 +622,8 @@ pub mod sd_card {
         ready: bool,
         /// An access failed (see `AsyncSDBlockDevice::take_fault`)
         fault: bool,
+        /// The accesses are refused (see `AsyncSDBlockDevice::set_offline`)
+        offline: bool,
         frequency: u32,
     }
 
@@ -635,12 +637,15 @@ pub mod sd_card {
         pub fn new(sdio: embassy_stm32::Peri<'static, embassy_stm32::peripherals::SDIO>, pins: SdioPins, frequency: u32) -> Self {
             let bus = F1SdioBus::new(sdio, pins, frequency);
             Self {
-                state: RefCell::new(State { device: Device::new_uninit(bus, embassy_time::Delay), ready: false, fault: false, frequency }),
+                state: RefCell::new(State { device: Device::new_uninit(bus, embassy_time::Delay), ready: false, fault: false, offline: false, frequency }),
             }
         }
 
-        /// Identifies the card when it is not yet
+        /// Identifies the card when it is not yet. Refused while offline (not noted as a fault)
         fn ensure_ready(state: &mut State) -> Result<(), MmcError> {
+            if state.offline {
+                return Err(MmcError::Other);
+            }
             if !state.ready {
                 let frequency = state.frequency;
                 if let Err(e) = block_on(state.device.reacquire(frequency)) {
@@ -720,6 +725,10 @@ pub mod sd_card {
 
         fn take_fault(&mut self) -> bool {
             core::mem::take(&mut self.state.borrow_mut().fault)
+        }
+
+        fn set_offline(&mut self, offline: bool) {
+            self.state.borrow_mut().offline = offline;
         }
     }
 }

@@ -271,7 +271,8 @@ echo '{"reason":"build-finished","success":true}'"#,
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     let started: BuildStatus = r.json();
     assert_eq!(started.fingerprint, spec.fingerprint());
-    assert!(started.command.contains("DEFAULT_MAX_SPEED_PS_X=450"));
+    // A float parameter is passed as a float literal (`const_env` would take `450` as an integer)
+    assert!(started.command.contains("DEFAULT_MAX_SPEED_PS_X=450.0 "), "{}", started.command);
 
     // The log follows the build to its end
     let r = api(&app, Method::GET, &format!("/api/builds/{}/log", started.id), None).await;
@@ -288,7 +289,7 @@ echo '{"reason":"build-finished","success":true}'"#,
         && l.contains("with-motion-cartessian-kinematics")
         && !l.contains("skr_mini_e3_v3_fdm")
         && l.contains("--message-format=json-render-diagnostics")));
-    assert!(lines.contains(&"speed x: 450, pkg: none, progress: never"), "{lines:#?}");
+    assert!(lines.contains(&"speed x: 450.0, pkg: none, progress: never"), "{lines:#?}");
     assert!(lines.contains(&"cwd: printhor"));
     assert!(!lines.iter().any(|l| l.contains("reason")), "cargo's JSON stays out of the log");
     assert!(lines.last().unwrap().starts_with("Built printhor-skr_mini_e3_v3-"));
@@ -431,7 +432,7 @@ async fn picotool_flashes_an_rp2040_board() {
              version) echo 'picotool v2.3.1 (test)';;\n\
              info) [ -f {state} ];;\n\
              reboot) echo \"reboot $*\"; touch {state};;\n\
-             load) echo \"Loading into Flash: $6\"; echo 'Verifying Flash: OK'; echo 'The device was rebooted to start the application.';;\n\
+             load) echo \"Loading into Flash: $*\"; echo 'Verifying Flash: OK'; echo 'The device was rebooted to start the application.';;\n\
              esac\n",
             state = state.display()
         ),
@@ -450,17 +451,28 @@ async fn picotool_flashes_an_rp2040_board() {
     assert!(run.ok, "{run:?}");
     let log = run.log.join("\n");
     assert!(log.contains("reboot reboot -u -f --vid 0xc0de --pid 0xcafe"), "{log}");
-    assert!(log.contains("Verifying Flash: OK") && log.contains("Loading into Flash: "), "{log}");
+    assert!(log.contains("Verifying Flash: OK") && log.contains("Loading into Flash: load -v -x -t elf "), "{log}");
     assert!(std::fs::read_dir(dir.join("sandbox/downloads")).unwrap().next().is_none(), "the ELF is removed");
+
+    // A published build (its BIN image): the boot stage 2, then the vector table (stack, reset)
+    let mut bin = vec![0u8; 512];
+    bin[256..260].copy_from_slice(&0x2004_2000u32.to_le_bytes());
+    bin[260..264].copy_from_slice(&0x1000_0101u32.to_le_bytes());
+    let run: PicotoolRun = api(&app, Method::POST, "/api/picotool/load?board=skr_pico_v1", Some(String::from_utf8(bin).unwrap())).await.json();
+    let log = run.log.join("\n");
+    assert!(run.ok && log.contains("load -v -x -t bin ") && log.contains(".bin -o 0x10000000"), "{log}");
+    assert!(std::fs::read_dir(dir.join("sandbox/downloads")).unwrap().next().is_none(), "the BIN is removed");
 
     // Already in BOOTSEL mode: no reboot
     let run: PicotoolRun = api(&app, Method::POST, "/api/picotool/reboot?board=skr_pico_v1", None).await.json();
     assert!(run.ok && run.log.iter().any(|l| l.contains("already")), "{run:?}");
 
-    // Not an RP2040, not an ELF
+    // Not an RP2040, not a firmware (a UF2 image, a file without the vector table)
     let reply = api(&app, Method::POST, "/api/picotool/load?board=skr_mini_e3_v3", elf).await;
     assert_eq!((reply.status, reply.json::<ApiError>().code.as_str()), (StatusCode::BAD_REQUEST, "invalid-spec"));
-    let reply = api(&app, Method::POST, "/api/picotool/load?board=skr_pico_v1", Some("UF2\n".into())).await;
-    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    for body in ["UF2\n", "not a firmware"] {
+        let reply = api(&app, Method::POST, "/api/picotool/load?board=skr_pico_v1", Some(body.into())).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

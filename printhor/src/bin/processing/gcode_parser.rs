@@ -18,8 +18,8 @@ use crate::processing::S;
 #[cfg(feature = "with-motion")]
 use crate::processing::SJ;
 #[allow(unused)]
-use crate::processing::{DSLT, ESC, PID, SBR, SFZ, SP, SPRT, SR, ST};
-#[cfg(feature = "with-arcs")]
+use crate::processing::{DSLT, ESC, PID, SBR, SFZ, SP, SPD, SPRT, SR, ST};
+#[cfg(all(feature = "with-arcs", feature = "with-motion"))]
 use crate::processing::ARC;
 // The I and J words of G2/G3 are the arc center (offsets from the start point), while with an I or
 // J axis they are coordinates of that axis in every other move: one G-code word with two meanings
@@ -27,7 +27,7 @@ use crate::processing::ARC;
 compile_error!(
     "with-arcs is incompatible with the I/J axes (with-i-axis, with-j-axis): the I and J words of G2/G3 are the arc center"
 );
-#[cfg(feature = "with-beziers")]
+#[cfg(all(feature = "with-beziers", feature = "with-motion"))]
 use crate::processing::BEZIER;
 #[cfg(feature = "with-pressure-advance")]
 use crate::processing::{DS, KT};
@@ -401,11 +401,11 @@ fn init_current(ch: char, frx: Option<(i32, u8)>) -> Option<GCodeValue> {
         ('g', Some((0, 0))) => Some(GCodeValue::G0(FXYZ::new())),
         #[cfg(feature = "with-motion")]
         ('g', Some((1, 0))) => Some(GCodeValue::G1(EFSXYZ::new())),
-        #[cfg(feature = "with-arcs")]
+        #[cfg(all(feature = "with-arcs", feature = "with-motion"))]
         ('g', Some((2, 0))) => Some(GCodeValue::G2(ARC::new())),
-        #[cfg(feature = "with-arcs")]
+        #[cfg(all(feature = "with-arcs", feature = "with-motion"))]
         ('g', Some((3, 0))) => Some(GCodeValue::G3(ARC::new())),
-        #[cfg(feature = "with-beziers")]
+        #[cfg(all(feature = "with-beziers", feature = "with-motion"))]
         ('g', Some((5, 0))) => Some(GCodeValue::G5(BEZIER::new())),
         #[cfg(feature = "with-motion")]
         ('g', Some((4, 0))) => Some(GCodeValue::G4(SP::new())),
@@ -497,7 +497,7 @@ fn init_current(ch: char, frx: Option<(i32, u8)>) -> Option<GCodeValue> {
         ('m', Some((104, 0))) => Some(GCodeValue::M104(S::new())),
         ('m', Some((105, 0))) => Some(GCodeValue::M105),
         #[cfg(any(feature = "with-fan-layer", feature = "with-fan-extra-1"))]
-        ('m', Some((106, 0))) => Some(GCodeValue::M106(SP::new())),
+        ('m', Some((106, 0))) => Some(GCodeValue::M106(SPD::new())),
         #[cfg(any(feature = "with-fan-layer", feature = "with-fan-extra-1"))]
         ('m', Some((107, 0))) => Some(GCodeValue::M107),
         #[cfg(feature = "with-hot-end")]
@@ -520,7 +520,7 @@ fn init_current(ch: char, frx: Option<(i32, u8)>) -> Option<GCodeValue> {
         ('m', Some((140, 0))) => Some(GCodeValue::M140(S::new())),
         #[cfg(feature = "with-hot-bed")]
         ('m', Some((190, 0))) => Some(GCodeValue::M190(SR::new())),
-        #[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
+        #[cfg(all(feature = "with-motion", feature = "with-volumetric-extrusion"))]
         ('m', Some((200, 0))) => Some(GCodeValue::M200(DSLT::new())),
         #[cfg(feature = "with-motion")]
         ('m', Some((201, 0))) => Some(GCodeValue::M201(EXYZ::new())),
@@ -677,7 +677,7 @@ fn update_current(
 
         #[cfg(feature = "with-motion")]
         GCodeValue::G1(coord) => update_efsxyz(coord, ch, frx),
-        #[cfg(feature = "with-arcs")]
+        #[cfg(all(feature = "with-arcs", feature = "with-motion"))]
         GCodeValue::G2(arc) | GCodeValue::G3(arc) => match ch {
             'i' => set_word(&mut arc.i, 'i', ch, frx),
             'j' => set_word(&mut arc.j, 'j', ch, frx),
@@ -685,7 +685,7 @@ fn update_current(
             'r' => set_word(&mut arc.r, 'r', ch, frx),
             _ => update_efsxyz(&mut arc.coords, ch, frx),
         },
-        #[cfg(feature = "with-beziers")]
+        #[cfg(all(feature = "with-beziers", feature = "with-motion"))]
         GCodeValue::G5(bz) => match ch {
             'i' => set_word(&mut bz.i, 'i', ch, frx),
             'j' => set_word(&mut bz.j, 'j', ch, frx),
@@ -721,7 +721,7 @@ fn update_current(
             set_word(&mut p.r, 'r', ch, frx);
             set_word(&mut p.t, 't', ch, frx);
         }
-        #[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
+        #[cfg(all(feature = "with-motion", feature = "with-volumetric-extrusion"))]
         GCodeValue::M200(p) => {
             set_word(&mut p.d, 'd', ch, frx);
             set_word(&mut p.s, 's', ch, frx);
@@ -765,6 +765,7 @@ fn update_current(
         GCodeValue::M106(p) => {
             set_word(&mut p.s, 's', ch, frx);
             set_word(&mut p.p, 'p', ch, frx);
+            set_word(&mut p.d, 'd', ch, frx);
         }
         GCodeValue::M3(p) | GCodeValue::M4(p) => set_word(&mut p.s, 's', ch, frx),
         #[cfg(all(feature = "with-hot-end", feature = "with-e-axis"))]
@@ -1637,7 +1638,7 @@ mod tests {
     }
 
     /// The plane selection (G17/G18/G19) and the K offset of the arcs (G18/G19)
-    #[cfg(all(feature = "with-arcs", feature = "with-z-axis"))]
+    #[cfg(all(feature = "with-arcs", feature = "with-motion", feature = "with-z-axis"))]
     #[futures_test::test]
     async fn test_planes_and_k_offsets() {
         let stream = BufferStream::new("G18\nG2 X10 Z5 I5 K-2.5 F300\nG19\nG17\n".as_bytes().to_vec().into());
@@ -1656,7 +1657,7 @@ mod tests {
         assert!(matches!(next().await, GCodeValue::G17));
     }
 
-    #[cfg(feature = "with-beziers")]
+    #[cfg(all(feature = "with-beziers", feature = "with-motion"))]
     #[futures_test::test]
     async fn test_g5() {
         let stream = BufferStream::new("G5 I1 J2 P-3 Q4 X10 Y20 E0.5 F600\n".as_bytes().to_vec().into());
@@ -2041,7 +2042,7 @@ mod tests {
                 other => panic!("{:?}", other),
             }
         }
-        #[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
+        #[cfg(all(feature = "with-motion", feature = "with-volumetric-extrusion"))]
         match parse("M200 D2.85 S1 L5 T0\n").await {
             GCodeValue::M200(p) => {
                 assert_eq!(p.d, Some(hwa::math::Real::new(285, 2)));
@@ -2352,13 +2353,13 @@ mod tests {
             parser.next_gcode(CommChannel::Internal).await,
             Ok(GCodeCmd::new(2, None, GCodeValue::G1(EFSXYZ::new())))
         );
-        #[cfg(feature = "with-arcs")]
+        #[cfg(all(feature = "with-arcs", feature = "with-motion"))]
         assert_eq!(
             parser.next_gcode(CommChannel::Internal).await,
             Ok(GCodeCmd::new(3, None, GCodeValue::G2(ARC::new())))
         );
-        // Without arc support G2 is not a known G-code
-        #[cfg(not(feature = "with-arcs"))]
+        // Without arc support (or without the motion) G2 is not a known G-code
+        #[cfg(not(all(feature = "with-arcs", feature = "with-motion")))]
         assert_eq!(
             parser.next_gcode(CommChannel::Internal).await,
             Err(GCodeLineParserError::GCodeNotImplemented(3, "G2".into()))

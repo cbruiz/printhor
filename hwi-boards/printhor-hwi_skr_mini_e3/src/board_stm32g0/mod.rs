@@ -168,6 +168,14 @@ impl HwiContract for Contract {
                     #[const_env::env_item("MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY")]
                     const MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY: u32 = 125;
 
+                    /// The arcs and Bézier curves within 1 step (12.5 µm at 80 steps/mm, PrusaSlicer's
+                    /// `gcode_resolution`) instead of 0.2: the planner (soft-float, ~5.5 ms per move)
+                    /// cannot keep up with the arc-fitted gyroid infill at 0.2 (2.2 times more moves on
+                    /// its small radii); its path stays within 1.8 steps of the curve (T29)
+                    #[cfg(any(feature = "with-arcs", feature = "with-beziers"))]
+                    #[const_env::env_item("ARC_CHORD_TOLERANCE_STEPS")]
+                    const ARC_CHORD_TOLERANCE_STEPS: f32 = 1.0;
+
                     /// One step (pin toggle, `dedge`) per tick at most: the max feed rate per motor is
                     /// this frequency / 80 steps/mm = 625 mm/s. A 600 mm/s diagonal move drives one
                     /// Core-XY motor at ~850 mm/s (~68 kHz): raise it to 100 kHz for that, at the cost of
@@ -306,6 +314,14 @@ impl HwiContract for Contract {
                     /// is 2·f / steps per mm: 3.1 mm/s at 80 steps/mm
                     #[const_env::env_item("MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY")]
                     const MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY: u32 = 125;
+
+                    /// The arcs and Bézier curves within 1 step (12.5 µm at 80 steps/mm, PrusaSlicer's
+                    /// `gcode_resolution`) instead of 0.2: the planner (soft-float, ~5.5 ms per move)
+                    /// cannot keep up with the arc-fitted gyroid infill at 0.2 (2.2 times more moves on
+                    /// its small radii); its path stays within 1.8 steps of the curve (T29)
+                    #[cfg(any(feature = "with-arcs", feature = "with-beziers"))]
+                    #[const_env::env_item("ARC_CHORD_TOLERANCE_STEPS")]
+                    const ARC_CHORD_TOLERANCE_STEPS: f32 = 1.0;
 
                     /// One step (pin toggle, `dedge`) per tick at most: 40 kHz / 80 steps/mm = 500 mm/s
                     /// per motor (benchmark 2026-11-27, see SKR_perf.md). The CPU is the limit on this

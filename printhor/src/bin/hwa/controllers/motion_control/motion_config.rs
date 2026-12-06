@@ -457,12 +457,12 @@ impl MotionConfig {
     }
 
     /// Volumetric extrusion settings (M200)
-    #[cfg(feature = "with-e-axis")]
+    #[cfg(feature = "with-volumetric-extrusion")]
     pub fn get_volumetric(&self) -> VolumetricConfig {
         self.cfg.apply(|m| m.volumetric)
     }
 
-    #[cfg(feature = "with-e-axis")]
+    #[cfg(feature = "with-volumetric-extrusion")]
     pub fn set_volumetric(&self, volumetric: VolumetricConfig) {
         self.cfg.apply_mut(|m| m.volumetric = volumetric);
     }
@@ -494,11 +494,11 @@ impl MotionConfig {
     }
 
     pub fn get_e_factor(&self) -> Real {
-        #[cfg(feature = "with-e-axis")]
+        #[cfg(feature = "with-volumetric-extrusion")]
         {
             self.get_flow_rate_as_real() * self.get_volumetric().volumetric_multiplier()
         }
-        #[cfg(not(feature = "with-e-axis"))]
+        #[cfg(not(feature = "with-volumetric-extrusion"))]
         {
             self.get_flow_rate_as_real()
         }
@@ -581,7 +581,7 @@ impl MotionConfig {
         #[cfg(feature = "with-trinamic")]
         self.cfg.apply_mut(|m| m.motor_current_ma = Contract::TRINAMIC_RUN_CURRENT_MA);
         self.set_retraction(RetractionConfig::defaults());
-        #[cfg(feature = "with-e-axis")]
+        #[cfg(feature = "with-volumetric-extrusion")]
         self.set_volumetric(VolumetricConfig::defaults());
         #[cfg(feature = "with-pressure-advance")]
         self.set_pressure_advance(Real::from_f32(DEFAULT_PRESSURE_ADVANCE_K));
@@ -771,7 +771,7 @@ pub struct MotionConfigContent {
     retraction: RetractionConfig,
 
     /// Volumetric extrusion settings (M200)
-    #[cfg(feature = "with-e-axis")]
+    #[cfg(feature = "with-volumetric-extrusion")]
     volumetric: VolumetricConfig,
 
     #[cfg(feature = "with-pressure-advance")]
@@ -821,7 +821,7 @@ impl RetractionConfig {
 
 /// Nominal filament diameter (world units) of the volumetric extrusion until `M200 D` sets it
 /// (Marlin's `DEFAULT_NOMINAL_FILAMENT_DIA`). Overridable at build time
-#[cfg(feature = "with-e-axis")]
+#[cfg(feature = "with-volumetric-extrusion")]
 #[const_env::env_item("DEFAULT_FILAMENT_DIAMETER_MM")]
 const DEFAULT_FILAMENT_DIAMETER_MM: f32 = 1.75;
 
@@ -865,14 +865,17 @@ fn default_shaper(frequency: f32, damping: f32) -> crate::motion::ShaperConfig {
     }
 }
 
-/// Volumetric extrusion settings (M200), as Marlin's `VOLUMETRIC_EXTRUSION`. Disabled by
-/// default: the E words are filament lengths.
+/// Volumetric extrusion settings (M200, feature `with-volumetric-extrusion`), as Marlin's
+/// `VOLUMETRIC_EXTRUSION` with `VOLUMETRIC_DEFAULT_ON`: enabled at boot and by `M502`, with the
+/// nominal diameter ([DEFAULT_FILAMENT_DIAMETER_MM]). The slicers that write volumetric `E`
+/// (PrusaSlicer's `use_volumetric_e`) do not write `M200`. Disabled (`M200 D0` or `M200 S0`), the
+/// E words are filament lengths. A setting stored with `M500` prevails at boot.
 ///
 /// Enabled, the E words are volumes (world units³) and the extruder feeds `E / A` of filament,
 /// `A` being the cross-section of the filament (the M221 flow percentage still applies). The
 /// logical extruder position (G92 E, M114) stays in the units of the E words. The firmware
 /// retraction (G10/G11) is a filament length in both modes.
-#[cfg(feature = "with-e-axis")]
+#[cfg(feature = "with-volumetric-extrusion")]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VolumetricConfig {
     /// The E words are volumes
@@ -884,7 +887,7 @@ pub struct VolumetricConfig {
     pub limit: Real,
 }
 
-#[cfg(feature = "with-e-axis")]
+#[cfg(feature = "with-volumetric-extrusion")]
 impl VolumetricConfig {
     /// Disabled, without a diameter and no flow limit (until [Self::defaults] are applied)
     pub const fn new() -> Self {
@@ -895,9 +898,11 @@ impl VolumetricConfig {
         }
     }
 
-    /// Marlin's defaults: disabled, nominal diameter and no flow limit
+    /// The defaults (`M502`, Marlin's with `VOLUMETRIC_DEFAULT_ON`): enabled, the nominal diameter
+    /// and no flow limit
     pub fn defaults() -> Self {
         Self {
+            enabled: true,
             diameter: Real::from_f32(DEFAULT_FILAMENT_DIAMETER_MM),
             ..Self::new()
         }
@@ -963,7 +968,7 @@ impl MotionConfigContent {
 
             retraction: RetractionConfig::new(),
 
-            #[cfg(feature = "with-e-axis")]
+            #[cfg(feature = "with-volumetric-extrusion")]
             volumetric: VolumetricConfig::new(),
 
             #[cfg(feature = "with-pressure-advance")]
@@ -974,3 +979,6 @@ impl MotionConfigContent {
         }
     }
 }
+
+#[cfg(all(feature = "with-volumetric-extrusion", not(feature = "with-e-axis")))]
+compile_error!("feature `with-volumetric-extrusion` requires `with-e-axis`");

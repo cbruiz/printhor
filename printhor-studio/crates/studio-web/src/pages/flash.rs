@@ -40,49 +40,65 @@ pub fn FlashPage() -> impl IntoView {
     let analysis = move || {
         let board = board()?;
         let file = studio.firmware.get()?;
-        Some(match detect(&file.bytes) {
-            FileKind::Elf => match Firmware::from_elf(&file.bytes) {
-                Ok(fw) => {
-                    let report = fw.size_report(&board.memory);
-                    let size = check_image_size(&board, report.flash_bytes as usize);
-                    let ok = size.severity != Severity::Error;
-                    // STM32G0B1: past the first flash bank the prefetch fails across banks
-                    let bank = flash_bank_issue(&board, u64::from(report.flash_bytes)).map(|issue| view! { <Issues issues=vec![issue] /> });
-                    let methods = board
-                        .flash
-                        .iter()
-                        .enumerate()
-                        .map(|(n, method)| view! { <MethodCard index=n method=method.clone() firmware=fw.clone() /> })
-                        .collect_view();
-                    view! {
-                        <section class="panel" id="section-firmware" data-spy>
-                            <header class="panel-head"><h2>{file.name.clone()}</h2></header>
-                            <div class="panel-body">
-                            <dl class="facts">
-                                <dt>{t!("Flash")}</dt>
-                                <dd>{t!("{used} of {capacity} bytes", used = report.flash_bytes, capacity = report.flash_capacity)}</dd>
-                                <dt>{t!("Static RAM")}</dt>
-                                <dd>{t!("{used} of {capacity} bytes", used = report.ram_bytes, capacity = report.ram_capacity)}</dd>
-                                <dt>{t!("Entry point")}</dt>
-                                <dd><code>{format!("{:#010x}", fw.entry)}</code></dd>
-                            </dl>
-                            <p class=if ok { "ok small" } else { "field-error small" }>{size.message}</p>
-                            {bank}
-                            </div>
-                        </section>
-                        {methods}
-                    }
-                    .into_any()
-                }
-                Err(error) => view! { <p class="field-error">{t!("Not a firmware for this board: {error}", error = error)}</p> }.into_any(),
-            },
-            FileKind::Uf2 | FileKind::Bin => view! {
-                <p class="muted">
-                    {t!("This is a ready image (BIN or UF2): load the ELF produced by the build instead, so the app can \
-                     check it against the board and produce the right image for each method.")}
-                </p>
+        let firmware = match detect(&file.bytes) {
+            FileKind::Elf => Firmware::from_elf(&file.bytes),
+            // A BIN image (a prebuilt firmware): at the application base of the board, its static
+            // RAM as its build description tells it
+            FileKind::Bin => {
+                let static_ram = studio.prebuilt.with(|p| p.as_ref().filter(|p| p.file_name == file.name).and_then(|p| p.static_ram));
+                Firmware::from_bin(&file.bytes, &board.memory, static_ram)
             }
-            .into_any(),
+            FileKind::Uf2 => {
+                return Some(view! {
+                    <p class="muted">
+                        {t!("This is a UF2 image: load the ELF produced by the build (or the BIN image of a prebuilt \
+                         firmware) instead, so the app can check it against the board and produce the right image for each \
+                         method.")}
+                    </p>
+                }
+                .into_any());
+            }
+        };
+        Some(match firmware {
+            Ok(fw) => {
+                let report = fw.size_report(&board.memory);
+                let size = check_image_size(&board, report.flash_bytes as usize);
+                let ok = size.severity != Severity::Error;
+                // STM32G0B1: past the first flash bank the prefetch fails across banks
+                let bank = flash_bank_issue(&board, u64::from(report.flash_bytes)).map(|issue| view! { <Issues issues=vec![issue] /> });
+                let methods = board
+                    .flash
+                    .iter()
+                    .enumerate()
+                    .map(|(n, method)| view! { <MethodCard index=n method=method.clone() firmware=fw.clone() /> })
+                    .collect_view();
+                view! {
+                    <section class="panel" id="section-firmware" data-spy>
+                        <header class="panel-head"><h2>{file.name.clone()}</h2></header>
+                        <div class="panel-body">
+                        <dl class="facts">
+                            <dt>{t!("Flash")}</dt>
+                            <dd>{t!("{used} of {capacity} bytes", used = report.flash_bytes, capacity = report.flash_capacity)}</dd>
+                            <dt>{t!("Static RAM")}</dt>
+                            <dd>
+                                {if fw.static_ram_known() {
+                                    t!("{used} of {capacity} bytes", used = report.ram_bytes, capacity = report.ram_capacity)
+                                } else {
+                                    t!("unknown (a BIN image without its build description) of {capacity} bytes", capacity = report.ram_capacity)
+                                }}
+                            </dd>
+                            <dt>{t!("Entry point")}</dt>
+                            <dd><code>{format!("{:#010x}", fw.entry)}</code></dd>
+                        </dl>
+                        <p class=if ok { "ok small" } else { "field-error small" }>{size.message}</p>
+                        {bank}
+                        </div>
+                    </section>
+                    {methods}
+                }
+                .into_any()
+            }
+            Err(error) => view! { <p class="field-error">{t!("Not a firmware for this board: {error}", error = error)}</p> }.into_any(),
         })
     };
     let entries = Signal::derive(move || {
@@ -127,8 +143,8 @@ pub fn FlashPage() -> impl IntoView {
                 <div class="load-by-hand" id="load-by-hand">
                     <p class="muted small">
                         {t!(
-                            "Advanced: load a firmware ELF built by hand (target/<triple>/<profile>/printhor). It stays \
-                             in this browser; nothing is uploaded."
+                            "Advanced: load a firmware ELF built by hand (target/<triple>/<profile>/printhor), or the BIN \
+                             image of a published build. It stays in this browser; nothing is uploaded."
                         )}
                     </p>
                     <label class="btn">
@@ -204,6 +220,18 @@ fn MethodCard(index: usize, method: FlashMethod, firmware: Firmware) -> impl Int
                         .into_any()
                     }
                     BrowserAction::Esptool => view! { <p class="muted small">{t!("Flashing over Web Serial comes with phase 6.")}</p> }.into_any(),
+                    // An image to take to another tool (probe-rs with a BIN image)
+                    BrowserAction::None if !bytes.is_empty() => {
+                        let (bytes, file_name) = (bytes.clone(), file_name.clone());
+                        view! {
+                            <div class="row-actions">
+                                <button class="btn" on:click=move |_| glue::download(&file_name, &bytes, "application/octet-stream")>
+                                    {download_label}
+                                </button>
+                            </div>
+                        }
+                        .into_any()
+                    }
                     BrowserAction::None => view! { <span></span> }.into_any(),
                 };
                 // A running printhor with the USB reset interface reboots into the UF2 boot loader

@@ -52,6 +52,10 @@ with-motion-cartessian-kinematics = []
 with-motion-delta-kinematics = []
 with-motion-core-xy-kinematics = []
 with-motion-anthropomorphic-kinematics = []
+# The curves of the motion (G2/G3 arcs, G5 Bézier curves): the chordal tolerance of their segments
+# (HwiContract::ARC_CHORD_TOLERANCE_STEPS, a default the boards can override)
+with-arcs = []
+with-beziers = []
 with-hot-end = ["embedded-hal-0"]
 with-hot-bed = ["embedded-hal-0"]
 with-sd-card = ["async-gcode", "embedded-sdmmc", "heapless"]

@@ -2,7 +2,8 @@
 //! header button opens a dialog to pick one by purpose, version, channel and artifact (frame and
 //! board). The final builds are always offered; the beta and development ones only when asked.
 //! Loading it works as a build of the helper: its configuration replaces the one being edited (every
-//! step shows its settings), and its ELF is ready on the Flash step.
+//! step shows its settings), and its BIN image is ready on the Flash step (placed at the
+//! application base of the board, its static RAM as its build description tells it).
 
 use leptos::portal::Portal;
 use leptos::prelude::*;
@@ -23,8 +24,10 @@ pub struct LoadedPrebuilt {
     pub base: String,
     /// The fingerprint of the configuration it was loaded with: a later change makes it stale
     pub fingerprint: String,
-    /// The name of its ELF, as loaded for flashing
-    pub elf_name: String,
+    /// The name of its BIN image, as loaded for flashing
+    pub file_name: String,
+    /// Its static RAM, as its build description tells it (not the builds published before)
+    pub static_ram: Option<u32>,
     /// What could not be carried over exactly
     pub notes: Vec<String>,
 }
@@ -33,7 +36,7 @@ impl LoadedPrebuilt {
     /// Whether it is the firmware of the configuration being edited, loaded for flashing
     pub fn is_current(&self, studio: Studio) -> bool {
         studio.spec.with(|s| s.as_ref().is_some_and(|s| s.fingerprint() == self.fingerprint))
-            && studio.firmware.with(|f| f.as_ref().is_some_and(|f| f.name == self.elf_name))
+            && studio.firmware.with(|f| f.as_ref().is_some_and(|f| f.name == self.file_name))
     }
 }
 
@@ -400,14 +403,16 @@ fn board_label(studio: Studio, id: &str) -> String {
         .unwrap_or_else(|| id.to_string())
 }
 
-/// Fetches a build (its description and its ELF), and loads it as a build of the configuration
+/// Fetches a build (its description and its BIN image), and loads it as a build of the configuration
 async fn load_prebuilt(studio: Studio, base: &str, entry: PrebuiltEntry) -> Result<(), String> {
     let catalog = studio.catalog.get_untracked().ok_or_else(|| t!("The catalog is not loaded yet."))?;
     let text = glue::fetch(&entry.url(base, "txt")).await?;
     let info = parse_info(&text).map_err(|e| e.to_string())?;
     let imported = spec_from_info(&catalog, &info).map_err(|e| e.to_string())?;
-    let elf = glue::fetch_bytes(&entry.url(base, "elf")).await?;
-    studio_core::image::Firmware::from_elf(&elf).map_err(|e| t!("The firmware is not valid: {error}", error = e))?;
+    let board = catalog.board(&imported.spec.board).ok_or_else(|| t!("The catalog has no board `{id}`.", id = imported.spec.board.clone()))?;
+    let bin = glue::fetch_bytes(&entry.url(base, "bin")).await?;
+    let firmware = studio_core::image::Firmware::from_bin(&bin, &board.memory, info.static_ram)
+        .map_err(|e| t!("The firmware is not valid: {error}", error = e))?;
 
     let mut notes = Vec::new();
     if catalog.source.version != entry.version {
@@ -429,7 +434,7 @@ async fn load_prebuilt(studio: Studio, base: &str, entry: PrebuiltEntry) -> Resu
 
     let mut spec = imported.spec;
     spec.name = entry.name.clone();
-    let elf_name = format!("{}.elf", entry.name);
+    let file_name = format!("{}.bin", entry.name);
     // As a build: the configuration, its firmware, nothing of an earlier build
     studio.helper.build.set(None);
     studio.helper.log.set(Vec::new());
@@ -438,14 +443,15 @@ async fn load_prebuilt(studio: Studio, base: &str, entry: PrebuiltEntry) -> Resu
         entry: entry.clone(),
         base: base.to_string(),
         fingerprint: spec.fingerprint(),
-        elf_name: elf_name.clone(),
+        file_name: file_name.clone(),
+        static_ram: info.static_ram,
         notes,
     }));
     let fingerprint = spec.fingerprint();
     studio.spec.set(Some(spec));
     // Its real size prevails over the estimate while the configuration is this one
-    studio.record_build(fingerprint, &elf_name, &elf);
-    studio.firmware.set(Some(LoadedFile { name: elf_name, bytes: Arc::new(elf) }));
+    studio.record_build(fingerprint, &file_name, Some(&firmware));
+    studio.firmware.set(Some(LoadedFile { name: file_name, bytes: Arc::new(bin) }));
     studio.navigate(Route::section(Step::Review, "build"));
     studio.notify(t!("Firmware {name} loaded: it is ready on the Flash step", name = entry.name));
     Ok(())
@@ -457,14 +463,14 @@ pub fn PrebuiltResult() -> impl IntoView {
     let studio = use_studio();
     move || {
         let loaded = studio.prebuilt.get()?;
-        if !studio.firmware.with(|f| f.as_ref().is_some_and(|f| f.name == loaded.elf_name)) {
+        if !studio.firmware.with(|f| f.as_ref().is_some_and(|f| f.name == loaded.file_name)) {
             return None;
         }
         let current = loaded.is_current(studio);
         let entry = loaded.entry.clone();
         let bin_url = entry.url(&loaded.base, "bin");
+        let file_name = loaded.file_name.clone();
         let txt_url = entry.url(&loaded.base, "txt");
-        let elf_name = loaded.elf_name.clone();
         let notes = loaded.notes.iter().map(|n| view! { <li>{n.clone()}</li> }).collect_view();
         Some(view! {
             <div class="build-run prebuilt-result" id="prebuilt-result">
@@ -480,7 +486,7 @@ pub fn PrebuiltResult() -> impl IntoView {
                 {(!loaded.notes.is_empty()).then(|| view! { <ul class="small note prebuilt-notes">{notes}</ul> })}
                 <div class="build-result">
                     <p class="ok small">
-                        {t!("Firmware")} " " <code>{elf_name.clone()}</code> " \u{b7} " {t!("loaded for flashing")}
+                        {t!("Firmware")} " " <code>{file_name}</code> " \u{b7} " {t!("loaded for flashing")}
                     </p>
                     <div class="row-actions">
                         <a
@@ -493,16 +499,6 @@ pub fn PrebuiltResult() -> impl IntoView {
                         >
                             {t!("Continue to Flash")}
                         </a>
-                        <button
-                            class="btn"
-                            on:click=move |_| {
-                                if let Some(file) = studio.firmware.get_untracked() {
-                                    glue::download(&elf_name, &file.bytes, "application/octet-stream");
-                                }
-                            }
-                        >
-                            {t!("Download ELF")}
-                        </button>
                         <a class="btn" href=bin_url target="_blank" rel="noopener">{t!("BIN image")}</a>
                         <a class="btn" href=txt_url target="_blank" rel="noopener">{t!("Build description")}</a>
                     </div>

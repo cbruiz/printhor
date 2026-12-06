@@ -341,6 +341,13 @@ impl HwiContract for Contract {
                     #[const_env::env_item("MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY")]
                     const MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY: u32 = 125;
 
+                    /// The arcs and Bézier curves within 1 step instead of 0.2, as the SKR Mini E3: its
+                    /// soft-float planner cannot keep up with the many short moves of the small radii of
+                    /// arc-fitted G-code at 0.2
+                    #[cfg(any(feature = "with-arcs", feature = "with-beziers"))]
+                    #[const_env::env_item("ARC_CHORD_TOLERANCE_STEPS")]
+                    const ARC_CHORD_TOLERANCE_STEPS: f32 = 1.0;
+
                     #[const_env::env_item("STEP_PLANNER_CLOCK_FREQUENCY")]
                     const STEP_PLANNER_CLOCK_FREQUENCY: u32 = 40_000;
 

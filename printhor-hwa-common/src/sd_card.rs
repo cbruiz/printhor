@@ -236,7 +236,7 @@ where
             Some(vol) if self.stale && self.opened_entries_count() == 0 => {
                 hwa::warn!("[sd_card] Card access failed: the volume is opened again");
                 // Only the state kept in memory: the card is not accessed
-                let _ = self.mgr.close_volume(vol);
+                let _ = self.close_volume(vol);
                 self.vol = None;
                 self.stale = false;
                 true
@@ -274,17 +274,41 @@ where
     }
 
     /// Closes the volume (M22: the card can then be removed). Refused while entries are open.
+    /// The card is not accessed (see [Self::close_volume])
     pub fn unmount(&mut self) -> Result<(), SDCardError> {
         match self.vol {
             None => Ok(()),
             Some(_) if self.opened_entries_count() > 0 => Err(SDCardError::Busy),
             Some(vol) => {
-                let result = self.mgr.close_volume(vol).map_err(|_| SDCardError::InternalError);
+                let result = self.close_volume(vol);
                 self.vol = None;
                 self.stale = false;
                 self.mount_error.clear();
                 result
             }
+        }
+    }
+
+    /// Closes the volume without accessing the card (the device is offline meanwhile, see
+    /// [hwa::traits::AsyncSDBlockDevice::set_offline]). embedded-sdmmc writes the FSInfo sector of
+    /// a FAT32 volume when it closes it:
+    /// - The card may be another one by then (taken out and replaced): the FSInfo of the old one
+    ///   would be written on it.
+    /// - Through the SPI adapter the bus is not held here, so that access failed: M21 (which
+    ///   opens the volume again, and the BTT TFT sends it whenever its media menu is opened)
+    ///   failed every other time, and M22 reported the card in use.
+    ///
+    /// The free clusters of FSInfo are only a hint (FAT spec), which Marlin does not write either.
+    /// The volume is closed even when that write fails (embedded-sdmmc 0.10 removes it first)
+    fn close_volume(&mut self, vol: RawVolume) -> Result<(), SDCardError> {
+        self.mgr.device(|d| d.set_offline(true));
+        let result = self.mgr.close_volume(vol);
+        self.mgr.device(|d| d.set_offline(false));
+        match result {
+            // The FSInfo sector, not written: the volume is closed
+            Ok(()) | Err(embedded_sdmmc::Error::DeviceError(_)) => Ok(()),
+            // Entries still open on it, or an unknown volume: it is not closed
+            Err(_) => Err(SDCardError::InternalError),
         }
     }
 
@@ -886,6 +910,9 @@ mod test {
         fn do_release(&self) -> Result<(), ()> {
             self.dev.release()
         }
+
+        /// Its writes go nowhere
+        fn set_offline(&mut self, _offline: bool) {}
     }
 
     impl<H> hwa::traits::SDBlockDevice for BlockDeviceAdaptor<H>
