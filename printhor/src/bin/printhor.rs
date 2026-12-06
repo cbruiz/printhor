@@ -4,6 +4,19 @@
 #![cfg_attr(not(feature = "native"), no_main)]
 #![doc = include_str!("../../design/architecture.md")]
 
+// More than one extruder (`NUM_EXTRUDERS`): the E motors and hot-ends of the board
+#[cfg(all(multi_extruder, not(feature = "with-e-axis")))]
+compile_error!("NUM_EXTRUDERS: more than one extruder needs the E axis (`with-e-axis`)");
+#[cfg(feature = "with-e-axis")]
+const _: () = assert!(
+    hwa::NUM_EXTRUDERS <= <hwa::Contract as hwa::HwiContract>::MAX_EXTRUDERS,
+    "NUM_EXTRUDERS: more extruders than the board drives (the native simulator 4, the MKS Robin Nano V3.1 2, the others 1)"
+);
+
+// The chamber needs a spare heater output and thermistor, mapped by the board
+#[cfg(all(feature = "with-chamber", not(any(feature = "native", feature = "mks_robin_nano"))))]
+compile_error!("with-chamber: this board has no chamber heater and thermistor mapped (the native simulator and the MKS Robin Nano V3.1 have them)");
+
 extern crate alloc;
 extern crate core;
 pub mod helpers;
@@ -104,7 +117,7 @@ async fn sys_start(
     //#region "Setup defer channel (if hotends or motion are enabled)"
 
     cfg_if::cfg_if! {
-        if #[cfg(any(feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed"))] {
+        if #[cfg(any(feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
             type DeferChannelMutexType = <hwa::Contract as HwiContract>::DeferChannelMutexType;
             let _defer_channel: hwa::GenericDeferChannel<DeferChannelMutexType> = {
                 hwa::GenericDeferChannel::new(hwa::make_static_ref!(
@@ -300,6 +313,56 @@ async fn init_controllers_and_spawn_tasks(
         }
     }
 
+    // The hot-ends of the other extruders (`NUM_EXTRUDERS` > 1): as the first one, the thermistor
+    // of each on the ADC pin and its heater on the PWM channel the board gives
+    cfg_if::cfg_if! {
+        if #[cfg(all(feature = "with-hot-end", multi_extruder))] {
+            type C = hwa::Contract;
+            let mut extruder: usize = 0;
+            let heaters = _context.extra_hot_end_pins.map(|(adc_pin, pwm_channel)| {
+                extruder += 1;
+                hwa::AsyncMutex::<hwa::types::ControllerMutexType, hwa::types::ExtraHotEndHeater>::new(
+                    hwa::controllers::HeaterController::new(
+                        hwa::types::ExtraHotEndAdcController::new(
+                            _context.extra_hot_end_adc.clone(),
+                            adc_pin.take(),
+                            <C as HwiContract>::HOT_END_ADC_V_REF_DEFAULT_SAMPLE,
+                        ),
+                        hwa::types::ExtraHotEndPwmController::new(_context.extra_hot_end_pwm.clone(), pwm_channel.take()),
+                        <C as HwiContract>::HOT_END_THERM_BETA,
+                        <C as HwiContract>::HOT_END_THERM_NOMINAL_RESISTANCE,
+                        <C as HwiContract>::HOT_END_THERM_PULL_UP_RESISTANCE,
+                        _defer_channel.clone(),
+                        hwa::DeferAction::ExtraHotEndTemperature(extruder as u8),
+                        hwa::EventFlags::hot_end_temp_ok(extruder),
+                        hwa::controllers::HeaterConfig {
+                            max_temp: <C as HwiContract>::HOT_END_MAX_TEMP,
+                            min_temp: <C as HwiContract>::HOT_END_MIN_TEMP,
+                            protection_hysteresis: <C as HwiContract>::HOT_END_THERMAL_PROTECTION_HYSTERESIS,
+                            protection_period_s: <C as HwiContract>::HOT_END_THERMAL_PROTECTION_PERIOD_S,
+                            watch_increase: <C as HwiContract>::HOT_END_WATCH_TEMP_INCREASE,
+                            watch_period_s: <C as HwiContract>::HOT_END_WATCH_TEMP_PERIOD_S,
+                            temp_window: <C as HwiContract>::HOT_END_TEMP_WINDOW,
+                            pid: (
+                                <C as HwiContract>::HOT_END_PID_KP,
+                                <C as HwiContract>::HOT_END_PID_KI,
+                                <C as HwiContract>::HOT_END_PID_KD,
+                            ),
+                        },
+                    ),
+                )
+            });
+            let heaters: &'static hwa::types::ExtraHotEndMutexes =
+                hwa::make_static_ref!("ExtraHotEndControllers", hwa::types::ExtraHotEndMutexes, heaters);
+            let extra_hot_end_controllers: hwa::types::ExtraHotEndControllers = heaters
+                .each_ref()
+                .map(|h| hwa::StaticAsyncController::new(hwa::types::ExtraHotEndControllerMutexStrategy::new(h)));
+            for h in extra_hot_end_controllers.iter() {
+                h.lock().await.init(<C as HwiContract>::HOT_END_ADC_V_REF_DEFAULT_MV).await;
+            }
+        }
+    }
+
     //#endregion
 
     //#region "Init HotBed controller (if with-hot-bed is set)"
@@ -343,6 +406,52 @@ async fn init_controllers_and_spawn_tasks(
             );
             hot_bed_controller.lock().await
                 .init(<hwa::Contract as HwiContract>::HOT_BED_ADC_V_REF_DEFAULT_MV).await;
+        }
+    }
+
+    //#endregion
+
+    //#region "Init Chamber controller (if with-chamber is set)"
+
+    cfg_if::cfg_if! {
+        if #[cfg(feature = "with-chamber")] {
+            let chamber_controller: hwa::types::ChamberController = hwa::make_static_async_controller!(
+                "ChamberController",
+                hwa::types::ChamberControllerMutexStrategy,
+                hwa::controllers::HeaterController::new(
+                    hwa::types::ChamberAdcController::new(
+                        _context.chamber_adc,
+                        _context.chamber_adc_pin.take(),
+                        <hwa::Contract as HwiContract>::CHAMBER_ADC_V_REF_DEFAULT_SAMPLE,
+                    ),
+                    hwa::types::ChamberPwmController::new(
+                        _context.chamber_pwm,
+                        _context.chamber_pwm_channel.take(),
+                    ),
+                    <hwa::Contract as HwiContract>::CHAMBER_THERM_BETA,
+                    <hwa::Contract as HwiContract>::CHAMBER_THERM_NOMINAL_RESISTANCE,
+                    <hwa::Contract as HwiContract>::CHAMBER_THERM_PULL_UP_RESISTANCE,
+                    _defer_channel.clone(),
+                    hwa::DeferAction::ChamberTemperature,
+                    hwa::EventFlags::CHAMBER_TEMP_OK,
+                    hwa::controllers::HeaterConfig {
+                        max_temp: <hwa::Contract as HwiContract>::CHAMBER_MAX_TEMP,
+                        min_temp: <hwa::Contract as HwiContract>::CHAMBER_MIN_TEMP,
+                        protection_hysteresis: <hwa::Contract as HwiContract>::CHAMBER_THERMAL_PROTECTION_HYSTERESIS,
+                        protection_period_s: <hwa::Contract as HwiContract>::CHAMBER_THERMAL_PROTECTION_PERIOD_S,
+                        watch_increase: <hwa::Contract as HwiContract>::CHAMBER_WATCH_TEMP_INCREASE,
+                        watch_period_s: <hwa::Contract as HwiContract>::CHAMBER_WATCH_TEMP_PERIOD_S,
+                        temp_window: <hwa::Contract as HwiContract>::CHAMBER_TEMP_WINDOW,
+                        pid: (
+                            <hwa::Contract as HwiContract>::CHAMBER_PID_KP,
+                            <hwa::Contract as HwiContract>::CHAMBER_PID_KI,
+                            <hwa::Contract as HwiContract>::CHAMBER_PID_KD,
+                        ),
+                    },
+                )
+            );
+            chamber_controller.lock().await
+                .init(<hwa::Contract as HwiContract>::CHAMBER_ADC_V_REF_DEFAULT_MV).await;
         }
     }
 
@@ -535,8 +644,12 @@ async fn init_controllers_and_spawn_tasks(
         probe_controller,
         #[cfg(feature = "with-hot-end")]
         hot_end_controller.clone(),
+        #[cfg(all(feature = "with-hot-end", multi_extruder))]
+        extra_hot_end_controllers,
         #[cfg(feature = "with-hot-bed")]
         hot_bed_controller.clone(),
+        #[cfg(feature = "with-chamber")]
+        chamber_controller.clone(),
         #[cfg(feature = "with-fan-layer")]
         fan_layer_controller.clone(),
         #[cfg(feature = "with-fan-extra-1")]
@@ -679,7 +792,7 @@ async fn init_controllers_and_spawn_tasks(
     //#region "Spawn temperature task (if with-hot-end or with-hot-bed are set)"
 
     cfg_if::cfg_if! {
-        if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))] {
+        if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
             spawner.spawn(
                 tasks::task_temperature::task_temperature(
                     processor.clone(),
@@ -694,7 +807,7 @@ async fn init_controllers_and_spawn_tasks(
 
     cfg_if::cfg_if! {
         if #[cfg(any(
-            feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed"
+            feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"
         ))] {
             spawner.spawn(
                 tasks::task_defer::task_defer(processor.clone(), _defer_channel).map_err(|_| ())?

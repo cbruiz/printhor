@@ -15,7 +15,7 @@ use studio_core::validate::{self, Severity};
 use studio_core::{BuildSpec, Catalog};
 
 use crate::pages::{
-    BoardPage, FeaturesPage, FlashPage, KinematicsPage, ParamsPage, PurposePage, ReviewPage, VerifyPage,
+    BoardPage, FeaturesPage, FlashPage, KinematicsPage, ParamsPage, PurposePage, ReviewPage, TestsPage, VerifyPage,
 };
 use crate::route::{Need, Route, Step};
 use crate::console::Console;
@@ -33,6 +33,9 @@ pub struct BuiltSize {
     pub fingerprint: String,
     /// The image from the application base (as the estimate)
     pub flash: u64,
+    /// Where its code ends, from the application base: `None` for a BIN image without it in its
+    /// build description
+    pub code: Option<u64>,
     /// Static RAM (data + bss): `None` for a BIN image without its build description (a prebuilt
     /// firmware published before they told it)
     pub ram: Option<u64>,
@@ -134,6 +137,7 @@ impl Studio {
             BuiltSize {
                 fingerprint,
                 flash: u64::from(report.flash_bytes),
+                code: report.code_bytes.map(u64::from),
                 ram: fw.static_ram_known().then_some(u64::from(report.ram_bytes)),
                 name: name.to_string(),
             }
@@ -152,13 +156,13 @@ impl Studio {
         self.with_resolved(|r| (r.board.memory.app_capacity(), r.board.memory.ram_size))
     }
 
-    /// The warnings of the size (flash, RAM, features that did not build, the flash banks of an
-    /// STM32G0B1). The real build of the configuration, when there is one, prevails over the
-    /// estimate: an estimate that is off warns of nothing the build does not have
+    /// The warnings of the size (flash, RAM, features that did not build, the code past the first
+    /// flash bank of an STM32G0B1). The real build of the configuration, when there is one,
+    /// prevails over the estimate: an estimate that is off warns of nothing the build does not have
     pub fn footprint_issues(&self) -> Vec<Issue> {
         let estimate = self.estimate();
         let built = self.built_size();
-        let (flash, mut issues) = match (estimate, &built) {
+        let ((flash, code), mut issues) = match (estimate, &built) {
             (Some(mut e), Some(b)) => {
                 e.flash = b.flash;
                 // The estimate of the static RAM stands when the build does not tell it
@@ -166,16 +170,16 @@ impl Studio {
                 e.exact = true;
                 // Not what the measured builds tell any more: the real one built
                 e.failing.clear();
-                (b.flash, footprint::real_issues(&e))
+                ((b.flash, b.code), footprint::real_issues(&e))
             }
-            (Some(e), None) => (e.flash, footprint::issues(&e)),
+            (Some(e), None) => ((e.flash, e.code), footprint::issues(&e)),
             (None, Some(b)) => {
                 let Some((flash_capacity, ram_capacity)) = self.capacity() else { return Vec::new() };
-                (b.flash, footprint::real_issues(&footprint::Estimate::built(b.flash, b.ram.unwrap_or(0), flash_capacity, ram_capacity)))
+                ((b.flash, b.code), footprint::real_issues(&footprint::Estimate::built(b.flash, b.ram.unwrap_or(0), flash_capacity, ram_capacity)))
             }
             (None, None) => return Vec::new(),
         };
-        if let Some(bank) = self.with_resolved(|r| validate::flash_bank_issue(r.board, flash)).flatten() {
+        if let Some(bank) = self.with_resolved(|r| validate::flash_bank_issue(r.board, flash, code)).flatten() {
             issues.push(bank);
         }
         issues
@@ -450,6 +454,7 @@ pub fn App() -> impl IntoView {
                 Step::Review => view! { <ReviewPage /> }.into_any(),
                 Step::Flash => view! { <FlashPage /> }.into_any(),
                 Step::Verify => view! { <VerifyPage /> }.into_any(),
+                Step::Tests => view! { <TestsPage /> }.into_any(),
             }
         };
         if phone {

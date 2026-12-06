@@ -23,6 +23,11 @@ struct SubscriptionCounting {
     num_hotend: u8,
     #[cfg(feature = "with-hot-bed")]
     num_hotbed: u8,
+    #[cfg(feature = "with-chamber")]
+    num_chamber: u8,
+    /// The hot-ends of the extruders past the first
+    #[cfg(all(feature = "with-hot-end", multi_extruder))]
+    num_extra_hotend: [u8; hwa::NUM_EXTRUDERS - 1],
 }
 
 struct Subscriptions {
@@ -66,6 +71,15 @@ impl Subscriptions {
                 DeferAction::HotEndTemperature => &mut counts.num_hotend,
                 #[cfg(feature = "with-hot-bed")]
                 DeferAction::HotBedTemperature => &mut counts.num_hotbed,
+                #[cfg(feature = "with-chamber")]
+                DeferAction::ChamberTemperature => &mut counts.num_chamber,
+                #[cfg(all(feature = "with-hot-end", multi_extruder))]
+                DeferAction::ExtraHotEndTemperature(index) => {
+                    match (index as usize).checked_sub(1).and_then(|i| counts.num_extra_hotend.get_mut(i)) {
+                        Some(counter) => counter,
+                        None => return Err(()),
+                    }
+                }
             };
             let new_value = *counter as i8 + increment;
             if new_value < 0 {

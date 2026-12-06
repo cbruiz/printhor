@@ -242,6 +242,10 @@ pub struct BuildInfo {
     /// The static RAM of the firmware (`Static RAM:`, bytes: `.data` and `.bss`), which its binary
     /// image does not tell; `None` in the builds published before it was recorded
     pub static_ram: Option<u32>,
+    /// Where its code ends (`Code:`, bytes from the start of the image to the end of `.text`): the
+    /// STM32G0B1 keeps the flash prefetch on only when it fits in the first flash bank
+    /// ([crate::validate::flash_bank_issue]); `None` in the builds published before it was recorded
+    pub code: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
@@ -287,6 +291,7 @@ pub fn parse_info(text: &str) -> Result<BuildInfo, PrebuiltError> {
                 "Revision" => info.revision = value,
                 "Built" => info.built = value,
                 "Static RAM" => info.static_ram = value.split_whitespace().next().and_then(|n| n.parse().ok()),
+                "Code" => info.code = value.split_whitespace().next().and_then(|n| n.parse().ok()),
                 _ => {}
             }
             continue;
@@ -453,6 +458,7 @@ Commit:      bb810f87567be38c3322b3a9e1dbe4c6920c00fe
 Built:       2026-12-02T19:06:41Z
 Size:        253268 bytes
 Static RAM:  35872 bytes
+Code:        201344 bytes
 
 Features:
   skr_mini_e3_v3
@@ -515,6 +521,8 @@ Command line:
         assert_eq!(info.static_ram, Some(35872));
         // Published before it was recorded
         assert_eq!(parse_info(&TXT.replace("Static RAM:  35872 bytes\n", "")).unwrap().static_ram, None);
+        assert_eq!(info.code, Some(201344));
+        assert_eq!(parse_info(&TXT.replace("Code:        201344 bytes\n", "")).unwrap().code, None);
         assert!(parse_info("Frame: x\n").is_err());
     }
 

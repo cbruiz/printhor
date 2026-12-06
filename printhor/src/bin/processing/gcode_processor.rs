@@ -97,6 +97,25 @@ pub fn fan_extra1_power(manual: u8) -> u8 {
 #[cfg(all(feature = "with-coolant", not(feature = "with-motion")))]
 static COOLANT_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
+/// The extruder whose E motor extrudes (`T<n>`), with more than one (`NUM_EXTRUDERS` > 1). The
+/// step actuator selects the same one (see [GCodeProcessor::select_extruder])
+#[cfg(multi_extruder)]
+static ACTIVE_EXTRUDER: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// The extruder selected by `T<n>`: 0 with a single one
+#[cfg(feature = "with-e-axis")]
+#[inline(always)]
+pub fn active_extruder() -> u8 {
+    #[cfg(multi_extruder)]
+    {
+        ACTIVE_EXTRUDER.load(core::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(multi_extruder))]
+    {
+        0
+    }
+}
+
 /// Whether cold extrusion is allowed (M302 P1)
 #[cfg(all(feature = "with-hot-end", feature = "with-e-axis"))]
 static COLD_EXTRUSION_ALLOWED: core::sync::atomic::AtomicBool =
@@ -277,8 +296,15 @@ pub struct GCodeProcessor {
     #[cfg(feature = "with-hot-end")]
     pub hot_end: hwa::types::HotEndController,
 
+    /// The hot-ends of the extruders past the first (`NUM_EXTRUDERS` > 1)
+    #[cfg(all(feature = "with-hot-end", multi_extruder))]
+    pub extra_hot_ends: hwa::types::ExtraHotEndControllers,
+
     #[cfg(feature = "with-hot-bed")]
     pub hot_bed: hwa::types::HotBedController,
+
+    #[cfg(feature = "with-chamber")]
+    pub chamber: hwa::types::ChamberController,
 
     #[cfg(feature = "with-fan-layer")]
     pub fan_layer: hwa::types::FanLayerController,
@@ -310,7 +336,9 @@ impl GCodeProcessor {
         #[cfg(feature = "with-probe")] probe: hwa::types::ProbeController,
 
         #[cfg(feature = "with-hot-end")] hot_end: hwa::types::HotEndController,
+        #[cfg(all(feature = "with-hot-end", multi_extruder))] extra_hot_ends: hwa::types::ExtraHotEndControllers,
         #[cfg(feature = "with-hot-bed")] hot_bed: hwa::types::HotBedController,
+        #[cfg(feature = "with-chamber")] chamber: hwa::types::ChamberController,
 
         #[cfg(feature = "with-fan-layer")] fan_layer: hwa::types::FanLayerController,
 
@@ -338,8 +366,12 @@ impl GCodeProcessor {
             probe,
             #[cfg(feature = "with-hot-end")]
             hot_end,
+            #[cfg(all(feature = "with-hot-end", multi_extruder))]
+            extra_hot_ends,
             #[cfg(feature = "with-hot-bed")]
             hot_bed,
+            #[cfg(feature = "with-chamber")]
+            chamber,
             #[cfg(feature = "with-fan-layer")]
             fan_layer,
             #[cfg(feature = "with-fan-extra-1")]
@@ -372,7 +404,15 @@ impl GCodeProcessor {
             let isr_load = thousandths(m.isr_busy_us, window_us);
             let efficiency = thousandths(m.planned_us, m.wall_us);
             let avg_speed = if m.wall_us > 0 { m.distance_um * 1000 / m.wall_us } else { 0 };
-            // One line at a time: only one buffer is alive across each write
+            // One line at a time: only one buffer is alive across each write. First the timing of
+            // this build: what the figures are measured against
+            self.write_line(channel, LineBuf::<128>::from_fmt(format_args!(
+                    "echo:M800 timing clock={}Hz sampling={}Hz queue={} windows={}\n",
+                    Contract::STEP_PLANNER_CLOCK_FREQUENCY,
+                    Contract::MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY,
+                    Contract::SEGMENT_QUEUE_SIZE,
+                    Contract::U_SEGMENT_QUEUE_SIZE
+                ))).await;
             self.write_line(channel, LineBuf::<128>::from_fmt(format_args!(
                     "echo:M800 window={}ms\n",
                     window_us / 1000
@@ -543,7 +583,12 @@ impl GCodeProcessor {
     ) -> Result<CodeExecutionSuccess, CodeExecutionFailure> {
         let cfg = self.motion_planner.motion_config();
         // A single extruder (E0)
-        if tool.is_some_and(|t| !t.is_zero()) {
+        #[cfg(not(multi_extruder))]
+        let out_of_range = tool.is_some_and(|t| !t.is_zero());
+        // Every extruder shares the factor: any of them sets it
+        #[cfg(multi_extruder)]
+        let out_of_range = tool.is_some_and(|t| t.to_i32().and_then(|t| usize::try_from(t).ok()).is_none_or(|t| t >= hwa::NUM_EXTRUDERS));
+        if out_of_range {
             self.write(channel, tool_out_of_range).await;
             return Ok(CodeExecutionSuccess::OK);
         }
@@ -684,15 +729,78 @@ impl GCodeProcessor {
         }
     }
 
+    /// The hot-end of the extruder `index` (0 to `NUM_EXTRUDERS` - 1): its temperature, target,
+    /// power and thermistor resistance. The first one for any other index
+    #[cfg(feature = "with-hot-end")]
+    async fn hot_end_status(&self, _index: usize) -> (f32, f32, f32, f32) {
+        #[cfg(multi_extruder)]
+        if let Some(h) = self.extra_hot_end(_index) {
+            let mut h = h.lock().await;
+            return (h.get_current_temp(), h.get_target_temp(), h.get_current_power(), h.get_current_resistance());
+        }
+        let mut h = self.hot_end.lock().await;
+        (h.get_current_temp(), h.get_target_temp(), h.get_current_power(), h.get_current_resistance())
+    }
+
+    /// The hot-end of the extra extruder `index` (1 to `NUM_EXTRUDERS` - 1), `None` for the first
+    /// one (see [Self::hot_end]) or one the machine does not have
+    #[cfg(all(feature = "with-hot-end", multi_extruder))]
+    fn extra_hot_end(&self, index: usize) -> Option<&hwa::types::ExtraHotEndController> {
+        index.checked_sub(1).and_then(|i| self.extra_hot_ends.get(i))
+    }
+
+    /// The extruder of a `T` word (or `E` in `M301`): the active one without it. An extruder the
+    /// machine does not have is reported as Marlin does (`echo:T<n> Invalid extruder`)
+    #[cfg(all(feature = "with-hot-end", multi_extruder))]
+    async fn extruder_word(&self, channel: CommChannel, word: Option<math::Real>, default: u8) -> Result<usize, CodeExecutionFailure> {
+        let tool = word.and_then(|v| v.to_i32()).unwrap_or(i32::from(default));
+        match usize::try_from(tool).ok().filter(|t| *t < hwa::NUM_EXTRUDERS) {
+            Some(tool) => Ok(tool),
+            None => Err(self.invalid_extruder(channel, tool).await),
+        }
+    }
+
+    /// `echo:T<n> Invalid extruder` (as Marlin): an extruder the machine does not have
+    #[cfg(feature = "with-e-axis")]
+    async fn invalid_extruder(&self, channel: CommChannel, tool: i32) -> CodeExecutionFailure {
+        let mut line = LineBuf::<{ 6 + I32_LEN + 18 }>::new();
+        line.push_str("echo:T");
+        line.push_i32(tool);
+        line.push_str(" Invalid extruder\n");
+        self.write(channel, line.as_str()).await;
+        CodeExecutionFailure::ERR
+    }
+
+    /// `T<n>`: the extruder `n` extrudes from now on. The moves already queued end first, with the
+    /// former one (as Marlin); then the step actuator sends the steps of E to its motor (a swap of
+    /// pins, so the steps are not slower) and `M104`/`M109` without `T` heat its hot-end. The
+    /// position, the flow (M221), the pressure advance (M900) and the firmware retraction are
+    /// shared by every extruder: the nozzle offsets are the slicer's. With one extruder, `T0`
+    /// only (slicers send it)
+    #[cfg(feature = "with-e-axis")]
+    async fn select_extruder(&self, channel: CommChannel, tool: u8) -> CodeExecutionResult {
+        if tool as usize >= hwa::NUM_EXTRUDERS {
+            return Err(self.invalid_extruder(channel, i32::from(tool)).await);
+        }
+        #[cfg(multi_extruder)]
+        if tool != active_extruder() {
+            self.wait_for_motion_idle().await;
+            self.motion_planner.step_actuator().select_extruder(tool);
+            ACTIVE_EXTRUDER.store(tool, core::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(CodeExecutionSuccess::OK)
+    }
+
     /// The temperatures as `M105` reports them (` T:<temp> /<target> T@:<power> B:...`)
     pub async fn push_temperatures<const N: usize>(&self, report: &mut LineBuf<N>) {
+        // `T:` the hot-end of the active extruder (as Marlin), the first one with a single extruder
         #[cfg(feature = "with-hot-end")]
         {
-            let mut h = self.hot_end.lock().await;
-            let (temp, target, power) =
-                (h.get_current_temp(), h.get_target_temp(), h.get_current_power());
-            let _resistance = h.get_current_resistance();
-            drop(h);
+            #[cfg(feature = "with-e-axis")]
+            let active = active_extruder() as usize;
+            #[cfg(not(feature = "with-e-axis"))]
+            let active = 0;
+            let (temp, target, power, _resistance) = self.hot_end_status(active).await;
             report.push_str(" T:");
             report.push_fixed2(temp);
             report.push_str(" /");
@@ -728,6 +836,41 @@ impl GCodeProcessor {
         }
         #[cfg(not(feature = "with-hot-bed"))]
         report.push_str(" B:0 /0 B@:0");
+        // Every hot-end, as Marlin with more than one: ` T0:<temp> /<target> @0:<power> T1:...`
+        #[cfg(all(feature = "with-hot-end", multi_extruder))]
+        for index in 0..hwa::NUM_EXTRUDERS {
+            let (temp, target, power, _) = self.hot_end_status(index).await;
+            report.push_str(" T");
+            report.push_u32(index as u32);
+            report.push_str(":");
+            report.push_fixed2(temp);
+            report.push_str(" /");
+            report.push_fixed2(target);
+            report.push_str(" @");
+            report.push_u32(index as u32);
+            report.push_str(":");
+            report.push_fixed2(power);
+        }
+        // The chamber, as Marlin (` C:` only with it)
+        #[cfg(feature = "with-chamber")]
+        {
+            let mut h = self.chamber.lock().await;
+            let (temp, target, power) =
+                (h.get_current_temp(), h.get_target_temp(), h.get_current_power());
+            let _resistance = h.get_current_resistance();
+            drop(h);
+            report.push_str(" C:");
+            report.push_fixed2(temp);
+            report.push_str(" /");
+            report.push_fixed2(target);
+            report.push_str(" C@:");
+            report.push_fixed2(power);
+            #[cfg(not(feature = "marlin-compat"))]
+            {
+                report.push_str(" CZ:");
+                report.push_fixed2(_resistance);
+            }
+        }
     }
 
     /// Writes `prefix`, `value` and `suffix` (no heap)
@@ -782,6 +925,9 @@ impl GCodeProcessor {
     ///
     /// Only scalars are kept across the awaits (positions and offsets are read again when needed):
     /// this future is part of the command execution of every task that runs commands.
+    ///
+    /// With the bed leveling, the mesh is not applied while probing (as Marlin): the probed height
+    /// is the one of the bed, not what is left after the leveling.
     #[cfg(all(feature = "with-probe", feature = "with-z-axis"))]
     async fn probe_single(
         &self,
@@ -791,6 +937,41 @@ impl GCodeProcessor {
         x: Option<math::Real>,
         y: Option<math::Real>,
     ) -> CodeExecutionResult {
+        self.require_motion_ready(channel).await?;
+        #[cfg(feature = "with-mesh-leveling")]
+        let leveled = self
+            .change_mesh(order_num, |m| {
+                let enabled = m.is_enabled();
+                m.set_enabled(false);
+                enabled
+            })
+            .await;
+        let aborts = crate::tasks::task_stepper::aborts();
+        let result = self.probe_at(channel, order_num, line_tag, x, y, false, aborts).await;
+        #[cfg(feature = "with-mesh-leveling")]
+        if leveled {
+            self.change_mesh(order_num, |m| m.set_enabled(true)).await;
+        }
+        result.map(|_| CodeExecutionSuccess::OK)
+    }
+
+    /// The probing of [Self::probe_single]: the height of the bed at the probe (reported as
+    /// `Bed X: Y: Z:`). `above_bed`: Z is raised to the deploy clearance above the bed plane
+    /// (never lowered) instead of from where it is (`G29`: the bed is clear). `aborts`: the motion
+    /// aborts when the command began (see [crate::tasks::task_stepper::aborts]): a stop (M410,
+    /// M112) since then ends it, also when it came between two of its motions
+    #[cfg(all(feature = "with-probe", feature = "with-z-axis"))]
+    #[allow(clippy::too_many_arguments)]
+    async fn probe_at(
+        &self,
+        channel: CommChannel,
+        order_num: u32,
+        line_tag: Option<u32>,
+        x: Option<math::Real>,
+        y: Option<math::Real>,
+        above_bed: bool,
+        aborts: u32,
+    ) -> Result<math::Real, CodeExecutionFailure> {
         self.require_motion_ready(channel).await?;
         // After the queued motion (e.g. a G28 just sent): the position is known then
         self.wait_for_motion_idle().await;
@@ -816,9 +997,12 @@ impl GCodeProcessor {
             for (coord, value) in [(Self::PROBE_X, x), (Self::PROBE_Y, y)] {
                 if let (Some(coord), Some(v)) = (coord, value) {
                     let nozzle = v - offset.get_coord(coord).unwrap_or(math::ZERO);
-                    let below = min.get_coord(coord).is_some_and(|low| nozzle < low);
-                    let above = max.get_coord(coord).is_some_and(|high| nozzle > high);
-                    if check_reach && (below || above) {
+                    let reaches = hwa::drivers::motion_driver::probe_reaches(
+                        nozzle,
+                        min.get_coord(coord),
+                        max.get_coord(coord),
+                    );
+                    if check_reach && !reaches {
                         self.write(channel, "echo:?Position out of reach\n").await;
                         return Err(CodeExecutionFailure::ERR);
                     }
@@ -828,10 +1012,16 @@ impl GCodeProcessor {
             }
             let clearance = hwa::drivers::motion_driver::probe_deploy_clearance();
             let z = planned.z.unwrap_or(math::ZERO);
-            raise.z = Some(if absolute { z + clearance } else { clearance });
+            let target = match above_bed {
+                true => z.max(self.motion_planner.motion_config().get_logical_trigger_z() + clearance),
+                false => z + clearance,
+            };
+            raise.z = Some(if absolute { target } else { target - z });
         }
         // Planned moves (the soft end-stops clip the raise at the top of the Z travel): the raise at
-        // the probing speed, the travel at the modal feed rate
+        // the probing speed, the travel at the default travel speed (as Marlin's
+        // XY_PROBE_FEEDRATE: not the modal feed rate, which the last `F` may have left at a crawl,
+        // e.g. a Z move at F300)
         let raise_speed = hwa::drivers::motion_driver::z_probe_speed(
             &self.motion_planner.motion_config().get_steps_per_space_unit_as_vector(),
         );
@@ -839,11 +1029,17 @@ impl GCodeProcessor {
             .plan_rapid_move(channel, raise, Some(raise_speed), &self.event_bus, order_num, line_tag)
             .await?;
         if !travel.not_nan_coords().is_empty() {
+            let travel_speed = self.motion_planner.motion_config().get_default_travel_speed();
             self.motion_planner
-                .plan_rapid_move(channel, travel, None, &self.event_bus, order_num, line_tag)
+                .plan_rapid_move(channel, travel, Some(travel_speed), &self.event_bus, order_num, line_tag)
                 .await?;
         }
         self.wait_for_motion_idle().await;
+        // Stopped on the way (the position is the one where it stopped): not probed
+        if crate::tasks::task_stepper::aborts() != aborts {
+            let _ = self.write(channel, "echo: G30: probing aborted\n").await;
+            return Err(CodeExecutionFailure::ERR);
+        }
         // Down to the nozzle height where the probe triggered on the bed during the homing
         // (`-probe_offset.z` above the bed plane), plus some overtravel (the bed may be lower
         // elsewhere)
@@ -881,11 +1077,12 @@ impl GCodeProcessor {
                 line.push_fixed2(at(Self::PROBE_X));
                 line.push_str(" Y: ");
                 line.push_fixed2(at(Self::PROBE_Y));
+                let height = trigger_z - trigger_plane;
                 line.push_str(" Z: ");
-                line.push_fixed2((trigger_z - trigger_plane).to_f64() as f32);
+                line.push_fixed2(height.to_f64() as f32);
                 line.push_str("\n");
                 let _ = self.write(channel, line.as_str()).await;
-                Ok(CodeExecutionSuccess::OK)
+                Ok(height)
             }
             Err(hwa::drivers::motion_driver::ProbeError::Aborted) => {
                 // Interrupted somewhere along the probe moves: Z is not known any more
@@ -915,6 +1112,189 @@ impl GCodeProcessor {
             .complete_and_project(&hwa::math::TVector::new().with_coord(hwa::CoordSel::Z, Some(z)));
         status.update_current_position(order_num, &position);
         status.update_last_planned_position(order_num, &position);
+    }
+
+    /// Changes the bed mesh (see [hwa::controllers::motion_control::bed_mesh]) once the motion is
+    /// idle, keeping the motors where they are: the current and planned positions are rebased,
+    /// their logical Z follows the new correction
+    #[cfg(feature = "with-mesh-leveling")]
+    pub(crate) async fn change_mesh<R>(
+        &self,
+        order_num: u32,
+        f: impl FnOnce(&mut hwa::controllers::motion_control::bed_mesh::BedMesh) -> R,
+    ) -> R {
+        self.wait_for_motion_idle().await;
+        self.rebase_mesh(order_num, f)
+    }
+
+    /// Changes the bed mesh now (see [Self::change_mesh]), with the motion idle
+    #[cfg(feature = "with-mesh-leveling")]
+    pub(crate) fn rebase_mesh<R>(
+        &self,
+        order_num: u32,
+        f: impl FnOnce(&mut hwa::controllers::motion_control::bed_mesh::BedMesh) -> R,
+    ) -> R {
+        let status = self.motion_planner.motion_status();
+        let (current, planned) = (status.get_current_position(), status.get_last_planned_position());
+        let (current_world, planned_world) = (current.physical_world(), planned.physical_world());
+        let result = hwa::controllers::motion_control::bed_mesh::update(f);
+        if current.is_set {
+            status.update_current_position(order_num, &current.complete_from_physical(&current_world));
+        }
+        if planned.is_set {
+            status.update_last_planned_position(order_num, &planned.complete_from_physical(&planned_world));
+        }
+        result
+    }
+
+    /// `G29`: probes the grid of the bed mesh (`MESH_LEVELING_POINTS_X` × `_Y` points, along rows
+    /// from the front, serpentine) over the travel within `MESH_LEVELING_INSET_MM` where the probe
+    /// can go (its offset, `M851`), as [Self::probe_single] does at each point (each one reported
+    /// as `Bed X: Y: Z:`), then applies it (as Marlin's bilinear `G29`) and reports it (`M420 V`).
+    /// The mesh is not applied while probing; a probing that fails leaves no mesh (`M420 S1`
+    /// fails until a `G29` ends well). Then the head parks at the minimum of the X/Y travel
+    #[cfg(feature = "with-mesh-leveling")]
+    async fn probe_mesh(&self, channel: CommChannel, order_num: u32, line_tag: Option<u32>) -> CodeExecutionResult {
+        use hwa::controllers::motion_control::bed_mesh::{self, POINTS_X, POINTS_Y};
+        self.require_motion_ready(channel).await?;
+        self.wait_for_motion_idle().await;
+        if self.event_bus.has_flags(EventFlags::HOMING).await {
+            return Err(CodeExecutionFailure::BUSY);
+        }
+        if !self.motion_planner.motion_status().is_homed() {
+            return Err(CodeExecutionFailure::HomingRequired);
+        }
+        // The probed area, as Marlin's: the bed (the world size around the world center, frame
+        // coordinates) less the margin, and where the probe can go (the nozzle within the travel),
+        // each side on its own
+        let config = self.motion_planner.motion_config();
+        let (min, max) = config.get_logical_travel();
+        let (size, center, offset) = (config.get_machine_bounds(), config.get_world_center(), config.get_probe_offset());
+        let zero = [math::ZERO; 2];
+        let (mut travel, mut middle, mut extent, mut probe) = ((zero, zero), zero, zero, zero);
+        for (k, coord) in [hwa::CoordSel::X, hwa::CoordSel::Y].into_iter().enumerate() {
+            let (Some(low), Some(high), Some(len)) = (min.get_coord(coord), max.get_coord(coord), size.get_coord(coord)) else {
+                return Err(CodeExecutionFailure::ERR);
+            };
+            (travel.0[k], travel.1[k]) = (low, high);
+            (middle[k], extent[k]) = (center.get_coord(coord).unwrap_or(math::ZERO), len);
+            probe[k] = offset.get_coord(coord).unwrap_or(math::ZERO);
+        }
+        let Some((lo, hi)) = bed_mesh::probed_area(travel, middle, extent, probe) else {
+            self.write(channel, "echo:?Mesh area out of reach (probe offset, MESH_LEVELING_INSET_MM)\n").await;
+            return Err(CodeExecutionFailure::ERR);
+        };
+        // A new mesh, not applied (nor valid) until every point is probed. A stop (M410, M112: read
+        // while it runs, see `task_control`) ends it, whichever point it is at
+        let aborts = crate::tasks::task_stepper::aborts();
+        self.change_mesh(order_num, |m| m.begin(lo, hi)).await;
+        for j in 0..POINTS_Y {
+            for k in 0..POINTS_X {
+                let i = if j % 2 == 0 { k } else { POINTS_X - 1 - k };
+                let [x, y] = bed_mesh::with(|m| m.point(i, j));
+                let z = self.probe_at(channel, order_num, line_tag, Some(x), Some(y), true, aborts).await?;
+                bed_mesh::update(|m| m.set_height(i, j, z));
+            }
+        }
+        self.change_mesh(order_num, |m| {
+            m.finish();
+            m.set_enabled(true)
+        })
+        .await;
+        // As the homing, the head parks at the minimum of the X/Y travel (Z stays): out of the way
+        self.park_xy(channel, order_num, line_tag, travel.0).await?;
+        self.report_leveling(channel, true).await;
+        Ok(CodeExecutionSuccess::OK)
+    }
+
+    /// A rapid move of the nozzle to `xy` (logical X and Y, Z stays) at the default travel speed,
+    /// in the current G90/G91 mode, ended before returning
+    #[cfg(feature = "with-mesh-leveling")]
+    async fn park_xy(
+        &self,
+        channel: CommChannel,
+        order_num: u32,
+        line_tag: Option<u32>,
+        xy: [math::Real; 2],
+    ) -> Result<(), CodeExecutionFailure> {
+        let park = hwa::math::TVector::new()
+            .with_coord(hwa::CoordSel::X, Some(xy[0]))
+            .with_coord(hwa::CoordSel::Y, Some(xy[1]));
+        self.motion_planner
+            .plan_park(channel, &park, &self.event_bus, order_num, line_tag)
+            .await?;
+        self.wait_for_motion_idle().await;
+        Ok(())
+    }
+
+    /// The state of the bed leveling (`M420`): `Bed Leveling ON`/`OFF` and the fade height, and with
+    /// `verbose` (`M420 V`) the mesh as Marlin's bilinear one (`Bilinear Leveling Grid:`, the rows
+    /// from the front, the heights with three decimals), after the probed area (`echo:Mesh X:min..max
+    /// Y:min..max`)
+    #[cfg(feature = "with-mesh-leveling")]
+    async fn report_leveling(&self, channel: CommChannel, verbose: bool) {
+        use hwa::controllers::motion_control::bed_mesh::{self, POINTS_X, POINTS_Y};
+        let (enabled, valid, fade, area) =
+            bed_mesh::with(|m| (m.is_enabled(), m.is_valid(), m.fade_height(), m.area()));
+        self.write(channel, if enabled { "echo:Bed Leveling ON\n" } else { "echo:Bed Leveling OFF\n" }).await;
+        let mut line = LineBuf::<{ 18 + FIXED2_LEN + 1 }>::new();
+        line.push_str("echo:Fade Height ");
+        line.push_fixed2(fade.to_f64() as f32);
+        line.push_str("\n");
+        self.write(channel, line.as_str()).await;
+        if !verbose {
+            return;
+        }
+        if !valid {
+            self.write(channel, "echo:No mesh: probe it (G29)\n").await;
+            return;
+        }
+        let mut line = LineBuf::<{ 13 + 4 * FIXED2_LEN + 6 }>::new();
+        let (lo, hi) = area;
+        line.push_str("echo:Mesh X:");
+        line.push_fixed2(lo[0].to_f64() as f32);
+        line.push_str("..");
+        line.push_fixed2(hi[0].to_f64() as f32);
+        line.push_str(" Y:");
+        line.push_fixed2(lo[1].to_f64() as f32);
+        line.push_str("..");
+        line.push_fixed2(hi[1].to_f64() as f32);
+        line.push_str("\n");
+        self.write(channel, line.as_str()).await;
+        self.write(channel, "Bilinear Leveling Grid:\n").await;
+        // Each column 7 chars wide: " +0.123"
+        let mut line = LineBuf::<{ 3 + 7 * POINTS_X + 1 }>::new();
+        line.push_str("  ");
+        for i in 0..POINTS_X {
+            line.push_str(if i < 10 { "      " } else { "     " });
+            line.push_u32(i as u32);
+        }
+        line.push_str("\n");
+        self.write(channel, line.as_str()).await;
+        for j in 0..POINTS_Y {
+            let mut line = LineBuf::<{ 3 + 7 * POINTS_X + 1 }>::new();
+            line.push_str(if j < 10 { " " } else { "" });
+            line.push_u32(j as u32);
+            for i in 0..POINTS_X {
+                // Thousandths, rounded half away from zero
+                let t = bed_mesh::with(|m| m.height_at(i, j)).to_f64() * 1000.0;
+                let t = if t < 0.0 { t - 0.5 } else { t + 0.5 } as i32;
+                line.push_str(if t < 0 { " -" } else { " +" });
+                let a = t.unsigned_abs();
+                line.push_u32(a / 1000);
+                line.push_str(".");
+                let frac = a % 1000;
+                if frac < 100 {
+                    line.push_str("0");
+                }
+                if frac < 10 {
+                    line.push_str("0");
+                }
+                line.push_u32(frac);
+            }
+            line.push_str("\n");
+            self.write(channel, line.as_str()).await;
+        }
     }
 
     /// The X axis of the probe report, when enabled
@@ -1097,8 +1477,14 @@ impl GCodeProcessor {
     pub async fn shutdown_heaters(&self) {
         #[cfg(feature = "with-hot-end")]
         self.hot_end.lock().await.shutdown();
+        #[cfg(all(feature = "with-hot-end", multi_extruder))]
+        for h in self.extra_hot_ends.iter() {
+            h.lock().await.shutdown();
+        }
         #[cfg(feature = "with-hot-bed")]
         self.hot_bed.lock().await.shutdown();
+        #[cfg(feature = "with-chamber")]
+        self.chamber.lock().await.shutdown();
     }
 
     /// Halts the machine: raises SYS_ALARM, shuts the heaters down, stops the motion and disables
@@ -1131,13 +1517,15 @@ impl GCodeProcessor {
     }
 
     /// Whether the command sets or waits for a temperature
-    #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+    #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
     fn is_temperature_command(value: &GCodeValue) -> bool {
         match value {
             #[cfg(feature = "with-hot-end")]
             GCodeValue::M104(_) | GCodeValue::M109(_) => true,
             #[cfg(feature = "with-hot-bed")]
             GCodeValue::M140(_) | GCodeValue::M190(_) => true,
+            #[cfg(feature = "with-chamber")]
+            GCodeValue::M141(_) | GCodeValue::M191(_) => true,
             GCodeValue::M303(_) => true,
             _ => false,
         }
@@ -1161,7 +1549,7 @@ impl GCodeProcessor {
             | GCodeValue::M999 => true,
             #[cfg(feature = "with-motion")]
             GCodeValue::M114 | GCodeValue::M119 | GCodeValue::M800(_) | GCodeValue::M801 => true,
-            #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+            #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
             GCodeValue::M802 => true,
             #[cfg(feature = "with-ps-on")]
             GCodeValue::M81 => true,
@@ -1183,6 +1571,7 @@ impl GCodeProcessor {
             GCodeValue::G2(arc) | GCodeValue::G3(arc) => arc.coords.e,
             #[cfg(all(feature = "with-beziers", feature = "with-motion"))]
             GCodeValue::G5(bz) => bz.coords.e,
+            #[cfg(feature = "with-firmware-retraction")]
             GCodeValue::G11 => Some(math::ONE),
             _ => None,
         };
@@ -1191,12 +1580,16 @@ impl GCodeProcessor {
         if self.event_bus.has_flags(EventFlags::DRY_RUN).await {
             return None;
         }
-        let current = self.hot_end.lock().await.get_current_temp();
+        let current = self.hot_end_status(active_extruder() as usize).await.0;
         if current >= min_temp {
             return None;
         }
         let status = self.motion_planner.motion_status();
-        if !matches!(gc.value, GCodeValue::G11) {
+        #[cfg(feature = "with-firmware-retraction")]
+        let recover = matches!(gc.value, GCodeValue::G11);
+        #[cfg(not(feature = "with-firmware-retraction"))]
+        let recover = false;
+        if !recover {
             let target = match status.is_e_relative() {
                 true => status.get_logical_e() + e,
                 false => e,
@@ -1230,7 +1623,7 @@ impl GCodeProcessor {
     }
 
     /// Writes an error report when a heater rejects a target temperature
-    #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+    #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
     // Out of line: awaited from several commands (its future is not repeated in each one)
     #[inline(never)]
     async fn report_heater_error(
@@ -1399,24 +1792,27 @@ impl GCodeProcessor {
             ).as_str()).await;
             #[cfg(feature = "with-e-axis")]
             {
-                let r = cfg.get_retraction();
-                self.write(channel, m503_section(detailed,
-                    "Retract: S<length> F<units/m> Z<lift>",
-                    format_args!(
-                        "M207 S{:?} F{:?} Z{:?}",
-                        r.length.rdp(2),
-                        (r.feed_rate * math::Real::from_lit(60, 0)).rdp(2),
-                        r.z_hop.rdp(2)
-                    ),
-                ).as_str()).await;
-                self.write(channel, m503_section(detailed,
-                    "Recover: S<length> F<units/m>",
-                    format_args!(
-                        "M208 S{:?} F{:?}",
-                        r.recover_extra.rdp(2),
-                        (r.recover_feed_rate * math::Real::from_lit(60, 0)).rdp(2)
-                    ),
-                ).as_str()).await;
+                #[cfg(feature = "with-firmware-retraction")]
+                {
+                    let r = cfg.get_retraction();
+                    self.write(channel, m503_section(detailed,
+                        "Retract: S<length> F<units/m> Z<lift>",
+                        format_args!(
+                            "M207 S{:?} F{:?} Z{:?}",
+                            r.length.rdp(2),
+                            (r.feed_rate * math::Real::from_lit(60, 0)).rdp(2),
+                            r.z_hop.rdp(2)
+                        ),
+                    ).as_str()).await;
+                    self.write(channel, m503_section(detailed,
+                        "Recover: S<length> F<units/m>",
+                        format_args!(
+                            "M208 S{:?} F{:?}",
+                            r.recover_extra.rdp(2),
+                            (r.recover_feed_rate * math::Real::from_lit(60, 0)).rdp(2)
+                        ),
+                    ).as_str()).await;
+                }
                 #[cfg(feature = "with-volumetric-extrusion")]
                 {
                     let v = cfg.get_volumetric();
@@ -1432,6 +1828,14 @@ impl GCodeProcessor {
                 self.write(channel, m503_section(detailed,
                     "Linear Advance:",
                     format_args!("M900 K{:?}", cfg.get_pressure_advance().rdp(4)),
+                ).as_str()).await;
+            }
+            #[cfg(feature = "with-mesh-leveling")]
+            {
+                let (enabled, fade) = hwa::controllers::motion_control::bed_mesh::with(|m| (m.is_enabled(), m.fade_height()));
+                self.write(channel, m503_section(detailed,
+                    "Auto Bed Leveling:",
+                    format_args!("M420 S{} Z{:?}", enabled as u8, fade.rdp(2)),
                 ).as_str()).await;
             }
             #[cfg(feature = "with-trinamic")]
@@ -1466,6 +1870,21 @@ impl GCodeProcessor {
                 ),
             ).as_str()).await;
         }
+        // The hot-ends of the other extruders: `M301 E<n> ...`, as Marlin
+        #[cfg(all(feature = "with-hot-end", multi_extruder))]
+        for (i, h) in self.extra_hot_ends.iter().enumerate() {
+            let (kp, ki, kd) = h.lock().await.get_pid();
+            self.write(channel, m503_section(false,
+                "",
+                format_args!(
+                    "M301 E{} P{:?} I{:?} D{:?}",
+                    i + 1,
+                    math::Real::from_f32(kp).rdp(2),
+                    math::Real::from_f32(ki).rdp(3),
+                    math::Real::from_f32(kd).rdp(2)
+                ),
+            ).as_str()).await;
+        }
         #[cfg(feature = "with-hot-bed")]
         {
             let (kp, ki, kd) = self.hot_bed.lock().await.get_pid();
@@ -1473,6 +1892,19 @@ impl GCodeProcessor {
                 "Bed PID settings:",
                 format_args!(
                     "M304 P{:?} I{:?} D{:?}",
+                    math::Real::from_f32(kp).rdp(2),
+                    math::Real::from_f32(ki).rdp(3),
+                    math::Real::from_f32(kd).rdp(2)
+                ),
+            ).as_str()).await;
+        }
+        #[cfg(feature = "with-chamber")]
+        {
+            let (kp, ki, kd) = self.chamber.lock().await.get_pid();
+            self.write(channel, m503_section(detailed,
+                "Chamber PID settings:",
+                format_args!(
+                    "M309 P{:?} I{:?} D{:?}",
                     math::Real::from_f32(kp).rdp(2),
                     math::Real::from_f32(ki).rdp(3),
                     math::Real::from_f32(kd).rdp(2)
@@ -1501,7 +1933,7 @@ impl GCodeProcessor {
     ) -> CodeExecutionResult {
         self.refuse_when_halted(channel, &gc.value).await?;
         // Dry run (M37): temperatures are ignored (as in Marlin)
-        #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+        #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
         if Self::is_temperature_command(&gc.value)
             && self.event_bus.has_flags(EventFlags::DRY_RUN).await
         {
@@ -1543,7 +1975,7 @@ impl GCodeProcessor {
                 .plan(channel, &gc, _blocking, &self.event_bus)
                 .await?),
 
-            #[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
+            #[cfg(feature = "with-firmware-retraction")]
             GCodeValue::G10 | GCodeValue::G11 => {
                 self.require_motion_ready(channel).await?;
                 Ok(self
@@ -1551,7 +1983,8 @@ impl GCodeProcessor {
                     .plan(channel, &gc, _blocking, &self.event_bus)
                     .await?)
             }
-            #[cfg(all(feature = "with-motion", not(feature = "with-e-axis")))]
+            // Without the firmware retraction (or an extruder): accepted, nothing to do
+            #[cfg(all(feature = "with-motion", not(feature = "with-firmware-retraction")))]
             GCodeValue::G10 | GCodeValue::G11 => Ok(CodeExecutionSuccess::OK),
             // The plane of the arcs (modal): read when an arc is planned. The arcs and moves already
             // queued keep theirs
@@ -1577,8 +2010,10 @@ impl GCodeProcessor {
             }
             #[cfg(feature = "with-motion")]
             GCodeValue::G21 => Ok(CodeExecutionSuccess::OK),
-            #[cfg(feature = "with-motion")]
+            #[cfg(all(feature = "with-motion", not(feature = "with-mesh-leveling")))]
             GCodeValue::G29 => Ok(CodeExecutionSuccess::OK),
+            #[cfg(feature = "with-mesh-leveling")]
+            GCodeValue::G29 => self.probe_mesh(channel, gc.order_num, gc.line_tag).await,
             #[cfg(feature = "with-motion")]
             GCodeValue::G29_1 => Ok(CodeExecutionSuccess::OK),
             #[cfg(feature = "with-motion")]
@@ -1749,6 +2184,8 @@ impl GCodeProcessor {
                 .motion_planner
                 .plan(channel, &gc, _blocking, &self.event_bus)
                 .await?),
+            #[cfg(feature = "with-e-axis")]
+            GCodeValue::T(tool) => self.select_extruder(channel, *tool).await,
             // The rest: out of this future (see `execute_heaters`)
             _ => self.execute_heaters(channel, gc, _blocking).await,
         };
@@ -1758,7 +2195,7 @@ impl GCodeProcessor {
     /// M104/M140 (`wait` false: sets the target) and M109/M190 (`wait` true: `R` waits for heating
     /// and cooling, `S` only for heating, none for the current target). One code for both heaters:
     /// compiled once when they are of the same type (most boards)
-    #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+    #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     async fn set_heater_target<HA, HP>(
@@ -1810,9 +2247,29 @@ impl GCodeProcessor {
         }
     }
 
+    /// The response of `M303` once its autotune started (`result`): deferred (the `ok` comes at
+    /// its end) or at once, or its failure, reported as Marlin does
+    #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
+    async fn autotune_started(
+        &self,
+        channel: CommChannel,
+        deferred: bool,
+        result: Result<(), (hwa::controllers::HeaterError, f32)>,
+    ) -> CodeExecutionResult {
+        match result {
+            Ok(()) if deferred => Ok(CodeExecutionSuccess::DEFERRED(EventStatus::containing(EventFlags::NOTHING))),
+            Ok(()) => Ok(CodeExecutionSuccess::OK),
+            Err((hwa::controllers::HeaterError::TargetTooHigh, _)) => {
+                self.write(channel, "PID Autotune failed! Temperature too high\n").await;
+                Err(CodeExecutionFailure::ERR)
+            }
+            Err((e, max)) => Err(self.report_heater_error(channel, e, max).await),
+        }
+    }
+
     /// M303: starts the autotune of a heater and, unless deferred, waits (a print job) for its end.
     /// The error comes with the maximum target of the heater
-    #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+    #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
     #[inline(never)]
     async fn run_autotune<HA, HP>(
         &self,
@@ -1848,7 +2305,7 @@ impl GCodeProcessor {
 
     /// M802 of a heater: `echo:M802 T R:98765.43 C:24.90 R25:100000.00 beta:3950.00
     /// pullup:4700.00`, what the ADC measures and the model that turns it into a temperature
-    #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+    #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
     #[inline(never)]
     async fn report_thermistor<HA, HP>(
         &self,
@@ -1893,12 +2350,29 @@ impl GCodeProcessor {
             // Set the hot-end temperature: an immediate command
             #[cfg(feature = "with-hot-end")]
             GCodeValue::M104(s) => {
+                // `T`: the hot-end of that extruder (with more than one)
+                #[cfg(multi_extruder)]
+                {
+                    let index = self.extruder_word(channel, s.t, active_extruder()).await?;
+                    if let Some(h) = self.extra_hot_end(index) {
+                        let (action, reached) = (DeferAction::ExtraHotEndTemperature(index as u8), EventFlags::hot_end_temp_ok(index));
+                        return self.set_heater_target(h, channel, action, reached, s.s, None, gc.order_num, false).await;
+                    }
+                }
                 self.set_heater_target(&self.hot_end, channel, DeferAction::HotEndTemperature, EventFlags::HOT_END_TEMP_OK, s.s, None, gc.order_num, false)
                     .await
             }
             // Wait for the hot-end temperature: mostly deferred
             #[cfg(feature = "with-hot-end")]
             GCodeValue::M109(s) => {
+                #[cfg(multi_extruder)]
+                {
+                    let index = self.extruder_word(channel, s.t, active_extruder()).await?;
+                    if let Some(h) = self.extra_hot_end(index) {
+                        let (action, reached) = (DeferAction::ExtraHotEndTemperature(index as u8), EventFlags::hot_end_temp_ok(index));
+                        return self.set_heater_target(h, channel, action, reached, s.s, s.r, gc.order_num, true).await;
+                    }
+                }
                 self.set_heater_target(&self.hot_end, channel, DeferAction::HotEndTemperature, EventFlags::HOT_END_TEMP_OK, s.s, s.r, gc.order_num, true)
                     .await
             }
@@ -1914,9 +2388,33 @@ impl GCodeProcessor {
                 self.set_heater_target(&self.hot_bed, channel, DeferAction::HotBedTemperature, EventFlags::HOT_BED_TEMP_OK, s.s, s.r, gc.order_num, true)
                     .await
             }
+            // Set the chamber temperature: an immediate command
+            #[cfg(feature = "with-chamber")]
+            GCodeValue::M141(s) => {
+                self.set_heater_target(&self.chamber, channel, DeferAction::ChamberTemperature, EventFlags::CHAMBER_TEMP_OK, s.s, None, gc.order_num, false)
+                    .await
+            }
+            // Wait for the chamber temperature: normally deferred
+            #[cfg(feature = "with-chamber")]
+            GCodeValue::M191(s) => {
+                self.set_heater_target(&self.chamber, channel, DeferAction::ChamberTemperature, EventFlags::CHAMBER_TEMP_OK, s.s, s.r, gc.order_num, true)
+                    .await
+            }
+            #[cfg(feature = "with-chamber")]
+            GCodeValue::M309(pid) => {
+                let f = |v: Option<math::Real>| v.map(|x| x.to_f64() as f32);
+                self.chamber.lock().await.set_pid(f(pid.p), f(pid.i), f(pid.d));
+                Ok(CodeExecutionSuccess::OK)
+            }
             #[cfg(feature = "with-hot-end")]
             GCodeValue::M301(pid) => {
                 let f = |v: Option<math::Real>| v.map(|x| x.to_f64() as f32);
+                // `E`: the hot-end of that extruder (with more than one; the first without it)
+                #[cfg(multi_extruder)]
+                if let Some(h) = self.extra_hot_end(self.extruder_word(channel, pid.e, 0).await?) {
+                    h.lock().await.set_pid(f(pid.p), f(pid.i), f(pid.d));
+                    return Ok(CodeExecutionSuccess::OK);
+                }
                 self.hot_end.lock().await.set_pid(f(pid.p), f(pid.i), f(pid.d));
                 Ok(CodeExecutionSuccess::OK)
             }
@@ -1957,7 +2455,7 @@ impl GCodeProcessor {
             // PID autotune (see `heater_controller::autotune`), reported as Marlin does. It runs in
             // the temperature control loop: a host gets the response (`ok`) once it ends, and can
             // go on polling the temperatures meanwhile. A print job waits for it
-            #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+            #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
             GCodeValue::M303(p) => {
                 self.require_power().await?;
                 let heater = p.e.and_then(|v| v.to_i32()).unwrap_or(0);
@@ -1971,7 +2469,21 @@ impl GCodeProcessor {
                     deferred: !_blocking && !matches!(channel, CommChannel::Internal | CommChannel::Sink),
                 };
                 let target = |default: f32| p.s.map_or(default, |v| v.to_f64() as f32);
+                // The hot-ends of the other extruders (`E1`... with more than one), as the first
+                #[cfg(all(feature = "with-hot-end", multi_extruder))]
+                if let Some(h) = usize::try_from(heater).ok().and_then(|i| self.extra_hot_end(i)) {
+                    request.target = target(150.0);
+                    let result = self.run_autotune(h, channel, request).await;
+                    return self.autotune_started(channel, request.deferred, result).await;
+                }
                 let result = match heater {
+                    // The chamber, as Marlin (`H_CHAMBER`): slow, no overshoot
+                    #[cfg(feature = "with-chamber")]
+                    -2 => {
+                        request.target = target(50.0);
+                        request.rule = hwa::controllers::TuningRule::NoOvershoot;
+                        self.run_autotune(&self.chamber, channel, request).await
+                    }
                     #[cfg(feature = "with-hot-bed")]
                     -1 => {
                         request.target = target(70.0);
@@ -1983,29 +2495,22 @@ impl GCodeProcessor {
                         request.target = target(150.0);
                         self.run_autotune(&self.hot_end, channel, request).await
                     }
+
                     _ => {
                         self.write(channel, "PID Autotune failed! Bad heater id\n").await;
                         return Err(CodeExecutionFailure::ERR);
                     }
                 };
-                match result {
-                    Ok(()) if request.deferred => Ok(CodeExecutionSuccess::DEFERRED(EventStatus::containing(
-                        EventFlags::NOTHING,
-                    ))),
-                    Ok(()) => Ok(CodeExecutionSuccess::OK),
-                    Err((hwa::controllers::HeaterError::TargetTooHigh, _)) => {
-                        self.write(channel, "PID Autotune failed! Temperature too high\n").await;
-                        Err(CodeExecutionFailure::ERR)
-                    }
-                    Err((e, max)) => Err(self.report_heater_error(channel, e, max).await),
-                }
+                self.autotune_started(channel, request.deferred, result).await
             }
-            #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+            #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
             GCodeValue::M802 => {
                 #[cfg(feature = "with-hot-end")]
                 self.report_thermistor(&self.hot_end, channel, "T").await;
                 #[cfg(feature = "with-hot-bed")]
                 self.report_thermistor(&self.hot_bed, channel, "B").await;
+                #[cfg(feature = "with-chamber")]
+                self.report_thermistor(&self.chamber, channel, "C").await;
                 Ok(CodeExecutionSuccess::OK)
             }
             _ => self.execute_machine(channel, gc, _blocking).await,
@@ -2246,8 +2751,14 @@ impl GCodeProcessor {
             GCodeValue::M999 => {
                 #[cfg(feature = "with-hot-end")]
                 self.hot_end.lock().await.clear_fault();
+                #[cfg(all(feature = "with-hot-end", multi_extruder))]
+                for h in self.extra_hot_ends.iter() {
+                    h.lock().await.clear_fault();
+                }
                 #[cfg(feature = "with-hot-bed")]
                 self.hot_bed.lock().await.clear_fault();
+                #[cfg(feature = "with-chamber")]
+                self.chamber.lock().await.clear_fault();
                 self.event_bus
                     .publish_event(EventStatus::not_containing(EventFlags::SYS_ALARM))
                     .await;
@@ -2383,7 +2894,7 @@ impl GCodeProcessor {
                 self.shift_logical_position(gc.order_num, &delta).await;
                 Ok(CodeExecutionSuccess::OK)
             }
-            #[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
+            #[cfg(feature = "with-firmware-retraction")]
             GCodeValue::M207(p) => {
                 let cfg = self.motion_planner.motion_config();
                 let mut r = cfg.get_retraction();
@@ -2399,7 +2910,7 @@ impl GCodeProcessor {
                 cfg.set_retraction(r);
                 Ok(CodeExecutionSuccess::OK)
             }
-            #[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
+            #[cfg(feature = "with-firmware-retraction")]
             GCodeValue::M208(p) => {
                 let cfg = self.motion_planner.motion_config();
                 let mut r = cfg.get_retraction();
@@ -2446,10 +2957,20 @@ impl GCodeProcessor {
                 // Restore the default settings
                 #[cfg(feature = "with-motion")]
                 self.motion_planner.motion_config().apply_defaults();
+                // No mesh (as Marlin's reset of the bed leveling): the motors stay, the logical Z
+                // follows
+                #[cfg(feature = "with-mesh-leveling")]
+                self.change_mesh(gc.order_num, |m| m.reset()).await;
                 #[cfg(feature = "with-hot-end")]
                 self.hot_end.lock().await.reset_pid();
+                #[cfg(all(feature = "with-hot-end", multi_extruder))]
+                for h in self.extra_hot_ends.iter() {
+                    h.lock().await.reset_pid();
+                }
                 #[cfg(feature = "with-hot-bed")]
                 self.hot_bed.lock().await.reset_pid();
+                #[cfg(feature = "with-chamber")]
+                self.chamber.lock().await.reset_pid();
                 #[cfg(all(feature = "with-hot-end", feature = "with-e-axis"))]
                 {
                     COLD_EXTRUSION_MIN_TEMP.store(
@@ -2538,6 +3059,32 @@ impl GCodeProcessor {
                 }
                 cfg.set_input_shaping(shapers);
                 Ok(CodeExecutionSuccess::OK)
+            }
+            // Bed leveling: `Z` the fade height (0: no fade), `S1`/`S0` applies the mesh or not (a
+            // mesh is needed: G29), `V` reports the mesh. The state is reported always (Marlin)
+            #[cfg(feature = "with-mesh-leveling")]
+            GCodeValue::M420(p) => {
+                let mut result = Ok(CodeExecutionSuccess::OK);
+                if let Some(z) = p.z {
+                    match z.is_positive() {
+                        true => {
+                            self.change_mesh(gc.order_num, |m| m.set_fade_height(Some(z))).await;
+                        }
+                        false => {
+                            self.write(channel, "echo:?Z value out of range.\n").await;
+                            result = Err(CodeExecutionFailure::ERR);
+                        }
+                    }
+                }
+                if let Some(s) = p.s {
+                    let on = !s.is_zero();
+                    if !self.change_mesh(gc.order_num, |m| m.set_enabled(on)).await {
+                        self.write(channel, "echo:?Bed leveling needs a mesh: probe it (G29)\n").await;
+                        result = Err(CodeExecutionFailure::ERR);
+                    }
+                }
+                self.report_leveling(channel, p.v.is_some()).await;
+                result
             }
             // Pressure advance (Marlin's linear advance): `K` sets the factor (seconds, 0 disables
             // it, 0 to 10 as Marlin). Without `K`, it is reported
@@ -2967,6 +3514,17 @@ impl GCodeProcessor {
             GCodeValue::M801 => {
                 #[cfg(not(feature = "mcu-bench"))]
                 self.write(channel, "echo:M801: build with the mcu-bench feature\n").await;
+                // The timing of this build first: what the window figures are measured against
+                #[cfg(feature = "mcu-bench")]
+                self.write_line(
+                    channel,
+                    LineBuf::<96>::from_fmt(format_args!(
+                        "echo:M801 step clock: {} Hz\necho:M801 sampling: {} Hz\n",
+                        Contract::STEP_PLANNER_CLOCK_FREQUENCY,
+                        Contract::MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY
+                    )),
+                )
+                .await;
                 #[cfg(feature = "mcu-bench")]
                 for (name, value, unit) in crate::motion::mcu_bench::run().await.iter() {
                     if !name.is_empty() {
@@ -3040,7 +3598,7 @@ const FIXED2_LEN: usize = 10;
 /// "-2147483648"
 const I32_LEN: usize = 11;
 
-/// `M105`: "ok" + hot-end + hot-bed + "\n". Per heater: " T:" + " /" + " T@:"
+/// `M105`: "ok" + hot-end + hot-bed (+ chamber) + "\n". Per heater: " T:" + " /" + " T@:"
 /// (+ " TZ:" without marlin-compat) and their numbers
 pub(crate) const M105_CAPACITY: usize = {
     let heater = if cfg!(feature = "marlin-compat") {
@@ -3048,8 +3606,16 @@ pub(crate) const M105_CAPACITY: usize = {
     } else {
         3 + 2 + 4 + 4 + 4 * FIXED2_LEN
     };
-    2 + 2 * heater + 1
+    let heaters = if cfg!(feature = "with-chamber") { 3 } else { 2 };
+    2 + heaters * heater + M105_EXTRA_HOT_ENDS + 1
 };
+
+/// With more than one extruder, `M105` reports every hot-end: " T<n>:" + " /" + " @<n>:" and their
+/// numbers
+#[cfg(all(feature = "with-hot-end", feature = "with-e-axis", multi_extruder))]
+const M105_EXTRA_HOT_ENDS: usize = hwa::NUM_EXTRUDERS * (4 + 2 + 4 + 3 * FIXED2_LEN);
+#[cfg(not(all(feature = "with-hot-end", feature = "with-e-axis", multi_extruder)))]
+const M105_EXTRA_HOT_ENDS: usize = 0;
 
 /// `M27`: "SD printing byte " + position + "/" + size + "\n" (u32 numbers: 10 digits)
 #[cfg(feature = "with-print-job")]
@@ -3066,7 +3632,8 @@ const M115_CAPABILITIES: &[(&str, bool)] = &[
     // Host protocol
     ("SERIAL_XON_XOFF", false),
     ("BINARY_FILE_TRANSFER", false),
-    // M112/M410 are processed in order: no out-of-band emergency parser
+    // M112/M410 act at once only while the probing (G29, G30) runs, otherwise in order (the waits
+    // are deferred: read meanwhile); no M108: not Marlin's emergency parser
     ("EMERGENCY_PARSER", false),
     ("HOST_ACTION_COMMANDS", false),
     ("PROMPT_SUPPORT", false),
@@ -3081,9 +3648,9 @@ const M115_CAPABILITIES: &[(&str, bool)] = &[
     ("PROGRESS", cfg!(feature = "with-print-job")),
     ("BUILD_PERCENT", cfg!(feature = "with-print-job")),
     ("PRINT_JOB", cfg!(feature = "with-print-job")),
-    // G29 is accepted without effect
-    ("AUTOLEVEL", false),
-    ("LEVELING_DATA", false),
+    // G29 probes the bed mesh, M420 V reports it (with-mesh-leveling)
+    ("AUTOLEVEL", cfg!(feature = "with-mesh-leveling")),
+    ("LEVELING_DATA", cfg!(feature = "with-mesh-leveling")),
     ("RUNOUT", false),
     // G30 single probe (also M280/M401/M402 and G31/G32)
     ("Z_PROBE", cfg!(all(feature = "with-probe", feature = "with-z-axis"))),
@@ -3105,7 +3672,7 @@ const M115_CAPABILITIES: &[(&str, bool)] = &[
     // Heater safeguards (thermal runaway, heating failed, MINTEMP/MAXTEMP)
     (
         "THERMAL_PROTECTION",
-        cfg!(any(feature = "with-hot-end", feature = "with-hot-bed")),
+        cfg!(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber")),
     ),
     // G80 is accepted only
     ("MOTION_MODES", false),
@@ -3147,7 +3714,7 @@ const G30_REPORT_CAPACITY: usize = 7 + FIXED2_LEN + 4 + FIXED2_LEN + 4 + FIXED2_
 const FIRMWARE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// `M802`: "echo:M802 T" + five " key:" + fixed2 numbers (up to 10 digits each) + "\n"
-#[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+#[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
 const M802_CAPACITY: usize = 12 + 5 * (8 + 14) + 1;
 
 /// `M114`: per enabled axis (E included) " X:" + position and " X:" + step count, plus

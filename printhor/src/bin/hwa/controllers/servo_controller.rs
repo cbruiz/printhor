@@ -75,6 +75,18 @@ pub trait ProbeTrait {
 /// Time for a BLTouch to decode a command before the next one (several 20 ms servo periods)
 const BLTOUCH_COMMAND_SETTLE_US: u64 = 200_000;
 
+/// Set when the probe was commanded (deployed, stowed, its alarm released...) with the motors still
+/// moving (steps queued): the probe is deployed once the head stands still, ready to descend
+#[cfg(all(test, feature = "with-motion"))]
+static DEPLOYED_WHILE_MOVING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether the probe was commanded with the motors moving since the last call (see
+/// [DEPLOYED_WHILE_MOVING])
+#[cfg(all(test, feature = "with-motion"))]
+pub fn take_deployed_while_moving() -> bool {
+    DEPLOYED_WHILE_MOVING.swap(false, core::sync::atomic::Ordering::Relaxed)
+}
+
 /// The `GenericServoController` structure is responsible for managing a servo motor
 /// using an interrupt-controlled PWM (Pulse Width Modulation) channel.
 /// It provides methods to control the angle of the servo and implements the `ProbeTrait` for additional probe-related actions.
@@ -112,6 +124,10 @@ where
     }
 
     pub async fn set_angle(&mut self, angle: u16, sleep_us: u64) {
+        #[cfg(all(test, feature = "with-motion"))]
+        if hwa::controllers::motion_control::STEP_DRIVER.is_busy() {
+            DEPLOYED_WHILE_MOVING.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
         {
             let max_duty = self.servo.apply(|servo| servo.get_max_duty());
             // 100% duty period width (uS)

@@ -8,7 +8,7 @@ pub mod settings_store;
 pub use gcode_parser::{GCodeLineParser, GCodeLineParserError, ParseFailure};
 pub use gcode_processor::GCodeProcessor;
 pub use gcode_processor::LineBuf;
-#[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+#[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
 pub(crate) use gcode_processor::M105_CAPACITY;
 #[cfg(feature = "with-fan-extra-1")]
 pub use gcode_processor::{fan_extra1_power, FAN_EXTRA1_AUTO_POWER, FAN_EXTRA1_MANUAL_POWER};
@@ -153,6 +153,35 @@ gcode_args!(
 );
 
 gcode_args!(
+    /// M109 with more than one extruder: [SR] and `T`=extruder (the active one without it)
+    SRT { s, r, t }
+);
+
+gcode_args!(
+    /// M301 with more than one extruder: [PID] and `E`=extruder (0 without it)
+    EPID { e, p, i, d }
+);
+
+cfg_if::cfg_if! {
+    if #[cfg(multi_extruder)] {
+        /// The words of M104: `S`, and `T` (the extruder) with more than one
+        pub type HotEndS = ST;
+        /// The words of M109: `S` and `R`, and `T` (the extruder) with more than one
+        pub type HotEndSR = SRT;
+        /// The words of M301: the PID constants, and `E` (the extruder) with more than one
+        pub type HotEndPID = EPID;
+    }
+    else {
+        /// The words of M104: `S`, and `T` (the extruder) with more than one
+        pub type HotEndS = S;
+        /// The words of M109: `S` and `R`, and `T` (the extruder) with more than one
+        pub type HotEndSR = SR;
+        /// The words of M301: the PID constants, and `E` (the extruder) with more than one
+        pub type HotEndPID = PID;
+    }
+}
+
+gcode_args!(
     /// `P` and `R` words. Used by M73 (P=progress percentage, R=remaining minutes)
     PR { p, r }
 );
@@ -163,7 +192,7 @@ gcode_args!(
 );
 
 gcode_args!(
-    /// M303 PID autotune: `E`=heater index (-1 = bed), `S`=target temperature, `C`=cycles,
+    /// M303 PID autotune: `E`=heater index (-1 = bed, -2 = chamber), `S`=target temperature, `C`=cycles,
     /// `U`=use (apply) the result (a flag: `U` alone is `U1`)
     ESC { e, s, c, u }
 );
@@ -177,6 +206,12 @@ gcode_args!(
 gcode_args!(
     /// M207/M208 firmware retraction: `S`=length, `F`=feed rate (world units/min), `Z`=z-hop
     SFZ { s, f, z }
+);
+
+gcode_args!(
+    /// M420 bed leveling: `S`=apply the mesh (1) or not (0), `V`=report the mesh (a flag, also with
+    /// a value), `Z`=fade height (world units, 0: no fade)
+    SVZ { s, v, z }
 );
 
 gcode_args!(
@@ -1020,9 +1055,9 @@ pub enum GCodeValue {
     /// Show memory usage
     M100,
 
-    /// Set HotEnd Temperature
+    /// Set HotEnd Temperature (`T`: the extruder, with more than one)
     #[cfg(feature = "with-hot-end")]
-    M104(S),
+    M104(HotEndS),
 
     /// Get HotEnd and/or HotBed Temperature
     M105,
@@ -1036,9 +1071,9 @@ pub enum GCodeValue {
     #[cfg(any(feature = "with-fan-layer", feature = "with-fan-extra-1"))]
     M107,
 
-    /// Wait for hotEnd temp
+    /// Wait for hotEnd temp (`T`: the extruder, with more than one)
     #[cfg(feature = "with-hot-end")]
-    M109(SR),
+    M109(HotEndSR),
 
     M110(N), // Settings
 
@@ -1093,6 +1128,18 @@ pub enum GCodeValue {
     #[cfg(feature = "with-hot-bed")]
     M190(SR),
 
+    /// Set the chamber temperature
+    #[cfg(feature = "with-chamber")]
+    M141(S),
+
+    /// Wait for the chamber temperature
+    #[cfg(feature = "with-chamber")]
+    M191(SR),
+
+    /// Set the chamber PID constants
+    #[cfg(feature = "with-chamber")]
+    M309(PID),
+
     /// Volumetric extrusion (filament diameter, enable, flow limit)
     #[cfg(all(feature = "with-motion", feature = "with-volumetric-extrusion"))]
     M200(DSLT),
@@ -1124,11 +1171,11 @@ pub enum GCodeValue {
     M206(EXYZ),
 
     /// Set firmware retraction (S=length, F=feed rate, Z=z-hop)
-    #[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
+    #[cfg(feature = "with-firmware-retraction")]
     M207(SFZ),
 
     /// Set firmware recover (S=extra length, F=feed rate)
-    #[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
+    #[cfg(feature = "with-firmware-retraction")]
     M208(SFZ),
 
     M209,
@@ -1152,16 +1199,16 @@ pub enum GCodeValue {
     #[cfg(feature = "with-motion")]
     M290, // Babystepping
 
-    /// Set hot-end PID constants
+    /// Set hot-end PID constants (`E`: the extruder, with more than one)
     #[cfg(feature = "with-hot-end")]
-    M301(PID),
+    M301(HotEndPID),
 
     /// Cold extrusion (S=min temperature, P1=allow cold extrusion)
     #[cfg(all(feature = "with-hot-end", feature = "with-e-axis"))]
     M302(SP),
 
     /// PID autotune
-    #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+    #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
     M303(ESC),
 
     /// Set hot-bed PID constants
@@ -1177,6 +1224,11 @@ pub enum GCodeValue {
     /// Wait for moves and finish
     #[cfg(feature = "with-motion")]
     M400,
+
+    /// Select the extruder (`T<n>`, 0 to `NUM_EXTRUDERS` - 1): its E motor extrudes from now on,
+    /// once the queued moves end. With one extruder, `T0` only
+    #[cfg(feature = "with-e-axis")]
+    T(u8),
 
     M404,
 
@@ -1224,7 +1276,7 @@ pub enum GCodeValue {
     /// Thermistor readings (diagnostic): per heater, the resistance the ADC measures (Ohms), the
     /// temperature it gives, and the model (nominal resistance at 25 °C, beta, pull-up). An open
     /// thermistor reads a huge resistance, a short one close to 0
-    #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+    #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
     M802,
 
     M504,
@@ -1275,6 +1327,10 @@ pub enum GCodeValue {
     #[cfg(feature = "with-motion")]
     #[strum(serialize = "M862.3")]
     M862_3,
+
+    /// Bed leveling: apply the mesh or not (`S`), its fade height (`Z`), report it (`V`)
+    #[cfg(feature = "with-mesh-leveling")]
+    M420(SVZ),
 
     /// Set Lineal Advance Factor (accepted, without effect: see the `with-pressure-advance`
     /// feature)

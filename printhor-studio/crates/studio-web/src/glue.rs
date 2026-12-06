@@ -349,7 +349,7 @@ pub async fn serial_command(text: &str, timeout_ms: u32) -> Result<Vec<String>, 
     Ok(js_sys::Array::from(&lines).iter().filter_map(|l| l.as_string()).collect())
 }
 
-/// Waits `ms` milliseconds (the polls of Verify and calibrate)
+/// Waits `ms` milliseconds (the polls of Verify and adjust)
 pub async fn sleep(ms: i32) {
     let promise = js_sys::Promise::new(&mut |resolve, _| {
         if let Some(window) = web_sys::window() {

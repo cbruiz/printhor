@@ -8,6 +8,7 @@ use leptos::task::spawn_local;
 use std::sync::Arc;
 use studio_core::catalog::FlashMethod;
 use studio_core::flash::{BrowserAction, method_label, plan, write_notes};
+use studio_core::helper::ProbeStep;
 use studio_core::image::{FileKind, Firmware, detect};
 use studio_core::validate::{Severity, check_image_size, flash_bank_issue};
 use wasm_bindgen::JsCast;
@@ -43,10 +44,11 @@ pub fn FlashPage() -> impl IntoView {
         let firmware = match detect(&file.bytes) {
             FileKind::Elf => Firmware::from_elf(&file.bytes),
             // A BIN image (a prebuilt firmware): at the application base of the board, its static
-            // RAM as its build description tells it
+            // RAM and the end of its code as its build description tells them
             FileKind::Bin => {
-                let static_ram = studio.prebuilt.with(|p| p.as_ref().filter(|p| p.file_name == file.name).and_then(|p| p.static_ram));
-                Firmware::from_bin(&file.bytes, &board.memory, static_ram)
+                let told = studio.prebuilt.with(|p| p.as_ref().filter(|p| p.file_name == file.name).map(|p| (p.static_ram, p.code)));
+                let (static_ram, code) = told.unwrap_or_default();
+                Firmware::from_bin(&file.bytes, &board.memory, static_ram).map(|fw| fw.with_code_size(&board.memory, code))
             }
             FileKind::Uf2 => {
                 return Some(view! {
@@ -64,8 +66,9 @@ pub fn FlashPage() -> impl IntoView {
                 let report = fw.size_report(&board.memory);
                 let size = check_image_size(&board, report.flash_bytes as usize);
                 let ok = size.severity != Severity::Error;
-                // STM32G0B1: past the first flash bank the prefetch fails across banks
-                let bank = flash_bank_issue(&board, u64::from(report.flash_bytes)).map(|issue| view! { <Issues issues=vec![issue] /> });
+                // STM32G0B1: code past the first flash bank, where the prefetch fails across banks
+                let bank = flash_bank_issue(&board, u64::from(report.flash_bytes), report.code_bytes.map(u64::from))
+                    .map(|issue| view! { <Issues issues=vec![issue] /> });
                 let methods = board
                     .flash
                     .iter()
@@ -334,6 +337,38 @@ fn MethodCard(index: usize, method: FlashMethod, firmware: Firmware) -> impl Int
                     let health = helper.health().filter(|_| is_probe)?;
                     let board = probe_board.clone();
                     let busy = move || helper.probe_busy.get();
+                    // While it flashes: the steps (done, the current one with its share done) and the time
+                    let progress = move || {
+                        let progress = helper.probe_progress.get().filter(|_| busy())?;
+                        let current = progress.step?;
+                        let mut steps = vec![ProbeStep::Connecting, ProbeStep::Erasing, ProbeStep::Programming, ProbeStep::Verifying, ProbeStep::Restarting];
+                        if current == ProbeStep::Reading {
+                            steps.insert(1, ProbeStep::Reading);
+                        }
+                        let items = steps
+                            .into_iter()
+                            .map(|step| {
+                                let (class, mark) = match step.cmp(&current) {
+                                    std::cmp::Ordering::Less => ("done", "\u{2714} "),
+                                    std::cmp::Ordering::Equal => ("current", "\u{25b6} "),
+                                    std::cmp::Ordering::Greater => ("pending", ""),
+                                };
+                                let percent = (step == current).then_some(progress.percent).flatten().map(|p| format!(" {p} %"));
+                                view! { <li class=class>{mark}{probe_step_label(step)}{percent}</li> }
+                            })
+                            .collect_view();
+                        let seconds = progress.elapsed_ms / 1000;
+                        Some(view! {
+                            <div class="probe-progress" id="probe-rs-progress">
+                                <ol class="probe-steps small">{items}</ol>
+                                {match progress.percent {
+                                    Some(p) => view! { <progress max="100" value=p.to_string()></progress> }.into_any(),
+                                    None => view! { <progress></progress> }.into_any(),
+                                }}
+                                <p class="small muted">{t!("{step} \u{b7} {seconds} s", step = probe_step_label(current), seconds = seconds)}</p>
+                            </div>
+                        })
+                    };
                     let log = move || {
                         helper.probe_run.get().map(|run| {
                             let lines = run.log.iter().map(|l| view! { <div>{l.clone()}</div> }).collect_view();
@@ -379,6 +414,7 @@ fn MethodCard(index: usize, method: FlashMethod, firmware: Firmware) -> impl Int
                                     {move || if busy() { t!("Flashing\u{2026}") } else { t!("Flash with the debug probe (helper)") }}
                                 </button>
                             </div>
+                            {progress}
                             {log}
                         </div>
                     })
@@ -453,5 +489,17 @@ pub fn SdImagePicker() -> impl IntoView {
                 </div>
             }
         })
+    }
+}
+
+/// What a step of the flashing through a debug probe does
+fn probe_step_label(step: ProbeStep) -> String {
+    match step {
+        ProbeStep::Connecting => t!("Connecting to the probe and the chip"),
+        ProbeStep::Reading => t!("Reading the flash to keep"),
+        ProbeStep::Erasing => t!("Erasing"),
+        ProbeStep::Programming => t!("Programming"),
+        ProbeStep::Verifying => t!("Verifying"),
+        ProbeStep::Restarting => t!("Restarting the board"),
     }
 }

@@ -10,7 +10,7 @@ pub mod test_hooks {
     /// Fault injection on the simulated Trinamic drivers (see `MockedTrinamicUart`)
     #[cfg(feature = "with-trinamic")]
     pub use crate::board::mocked_peripherals::{
-        trinamic_clear_injections, trinamic_inject_reset, trinamic_resets_cleared, trinamic_run_current,
+        trinamic_clear_injections, trinamic_extruder_run_current, trinamic_inject_reset, trinamic_resets_cleared, trinamic_run_current,
         trinamic_set_fault, trinamic_set_mute,
     };
     use crate::board::mocked_peripherals::{SERIAL_PIPE, SERIAL_PORT_1_CAPTURE};

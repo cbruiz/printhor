@@ -65,6 +65,7 @@ pub fn validate(catalog: &Catalog, spec: &BuildSpec) -> Vec<Issue> {
     };
     let mut issues = Vec::new();
     check_features(&resolved, &mut issues);
+    check_extruders(&resolved, &mut issues);
     check_overrides(&resolved, &mut issues);
     check_motion(&resolved, &mut issues);
     issues.sort_by_key(|i| i.severity);
@@ -279,6 +280,44 @@ fn check_overrides(r: &ResolvedSpec, issues: &mut Vec<Issue>) {
     }
 }
 
+/// The extruders (`NUM_EXTRUDERS`): at most the ones the board drives, and the extra ones take the
+/// outputs of other features (the firmware build would stop on them)
+fn check_extruders(r: &ResolvedSpec, issues: &mut Vec<Issue>) {
+    let extruders = r.extruders();
+    if extruders <= 1 {
+        return;
+    }
+    let max = r.board.max_extruders;
+    if extruders > max as usize {
+        issues.push(
+            Issue::new(
+                Severity::Error,
+                "extruders",
+                crate::t!("{n} extruders: this board drives {max} at most", n = extruders, max = max),
+            )
+            .param("NUM_EXTRUDERS"),
+        );
+        return;
+    }
+    for (feature, reason) in &r.board.extruder_conflicts {
+        if r.has_feature(feature) {
+            issues.push(
+                Issue::new(
+                    Severity::Error,
+                    "extruder-conflict",
+                    crate::t!(
+                        "`{feature}` and a second extruder exclude each other on this board: {reason}",
+                        feature = feature,
+                        reason = crate::i18n::tr(reason)
+                    ),
+                )
+                .param("NUM_EXTRUDERS")
+                .feature(feature),
+            );
+        }
+    }
+}
+
 fn check_motion(r: &ResolvedSpec, issues: &mut Vec<Issue>) {
     if !r.has_feature("with-motion") {
         return;
@@ -370,32 +409,52 @@ fn check_motion(r: &ResolvedSpec, issues: &mut Vec<Issue>) {
 pub const STM32G0B1_ERRATA_URL: &str =
     "https://www.st.com/resource/en/errata_sheet/es0548-stm32g0b1xbxcxe-device-errata-stmicroelectronics.pdf";
 
-/// On an STM32G0B1 (two flash banks), a firmware that goes past the first bank: the prefetch fails
-/// on every branch across the banks (erratum ES0548 2.2.10), a significant loss of performance.
-/// `flash_bytes` is the size of the image written at the application offset
-pub fn flash_bank_issue(board: &crate::catalog::Board, flash_bytes: u64) -> Option<Issue> {
+/// On an STM32G0B1 (two flash banks), a firmware whose code goes past the first bank: the prefetch
+/// fails on a branch across the banks (erratum ES0548 2.2.10), so the firmware keeps it off (see
+/// `board_stm32g0`, `__etext`), a significant loss of performance. Only the code counts: the
+/// constant data and the initial values of `.data` after it can take the second bank freely.
+///
+/// `flash_bytes` is the size of the image and `code_bytes` where its code ends (`.text`), both from
+/// the application base; `None` when unknown (a raw binary whose build did not tell it, an estimate
+/// without that measurement): then an image past the first bank only gets a note
+pub fn flash_bank_issue(board: &crate::catalog::Board, flash_bytes: u64, code_bytes: Option<u64>) -> Option<Issue> {
     if !board.mcu.to_ascii_uppercase().starts_with("STM32G0B1") {
         return None;
     }
     let bank = u64::from(board.memory.flash_size / 2);
-    let end = u64::from(board.memory.app_offset) + flash_bytes;
-    if end <= bank {
-        return None;
-    }
-    let mut issue = Issue::new(
-        Severity::Warning,
-        "flash-bank",
-        crate::t!(
-            "The firmware ends {over} KB past the first flash bank of the {mcu} ({bank} KB): code running \
-             across both banks loses a significant part of its performance, since the prefetch fails when \
-             branching across the flash banks (erratum ES0548, section 2.2.10 \u{201c}Prefetch failure when \
-             branching across flash memory banks\u{201d}). Make the firmware smaller: fewer features, or the \
-             size-optimized cargo profile.",
-            over = (end - bank).div_ceil(1024),
-            mcu = board.mcu,
-            bank = bank / 1024
+    let past = |bytes: u64| (u64::from(board.memory.app_offset) + bytes).checked_sub(bank).filter(|over| *over > 0);
+    let mut issue = match code_bytes {
+        Some(code) => Issue::new(
+            Severity::Warning,
+            "flash-bank",
+            crate::t!(
+                "The code of the firmware ends {over} KB past the first flash bank of the {mcu} ({bank} KB): the \
+                 firmware then keeps the flash prefetch off, since it fails when branching across the flash banks \
+                 (erratum ES0548, section 2.2.10 \u{201c}Prefetch failure when branching across flash memory \
+                 banks\u{201d}), and loses a significant part of its performance. Make the code smaller: fewer \
+                 features, or the size-optimized cargo profile. Only the code counts: the constant data can take \
+                 the second bank.",
+                over = past(code)?.div_ceil(1024),
+                mcu = board.mcu,
+                bank = bank / 1024
+            ),
         ),
-    );
+        None => Issue::new(
+            Severity::Info,
+            "flash-bank",
+            crate::t!(
+                "The image ends {over} KB past the first flash bank of the {mcu} ({bank} KB), and where its code \
+                 ends is not known. Only the code counts: when it reaches the second bank the firmware keeps the \
+                 flash prefetch off, since it fails when branching across the flash banks (erratum ES0548, \
+                 section 2.2.10), and loses a significant part of its performance; constant data there costs \
+                 nothing. The firmware tells it at boot: \u{201c}Flash prefetch on\u{201d} or \u{201c}Flash \
+                 prefetch off\u{201d}.",
+                over = past(flash_bytes)?.div_ceil(1024),
+                mcu = board.mcu,
+                bank = bank / 1024
+            ),
+        ),
+    };
     issue.url = Some(STM32G0B1_ERRATA_URL.to_string());
     Some(issue)
 }
@@ -474,6 +533,24 @@ mod tests {
         let mut spec = BuildSpec::new("test", "test_board");
         spec.overrides.insert("MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY".into(), ParamValue::Scalar("40000".into()));
         assert!(codes(&validate(&catalog, &spec), Severity::Error).contains(&"timing".to_string()));
+    }
+
+    /// `NUM_EXTRUDERS`: at most the board's, and the second extruder takes the chamber's outputs
+    /// on the MKS Robin Nano V3.1
+    #[test]
+    fn extruders_of_the_board() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../catalog/catalog.json");
+        let catalog = Catalog::from_json(&std::fs::read_to_string(path).expect("catalog.json")).expect("a valid catalog");
+        let mut spec = BuildSpec::new("mks_robin_nano_v3_1", "mks_robin_nano_fdm");
+        let errors = |spec: &BuildSpec| codes(&validate(&catalog, spec), Severity::Error);
+        assert!(errors(&spec).is_empty(), "{:?}", errors(&spec));
+        spec.overrides.insert("NUM_EXTRUDERS".into(), ParamValue::Scalar("2".into()));
+        assert!(errors(&spec).is_empty(), "{:?}", errors(&spec));
+        spec.extra_features = vec!["with-chamber".into()];
+        assert_eq!(errors(&spec), ["extruder-conflict"]);
+        spec.extra_features.clear();
+        spec.overrides.insert("NUM_EXTRUDERS".into(), ParamValue::Scalar("3".into()));
+        assert_eq!(errors(&spec), ["extruders"]);
     }
 
     #[test]

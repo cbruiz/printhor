@@ -1,4 +1,4 @@
-//! Step 8: verify and calibrate the machine. Guided tests over the serial console, in the order a
+//! Step 8: verify and adjust the machine. Guided tests over the serial console, in the order a
 //! new machine needs them: end-stops, directions, extrusion, positioning, heaters, speed. Each one
 //! says what to look at, sends a few G-codes and asks what happened; what it finds can be applied
 //! at once (`M92`, `M851`... then `M500`) and to the configuration (the next build).
@@ -18,12 +18,14 @@ use std::collections::BTreeSet;
 use std::future::Future;
 use studio_core::catalog::ParamValue;
 use studio_core::geometry::GeometryLayout;
+use studio_core::mcu;
 use studio_core::settings::gcode_number;
 use studio_core::verify::{
-    self, Endstops, JOG_FEED, JOG_FEED_Z, MAX_BED, MAX_HOT_END, Temps, ThermistorState, e_steps, jog, middle_of_travel,
-    parse_m105, parse_m114, parse_m119, parse_m802, parse_pid, parse_probe_z, plausible_room_temp, probe_z_after_paper,
-    shift_origin, spread, tramming_corners, Dynamics, Extrusion, NOZZLES, SpeedProfile, dynamics_command, extruder_dynamics,
-    speed_test_moves, speed_test_z_stroke,
+    self, Endstops, JOG_FEED, JOG_FEED_Z, MAX_BED, MAX_CHAMBER, MAX_HOT_END, Temps, ThermistorState, e_steps, jog, middle_of_travel,
+    CornerReading, MeshReport, TRAMMING_INSET, TRAMMING_TOLERANCE, parse_m105, parse_m114, parse_m119, parse_m802, parse_mesh, parse_pid,
+    parse_probe, parse_probe_offset, parse_probe_z, plausible_room_temp, probe_corners, probe_z_after_paper, shift_origin, spread,
+    tramming_corners, Dynamics, Extrusion, NOZZLES, SpeedProfile, dynamics_command, extruder_dynamics,
+    speed_test_home, speed_test_moves, speed_test_z_stroke,
 };
 
 use crate::app::{Studio, use_studio};
@@ -46,6 +48,12 @@ struct Ctx {
     busy: RwSignal<Option<String>>,
     /// After STOP: everything is off until Resume
     stopped: RwSignal<bool>,
+    /// The Cancel of what runs is stopping it (the buttons wait meanwhile)
+    cancelling: RwSignal<bool>,
+    /// What the Cancel of what runs sends after its quick stop (the heater of an autotune off)
+    undo: StoredValue<Vec<String>>,
+    /// What runs was cancelled (its note says so)
+    cancelled: StoredValue<bool>,
     /// The position is known: homed
     homed: RwSignal<bool>,
     /// The position is known: set by hand in the middle of the axes (direction test)
@@ -64,7 +72,23 @@ struct Ctx {
 
 impl Ctx {
     fn idle(&self) -> bool {
-        self.busy.with(|b| b.is_none()) && !self.stopped.get() && self.studio.console.is_open()
+        self.busy.with(|b| b.is_none()) && !self.stopped.get() && !self.cancelling.get() && self.studio.console.is_open()
+    }
+
+    /// Cancels what runs: a quick stop (`M410`) past the queue of commands, whatever it waits for
+    /// (a probing, a homing, a move), the machine kept on; then what the action left to undo
+    fn cancel(&self) {
+        let ctx = *self;
+        if ctx.busy.get_untracked().is_none() || ctx.stopped.get_untracked() || ctx.cancelling.get_untracked() {
+            return;
+        }
+        ctx.cancelling.set(true);
+        ctx.cancelled.set_value(true);
+        let undo = ctx.undo.get_value();
+        spawn_local(async move {
+            let _ = console::quick_stop(ctx.studio, &undo).await;
+            ctx.cancelling.try_set(false);
+        });
     }
 
     fn can_move(&self) -> bool {
@@ -114,7 +138,7 @@ impl Ctx {
 
 /// The machine of the configuration, for the progress of the calibration: its name, else the board
 /// and the profile
-fn machine_key(studio: Studio) -> String {
+pub(crate) fn machine_key(studio: Studio) -> String {
     studio.spec.with_untracked(|s| {
         s.as_ref()
             .map(|s| if s.name.is_empty() { format!("{}-{}", s.board, s.profile) } else { s.name.clone() })
@@ -131,10 +155,22 @@ where
     F: FnOnce() -> Fut + 'static,
     Fut: Future<Output = Result<String, String>> + 'static,
 {
-    if ctx.busy.get_untracked().is_some() || ctx.stopped.get_untracked() {
+    act_undoing(ctx, label, note, Vec::new(), f)
+}
+
+/// [act], with what its Cancel sends after the quick stop (`undo`): the quick stop only ends the
+/// motion
+fn act_undoing<F, Fut>(ctx: Ctx, label: String, note: Note, undo: Vec<String>, f: F)
+where
+    F: FnOnce() -> Fut + 'static,
+    Fut: Future<Output = Result<String, String>> + 'static,
+{
+    if ctx.busy.get_untracked().is_some() || ctx.stopped.get_untracked() || ctx.cancelling.get_untracked() {
         return;
     }
     ctx.busy.set(Some(label));
+    ctx.undo.set_value(undo);
+    ctx.cancelled.set_value(false);
     note.set(None);
     spawn_local(async move {
         let result = f().await;
@@ -143,6 +179,9 @@ where
         match result {
             Ok(text) => {
                 note.try_set((!text.is_empty()).then_some((true, text)));
+            }
+            Err(_) if ctx.cancelled.try_get_value().unwrap_or(false) => {
+                note.try_set(Some((false, t!("Cancelled."))));
             }
             // The STOP said it already
             Err(e) if e == "stopped" => {}
@@ -176,6 +215,15 @@ fn powered(studio: Studio, commands: Vec<String>) -> Vec<String> {
     }
 }
 
+/// The commands of a move before the leveling (the sections before it, and its homing and paper
+/// test): [powered], with the bed mesh off first (`M420 S0`) on a build with it
+fn unleveled(studio: Studio, commands: Vec<String>) -> Vec<String> {
+    match has(studio, "with-mesh-leveling") {
+        true => powered(studio, std::iter::once(verify::MESH_OFF.to_string()).chain(commands).collect()),
+        false => powered(studio, commands),
+    }
+}
+
 fn note_view(note: Note) -> impl IntoView {
     move || {
         note.get().map(|(ok, text)| {
@@ -187,6 +235,27 @@ fn note_view(note: Note) -> impl IntoView {
 /// The build, when it has a feature
 fn has(studio: Studio, feature: &str) -> bool {
     studio.with_resolved(|r| r.has_feature(feature)).unwrap_or(false)
+}
+
+/// The extruders of the build (`T0`...): 0 without an E axis
+fn extruders(studio: Studio) -> usize {
+    studio.with_resolved(|r| r.extruders()).unwrap_or(1)
+}
+
+/// The commands that turn every heater of the build off
+fn heaters_off(studio: Studio) -> Vec<String> {
+    verify::heaters_off(has(studio, "with-hot-end"), extruders(studio), has(studio, "with-hot-bed"), has(studio, "with-chamber"))
+}
+
+/// Whether the build has a heater
+fn has_heaters(studio: Studio) -> bool {
+    has(studio, "with-hot-end") || has(studio, "with-hot-bed") || has(studio, "with-chamber")
+}
+
+/// Whether the MCU bench shows: the advanced view, a moving build with its metrics or its
+/// micro-benchmarks
+fn mcu_bench(studio: Studio) -> bool {
+    studio.advanced.get() && has(studio, "with-motion") && (has(studio, "motion-metrics") || has(studio, "mcu-bench"))
 }
 
 fn layout(studio: Studio) -> Option<GeometryLayout> {
@@ -267,13 +336,21 @@ fn temps(studio: Studio) -> Temps {
             .rev()
             .filter(|l| matches!(l.kind, LineKind::Received | LineKind::Ok) && l.text.contains("T:"))
             .map(|l| parse_m105(&[l.text.as_str()]))
-            .find(|t| t.hot_end.is_some() || t.bed.is_some())
+            .find(Temps::any)
             .unwrap_or_default()
     })
 }
 
 fn fmt(v: f64) -> String {
+    // No "-0" for what rounds to zero
+    let v = if v.abs() < 0.005 { 0.0 } else { v };
     format!("{v:.2}").trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// The tool to probe offset the board uses now (`M851`: X, Y, Z), which its EEPROM may have
+/// changed from the configuration's
+async fn board_probe_offset(studio: Studio) -> Result<Option<[Option<f64>; 3]>, String> {
+    Ok(parse_probe_offset(&send(studio, verify::PROBE_OFFSET_QUERY, SHORT_MS).await?))
 }
 
 /// Polls `M105` while the page is shown and a heater is in use (one per second, when nothing else
@@ -296,6 +373,9 @@ pub fn VerifyPage() -> impl IntoView {
         studio,
         busy: RwSignal::new(None),
         stopped: RwSignal::new(false),
+        cancelling: RwSignal::new(false),
+        undo: StoredValue::new(Vec::new()),
+        cancelled: StoredValue::new(false),
         homed: RwSignal::new(false),
         middle: RwSignal::new(false),
         heated: StoredValue::new(false),
@@ -321,14 +401,16 @@ pub fn VerifyPage() -> impl IntoView {
             stop();
         }
     });
+    let off = heaters_off(studio);
     on_cleanup(move || {
         keys.remove();
         ctx.alive.set_value(false);
         // Leaving with a heater on: off
         if ctx.heated.get_value() && studio.console.is_open() {
             spawn_local(async move {
-                let _ = send(studio, "M104 S0", SHORT_MS).await;
-                let _ = send(studio, "M140 S0", SHORT_MS).await;
+                for command in off {
+                    let _ = send(studio, &command, SHORT_MS).await;
+                }
             });
         }
     });
@@ -351,10 +433,19 @@ pub fn VerifyPage() -> impl IntoView {
             out.push(("extrusion", t!("Extrusion")));
         }
         out.push(("positioning", t!("Positioning")));
-        if has(studio, "with-hot-end") || has(studio, "with-hot-bed") {
+        if has(studio, "with-z-axis") {
+            out.push(("leveling", match has(studio, "with-mesh-leveling") {
+                true => t!("Leveling and bed mesh"),
+                false => t!("Leveling"),
+            }));
+        }
+        if has_heaters(studio) {
             out.push(("heaters", t!("Heaters")));
         }
         out.push(("speed", t!("Speed and acceleration")));
+        if mcu_bench(studio) {
+            out.push(("mcu", t!("MCU performance")));
+        }
         out.push(("finish", t!("Save")));
         out.push(("console", t!("Console")));
         out
@@ -380,8 +471,21 @@ pub fn VerifyPage() -> impl IntoView {
                             <button class="btn btn-small" id="verify-resume" on:click=resume>{t!("Resume (M999)")}</button>
                         }
                             .into_any()
+                    } else if ctx.cancelling.get() {
+                        view! { <span class="verify-running">{t!("Cancelling…")}</span> }.into_any()
                     } else if let Some(what) = ctx.busy.get() {
-                        view! { <span class="verify-running">{what}</span> }.into_any()
+                        view! {
+                            <span class="verify-running">{what}</span>
+                            <button
+                                class="btn btn-small"
+                                id="verify-cancel"
+                                title=t!("Stop what runs (M410): the motion stops, also a probing; the machine stays on")
+                                on:click=move |_| ctx.cancel()
+                            >
+                                {t!("Cancel")}
+                            </button>
+                        }
+                            .into_any()
                     } else if !studio.console.is_open() {
                         view! { <span class="muted">{t!("Not connected")}</span> }.into_any()
                     } else {
@@ -447,10 +551,16 @@ pub fn VerifyPage() -> impl IntoView {
                     <ExtrusionSection ctx=ctx />
                 </Show>
                 <PositioningSection ctx=ctx />
-                <Show when=move || has(studio, "with-hot-end") || has(studio, "with-hot-bed")>
+                <Show when=move || has(studio, "with-z-axis")>
+                    <LevelingSection ctx=ctx />
+                </Show>
+                <Show when=move || has_heaters(studio)>
                     <HeatersSection ctx=ctx />
                 </Show>
                 <SpeedSection ctx=ctx />
+                <Show when=move || mcu_bench(studio)>
+                    <McuSection ctx=ctx />
+                </Show>
                 <FinishSection ctx=ctx />
                 // What goes to the board and what it answers, and a free command line
                 <console::ConsolePanel />
@@ -747,7 +857,7 @@ fn DirectionSection(ctx: Ctx) -> impl IntoView {
             let layout = layout(studio).ok_or_else(|| t!("No geometry"))?;
             let m = middle_of_travel(&layout);
             let words: Vec<String> = (0..3).filter(|i| axes()[*i]).map(|i| format!("{}{}", XYZ[i], gcode_number(m[i]))).collect();
-            send_all(studio, &[format!("G92 {}", words.join(" "))], SHORT_MS).await?;
+            send_all(studio, &unleveled(studio, vec![format!("G92 {}", words.join(" "))]), SHORT_MS).await?;
             ctx.middle.set(true);
             Ok(t!("The middle is set: the test moves stay well inside the travel."))
         })
@@ -771,7 +881,7 @@ fn DirectionSection(ctx: Ctx) -> impl IntoView {
                     act(ctx, t!("Moving {axis} +{mm} mm", axis = axis.to_string(), mm = mm), note, move || async move {
                         let mut commands = jog(axis, mm, feed);
                         commands.push("M400".into());
-                        send_all(studio, &powered(studio, commands), LONG_MS).await.map(|_| String::new())
+                        send_all(studio, &unleveled(studio, commands), LONG_MS).await.map(|_| String::new())
                     })
                 }>{t!("Move {axis} +{mm} mm", axis = axis.to_string(), mm = mm)}</button>
                 <span class="small">{t!("Which way?")}</span>
@@ -825,6 +935,14 @@ fn ExtrusionSection(ctx: Ctx) -> impl IntoView {
     let target = RwSignal::new(200.0f64);
     let polling = RwSignal::new(false);
     poll_temperatures(ctx, polling);
+    // With more than one extruder, the one tested (`T<n>` before its commands: `M104` and `T:`
+    // are the active one's)
+    let extruders = extruders(studio);
+    let extruder = RwSignal::new(0usize);
+    let selected = move |commands: Vec<String>| match extruders > 1 {
+        true => std::iter::once(format!("T{}", extruder.get_untracked())).chain(commands).collect(),
+        false => commands,
+    };
     let hot = move || temps(studio).hot_end;
     let warm = move || hot().is_some_and(|h| h.target > 0.0 && (h.current - h.target).abs() < 4.0);
     let heat = move |_| {
@@ -832,7 +950,7 @@ fn ExtrusionSection(ctx: Ctx) -> impl IntoView {
         ctx.heated.set_value(true);
         polling.set(true);
         act(ctx, t!("Heating the hot-end"), note, move || async move {
-            send_all(studio, &powered(studio, vec![format!("M104 S{}", gcode_number(t))]), SHORT_MS).await.map(|_| t!("Heating: wait for the temperature below."))
+            send_all(studio, &powered(studio, selected(vec![format!("M104 S{}", gcode_number(t))])), SHORT_MS).await.map(|_| t!("Heating: wait for the temperature below."))
         })
     };
     let direction = RwSignal::new(None::<bool>);
@@ -855,7 +973,7 @@ fn ExtrusionSection(ctx: Ctx) -> impl IntoView {
             // Millimetres of filament whatever the mode: a volumetric extrusion enabled (printhor
             // boots with it) is turned off for the move and back on after it, also when it fails
             let volumetric = send(studio, verify::VOLUMETRIC_QUERY, SHORT_MS).await.is_ok_and(|reply| verify::volumetric_enabled(&reply));
-            let fed = send_all(studio, &powered(studio, verify::extrude(mm, feed, volumetric)), LONG_MS).await;
+            let fed = send_all(studio, &powered(studio, selected(verify::extrude(mm, feed, volumetric))), LONG_MS).await;
             let restored = match volumetric {
                 true => send_all(studio, &[verify::VOLUMETRIC_ON.to_string()], SHORT_MS).await.map(|_| ()),
                 false => Ok(()),
@@ -866,6 +984,21 @@ fn ExtrusionSection(ctx: Ctx) -> impl IntoView {
     let micro = move || axis_value(studio, "DEFAULT_MICRO_STEPS_PER_AXIS", "e");
     let body = view! {
         {step("1", t!("Heat the hot-end to the temperature of your filament (PLA about 200 \u{b0}C). The firmware does not extrude cold."), view! {
+            {(extruders > 1).then(|| view! {
+                <div class="row-actions">
+                    <label for="verify-extruder">{t!("Extruder")}</label>
+                    <select id="verify-extruder" prop:disabled=move || !ctx.idle() on:change=move |ev| {
+                        if let Ok(n) = event_target_value(&ev).parse::<usize>() {
+                            extruder.set(n);
+                            // Its hot-end in `T:` from now on
+                            ctx.quietly(vec![format!("T{n}")]);
+                        }
+                    }>
+                        {(0..extruders).map(|n| view! { <option value=n.to_string() prop:selected=move || extruder.get() == n>{format!("T{n}")}</option> }).collect_view()}
+                    </select>
+                </div>
+                <p class="small muted">{t!("Every extruder shares the direction and the steps per mm (M92 E) of the firmware: check each one, the others follow what you set.")}</p>
+            })}
             <div class="row-actions">
                 <input class="verify-number" type="number" min="0" max=MAX_HOT_END.to_string() prop:value=move || target.get().to_string() on:change=move |ev| target.set(event_target_value(&ev).parse().unwrap_or(200.0)) />
                 <span class="small">"\u{b0}C"</span>
@@ -917,12 +1050,52 @@ fn ExtrusionSection(ctx: Ctx) -> impl IntoView {
         })}
         {note_view(note)}
     };
-    // Done: the hot-end off, no more polling
+    // Done: the hot-ends off, no more polling
     let on_done = move || {
         polling.set(false);
-        ctx.quietly(vec!["M104 S0".into()]);
+        ctx.quietly(verify::heaters_off(true, extruders, false, false));
     };
     section(ctx, "extrusion", 3, t!("Extrusion"), t!("The extruder pushes the filament the right way, and as much as asked."), body, on_done)
+}
+
+/// The position read (`M114`): X, Y, Z (and E)
+type Position = RwSignal<[Option<f64>; 4]>;
+
+/// Homes every axis (`G28`, the head then parked at the start of the X/Y travel) and reads the
+/// position into `pos`. `unlevel`: the bed mesh off first (before the leveling)
+fn home_all(ctx: Ctx, note: Note, pos: Position, unlevel: bool) {
+    let studio = ctx.studio;
+    act(ctx, t!("Homing"), note, move || async move {
+        let commands = vec!["G28".into(), "M400".into()];
+        let commands = if unlevel { unleveled(studio, commands) } else { powered(studio, commands) };
+        send_all(studio, &commands, LONG_MS).await?;
+        ctx.homed.set(true);
+        ctx.middle.set(false);
+        pos.set(position(studio).await?);
+        Ok(t!("Homed."))
+    })
+}
+
+/// A jog button (before the leveling: the bed mesh off): moves `axis` by `mm`, then reads the
+/// position into `pos`
+fn jog_button(ctx: Ctx, note: Note, pos: Position, axis: char, mm: f64, label: &'static str) -> impl IntoView {
+    let studio = ctx.studio;
+    let feed = if axis == 'Z' { JOG_FEED_Z } else { JOG_FEED * 3.0 };
+    view! {
+        <button class="btn btn-small" prop:disabled=move || !ctx.can_move() on:click=move |_| act(ctx, t!("Moving"), note, move || async move {
+            let mut commands = jog(axis, mm, feed);
+            commands.push("M400".into());
+            send_all(studio, &unleveled(studio, commands), LONG_MS).await?;
+            pos.set(position(studio).await?);
+            Ok(String::new())
+        })>{label}</button>
+    }
+}
+
+/// The position read, as `X.. Y.. Z..`
+fn position_text(pos: Position) -> String {
+    let p = pos.get();
+    (0..3).filter_map(|i| p[i].map(|v| format!("{}{}", XYZ[i], fmt(v)))).collect::<Vec<_>>().join(" ")
 }
 
 #[component]
@@ -930,40 +1103,17 @@ fn PositioningSection(ctx: Ctx) -> impl IntoView {
     let studio = ctx.studio;
     let note = RwSignal::new(None);
     let probe = has(studio, "with-probe");
-    let pos = RwSignal::new([None::<f64>; 4]);
-    let home = move |_| {
-        act(ctx, t!("Homing"), note, move || async move {
-            send_all(studio, &powered(studio, vec!["G28".into(), "M400".into()]), LONG_MS).await?;
-            ctx.homed.set(true);
-            ctx.middle.set(false);
-            pos.set(position(studio).await?);
-            Ok(t!("Homed."))
-        })
-    };
-    // A jog that reads the position after it
-    let jog_btn = move |axis: char, mm: f64, label: &'static str| {
-        let feed = if axis == 'Z' { JOG_FEED_Z } else { JOG_FEED * 3.0 };
-        view! {
-            <button class="btn btn-small" prop:disabled=move || !ctx.can_move() on:click=move |_| act(ctx, t!("Moving"), note, move || async move {
-                let mut commands = jog(axis, mm, feed);
-                commands.push("M400".into());
-                send_all(studio, &powered(studio, commands), LONG_MS).await?;
-                pos.set(position(studio).await?);
-                Ok(String::new())
-            })>{label}</button>
-        }
-    };
-    let pos_text = move || {
-        let p = pos.get();
-        (0..3).filter_map(|i| p[i].map(|v| format!("{}{}", XYZ[i], fmt(v)))).collect::<Vec<_>>().join(" ")
-    };
-    // Probe repeatability: three G30 at the Z probe point
+    let pos: Position = RwSignal::new([None; 4]);
+    let home = move |_| home_all(ctx, note, pos, true);
+    // Probe repeatability: three G30 with the probe over the Z probe point
     let probe_note = RwSignal::new(None);
     let repeat = move |_| {
         act(ctx, t!("Probing 3 times"), probe_note, move || async move {
+            let [x, y] = studio.with_resolved(|r| r.z_probe_point()).unwrap_or([0.0, 0.0]);
+            let g30 = format!("G30 X{} Y{}", gcode_number(x), gcode_number(y));
             let mut zs = Vec::new();
             for _ in 0..3 {
-                let lines = send_all(studio, &powered(studio, vec!["G30".into()]), LONG_MS).await?;
+                let lines = send_all(studio, &unleveled(studio, vec![g30.clone()]), LONG_MS).await?;
                 zs.push(parse_probe_z(&lines).ok_or_else(|| t!("G30 reported no Z"))?);
             }
             let s = spread(&zs).unwrap_or(f64::NAN);
@@ -975,40 +1125,11 @@ fn PositioningSection(ctx: Ctx) -> impl IntoView {
             }
         })
     };
-    // Paper test: Z where the nozzle touches
-    let paper_note = RwSignal::new(None);
-    let to_probe_point = move |_| {
-        act(ctx, t!("Going to the probe point"), paper_note, move || async move {
-            let [x, y] = studio.with_resolved(|r| r.z_probe_point()).unwrap_or([0.0, 0.0]);
-            // Below Z0 allowed for the test (the soft end-stops back on when done)
-            send_all(studio, &powered(studio, vec!["G90".into(), "G1 Z5 F300".into(), format!("G1 X{} Y{} F3000", gcode_number(x), gcode_number(y)), "G1 Z1 F300".into(), "M400".into(), "M211 S0".into()]), LONG_MS).await?;
-            pos.set(position(studio).await?);
-            Ok(t!("Slide a sheet of paper under the nozzle and lower it until the paper drags a little."))
-        })
-    };
-    let touched = move |_| {
-        act(ctx, t!("Reading Z"), paper_note, move || async move {
-            let p = position(studio).await?;
-            let z = p[2].ok_or_else(|| t!("M114 reported no Z"))?;
-            send_all(studio, &["G1 Z5 F300".into(), "M400".into(), "M211 S1".into()], LONG_MS).await?;
-            if probe {
-                let old = axis_value(studio, "DEFAULT_PROBE_OFFSET_FU", "z").unwrap_or(0.0);
-                let new = probe_z_after_paper(old, z);
-                send_all(studio, &[format!("M851 Z{}", gcode_number(new)), "M500".into()], SHORT_MS).await?;
-                set_axis(ctx, "DEFAULT_PROBE_OFFSET_FU", "z", new);
-                Ok(t!("The nozzle touched at Z {z}: probe Z offset {old} \u{2192} {new} mm, applied, saved (M851, M500) and set in the configuration. Home again to use it.", z = fmt(z), old = fmt(old), new = fmt(new)))
-            } else {
-                let layout = layout(studio).ok_or_else(|| t!("No geometry"))?;
-                set_layout(ctx, shift_origin(&layout, 2, z));
-                Ok(t!("The nozzle touched at Z {z}: the Z homing point moved by {z} mm in the configuration (build and flash to use it).", z = fmt(z)))
-            }
-        })
-    };
     // The corner: where X0 Y0 really is
     let corner_note = RwSignal::new(None);
     let to_corner = move |_| {
         act(ctx, t!("Going to X0 Y0"), corner_note, move || async move {
-            send_all(studio, &powered(studio, vec!["G90".into(), "G1 Z5 F300".into(), "G1 X0 Y0 F3000".into(), "M400".into()]), LONG_MS).await?;
+            send_all(studio, &unleveled(studio, vec!["G90".into(), "G1 Z5 F300".into(), "G1 X0 Y0 F3000".into(), "M400".into()]), LONG_MS).await?;
             pos.set(position(studio).await?);
             Ok(t!("Move the nozzle with the buttons right over where X0 Y0 must be (the G-code origin: the front left corner of the bed, as the slicers expect)."))
         })
@@ -1022,23 +1143,13 @@ fn PositioningSection(ctx: Ctx) -> impl IntoView {
             Ok(t!("The origin is at X {x} Y {y}: the offset to origin of the geometry moved by it in the configuration (build and flash to use it).", x = fmt(x), y = fmt(y)))
         })
     };
-    let tram_note = RwSignal::new(None);
-    let corner_go = move |n: usize| {
-        view! {
-            <button class="btn btn-small" prop:disabled=move || !ctx.can_move() || !ctx.homed.get() on:click=move |_| act(ctx, t!("Going to a corner"), tram_note, move || async move {
-                let layout = layout(studio).ok_or_else(|| t!("No geometry"))?;
-                let c = tramming_corners(&layout, 30.0)[n];
-                send_all(studio, &powered(studio, vec!["G90".into(), "G1 Z5 F300".into(), format!("G1 X{} Y{} F3000", gcode_number(c[0]), gcode_number(c[1])), "G1 Z0 F300".into(), "M400".into()]), LONG_MS).await?;
-                Ok(t!("At corner {n}: turn its leveling knob until the paper drags a little, as at the probe point.", n = n + 1))
-            })>{format!("{}", n + 1)}</button>
-        }
-    };
+    let jog_btn = move |axis: char, mm: f64, label: &'static str| jog_button(ctx, corner_note, pos, axis, mm, label);
     let homed = move || ctx.homed.get();
     let body = view! {
         {step("1", t!("Home every axis. Only after the end-stops and the directions are right: each axis must head towards its end-stop. One that heads away has its motor inverted (Directions), not its end-stop on the other side."), view! {
             <div class="row-actions">
                 <button class="btn btn-primary" id="verify-home" prop:disabled=move || !ctx.idle() on:click=home>{t!("Home (G28)")}</button>
-                <span class="small mono">{pos_text}</span>
+                <span class="small mono">{move || position_text(pos)}</span>
             </div>
         })}
         {probe.then(|| step("2", t!("The probe repeats itself: three probes at the same point must agree within 0.02 mm."), view! {
@@ -1047,22 +1158,7 @@ fn PositioningSection(ctx: Ctx) -> impl IntoView {
             </div>
             {note_view(probe_note)}
         }))}
-        {step(if probe { "3" } else { "2" }, if probe {
-            t!("Z offset (paper test): at the probe point, lower the nozzle until a sheet of paper drags a little under it. The probe offset follows.")
-        } else {
-            t!("Z zero (paper test): lower the nozzle until a sheet of paper drags a little under it. The Z homing point follows.")
-        }, view! {
-            <div class="row-actions">
-                <button class="btn" prop:disabled=move || !ctx.idle() || !homed() on:click=to_probe_point>{t!("Go there (Z 1)")}</button>
-                {jog_btn('Z', -0.1, "Z \u{2212}0.1")}
-                {jog_btn('Z', -0.02, "Z \u{2212}0.02")}
-                {jog_btn('Z', 0.02, "Z +0.02")}
-                {jog_btn('Z', 0.1, "Z +0.1")}
-                <button class="btn btn-primary" prop:disabled=move || !ctx.idle() || !homed() on:click=touched>{t!("The paper drags now")}</button>
-            </div>
-            {note_view(paper_note)}
-        })}
-        {step(if probe { "4" } else { "3" }, t!("The origin: the nozzle at X0 Y0 must be right over the G-code origin (the front left corner of the bed, as the slicers expect). Move it there with the buttons; the offset to origin follows."), view! {
+        {step(if probe { "3" } else { "2" }, t!("The origin: the nozzle at X0 Y0 must be right over the G-code origin (the front left corner of the bed, as the slicers expect). Move it there with the buttons; the offset to origin follows."), view! {
             <div class="row-actions">
                 <button class="btn" prop:disabled=move || !ctx.idle() || !homed() on:click=to_corner>{t!("Go to X0 Y0")}</button>
                 {jog_btn('X', -1.0, "X \u{2212}1")}
@@ -1077,7 +1173,164 @@ fn PositioningSection(ctx: Ctx) -> impl IntoView {
             </div>
             {note_view(corner_note)}
         })}
-        {step(if probe { "5" } else { "4" }, t!("Bed tramming: at each corner the paper must drag the same. Visit them and turn the knob under each one."), view! {
+        {note_view(note)}
+        <p class="small muted">{t!("The tool to probe offset in X and Y: measure it with a ruler (from the nozzle to the probe pin) and set it in the parameters (Tool to probe offset).")}</p>
+    };
+    section(ctx, "positioning", 4, t!("Positioning"), t!("The homing, the probe and the origin: X0 Y0 is the corner of the bed."), body, || {})
+}
+
+/// The leveling: Z0 at the bed (paper test), with `with-mesh-leveling` the bed mesh (probed with
+/// `G29`, shown, applied with `M420` and saved), with a probe the tramming corners measured
+/// (`G30`), and the bed trammed by its screws last
+#[component]
+fn LevelingSection(ctx: Ctx) -> impl IntoView {
+    let studio = ctx.studio;
+    let note = RwSignal::new(None);
+    let probe = has(studio, "with-probe");
+    let with_mesh = has(studio, "with-mesh-leveling");
+    let pos: Position = RwSignal::new([None; 4]);
+    let homed = move || ctx.homed.get();
+    let home_note = RwSignal::new(None);
+    let home = move |_| home_all(ctx, home_note, pos, true);
+    // Paper test: Z where the nozzle touches. Its own position (read after each button) and the
+    // probe Z offset of the board (`M851`), shown as they change
+    let paper_note = RwSignal::new(None);
+    let paper_pos: Position = RwSignal::new([None; 4]);
+    let board_z_offset = RwSignal::new(None::<f64>);
+    let probe_point = move || studio.with_resolved(|r| r.z_probe_point()).unwrap_or([0.0, 0.0]);
+    // Over the probe point at `z`, below Z0 allowed for the test (`M211 S0`: the soft end-stops
+    // back on when the paper drags, or before the corners and the tramming)
+    let over_probe_point = move |z: f64| {
+        let [x, y] = probe_point();
+        vec![
+            "G90".into(),
+            "G1 Z5 F300".into(),
+            format!("G1 X{} Y{} F3000", gcode_number(x), gcode_number(y)),
+            format!("G1 Z{} F300", gcode_number(z)),
+            "M400".into(),
+            "M211 S0".into(),
+        ]
+    };
+    let to_probe_point = move |_| {
+        act(ctx, t!("Going to the probe point"), paper_note, move || async move {
+            send_all(studio, &unleveled(studio, over_probe_point(1.0)), LONG_MS).await?;
+            paper_pos.set(position(studio).await?);
+            if probe {
+                board_z_offset.set(board_probe_offset(studio).await?.and_then(|o| o[2]));
+            }
+            Ok(t!("Slide a sheet of paper under the nozzle and lower it until the paper drags a little."))
+        })
+    };
+    let touched = move |_| {
+        let label = if probe { t!("Applying the offset and homing again") } else { t!("Reading Z") };
+        act(ctx, label, paper_note, move || async move {
+            let p = position(studio).await?;
+            let z = p[2].ok_or_else(|| t!("M114 reported no Z"))?;
+            send_all(studio, &["G1 Z5 F300".into(), "M400".into(), "M211 S1".into()], LONG_MS).await?;
+            if probe {
+                // From the offset of the board, not the configuration's (its EEPROM may hold another)
+                let old = match board_probe_offset(studio).await?.and_then(|o| o[2]) {
+                    Some(z) => z,
+                    None => axis_value(studio, "DEFAULT_PROBE_OFFSET_FU", "z").unwrap_or(0.0),
+                };
+                let new = probe_z_after_paper(old, z);
+                send_all(studio, &[format!("M851 Z{}", gcode_number(new)), "M500".into()], SHORT_MS).await?;
+                set_axis(ctx, "DEFAULT_PROBE_OFFSET_FU", "z", new);
+                board_z_offset.set(Some(new));
+                // Z0 comes from the homing: until the next one, every probing (G29, G30) would be
+                // off by the change. Homed again, then over the probe point at Z0 to check it
+                let mut commands = vec!["G28".to_string(), "M400".to_string()];
+                commands.extend(over_probe_point(0.0));
+                send_all(studio, &unleveled(studio, commands), LONG_MS).await?;
+                ctx.homed.set(true);
+                ctx.middle.set(false);
+                paper_pos.set(position(studio).await?);
+                Ok(t!("The nozzle touched at Z {z}: probe Z offset {old} \u{2192} {new} mm, applied, saved (M851, M500) and set in the configuration. Homed again with it, the nozzle is now at Z 0 over the probe point: the paper must drag the same. If it does not, adjust and press again.", z = fmt(z), old = fmt(old), new = fmt(new)))
+            } else {
+                let layout = layout(studio).ok_or_else(|| t!("No geometry"))?;
+                set_layout(ctx, shift_origin(&layout, 2, z));
+                Ok(t!("The nozzle touched at Z {z}: the Z homing point moved by {z} mm in the configuration (build and flash to use it).", z = fmt(z)))
+            }
+        })
+    };
+    // What the paper test reads now: where the nozzle is and what it would set
+    let paper_live = move || {
+        let z = paper_pos.get()[2]?;
+        let offset = match (probe, board_z_offset.get()) {
+            (true, Some(now)) => t!("Probe Z offset on the board (M851): {now} mm. If the paper drags here, the bed is at Z {z} and the offset becomes {new} mm.", now = fmt(now), z = fmt(z), new = fmt(probe_z_after_paper(now, z))),
+            (true, None) => t!("If the paper drags here, the bed is at Z {z}: the probe Z offset moves by {z} mm.", z = fmt(z)),
+            (false, _) => t!("If the paper drags here, the bed is at Z {z}: the Z homing point moves by {z} mm.", z = fmt(z)),
+        };
+        Some(view! {
+            <p class="small mono" id="verify-paper-position">{t!("Nozzle (M114): {position}", position = position_text(paper_pos))}</p>
+            <p class="small" id="verify-paper-offset">{offset}</p>
+        })
+    };
+    let jog_btn = move |axis: char, mm: f64, label: &'static str| jog_button(ctx, paper_note, paper_pos, axis, mm, label);
+    let tram_note = RwSignal::new(None);
+    // The tramming with the bed mesh applied (what is left after its correction) or not (the bed
+    // itself)
+    let tram_mesh = RwSignal::new(true);
+    let corner_go = move |n: usize| {
+        view! {
+            <button class="btn btn-small" prop:disabled=move || !ctx.can_move() || !ctx.homed.get() on:click=move |_| act(ctx, t!("Going to a corner"), tram_note, move || async move {
+                let layout = layout(studio).ok_or_else(|| t!("No geometry"))?;
+                let c = tramming_corners(&layout, TRAMMING_INSET)[n];
+                // The soft end-stops back on (the paper test turns them off)
+                let mut commands = vec!["M211 S1".to_string()];
+                if with_mesh {
+                    commands.push(if tram_mesh.get_untracked() { verify::MESH_ON } else { verify::MESH_OFF }.to_string());
+                }
+                commands.extend(["G90".into(), "G1 Z5 F300".into(), format!("G1 X{} Y{} F3000", gcode_number(c[0]), gcode_number(c[1])), "G1 Z0 F300".into(), "M400".into()]);
+                send_all(studio, &powered(studio, commands), LONG_MS).await.map_err(|e| match e.contains(verify::MESH_ON) {
+                    true => t!("No bed mesh to apply: probe it first (G29), or tram without it. {error}", error = e),
+                    false => e,
+                })?;
+                Ok(t!("At corner {n}: turn its leveling knob until the paper drags a little, as at the probe point.", n = n + 1))
+            })>{format!("{}", n + 1)}</button>
+        }
+    };
+    let (corners_n, tram_n) = match (with_mesh, probe) {
+        (true, _) => ("6", "7"),
+        (false, true) => ("3", "4"),
+        (false, false) => ("", "3"),
+    };
+    let body = view! {
+        {step("1", t!("Home every axis first: these steps need the position known."), view! {
+            <div class="row-actions">
+                <button class="btn btn-primary" id="verify-level-home" prop:disabled=move || !ctx.idle() on:click=home>{t!("Home (G28)")}</button>
+                <span class="small mono">{move || position_text(pos)}</span>
+            </div>
+            {note_view(home_note)}
+        })}
+        {step("2", if probe {
+            t!("Z offset (paper test): at the probe point, lower the nozzle until a sheet of paper drags a little under it. The probe offset follows, and the machine homes again with it.")
+        } else {
+            t!("Z zero (paper test): lower the nozzle until a sheet of paper drags a little under it. The Z homing point follows.")
+        }, view! {
+            <div class="row-actions">
+                <button class="btn" id="verify-paper-go" prop:disabled=move || !ctx.idle() || !homed() on:click=to_probe_point>{t!("Go there (Z 1)")}</button>
+                {jog_btn('Z', -0.1, "Z \u{2212}0.1")}
+                {jog_btn('Z', -0.02, "Z \u{2212}0.02")}
+                {jog_btn('Z', 0.02, "Z +0.02")}
+                {jog_btn('Z', 0.1, "Z +0.1")}
+                <button class="btn btn-primary" id="verify-paper-drags" prop:disabled=move || !ctx.idle() || !homed() on:click=touched>{t!("The paper drags now")}</button>
+            </div>
+            {paper_live}
+            {note_view(paper_note)}
+        })}
+        {with_mesh.then(|| view! { <MeshSteps ctx=ctx note=note /> })}
+        {probe.then(|| view! { <CornerProbeStep ctx=ctx n=corners_n /> })}
+        {step(tram_n, match with_mesh {
+            true => t!("Bed tramming: at each corner the paper must drag the same. Visit them and turn the knob under each one. With the mesh applied, the corners show what is left after its correction; without it, the bed itself."),
+            false => t!("Bed tramming: at each corner the paper must drag the same. Visit them and turn the knob under each one."),
+        }, view! {
+            {with_mesh.then(|| view! {
+                <label class="switch-label small">
+                    <input type="checkbox" id="verify-tram-mesh" prop:checked=move || tram_mesh.get() on:change=move |ev| tram_mesh.set(event_target_checked(&ev)) />
+                    {t!("Bed mesh applied (M420 S1)")}
+                </label>
+            })}
             <div class="row-actions">
                 <span class="small">{t!("Corner")}</span>
                 {corner_go(0)}{corner_go(1)}{corner_go(2)}{corner_go(3)}
@@ -1092,9 +1345,248 @@ fn PositioningSection(ctx: Ctx) -> impl IntoView {
             {note_view(tram_note)}
         })}
         {note_view(note)}
-        <p class="small muted">{t!("The tool to probe offset in X and Y: measure it with a ruler (from the nozzle to the probe pin) and set it in the parameters (Tool to probe offset).")}</p>
     };
-    section(ctx, "positioning", 4, t!("Positioning"), t!("The homing, the probe and the offsets: Z0 is the bed, X0 Y0 its corner."), body, || {})
+    let (title, intro) = match with_mesh {
+        true => (
+            t!("Leveling and bed mesh"),
+            t!("Z0 at the bed (paper test), the bed mesh (the probe measures the bed on a grid of points and every move follows it) and the bed trammed by its screws, with the mesh applied or not: the first layer at the same height everywhere."),
+        ),
+        false => (t!("Leveling"), t!("Z0 at the bed (paper test) and the bed trammed by its screws: the first layer at the same height everywhere.")),
+    };
+    section(ctx, "leveling", 5, title, intro, body, || {})
+}
+
+/// The tramming corners measured by the probe (`G30`), before the tramming: the height of the bed
+/// at each one above the bed plane of the homing (where the paper test set Z0) and, with a bed
+/// mesh, what is left at Z0 after its correction. The probe measures the bed itself (printhor
+/// turns the mesh off while it probes): the correction is the mesh's at that point (`M420 V`)
+#[component]
+fn CornerProbeStep(ctx: Ctx, n: &'static str) -> impl IntoView {
+    let studio = ctx.studio;
+    let with_mesh = has(studio, "with-mesh-leveling");
+    let note = RwSignal::new(None);
+    let readings = RwSignal::new(Vec::<CornerReading>::new());
+    let mesh = RwSignal::new(None::<MeshReport>);
+    let run = move |_| {
+        act(ctx, t!("Probing the corners"), note, move || async move {
+            let layout = layout(studio).ok_or_else(|| t!("No geometry"))?;
+            let offset = board_probe_offset(studio).await?.unwrap_or_default();
+            let config = |axis: &str| axis_value(studio, "DEFAULT_PROBE_OFFSET_FU", axis).unwrap_or(0.0);
+            let probe = [offset[0].unwrap_or_else(|| config("x")), offset[1].unwrap_or_else(|| config("y"))];
+            readings.set(Vec::new());
+            mesh.set(None);
+            // The soft end-stops back on (the paper test turns them off)
+            send_all(studio, &powered(studio, vec!["M211 S1".into(), "G90".into()]), SHORT_MS).await?;
+            let mut out = Vec::new();
+            for p in probe_corners(&layout, TRAMMING_INSET, probe) {
+                let lines = send_all(studio, &[format!("G30 X{} Y{}", gcode_number(p[0]), gcode_number(p[1]))], LONG_MS).await?;
+                let [x, y, z] = parse_probe(&lines).ok_or_else(|| t!("G30 reported no Z"))?;
+                out.push(CornerReading { at: [x, y], bed: z, mesh: None });
+                readings.set(out.clone());
+            }
+            if with_mesh {
+                let report = parse_mesh(&send_all(studio, &["M420 V".into()], SHORT_MS).await?);
+                for r in out.iter_mut() {
+                    r.mesh = report.height(r.at[0], r.at[1]);
+                }
+                readings.set(out.clone());
+                mesh.set(Some(report));
+            }
+            Ok(String::new())
+        })
+    };
+    // Each corner: where the probe touched, the bed, and with a mesh its correction and what is
+    // left; what to do with the knob, from the bed itself
+    let table = move || {
+        let rows = readings.get();
+        if rows.is_empty() {
+            return None;
+        }
+        let report = mesh.get();
+        let has_mesh = report.as_ref().is_some_and(|m| !m.grid.is_empty());
+        let signed = |v: f64| format!("{v:+.3}");
+        let knob = |v: f64| {
+            if v.abs() <= TRAMMING_TOLERANCE {
+                ("ok", "\u{2713}".to_string())
+            } else if v < 0.0 {
+                ("verify-mesh-low", t!("low: raise it {mm} mm", mm = fmt(-v)))
+            } else {
+                ("verify-mesh-high", t!("high: lower it {mm} mm", mm = fmt(v)))
+            }
+        };
+        let beds: Vec<f64> = rows.iter().map(|r| r.bed).collect();
+        let lefts: Vec<f64> = rows.iter().map(|r| r.left(true)).collect();
+        let outside = report.as_ref().is_some_and(|m| has_mesh && rows.iter().any(|r| !m.covers(r.at[0], r.at[1])));
+        let mesh_off = report.as_ref().is_some_and(|m| has_mesh && !m.enabled);
+        let left_too_much = has_mesh && lefts.iter().any(|v| v.abs() > TRAMMING_TOLERANCE);
+        Some(view! {
+            <div class="verify-dyn-wrap">
+                <table class="verify-table verify-dyn-table verify-mesh" id="verify-corners">
+                    <thead>
+                        <tr>
+                            <th>{t!("Corner")}</th>
+                            <th>{t!("Probed at")}</th>
+                            <th>{t!("Bed (G30)")}</th>
+                            {has_mesh.then(|| view! { <th>{t!("Mesh")}</th><th>{t!("With the mesh")}</th> })}
+                            <th>{t!("Knob")}</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {rows.iter().enumerate().map(|(i, r)| {
+                            let (class, action) = knob(r.bed);
+                            let covered = report.as_ref().is_none_or(|m| m.covers(r.at[0], r.at[1]));
+                            let left_class = if r.left(true).abs() > TRAMMING_TOLERANCE { "verify-mesh-high" } else { "" };
+                            view! {
+                                <tr>
+                                    <th>{i + 1}</th>
+                                    <td class="mono">{format!("X{} Y{}", fmt(r.at[0]), fmt(r.at[1]))}</td>
+                                    <td>{signed(r.bed)}</td>
+                                    {has_mesh.then(|| view! {
+                                        <td>{r.mesh.map(signed).unwrap_or_default()}{(!covered).then_some(" *")}</td>
+                                        <td class=left_class>{signed(r.left(true))}</td>
+                                    })}
+                                    <td class=class>{action}</td>
+                                </tr>
+                            }
+                        }).collect_view()}
+                    </tbody>
+                </table>
+            </div>
+            <p class="small">
+                {t!("Without the mesh: {spread} mm between the corners.", spread = fmt(spread(&beds).unwrap_or(0.0)))}
+                {has_mesh.then(|| format!(" {}", t!("With the mesh: {spread} mm, at most {worst} mm off Z0.", spread = fmt(spread(&lefts).unwrap_or(0.0)), worst = fmt(lefts.iter().fold(0.0f64, |m, v| m.max(v.abs()))))))}
+            </p>
+            {outside.then(|| view! { <p class="small muted">{t!("* Outside the probed area of the mesh: it holds the height of its edge there.")}</p> })}
+            {mesh_off.then(|| view! { <p class="small muted">{t!("The mesh is not applied now: the column with the mesh is what it would leave.")}</p> })}
+            {left_too_much.then(|| view! { <p class="small field-error">{t!("The mesh leaves more than {tol} mm at a corner: it does not match the bed (probed before a change of the Z offset or of the knobs, or the corner outside its area). Probe it again (G29) after the tramming.", tol = fmt(TRAMMING_TOLERANCE))}</p> })}
+        })
+    };
+    let text = match with_mesh {
+        true => t!("Measure the tramming corners with the probe (G30): the height of the bed at each one against the probe point, where the paper test set Z 0. Below zero the corner is low (the nozzle stays above the paper at Z 0), above zero it is high. The probe measures the bed itself; with a mesh, the table also shows what is left after its correction there."),
+        false => t!("Measure the tramming corners with the probe (G30): the height of the bed at each one against the probe point, where the paper test set Z 0. Below zero the corner is low (the nozzle stays above the paper at Z 0), above zero it is high."),
+    };
+    step(n, text, view! {
+        <div class="row-actions">
+            <button class="btn btn-primary" id="verify-corners-probe" prop:disabled=move || !ctx.idle() || !ctx.homed.get() on:click=run>{t!("Probe the 4 corners (G30)")}</button>
+        </div>
+        {table}
+        {note_view(note)}
+    })
+}
+
+/// The steps of the bed mesh (`with-mesh-leveling`): probed (`G29`), shown, applied (`M420`) and
+/// saved
+#[component]
+fn MeshSteps(ctx: Ctx, note: Note) -> impl IntoView {
+    let studio = ctx.studio;
+    let mesh = RwSignal::new(None::<MeshReport>);
+    let fade = RwSignal::new(10.0);
+    // Reads the state of the leveling after a command (each one reports it)
+    let leveling = move |commands: Vec<String>, timeout: u32, done: String| {
+        async move {
+            let lines = send_all(studio, &commands, timeout).await?;
+            let report = parse_mesh(&lines);
+            if let Some(f) = report.fade {
+                fade.set(f);
+            }
+            // A short report (M420 S/Z) keeps the grid shown
+            mesh.update(|m| match m {
+                Some(m) if report.grid.is_empty() => {
+                    m.enabled = report.enabled;
+                    m.fade = report.fade;
+                }
+                _ => *m = Some(report),
+            });
+            Ok(done)
+        }
+    };
+    let probe = move |_| {
+        act(ctx, t!("Probing the mesh"), note, move || leveling(powered(studio, vec!["M211 S1".into(), "G29".into()]), LONG_MS, t!("Probed and applied.")))
+    };
+    let grid = move || {
+        mesh.get().filter(|m| !m.grid.is_empty()).map(|m| {
+            let (lo, hi) = m.range().unwrap_or((0.0, 0.0));
+            let spread = hi - lo;
+            let columns = m.grid.first().map(Vec::len).unwrap_or(0);
+            view! {
+                <div class="verify-dyn-wrap">
+                    <table class="verify-table verify-dyn-table verify-mesh">
+                        <thead>
+                            <tr>
+                                <th>{t!("Back")}</th>
+                                {(0..columns).map(|i| view! { <th>{i}</th> }).collect_view()}
+                            </tr>
+                        </thead>
+                        <tbody>
+                            // The back row on top: as the bed is seen from the front
+                            {m.grid.iter().enumerate().rev().map(|(j, row)| view! {
+                                <tr>
+                                    <th>{j}</th>
+                                    {row.iter().map(|h| {
+                                        let class = if spread <= 0.0 {
+                                            ""
+                                        } else if *h >= hi - 1e-9 {
+                                            "verify-mesh-high"
+                                        } else if *h <= lo + 1e-9 {
+                                            "verify-mesh-low"
+                                        } else {
+                                            ""
+                                        };
+                                        view! { <td class=class>{format!("{:+.3}", h)}</td> }
+                                    }).collect_view()}
+                                </tr>
+                            }).collect_view()}
+                        </tbody>
+                    </table>
+                </div>
+                <p class="small">
+                    {t!("From {lo} to {hi} mm: {spread} mm across the bed.", lo = format!("{lo:+.3}"), hi = format!("{hi:+.3}"), spread = fmt(spread))}
+                    {(spread > 0.5).then(|| view! { " "<span class="field-error">{t!("More than 0.5 mm: tram the bed by its screws (the last step), then probe it again: the mesh corrects what is left.")}</span> })}
+                </p>
+            }
+        })
+    };
+    let state = move || {
+        mesh.get().map(|m| match m.enabled {
+            true => t!("The mesh is applied."),
+            false => t!("The mesh is not applied."),
+        })
+    };
+    view! {
+        {step("3", t!("Probe the bed on the grid: the probe goes to every point (a minute or two), then the head parks at the start of the X and Y travel."), view! {
+            <div class="row-actions">
+                <button class="btn btn-primary" id="verify-mesh-probe" prop:disabled=move || !ctx.idle() || !ctx.homed.get() on:click=probe>{t!("Probe the mesh (G29)")}</button>
+                <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| {
+                    act(ctx, t!("Reading the mesh"), note, move || leveling(vec!["M420 V".into()], SHORT_MS, String::new()))
+                }>{t!("Show the stored mesh (M420 V)")}</button>
+            </div>
+            {grid}
+        })}
+        {step("4", t!("Apply it or not: the motors do not move, the logical Z changes. The correction fades out up to the fade height (0: it never fades)."), view! {
+            <div class="row-actions">
+                <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| {
+                    act(ctx, t!("Applying the mesh"), note, move || leveling(vec![verify::MESH_ON.into()], SHORT_MS, String::new()))
+                }>{t!("Apply (M420 S1)")}</button>
+                <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| {
+                    act(ctx, t!("Turning the mesh off"), note, move || leveling(vec![verify::MESH_OFF.into()], SHORT_MS, String::new()))
+                }>{t!("Off (M420 S0)")}</button>
+                <input class="verify-number" type="number" min="0" step="1" prop:value=move || fade.get().to_string() on:change=move |ev| fade.set(event_target_value(&ev).parse().unwrap_or(10.0)) />
+                <span class="small">"mm"</span>
+                <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| {
+                    let z = gcode_number(fade.get_untracked().max(0.0));
+                    act(ctx, t!("Setting the fade height"), note, move || leveling(vec![format!("M420 Z{z}")], SHORT_MS, String::new()))
+                }>{t!("Fade height (M420 Z)")}</button>
+            </div>
+            <p class="small">{state}</p>
+        })}
+        {step("5", t!("Save it on the board: the mesh, whether it is applied and the fade height survive the reboot. In the start G-code of the slicer, after G28: M420 S1 (the stored mesh) or G29 (a new one every print)."), view! {
+            <div class="row-actions">
+                <button class="btn btn-primary" prop:disabled=move || !ctx.idle() on:click=move |_| act(ctx, t!("Saving"), note, move || async move {
+                    send_all(studio, &["M500".into()], SHORT_MS).await.map(|_| t!("Saved on the board (M500)."))
+                })>{t!("Save (M500)")}</button>
+            </div>
+        })}
+    }
 }
 
 #[component]
@@ -1103,6 +1595,8 @@ fn HeatersSection(ctx: Ctx) -> impl IntoView {
     let note = RwSignal::new(None);
     let hot_end = has(studio, "with-hot-end");
     let bed = has(studio, "with-hot-bed");
+    let chamber = has(studio, "with-chamber");
+    let extruders = extruders(studio);
     let thermistors = RwSignal::new(Vec::<verify::Thermistor>::new());
     let polling = RwSignal::new(false);
     poll_temperatures(ctx, polling);
@@ -1120,7 +1614,11 @@ fn HeatersSection(ctx: Ctx) -> impl IntoView {
             let rows = list
                 .into_iter()
                 .map(|t| {
-                    let name = if t.heater == 'B' { t!("Bed") } else { t!("Hot-end") };
+                    let name = match t.heater {
+                        'B' => t!("Bed"),
+                        'C' => t!("Chamber"),
+                        _ => t!("Hot-end"),
+                    };
                     let (class, verdict) = match t.state() {
                         ThermistorState::Open => ("field-error", t!("open: unplugged or a broken wire")),
                         ThermistorState::Short => ("field-error", t!("short: the wires touch, or a wrong connector")),
@@ -1150,16 +1648,31 @@ fn HeatersSection(ctx: Ctx) -> impl IntoView {
     let temps_text = move || {
         let t = temps(studio);
         let part = |name: String, h: Option<verify::HeaterTemp>| h.map(|h| t!("{name} {current} \u{b0}C / {target}", name = name, current = fmt(h.current), target = fmt(h.target)));
-        [part(t!("Hot-end"), t.hot_end), part(t!("Bed"), t.bed)].into_iter().flatten().collect::<Vec<_>>().join(" \u{b7} ")
+        // Every hot-end with more than one extruder (`T0:`...), else the one of `T:`
+        let hot_ends: Vec<Option<String>> = match t.hot_ends.is_empty() {
+            true => vec![part(t!("Hot-end"), t.hot_end)],
+            false => t.hot_ends.iter().enumerate().map(|(n, h)| part(t!("Hot-end T{n}", n = n), Some(*h))).collect(),
+        };
+        hot_ends.into_iter().chain([part(t!("Bed"), t.bed), part(t!("Chamber"), t.chamber)]).flatten().collect::<Vec<_>>().join(" \u{b7} ")
     };
     let he_target = RwSignal::new(200.0f64);
     let bed_target = RwSignal::new(60.0f64);
+    let chamber_target = RwSignal::new(40.0f64);
+    // The hot-end autotuned (`M303 E<n>`), with more than one extruder
+    let hot_end_index = RwSignal::new(0usize);
+    // `heater`: the hot-end of an extruder (0...), the bed (-1) or the chamber (-2), as M303 E
     let autotune = move |heater: i32| {
-        let (target, max) = if heater < 0 { (bed_target.get_untracked(), MAX_BED) } else { (he_target.get_untracked(), MAX_HOT_END) };
+        let (target, max) = match heater {
+            -2 => (chamber_target.get_untracked(), MAX_CHAMBER),
+            -1 => (bed_target.get_untracked(), MAX_BED),
+            _ => (he_target.get_untracked(), MAX_HOT_END),
+        };
         let target = target.clamp(30.0, max);
         ctx.heated.set_value(true);
         polling.set(false);
-        act(ctx, t!("PID autotune (several minutes)"), note, move || async move {
+        // The Cancel turns the heater off: a new target ends the autotune
+        let undo = vec![verify::heater_off(heater, extruders)];
+        act_undoing(ctx, t!("PID autotune (several minutes)"), note, undo, move || async move {
             let lines = send_all(studio, &powered(studio, vec![format!("M303 E{heater} S{} C8 U1", gcode_number(target))]), LONG_MS).await?;
             let [p, i, d] = parse_pid(&lines).ok_or_else(|| t!("The autotune failed: see the console."))?;
             send_all(studio, &["M500".into()], SHORT_MS).await?;
@@ -1180,7 +1693,12 @@ fn HeatersSection(ctx: Ctx) -> impl IntoView {
             <div class="row-actions">
                 <input class="verify-number" type="number" min="30" max=MAX_HOT_END.to_string() prop:value=move || he_target.get().to_string() on:change=move |ev| he_target.set(event_target_value(&ev).parse().unwrap_or(200.0)) />
                 <span class="small">"\u{b0}C"</span>
-                <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| autotune(0)>{t!("Autotune the hot-end (M303)")}</button>
+                {(extruders > 1).then(|| view! {
+                    <select id="verify-autotune-extruder" aria-label=t!("Extruder") on:change=move |ev| hot_end_index.set(event_target_value(&ev).parse().unwrap_or(0))>
+                        {(0..extruders).map(|n| view! { <option value=n.to_string() prop:selected=move || hot_end_index.get() == n>{format!("T{n}")}</option> }).collect_view()}
+                    </select>
+                })}
+                <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| autotune(hot_end_index.get_untracked() as i32)>{t!("Autotune the hot-end (M303)")}</button>
             </div>
         }))}
         {bed.then(|| step("3", t!("Bed PID autotune, the same at the bed temperature (slower: the bed is big)."), view! {
@@ -1190,7 +1708,14 @@ fn HeatersSection(ctx: Ctx) -> impl IntoView {
                 <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| autotune(-1)>{t!("Autotune the bed (M303)")}</button>
             </div>
         }))}
-        {fan.then(|| step("4", t!("The layer fan must spin and stop."), view! {
+        {chamber.then(|| step("4", t!("Chamber PID autotune, at the temperature of the enclosure for the material (ABS about 40 \u{b0}C). The air warms slowly: it can take an hour. Close the enclosure."), view! {
+            <div class="row-actions">
+                <input class="verify-number" type="number" min="30" max=MAX_CHAMBER.to_string() prop:value=move || chamber_target.get().to_string() on:change=move |ev| chamber_target.set(event_target_value(&ev).parse().unwrap_or(40.0)) />
+                <span class="small">"\u{b0}C"</span>
+                <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| autotune(-2)>{t!("Autotune the chamber (M303 E-2)")}</button>
+            </div>
+        }))}
+        {fan.then(|| step("5", t!("The layer fan must spin and stop."), view! {
             <div class="row-actions">
                 <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| act(ctx, t!("Fan on"), fan_note, move || async move {
                     send_all(studio, &powered(studio, vec!["M106 S128".into()]), SHORT_MS).await.map(|_| t!("Fan at half speed: does it spin?"))
@@ -1203,7 +1728,7 @@ fn HeatersSection(ctx: Ctx) -> impl IntoView {
         }))}
         <div class="row-actions">
             <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| act(ctx, t!("Heaters off"), note, move || async move {
-                send_all(studio, &["M104 S0".into(), "M140 S0".into()], SHORT_MS).await.map(|_| t!("Heaters off."))
+                send_all(studio, &heaters_off(studio), SHORT_MS).await.map(|_| t!("Heaters off."))
             })>{t!("All heaters off")}</button>
         </div>
         {note_view(note)}
@@ -1211,19 +1736,13 @@ fn HeatersSection(ctx: Ctx) -> impl IntoView {
     // Done: the heaters and the fan off, no more polling
     let on_done = move || {
         polling.set(false);
-        let mut commands: Vec<String> = Vec::new();
-        if hot_end {
-            commands.push("M104 S0".into());
-        }
-        if bed {
-            commands.push("M140 S0".into());
-        }
+        let mut commands = verify::heaters_off(hot_end, extruders, bed, chamber);
         if fan {
             commands.push("M107".into());
         }
         ctx.quietly(commands);
     };
-    section(ctx, "heaters", 5, t!("Heaters"), t!("The thermistors read right, and the heaters hold their temperature (PID)."), body, on_done)
+    section(ctx, "heaters", 6, t!("Heaters"), t!("The thermistors read right, and the heaters hold their temperature (PID)."), body, on_done)
 }
 
 /// The parameters of the speed, the acceleration and the jerk of each axis (set at runtime by
@@ -1395,12 +1914,15 @@ fn SpeedSection(ctx: Ctx) -> impl IntoView {
             profile.set(SpeedProfile::Custom);
         }
     };
+    // Homed, then over the center (where the test starts and ends): the homing parks the head at
+    // the start of the X/Y travel
     let home = move |_| {
         act(ctx, t!("Homing"), note, move || async move {
-            send_all(studio, &powered(studio, vec!["G28".into(), "M400".into()]), LONG_MS).await?;
+            let layout = layout(studio).ok_or_else(|| t!("No geometry"))?;
+            send_all(studio, &powered(studio, speed_test_home(&layout)), LONG_MS).await?;
             ctx.homed.set(true);
             ctx.middle.set(false);
-            Ok(t!("Homed."))
+            Ok(t!("Homed and over the center."))
         })
     };
     let run = move |factor: f64| {
@@ -1611,7 +2133,7 @@ fn SpeedSection(ctx: Ctx) -> impl IntoView {
         <p class="small muted">{t!("The speeds never go above the maximum of the board; the acceleration and the jerk can take any value. Only for the test: the board gets its limits back after it, unless you keep them.")}</p>
     };
     let body = view! {
-        {step("1", t!("Home, then put a small mark (a piece of tape) on the bed right under the nozzle at the center."), view! {
+        {step("1", t!("Home (the nozzle then goes over the center), then put a small mark (a piece of tape) on the bed right under it."), view! {
             <div class="row-actions">
                 <button class="btn btn-primary" id="verify-speed-home" prop:disabled=move || !ctx.idle() on:click=home>{t!("Home (G28)")}</button>
                 {move || ctx.homed.get().then(|| view! { <span class="ok small">{t!("Homed \u{2713}")}</span> })}
@@ -1661,7 +2183,7 @@ fn SpeedSection(ctx: Ctx) -> impl IntoView {
         })}
         {note_view(note)}
     };
-    section(ctx, "speed", 6, t!("Speed and acceleration"), t!("The machine moves smoothly at its top speed and acceleration, without losing steps."), body, || {})
+    section(ctx, "speed", 7, t!("Speed and acceleration"), t!("The machine moves smoothly at its top speed and acceleration, without losing steps."), body, || {})
 }
 
 /// Copies a text to the clipboard, saying how it went
@@ -1672,6 +2194,199 @@ fn copy_text(studio: Studio, text: String) {
             Err(error) => studio.notify(t!("Copy failed: {error}", error = error)),
         }
     });
+}
+
+/// What the MCU bench ran against and what it found
+#[derive(Clone)]
+struct McuResult {
+    timing: mcu::Timing,
+    axes: Vec<mcu::Axis>,
+    report: mcu::Report,
+    metrics: Option<mcu::Metrics>,
+    benches: Vec<mcu::Bench>,
+}
+
+/// The axes as the board runs them (`M503`: `M92`, `M203`, `M201`, `M800`), else as configured
+fn mcu_axes(studio: Studio, report: &studio_core::console::Report) -> Vec<mcu::Axis> {
+    let rows = if has(studio, "with-z-axis") { 3 } else { 2 };
+    DYN_AXES[..rows]
+        .iter()
+        .filter_map(|&name| {
+            let lower = name.to_ascii_lowercase().to_string();
+            let steps = report.get("M92").and_then(|w| w.get(&name).copied()).or_else(|| {
+                Some(axis_value(studio, "DEFAULT_UNITS_PER_WU", &lower)? * axis_value(studio, "DEFAULT_MICRO_STEPS_PER_AXIS", &lower)?)
+            })?;
+            let d = Dynamics::of_report(report, name).or_else(|| config_dynamics(studio, name))?;
+            Some(mcu::Axis { name, steps_per_mm: steps, speed: d.speed, accel: d.accel, jerk: d.jerk })
+        })
+        .collect()
+}
+
+/// The timing of the build as configured (the board reports its own with `M800`/`M801`)
+fn config_timing(studio: Studio) -> Option<mcu::Timing> {
+    let t = mcu::Timing {
+        clock: scalar(studio, "STEP_PLANNER_CLOCK_FREQUENCY")?,
+        sampling: scalar(studio, "MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY")?,
+        queue: scalar(studio, "SEGMENT_QUEUE_SIZE"),
+        windows: scalar(studio, "U_SEGMENT_QUEUE_SIZE"),
+    };
+    t.is_valid().then_some(t)
+}
+
+fn level_mark(level: mcu::Level) -> (&'static str, &'static str) {
+    match level {
+        mcu::Level::Ok => ("\u{2713}", "ok"),
+        mcu::Level::Warn => ("!", "warn-text"),
+        mcu::Level::Bad => ("\u{2717}", "error-text"),
+    }
+}
+
+/// The MCU bench (advanced view, with `motion-metrics` or `mcu-bench`): the usual moves without
+/// extruding at the limits of the board, then what the MCU measured on itself (`M800`, `M801`)
+/// against them and the timing of the build
+#[component]
+fn McuSection(ctx: Ctx) -> impl IntoView {
+    let studio = ctx.studio;
+    let note = RwSignal::new(None);
+    let pos: Position = RwSignal::new([None; 4]);
+    let result = RwSignal::new(None::<McuResult>);
+    let home = move |_| home_all(ctx, note, pos, false);
+    let run = move |_| {
+        result.set(None);
+        act_undoing(ctx, t!("MCU bench"), note, Vec::new(), move || async move {
+            let (with_metrics, with_bench) = (has(studio, "motion-metrics"), has(studio, "mcu-bench"));
+            let layout = layout(studio).ok_or_else(|| t!("No geometry"))?;
+            let report = studio_core::console::parse_report(&send(studio, "M503", SHORT_MS).await?);
+            let axes = mcu_axes(studio, &report);
+            let speed = |name: char| axes.iter().find(|a| a.name == name).map(|a| a.speed);
+            let (Some(x), Some(y)) = (speed('X'), speed('Y')) else {
+                return Err(t!("The board reported no top speed for X and Y (M203)."));
+            };
+            let z = speed('Z').zip(mcu::bench_z_stroke(&layout));
+            // Arcs only when the board says it has them (M115 reports its capabilities with
+            // marlin-compat: its build may not be the configuration), else the curve as lines
+            let arcs = mcu::capability(&send(studio, "M115", SHORT_MS).await?, "ARCS").unwrap_or(false);
+            let moves = mcu::bench_moves(&layout, mcu::bench_half(&layout), [x, y], z, arcs);
+            // The metrics of these moves only
+            if with_metrics {
+                send_all(studio, &["M800 S0".into()], SHORT_MS).await?;
+            }
+            send_all(studio, &powered(studio, moves), LONG_MS).await?;
+            let metrics = match with_metrics {
+                true => mcu::parse_m800(&send(studio, "M800", SHORT_MS).await?),
+                false => None,
+            };
+            // With the machine still: they hold the board while they run
+            let benches = match with_bench {
+                true => mcu::parse_m801(&send(studio, "M801", LONG_MS).await?),
+                false => Vec::new(),
+            };
+            let timing = metrics
+                .as_ref()
+                .and_then(mcu::Metrics::timing)
+                .or_else(|| mcu::bench_timing(&benches))
+                .or_else(|| config_timing(studio))
+                .ok_or_else(|| t!("The timing of the build is unknown."))?;
+            let report = mcu::analyze(&timing, &axes, has(studio, "with-motion-core-xy-kinematics"), metrics.as_ref(), &benches);
+            result.set(Some(McuResult { timing, axes, report, metrics, benches }));
+            Ok(String::new())
+        })
+    };
+    let report = move || {
+        result.get().map(|r| {
+            let (mark, class) = level_mark(r.report.level);
+            let t = r.timing;
+            let queues = [
+                t.queue.map(|q| t!("Move queue {n}", n = q)),
+                t.windows.map(|w| t!("{n} step windows ahead ({ms} ms)", n = w, ms = fmt(w * t.window_us() / 1000.0))),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" \u{b7} ");
+            let advice: Vec<(mcu::Level, String, String)> =
+                r.report.rows.iter().filter(|row| row.level != mcu::Level::Ok).map(|row| (row.level, row.what.clone(), row.advice.clone())).collect();
+            view! {
+                <p class=format!("verify-mcu-verdict {class}") id="verify-mcu-verdict"><strong>{mark}" "</strong>{r.report.verdict()}</p>
+                <p class="small">
+                    {t!("Measured at the limits of the board and the timing of the build: step clock {clock} Hz (a tick every {tick} µs), sampling {sampling} Hz (a window every {window} ms).", clock = fmt(t.clock), tick = fmt(t.tick_us()), sampling = fmt(t.sampling), window = fmt(t.window_us() / 1000.0))}
+                    {(!queues.is_empty()).then(|| format!(" {queues}."))}
+                </p>
+                <div class="verify-dyn-wrap">
+                    <table class="verify-table verify-mcu-axes">
+                        <thead>
+                            <tr>
+                                <th>{t!("Axis")}</th>
+                                <th>{t!("Steps/mm")}</th>
+                                <th>{t!("Speed")}" (mm/s)"</th>
+                                <th>{t!("Acceleration")}" (mm/s\u{b2})"</th>
+                                <th>{t!("Jerk")}" (mm/s\u{b3})"</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {r.axes.iter().map(|a| view! {
+                                <tr>
+                                    <th>{a.name.to_string()}</th>
+                                    <td>{fmt(a.steps_per_mm)}</td>
+                                    <td>{fmt(a.speed)}</td>
+                                    <td>{fmt(a.accel)}</td>
+                                    <td>{fmt(a.jerk)}</td>
+                                </tr>
+                            }).collect_view()}
+                        </tbody>
+                    </table>
+                </div>
+                <div class="verify-dyn-wrap">
+                    <table class="verify-table verify-mcu-report" id="verify-mcu-report">
+                        <tbody>
+                            {r.report.rows.iter().map(|row| {
+                                let (mark, class) = level_mark(row.level);
+                                view! {
+                                    <tr>
+                                        <td class=class>{mark}</td>
+                                        <th>{row.what.clone()}</th>
+                                        <td class="mono">{row.measured.clone()}</td>
+                                        <td class="small">{row.against.clone()}</td>
+                                    </tr>
+                                }
+                            }).collect_view()}
+                        </tbody>
+                    </table>
+                </div>
+                {(!advice.is_empty()).then(|| view! {
+                    <ul class="verify-rules small">
+                        {advice.into_iter().map(|(level, what, text)| {
+                            let (mark, class) = level_mark(level);
+                            view! { <li><span class=class>{mark}</span>" "<strong>{what}</strong>": "{text}</li> }
+                        }).collect_view()}
+                    </ul>
+                })}
+                <details class="small">
+                    <summary>{t!("What the board reported")}</summary>
+                    <pre class="mono">
+                        {r.metrics.as_ref().map(|m| m.0.iter().map(|(k, v)| format!("M800 {k} = {v}\n")).collect::<String>())}
+                        {r.benches.iter().map(|b| format!("M801 {}: {} {}\n", b.name, b.value, b.unit)).collect::<String>()}
+                    </pre>
+                </details>
+            }
+        })
+    };
+    let body = view! {
+        {step("1", t!("Home every axis: the bench moves the head over the bed (without extruding)."), view! {
+            <div class="row-actions">
+                <button class="btn" id="verify-mcu-home" prop:disabled=move || !ctx.idle() on:click=home>{t!("Home (G28)")}</button>
+                <span class="small mono">{move || position_text(pos)}</span>
+            </div>
+        })}
+        {step("2", t!("Run the bench at the limits of the board (M203, M201, M800: the configuration, or what the speed test kept): squares and diagonals at the top speeds (the step rate), a curve of short segments (the planner) and Z strokes, then the micro-benchmarks (M801) with the machine still. A minute or less."), view! {
+            <div class="row-actions">
+                <button class="btn btn-primary" id="verify-mcu-run" prop:disabled=move || !ctx.can_move() || !ctx.homed.get() on:click=run>{t!("Run the MCU bench")}</button>
+            </div>
+            {report}
+        })}
+        {note_view(note)}
+    };
+    section(ctx, "mcu", 8, t!("MCU performance"), t!("What the microcontroller can do at the speed, acceleration and jerk selected, and the timing of the build: the step rate, the step interrupt, the windows and the planner, measured on the board."), body, || {})
 }
 
 #[component]
@@ -1710,7 +2425,9 @@ fn FinishSection(ctx: Ctx) -> impl IntoView {
             })>{t!("Save on the board (M500)")}</button>
             <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| act(ctx, t!("Releasing the motors"), note, move || async move {
                 ctx.forget_position();
-                send_all(studio, &["M104 S0".into(), "M140 S0".into(), "M84".into()], SHORT_MS).await.map(|_| t!("Heaters off, motors released."))
+                let mut commands = heaters_off(studio);
+                commands.push("M84".into());
+                send_all(studio, &commands, SHORT_MS).await.map(|_| t!("Heaters off, motors released."))
             })>{t!("Finish: heaters off, motors released")}</button>
         </div>
         <p class="small muted">{t!("Keep the parameters as they are now:")}</p>
@@ -1737,5 +2454,5 @@ fn FinishSection(ctx: Ctx) -> impl IntoView {
         })}
         {note_view(note)}
     };
-    section(ctx, "finish", 7, t!("Save"), t!("The settings found at runtime are saved on the board (M500); the build settings are in the configuration."), body, || {})
+    section(ctx, "finish", 9, t!("Save"), t!("The settings found at runtime are saved on the board (M500); the build settings are in the configuration."), body, || {})
 }

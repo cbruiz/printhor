@@ -42,8 +42,16 @@ with-arcs = ["printhor-hwa-common/with-arcs", "printhor-hwi_native?/with-arcs", 
 # G5 cubic Bézier spline moves in the XY plane (segmented into linear moves). Within the chordal
 # tolerance of the board (ARC_CHORD_TOLERANCE_STEPS)
 with-beziers = ["printhor-hwa-common/with-beziers", "printhor-hwi_native?/with-beziers", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-beziers", "printhor-hwi_skr_mini_e3?/with-beziers", "printhor-hwi_mks_robin_nano?/with-beziers", "printhor-hwi_rp_2040?/with-beziers"]
-# Bilinear mesh bed leveling (G29/M420). Requires a Z probe acting as Z endstop
-with-mesh-leveling = []
+# Bilinear mesh bed leveling (G29/M420): the probe measures a grid of the bed and the Z of the motors
+# follows it. Requires a Z probe acting as Z endstop, on a Cartesian or Core-XY machine
+with-mesh-leveling = ["with-probe", "with-z-axis"]
+# Firmware retraction (Marlin's FWRETRACT): G10 retracts the filament and G11 recovers it, with the
+# length, speed and Z lift of M207/M208 (stored by M500; the defaults DEFAULT_RETRACT_LENGTH_MM,
+# DEFAULT_RETRACT_SPEED_PS, DEFAULT_RETRACT_Z_HOP_MM, DEFAULT_RECOVER_EXTRA_MM,
+# DEFAULT_RECOVER_SPEED_PS), so the retraction is tuned in the printer, not in every G-code (the
+# slicer's "use firmware retraction"). On by default in the FDM profiles. Without it, G10/G11 are
+# accepted without effect. Requires with-e-axis
+with-firmware-retraction = ["with-motion", "with-e-axis"]
 # Pressure advance (Marlin's linear advance): the extruder leads its nominal position by K times
 # its speed (M900 K<seconds>, 0 by default: off). Requires with-e-axis. See motion::pressure_advance
 with-pressure-advance = []
@@ -97,6 +105,10 @@ with-coolant = ["printhor-hwa-common/with-coolant", "printhor-hwi_native?/with-c
 
 with-hot-end = ["dep:micromath", "printhor-hwi_native?/with-hot-end", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-hot-end", "printhor-hwi_skr_mini_e3?/with-hot-end", "printhor-hwi_mks_robin_nano?/with-hot-end", "printhor-hwi_rp_2040?/with-hot-end"]
 with-hot-bed = ["dep:micromath", "printhor-hwi_native?/with-hot-bed", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-hot-bed", "printhor-hwi_skr_mini_e3?/with-hot-bed", "printhor-hwi_mks_robin_nano?/with-hot-bed", "printhor-hwi_rp_2040?/with-hot-bed"]
+## Heated chamber (Incubation): a heater and a thermistor for the air of the enclosure, M141/M191 (set,
+## wait), M105 `C:`, M303 E-2 (autotune), M309 (PID). On the boards with a spare heater output and
+## thermistor: the native simulator, the MKS Robin Nano V3.1 (HE1 + TH2)
+with-chamber = ["dep:micromath", "printhor-hwi_native?/with-chamber", "printhor-hwi_mks_robin_nano?/with-chamber"]
 
 # The SD card (FAT volumes): the board selects its bus with `sd-card-uses-spi` or `sd-card-uses-sdio`
 with-sd-card = ["embedded-sdmmc", "printhor-hwi_native?/with-sd-card", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-sd-card", "printhor-hwi_skr_mini_e3?/with-sd-card", "printhor-hwi_mks_robin_nano?/with-sd-card", "printhor-hwi_rp_2040?/with-sd-card"]
@@ -284,6 +296,7 @@ cartessian-fdm = [
     "with-hot-bed", # default
     "with-fan-layer", # default
     "with-volumetric-extrusion", # default
+    "with-firmware-retraction", # default
 ]
 
 # A CNC mill or router (or a laser), cartesian: the tool output drives the spindle or the laser
@@ -303,6 +316,7 @@ core-xy-fdm = [
     "with-hot-bed", # default
     "with-fan-layer", # default
     "with-volumetric-extrusion", # default
+    "with-firmware-retraction", # default
 ]
 
 # A CNC mill or router (or a laser), Core-XY

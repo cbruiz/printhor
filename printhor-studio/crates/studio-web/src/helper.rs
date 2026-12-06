@@ -17,8 +17,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use studio_core::Catalog;
 use studio_core::helper::{
-    API_VERSION, ApiError, BuildState, BuildStatus, CCompiler, DEFAULT_ORIGINS, DEFAULT_PORT, Health, PicotoolRun, SandboxUsage, human_size,
-    target_install_command,
+    API_VERSION, ApiError, BuildState, BuildStatus, CCompiler, DEFAULT_ORIGINS, DEFAULT_PORT, Health, PicotoolRun, ProbeProgress, SandboxUsage,
+    human_size, target_install_command,
 };
 use studio_core::validate;
 
@@ -74,6 +74,8 @@ pub struct Helper {
     pub picotool_run: RwSignal<Option<PicotoolRun>>,
     /// probe-rs is flashing a board
     pub probe_busy: RwSignal<bool>,
+    /// How far the probe-rs flashing is, while it runs (a helper that does not tell it: `None`)
+    pub probe_progress: RwSignal<Option<ProbeProgress>>,
     /// The last probe-rs run
     pub probe_run: RwSignal<Option<PicotoolRun>>,
     /// Log lines received for the build shown (where a lost stream resumes)
@@ -100,6 +102,7 @@ impl Helper {
             picotool_busy: RwSignal::new(None),
             picotool_run: RwSignal::new(None),
             probe_busy: RwSignal::new(false),
+            probe_progress: RwSignal::new(None),
             probe_run: RwSignal::new(None),
             seen: StoredValue::new(0),
             generation: StoredValue::new(0),
@@ -464,6 +467,22 @@ pub fn run_probe_rs(studio: Studio, board: String, firmware: Arc<Vec<u8>>) {
     let helper = studio.helper;
     helper.probe_busy.set(true);
     helper.probe_run.set(None);
+    helper.probe_progress.set(None);
+    // Its progress, while it runs (the step, the share of it done)
+    spawn_local(async move {
+        let url = helper.url("/api/probe-rs/progress");
+        while helper.probe_busy.get_untracked() {
+            if let Ok(reply) = glue::helper_request(&url, "GET", &helper.token_now(), None).await
+                && reply.status == 200
+                && let Ok(progress) = serde_json::from_str::<ProbeProgress>(&reply.body)
+                && helper.probe_busy.get_untracked()
+                && progress.step.is_some()
+            {
+                helper.probe_progress.set(Some(progress));
+            }
+            gloo_sleep(250).await;
+        }
+    });
     spawn_local(async move {
         let url = helper.url(&format!("/api/probe-rs/download?board={board}"));
         let token = helper.token_now();
@@ -482,6 +501,7 @@ pub fn run_probe_rs(studio: Studio, board: String, firmware: Arc<Vec<u8>>) {
         }
         helper.probe_run.set(Some(run));
         helper.probe_busy.set(false);
+        helper.probe_progress.set(None);
     });
 }
 

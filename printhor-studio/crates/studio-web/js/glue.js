@@ -195,7 +195,7 @@ export async function local_network_permission() {
 
 // One port at a time. Commands go one by one: each waits for its "ok" (printhor answers every
 // command with zero or more lines, then "ok"), like a host program does
-// An urgent write (the STOP of Verify and calibrate) goes out at once, past the queue: every
+// An urgent write (the STOP of Verify and adjust) goes out at once, past the queue: every
 // command still waiting is dropped (`generation`), and serial_sync realigns the replies afterwards
 const serial = { port: null, reader: null, pipe: null, buffer: "", onLine: null, onClose: null, waiting: null, chain: Promise.resolve(), generation: 0, lastLine: 0 };
 

@@ -75,6 +75,12 @@ fn pending_add(delta: i32) -> u32 {
 /// Whether the command is built on the main core and queued on the motion core: a move of a
 /// non-blocking issuer (a host, see the module doc)
 pub fn builds_on_main_core(value: &GCodeValue, blocking: bool) -> bool {
+    // With the bed leveling applied a move may be split (it would be several segments): planned on
+    // the motion core as the arcs
+    #[cfg(feature = "with-mesh-leveling")]
+    if crate::hwa::controllers::motion_control::bed_mesh::is_active() {
+        return false;
+    }
     !blocking && matches!(value, GCodeValue::G0(_) | GCodeValue::G1(_))
 }
 
@@ -84,16 +90,18 @@ pub fn runs_on_motion_core(value: &GCodeValue) -> bool {
         GCodeValue::G0(_)
         | GCodeValue::G1(_)
         | GCodeValue::G4(_)
-        | GCodeValue::G10
-        | GCodeValue::G11
         | GCodeValue::G28(_)
         | GCodeValue::G92(_) => true,
+        #[cfg(feature = "with-firmware-retraction")]
+        GCodeValue::G10 | GCodeValue::G11 => true,
         #[cfg(feature = "with-arcs")]
         GCodeValue::G2(_) | GCodeValue::G3(_) => true,
         #[cfg(feature = "with-beziers")]
         GCodeValue::G5(_) => true,
         #[cfg(all(feature = "with-probe", feature = "with-z-axis"))]
         GCodeValue::G30(_) => true,
+        #[cfg(feature = "with-mesh-leveling")]
+        GCodeValue::G29 => true,
         _ => false,
     }
 }

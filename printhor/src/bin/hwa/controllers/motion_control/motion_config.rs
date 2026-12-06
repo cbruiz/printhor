@@ -140,6 +140,13 @@ impl MotionConfig {
         );
     }
 
+    /// The world center (`DEFAULT_WORLD_CENTER_FU`, frame coordinates): the middle of the bed, the
+    /// world size box around it, within which `G29` probes
+    #[cfg(feature = "with-mesh-leveling")]
+    pub fn get_world_center(&self) -> TVector<Real> {
+        self.cfg.apply(|m| m.world_center_fu)
+    }
+
     pub fn set_world_size(&self, size: TVector<Real>) {
         self.cfg.apply_mut(|m| m.world_size_wu = size);
         hwa::info!(
@@ -232,15 +239,15 @@ impl MotionConfig {
         point
     }
 
-    /// The native (machine) position right after the homing (`G28`), as Marlin with
-    /// `Z_SAFE_HOMING`: X and Y at the safe homing point (the Z probe point
+    /// The native (machine) safe homing point, where the homing (`G28`) samples Z, as Marlin with
+    /// `Z_SAFE_HOMING`: X and Y at the Z probe point (the Z probe point
     /// [Contract::DEFAULT_Z_PROBE_POINT_FU], by default the center of the travel, minus the probe
     /// XY offset so that the probe is over it, within the machine bounds), and Z
     /// [homing_z_clearance](hwa::drivers::motion_driver::homing_z_clearance) above the plane where
     /// the Z end-stop (or the probe) triggered. With the probe the nozzle is `-probe_offset.z`
     /// above the bed there (Marlin's convention: a negative offset is a probe below the nozzle),
     /// so the bed plane is at the Z of the homing point (Z0 when it is 0, Marlin's `Z_MIN_POS`).
-    pub fn get_native_post_homing_position(&self) -> TVector<Real> {
+    pub fn get_native_safe_homing_point(&self) -> TVector<Real> {
         #[allow(unused_mut)]
         let mut point = Contract::DEFAULT_WORLD_ORIGIN_WU;
         #[allow(unused)]
@@ -322,10 +329,10 @@ impl MotionConfig {
         point
     }
 
-    /// The logical position right after the homing (`G28`): see
-    /// [Self::get_native_post_homing_position]
-    pub fn get_post_homing_position(&self) -> TVector<Real> {
-        self.logical_from_native(&self.get_native_post_homing_position())
+    /// The logical safe homing point, where the homing (`G28`) samples Z: see
+    /// [Self::get_native_safe_homing_point]
+    pub fn get_safe_homing_point(&self) -> TVector<Real> {
+        self.logical_from_native(&self.get_native_safe_homing_point())
     }
 
     /// The logical Z the nozzle is at when the probe (or the Z end-stop) triggers on the bed plane
@@ -448,10 +455,12 @@ impl MotionConfig {
     }
 
     /// Firmware retraction settings (M207/M208)
+    #[cfg(feature = "with-firmware-retraction")]
     pub fn get_retraction(&self) -> RetractionConfig {
         self.cfg.apply(|m| m.retraction)
     }
 
+    #[cfg(feature = "with-firmware-retraction")]
     pub fn set_retraction(&self, retraction: RetractionConfig) {
         self.cfg.apply_mut(|m| m.retraction = retraction);
     }
@@ -580,6 +589,7 @@ impl MotionConfig {
         self.set_retract_accel(None);
         #[cfg(feature = "with-trinamic")]
         self.cfg.apply_mut(|m| m.motor_current_ma = Contract::TRINAMIC_RUN_CURRENT_MA);
+        #[cfg(feature = "with-firmware-retraction")]
         self.set_retraction(RetractionConfig::defaults());
         #[cfg(feature = "with-volumetric-extrusion")]
         self.set_volumetric(VolumetricConfig::defaults());
@@ -768,6 +778,7 @@ pub struct MotionConfigContent {
     motor_current_ma: TVector<u16>,
 
     /// Firmware retraction settings
+    #[cfg(feature = "with-firmware-retraction")]
     retraction: RetractionConfig,
 
     /// Volumetric extrusion settings (M200)
@@ -781,7 +792,38 @@ pub struct MotionConfigContent {
     input_shaping: [crate::motion::ShaperConfig; 2],
 }
 
+/// The firmware retraction (`G10`) length (mm of filament, `M207 S`) restored by `M502`, as
+/// Marlin's `RETRACT_LENGTH`. A Bowden needs 3-6 mm, a direct drive 0.5-1.5 mm: calibrate it with
+/// the retraction test of Printhor Studio
+#[cfg(feature = "with-firmware-retraction")]
+#[const_env::env_item("DEFAULT_RETRACT_LENGTH_MM")]
+const DEFAULT_RETRACT_LENGTH_MM: f32 = 3.0;
+
+/// The speed (mm/s of filament, `M207 F` in mm/min) of the firmware retraction, as Marlin's
+/// `RETRACT_FEEDRATE`
+#[cfg(feature = "with-firmware-retraction")]
+#[const_env::env_item("DEFAULT_RETRACT_SPEED_PS")]
+const DEFAULT_RETRACT_SPEED_PS: f32 = 45.0;
+
+/// The Z lift (mm) of the firmware retraction (`M207 Z`), as Marlin's `RETRACT_ZRAISE`: 0, none
+#[cfg(feature = "with-firmware-retraction")]
+#[const_env::env_item("DEFAULT_RETRACT_Z_HOP_MM")]
+const DEFAULT_RETRACT_Z_HOP_MM: f32 = 0.0;
+
+/// The extra length (mm of filament) of the recover (`G11`, `M208 S`), as Marlin's
+/// `RETRACT_RECOVER_LENGTH`: it makes up for the oozing during the travel (negative: less)
+#[cfg(feature = "with-firmware-retraction")]
+#[const_env::env_item("DEFAULT_RECOVER_EXTRA_MM")]
+const DEFAULT_RECOVER_EXTRA_MM: f32 = 0.0;
+
+/// The speed (mm/s of filament, `M208 F` in mm/min) of the recover (`G11`), as Marlin's
+/// `RETRACT_RECOVER_FEEDRATE`
+#[cfg(feature = "with-firmware-retraction")]
+#[const_env::env_item("DEFAULT_RECOVER_SPEED_PS")]
+const DEFAULT_RECOVER_SPEED_PS: f32 = 25.0;
+
 /// Firmware retraction settings (G10/G11, M207/M208)
+#[cfg(feature = "with-firmware-retraction")]
 #[derive(Clone, Copy, Debug)]
 pub struct RetractionConfig {
     /// Retract length in world units
@@ -796,6 +838,7 @@ pub struct RetractionConfig {
     pub recover_feed_rate: Real,
 }
 
+#[cfg(feature = "with-firmware-retraction")]
 impl RetractionConfig {
     pub const fn new() -> Self {
         Self {
@@ -807,14 +850,19 @@ impl RetractionConfig {
         }
     }
 
-    /// Marlin-like defaults: 3 mm at 45 mm/s, recover at 25 mm/s
+    /// The build defaults (`DEFAULT_RETRACT_*`, `DEFAULT_RECOVER_*`): 3 mm at 45 mm/s, recovered
+    /// at 25 mm/s, without Z lift unless set
     pub fn defaults() -> Self {
+        let positive = |v: f32, fallback: Real| match v > 0.0 {
+            true => Real::from_f32(v),
+            false => fallback,
+        };
         Self {
-            length: Real::from_lit(3, 0),
-            feed_rate: Real::from_lit(45, 0),
-            z_hop: hwa::math::ZERO,
-            recover_extra: hwa::math::ZERO,
-            recover_feed_rate: Real::from_lit(25, 0),
+            length: Real::from_f32(DEFAULT_RETRACT_LENGTH_MM.abs()),
+            feed_rate: positive(DEFAULT_RETRACT_SPEED_PS, Real::from_lit(45, 0)),
+            z_hop: Real::from_f32(DEFAULT_RETRACT_Z_HOP_MM.abs()),
+            recover_extra: Real::from_f32(DEFAULT_RECOVER_EXTRA_MM),
+            recover_feed_rate: positive(DEFAULT_RECOVER_SPEED_PS, Real::from_lit(25, 0)),
         }
     }
 }
@@ -966,6 +1014,7 @@ impl MotionConfigContent {
             #[cfg(feature = "with-trinamic")]
             motor_current_ma: Contract::TRINAMIC_RUN_CURRENT_MA,
 
+            #[cfg(feature = "with-firmware-retraction")]
             retraction: RetractionConfig::new(),
 
             #[cfg(feature = "with-volumetric-extrusion")]

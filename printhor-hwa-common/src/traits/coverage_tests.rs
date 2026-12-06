@@ -26,6 +26,8 @@ mod step_actuator {
     }
 
     impl hwa::traits::StepActuatorTrait for RecordingActuator {
+        #[cfg(all(feature = "with-e-axis", multi_extruder))]
+        fn select_extruder(&mut self, _index: u8) {}
         fn set_enabled(&mut self, channels: CoordSel, enabled: bool) {
             self.calls.push((channels, enabled));
             self.enabled.set(channels, enabled);
@@ -122,7 +124,7 @@ mod step_actuator {
     }
 }
 
-#[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+#[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
 mod unified_adc {
     use super::*;
 
@@ -154,6 +156,10 @@ mod trinamic {
     struct SingleUart;
 
     impl hwa::traits::TrinamicUartTrait for SingleUart {
+        #[cfg(all(feature = "with-e-axis", multi_extruder))]
+        fn select_extruder_driver(&mut self, _index: u8) -> Result<(), ()> {
+            Ok(())
+        }
         fn get_tmc_address(&self, _channel: hwa::CoordSel) -> Result<u8, ()> {
             Ok(0)
         }

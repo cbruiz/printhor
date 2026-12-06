@@ -195,9 +195,11 @@ with-hot-end,with-hot-bed,with-fan-layer,with-motion-cartessian-kinematics,...
   precision picker, the features that take the flash).
 - 64-bit float and 128-bit fixed point are flagged "high-performance boards only" (no board of the
   catalog has double precision in hardware), with a warning in the checks.
-- On an STM32G0B1 (SKR Mini E3 V3), a firmware past the first flash bank gets a warning in the
-  checks (estimate) and on the Flash step (the real ELF): the prefetch fails when branching across
-  the banks (erratum ES0548, section 2.2.10).
+- On an STM32G0B1 (SKR Mini E3 V3), a firmware whose code (`.text`) goes past the first flash bank
+  gets a warning in the checks (estimate) and on the Flash step (the ELF's sections, or the `Code:`
+  of a prebuilt firmware's description): the prefetch fails when branching across the banks
+  (erratum ES0548, section 2.2.10), so the firmware keeps it off. The constant data after the code
+  does not count; an image past the bank whose code end is unknown only gets a note.
 
 ## How the PWA works
 

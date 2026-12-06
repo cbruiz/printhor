@@ -28,6 +28,16 @@ use crate::validate::{Issue, REQUIREMENTS, Severity};
 pub struct Size {
     pub flash: u32,
     pub ram: u32,
+    /// Bytes from the application base to the end of the code (see
+    /// [crate::image::SizeReport::code_bytes]): `None` in the measurements made before it was
+    /// recorded
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<u32>,
+}
+
+/// The difference of two sizes of code, when both are known
+fn code_diff(size: Option<u32>, base: Option<u32>) -> Option<i64> {
+    Some(i64::from(size?) - i64::from(base?))
 }
 
 /// One measured build
@@ -166,7 +176,7 @@ impl Footprint {
             let Some(m) = self.find(p, &names, &BTreeMap::new()) else { continue };
             if let Some(error) = &m.error {
                 if rank == 0 {
-                    return Some(Cost { flash: 0, ram: 0, approximate: false, error: Some(error.clone()), measured_on: p.clone(), with });
+                    return Some(Cost { flash: 0, ram: 0, code: None, approximate: false, error: Some(error.clone()), measured_on: p.clone(), with });
                 }
                 continue;
             }
@@ -175,6 +185,7 @@ impl Footprint {
             return Some(Cost {
                 flash: if first { size.flash as i64 - base.flash as i64 } else { 0 },
                 ram: if first { size.ram as i64 - base.ram as i64 } else { 0 },
+                code: if first { code_diff(size.code, base.code) } else { Some(0) },
                 approximate: rank > 0,
                 error: None,
                 measured_on: p.clone(),
@@ -212,7 +223,7 @@ impl Footprint {
                 // A failure elsewhere says little about this profile
                 if rank == 0 {
                     let with = required.iter().map(|f| f.to_string()).collect();
-                    return Some(Cost { flash: 0, ram: 0, approximate: false, error: Some(error.clone()), measured_on: p.clone(), with });
+                    return Some(Cost { flash: 0, ram: 0, code: None, approximate: false, error: Some(error.clone()), measured_on: p.clone(), with });
                 }
                 continue;
             }
@@ -225,6 +236,7 @@ impl Footprint {
             return Some(Cost {
                 flash: size.flash as i64 - base.flash as i64,
                 ram: size.ram as i64 - base.ram as i64,
+                code: code_diff(size.code, base.code),
                 approximate: rank > 0,
                 error: None,
                 measured_on: p.clone(),
@@ -258,6 +270,7 @@ impl Footprint {
             return Some(Slope {
                 flash: (size.flash as f64 - base.flash as f64) / units,
                 ram: (size.ram as f64 - base.ram as f64) / units,
+                code: code_diff(size.code, base.code).map(|code| code as f64 / units),
                 approximate: rank > 0,
             });
         }
@@ -362,6 +375,8 @@ fn related_profiles(catalog: &Catalog, profile: &str) -> Vec<String> {
 pub struct Cost {
     pub flash: i64,
     pub ram: i64,
+    /// Of the code ([Size::code]), when both builds tell it
+    pub code: Option<i64>,
     /// Measured on another profile (`measured_on`)
     pub approximate: bool,
     /// The build failed on this profile
@@ -386,6 +401,7 @@ impl Cost {
 pub struct Slope {
     pub flash: f64,
     pub ram: f64,
+    pub code: Option<f64>,
     pub approximate: bool,
 }
 
@@ -405,6 +421,8 @@ pub struct Part {
     pub name: String,
     pub flash: i64,
     pub ram: i64,
+    /// Of the code ([Size::code]), when the measurements tell it
+    pub code: Option<i64>,
     pub approximate: bool,
     /// A short explanation (e.g. `48 × 192 B`)
     pub detail: String,
@@ -415,6 +433,9 @@ pub struct Part {
 pub struct Estimate {
     pub flash: u64,
     pub ram: u64,
+    /// Bytes from the application base to the end of the code ([Size::code]), when every
+    /// measurement it adds up tells it
+    pub code: Option<u64>,
     pub flash_capacity: u32,
     pub ram_capacity: u32,
     /// A measured build matched the configuration
@@ -460,6 +481,7 @@ impl Estimate {
         Estimate {
             flash,
             ram,
+            code: None,
             flash_capacity,
             ram_capacity,
             exact: true,
@@ -513,6 +535,7 @@ pub fn estimate(footprint: &Footprint, r: &ResolvedSpec) -> Option<Estimate> {
         name: base_features.join(", "),
         flash: size.flash as i64,
         ram: size.ram as i64,
+        code: size.code.map(i64::from),
         approximate: false,
         detail: if base_features.is_empty() {
             crate::t!("{profile} (measured)", profile = crate::i18n::tr(&measured.label))
@@ -529,6 +552,7 @@ pub fn estimate(footprint: &Footprint, r: &ResolvedSpec) -> Option<Estimate> {
             name: format!("\u{2212}{feature}"),
             flash: -cost.flash,
             ram: -cost.ram,
+            code: cost.code.map(|code| -code),
             approximate: true,
             detail: crate::t!("in the measured build, not in this configuration"),
         });
@@ -549,6 +573,7 @@ pub fn estimate(footprint: &Footprint, r: &ResolvedSpec) -> Option<Estimate> {
                 name: feature.clone(),
                 flash: cost.flash,
                 ram: cost.ram,
+                code: cost.code,
                 approximate: cost.approximate,
                 detail: if cost.approximate { crate::t!("measured on {profile}", profile = cost.measured_on) } else { String::new() },
             }),
@@ -558,11 +583,12 @@ pub fn estimate(footprint: &Footprint, r: &ResolvedSpec) -> Option<Estimate> {
     // Features of the profile switched off: their measured cost (on another profile) taken away
     for feature in r.spec.removed_features.iter().filter(|f| profile_features.has(FIRMWARE_CRATE, f) && !r.has_feature(f)) {
         match footprint.feature_cost(r.catalog, profile, feature) {
-            Some(Cost { error: None, flash, ram, measured_on, .. }) => parts.push(Part {
+            Some(Cost { error: None, flash, ram, code, measured_on, .. }) => parts.push(Part {
                 kind: PartKind::Feature,
                 name: format!("\u{2212}{feature}"),
                 flash: -flash,
                 ram: -ram,
+                code: code.map(|code| -code),
                 approximate: true,
                 detail: crate::t!("switched off (measured on {profile})", profile = measured_on),
             }),
@@ -585,6 +611,7 @@ pub fn estimate(footprint: &Footprint, r: &ResolvedSpec) -> Option<Estimate> {
             name: name.clone(),
             flash: (slope.flash * units).round() as i64,
             ram: (slope.ram * units).round() as i64,
+            code: slope.code.map(|code| (code * units).round() as i64),
             approximate: slope.approximate,
             detail: format!("{} \u{2192} {}: {:+} \u{d7} {} B", fmt_num(default), fmt_num(value), fmt_num(units), fmt_num(slope.ram.round())),
         });
@@ -600,11 +627,13 @@ pub fn estimate(footprint: &Footprint, r: &ResolvedSpec) -> Option<Estimate> {
     }
     let flash: i64 = parts.iter().map(|p| p.flash).sum();
     let ram: i64 = parts.iter().map(|p| p.ram).sum();
+    let code: Option<i64> = parts.iter().map(|p| p.code).sum();
     let approximate = parts.iter().any(|p| p.approximate);
     let exact = parts.len() == 1 && unknown.is_empty() && failing.is_empty();
     Some(Estimate {
         flash: flash.max(0) as u64,
         ram: ram.max(0) as u64,
+        code: code.map(|code| code.max(0) as u64),
         flash_capacity: r.board.memory.app_capacity(),
         ram_capacity: r.board.memory.ram_size,
         exact,
@@ -955,7 +984,7 @@ mod tests {
     fn measured(profile: &str, features: &[&str], flash: u32, ram: u32) -> Measurement {
         let features: Vec<String> = features.iter().map(|s| s.to_string()).collect();
         let mut m = Measurement::new(profile, &features);
-        m.size = Some(Size { flash, ram });
+        m.size = Some(Size { flash, ram, code: None });
         m
     }
 
@@ -963,7 +992,7 @@ mod tests {
         let mut queue = measured("skr_pico_v1_fdm", &[], 250_000, 36_000);
         queue.overrides.insert("U_SEGMENT_QUEUE_SIZE".into(), "32".into());
         queue.defaults.insert("U_SEGMENT_QUEUE_SIZE".into(), "16".into());
-        queue.size = Some(Size { flash: 250_000, ram: 36_000 + 16 * 200 });
+        queue.size = Some(Size { flash: 250_000, ram: 36_000 + 16 * 200, code: None });
         let mut failed = Measurement::new("skr_pico_v1_fdm", &["with-laser-or-spindle".to_string()]);
         failed.error = Some("error[E0425]: cannot find value".into());
         Footprint {
@@ -1017,6 +1046,30 @@ mod tests {
         assert_eq!(e.ram, 36_500 + 50 + 24 * 200);
         let notes = issues(&e);
         assert!(notes.iter().any(|i| i.code == "param-ram" && i.param.as_deref() == Some("U_SEGMENT_QUEUE_SIZE")), "{notes:?}");
+    }
+
+    /// Where the code ends adds up as the image does, when every measurement added tells it
+    #[test]
+    fn the_end_of_the_code_is_estimated_when_measured() {
+        let catalog = real_catalog();
+        let mut spec = BuildSpec::new("skr_pico_v1", "skr_pico_v1_fdm");
+        spec.extra_features = vec!["with-input-shaping".into(), "with-motion-core-xy-kinematics".into(), "with-pressure-advance".into()];
+        spec.overrides.insert("U_SEGMENT_QUEUE_SIZE".into(), ParamValue::Scalar("48".into()));
+        let r = spec.resolve(&catalog).unwrap();
+        let mut footprint = sample();
+        for m in &mut footprint.measurements {
+            if let Some(size) = &mut m.size {
+                // The queue is RAM only: the same code
+                size.code = Some(if m.overrides.is_empty() { size.flash - 20_000 } else { 230_000 });
+            }
+        }
+        // Base 238 500, pressure advance +1500, the queue nothing
+        assert_eq!(estimate(&footprint, &r).unwrap().code, Some(240_000));
+        // A measurement without it: unknown
+        let pa = footprint.measurements.iter_mut().find(|m| m.features == ["with-pressure-advance"]).unwrap();
+        pa.size.as_mut().unwrap().code = None;
+        assert_eq!(estimate(&footprint, &r).unwrap().code, None);
+        assert_eq!(estimate(&sample(), &r).unwrap().code, None);
     }
 
     #[test]
@@ -1166,6 +1219,7 @@ mod tests {
         let mut e = Estimate {
             flash: 500_000,
             ram: 125_000,
+            code: None,
             flash_capacity: 516_096,
             ram_capacity: 131_072,
             exact: false,

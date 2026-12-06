@@ -10,6 +10,7 @@ mod params;
 mod purpose;
 mod review;
 mod setup;
+mod tests;
 mod verify;
 
 pub use board::BoardPage;
@@ -19,6 +20,7 @@ pub use kinematics::KinematicsPage;
 pub use params::ParamsPage;
 pub use purpose::PurposePage;
 pub use review::ReviewPage;
+pub use tests::TestsPage;
 pub use verify::VerifyPage;
 
 use leptos::prelude::*;

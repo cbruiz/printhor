@@ -1118,11 +1118,11 @@ impl MotionQueue {
                     )
                     .await?)
             }
-            #[cfg(feature = "with-e-axis")]
+            #[cfg(feature = "with-firmware-retraction")]
             processing::GCodeValue::G10 => Ok(self
                 .schedule_retraction(channel, true, blocking, event_bus, gc.order_num, gc.line_tag)
                 .await?),
-            #[cfg(feature = "with-e-axis")]
+            #[cfg(feature = "with-firmware-retraction")]
             processing::GCodeValue::G11 => Ok(self
                 .schedule_retraction(channel, false, blocking, event_bus, gc.order_num, gc.line_tag)
                 .await?),
@@ -1152,7 +1152,7 @@ impl MotionQueue {
                 event_bus
                     .publish_event(hwa::EventStatus::containing(hwa::EventFlags::HOMING))
                     .await;
-                Ok(self
+                let homing = self
                     .schedule_raw_move(
                         "G28",
                         channel,
@@ -1163,7 +1163,15 @@ impl MotionQueue {
                         gc.order_num,
                         gc.line_tag,
                     )
-                    .await?)
+                    .await?;
+                // The park right behind it (discarded with it when the homing fails: SYS_ALARM, or
+                // a stop). G28 is answered when the homing ends: what comes next is queued after
+                // the park (M400 waits for it, M114 reports it)
+                if let Some(park) = plan.park {
+                    let park = self.motion_config.logical_from_native(&park);
+                    self.plan_park(channel, &park, event_bus, gc.order_num, gc.line_tag).await?;
+                }
+                Ok(homing)
             }
             processing::GCodeValue::G92(t) => {
                 let new_coords: TVector<Real> = TVector::from(t.into());
@@ -1251,6 +1259,15 @@ impl MotionQueue {
         order_num: u32,
         line: Option<u32>,
     ) -> Result<processing::CodeExecutionSuccess, processing::CodeExecutionFailure> {
+        #[cfg(feature = "with-mesh-leveling")]
+        if let Some(result) = self
+            .schedule_leveled_move(
+                mnemonic, channel, action, p1_wu, f_wu_min, speed_wu_s, blocking, event_bus, order_num, line,
+            )
+            .await
+        {
+            return result;
+        }
         let (prepared, _e_target) =
             self.prepare_move(mnemonic, action, p1_wu, f_wu_min, speed_wu_s, order_num, line)?;
         let result = match prepared {
@@ -1297,34 +1314,119 @@ impl MotionQueue {
             None => self.update_feed_rate(f_wu_min),
         };
 
-        // Motion axis (E is handled separately, as it's not a kinematic coordinate)
-        let p1_axis = p1_wu.selecting(hwa::CoordSel::motion_relevant_axis());
-        let target_wu = if self.motion_status.is_absolute_positioning() {
-            p1_axis
-        } else {
-            (p0_pos.world_pos + p1_axis).selecting(p1_axis.not_nan_coords())
-        };
-
-        // Extruder: E words are converted to a displacement from the logical position
-        #[cfg(feature = "with-e-axis")]
-        let (e_delta, e_target) = match p1_wu.get_coord(hwa::CoordSel::E) {
-            Some(e) => {
-                let logical_e = self.motion_status.get_logical_e();
-                let target = match self.motion_status.is_e_relative() {
-                    true => logical_e + e,
-                    false => e,
-                };
-                (target - logical_e, Some(target))
-            }
-            None => (math::ZERO, None),
-        };
-        #[cfg(not(feature = "with-e-axis"))]
-        let (e_delta, e_target) = (math::ZERO, None);
-
+        let target_wu = self.motion_target(&p0_pos, p1_wu);
+        let (e_delta, e_target) = self.extruder_target(p1_wu);
         let prepared = self.prepare_displacement(
             mnemonic, action, &p0_pos, &target_wu, e_delta, feed_rate, true, order_num, line,
         )?;
         Ok((prepared, e_target))
+    }
+
+    /// The motion axes of a `G0`/`G1` to `p1_wu` from `p0_pos`, absolute (in the current G90/G91
+    /// mode): only the coordinates given. E is handled apart (see [Self::extruder_target]): it is
+    /// not a kinematic coordinate
+    fn motion_target(&self, p0_pos: &hwa::controllers::Position, p1_wu: TVector<Real>) -> TVector<Real> {
+        let p1_axis = p1_wu.selecting(hwa::CoordSel::motion_relevant_axis());
+        if self.motion_status.is_absolute_positioning() {
+            p1_axis
+        } else {
+            (p0_pos.world_pos + p1_axis).selecting(p1_axis.not_nan_coords())
+        }
+    }
+
+    /// The E word of a move as a displacement from the logical extruder position, and the logical
+    /// position it leaves (when given, in the current M82/M83 mode)
+    fn extruder_target(&self, p1_wu: TVector<Real>) -> (Real, Option<Real>) {
+        #[cfg(feature = "with-e-axis")]
+        if let Some(e) = p1_wu.get_coord(hwa::CoordSel::E) {
+            let logical_e = self.motion_status.get_logical_e();
+            let target = match self.motion_status.is_e_relative() {
+                true => logical_e + e,
+                false => e,
+            };
+            return (target - logical_e, Some(target));
+        }
+        let _ = p1_wu;
+        (math::ZERO, None)
+    }
+
+    /// A `G0`/`G1` over a bed that is not a plane, with the bed leveling: split where the straight
+    /// line of the motors would leave the mesh (see [motion_control::bed_mesh::BedMesh::splits]),
+    /// as the arcs, the pieces as internal moves (the issuer gets the response of the last one), the
+    /// extrusion shared by their length. `None`: not needed (planned as any move)
+    #[cfg(feature = "with-mesh-leveling")]
+    async fn schedule_leveled_move(
+        &self,
+        mnemonic: &'static str,
+        channel: hwa::CommChannel,
+        action: hwa::DeferAction,
+        p1_wu: TVector<Real>,
+        f_wu_min: Option<Real>,
+        speed_wu_s: Option<Real>,
+        blocking: bool,
+        event_bus: &hwa::types::EventBus,
+        order_num: u32,
+        line: Option<u32>,
+    ) -> Option<Result<processing::CodeExecutionSuccess, processing::CodeExecutionFailure>> {
+        let p0_pos = self.motion_status.get_last_planned_position();
+        if !p0_pos.is_set || !motion_control::bed_mesh::is_active() {
+            return None;
+        }
+        let mut end = p0_pos.world_pos;
+        end.assign_if_set(
+            hwa::CoordSel::motion_relevant_axis(),
+            &self.clip_to_travel(&self.motion_target(&p0_pos, p1_wu)),
+        );
+        let xy = |p: &TVector<Real>| -> Option<[Real; 2]> {
+            Some([p.get_coord(hwa::CoordSel::X)?, p.get_coord(hwa::CoordSel::Y)?])
+        };
+        let splits = motion_control::bed_mesh::splits(xy(&p0_pos.world_pos)?, xy(&end)?);
+        if splits.is_empty() {
+            return None;
+        }
+        let feed_rate = match speed_wu_s {
+            Some(speed) => Some(speed),
+            None => self.update_feed_rate(f_wu_min),
+        };
+        let (e_delta, _e_target) = self.extruder_target(p1_wu);
+        let start = p0_pos.world_pos.selecting(hwa::CoordSel::motion_relevant_axis());
+        let end = end.selecting(hwa::CoordSel::motion_relevant_axis());
+        let mut result = Ok(processing::CodeExecutionSuccess::OK);
+        let mut done = math::ZERO;
+        for t in splits.iter().copied().chain(core::iter::once(math::ONE)) {
+            let last = t >= math::ONE;
+            let target = match last {
+                true => end,
+                false => start + (end - start) * t,
+            };
+            let p_from = self.motion_status.get_last_planned_position();
+            result = self
+                .schedule_displacement(
+                    mnemonic,
+                    if last { channel } else { hwa::CommChannel::Internal },
+                    action,
+                    &p_from,
+                    &target,
+                    e_delta * (t - done),
+                    feed_rate,
+                    true,
+                    // The pieces before the last must wait for room in the queue
+                    blocking || !last,
+                    event_bus,
+                    order_num,
+                    line,
+                )
+                .await;
+            if result.is_err() {
+                break;
+            }
+            done = t;
+        }
+        #[cfg(feature = "with-e-axis")]
+        if let (Ok(_), Some(e)) = (&result, _e_target) {
+            self.motion_status.set_logical_e(e);
+        }
+        Some(result)
     }
 
     /// Builds the segment of a `G0`/`G1` without queueing it (`with-motion-core`: on the main core,
@@ -1384,10 +1486,12 @@ impl MotionQueue {
         .await
     }
 
-    /// Plans a firmware retraction (G10) or recover (G11) according to M207/M208 settings.
+    /// Plans a firmware retraction (G10) or recover (G11) according to M207/M208 settings. The
+    /// recover gives back what the retraction took (its length and Z lift, as Marlin), plus the
+    /// recover extra of M208. A retraction while retracted (or a recover while not) does nothing.
     ///
     /// Retraction does not alter the logical extruder position.
-    #[cfg(feature = "with-e-axis")]
+    #[cfg(feature = "with-firmware-retraction")]
     async fn schedule_retraction(
         &self,
         channel: hwa::CommChannel,
@@ -1397,7 +1501,8 @@ impl MotionQueue {
         order_num: u32,
         line: Option<u32>,
     ) -> Result<processing::CodeExecutionSuccess, processing::CodeExecutionFailure> {
-        if self.motion_status.is_retracted() == retract {
+        let retracted = self.motion_status.get_retracted();
+        if retracted.is_some() == retract {
             // Already in the requested state
             return Ok(processing::CodeExecutionSuccess::OK);
         }
@@ -1406,9 +1511,17 @@ impl MotionQueue {
             return Err(processing::CodeExecutionFailure::HomingRequired);
         }
         let cfg = self.motion_config.get_retraction();
-        let (e_delta, feed_rate, z_hop) = match retract {
-            true => (-cfg.length, cfg.feed_rate, cfg.z_hop),
-            false => (cfg.length + cfg.recover_extra, cfg.recover_feed_rate, -cfg.z_hop),
+        let (e_delta, feed_rate, z_hop, state) = match retracted {
+            None => (
+                -cfg.length,
+                cfg.feed_rate,
+                cfg.z_hop,
+                Some(motion_control::Retracted {
+                    length: cfg.length,
+                    z_hop: cfg.z_hop,
+                }),
+            ),
+            Some(r) => (r.length + cfg.recover_extra, cfg.recover_feed_rate, -r.z_hop, None),
         };
         #[allow(unused_mut)]
         let mut target_wu = TVector::new();
@@ -1440,7 +1553,7 @@ impl MotionQueue {
             )
             .await;
         if result.is_ok() {
-            self.motion_status.set_retracted(retract);
+            self.motion_status.set_retracted(state);
         }
         result
     }
@@ -2149,7 +2262,7 @@ impl MotionQueue {
         let full = requested.is_empty()
             || requested == homing_axes
             || cfg!(feature = "with-motion-anthropomorphic-kinematics");
-        let native_end = self.motion_config.get_native_post_homing_position();
+        let native_end = self.motion_config.get_native_safe_homing_point();
         if full {
             return Some(HomingPlan {
                 axes: homing_axes,
@@ -2157,15 +2270,21 @@ impl MotionQueue {
                 start: TVector::new(),
                 z_clearance: None,
                 end: native_end,
+                park: Self::park(&native_end, homing_axes),
                 homed: CoordSel::all_axis(),
             });
         }
         let homed = self.motion_status.homed_axes();
         let known = homed.intersection(homing_axes);
         let last = self.motion_status.get_last_planned_position();
+        // Where the motors are: with the bed leveling, the logical Z is not the one of the frame
+        #[cfg(feature = "with-mesh-leveling")]
+        let last_world = last.physical_world();
+        #[cfg(not(feature = "with-mesh-leveling"))]
+        let last_world = last.world_pos;
         let start = self
             .motion_config
-            .native_from_logical(&last.world_pos)
+            .native_from_logical(&last_world)
             .selecting(known);
         #[allow(unused)]
         let homing_point = Contract::DEFAULT_WORLD_ORIGIN_WU;
@@ -2206,14 +2325,73 @@ impl MotionQueue {
                 }
             }
         }
+        // X and Y park when they moved (homed, or to the safe homing point) and the position is
+        // known: the park is a planned move
+        #[cfg(feature = "with-z-axis")]
+        let moved = match requested.contains(CoordSel::Z) {
+            true => xy,
+            false => requested,
+        };
+        #[cfg(not(feature = "with-z-axis"))]
+        let moved = requested;
+        let homed = homed.union(requested);
+        let park = match homed.contains(homing_axes) {
+            true => Self::park(&end, moved),
+            false => None,
+        };
         Some(HomingPlan {
             axes: requested,
             full: false,
             start,
             z_clearance,
             end,
-            homed: homed.union(requested),
+            park,
+            homed,
         })
+    }
+
+    /// Where the homing that ends at `end` parks the X and Y of `axes`: the minimum of their travel
+    /// (native: the homing point), Z as `end`. `None` when they are there already, and on a joint
+    /// space machine (anthropomorphic legs: its homing ends at the home pose)
+    #[cfg(feature = "with-homing")]
+    #[allow(unused_mut, unused_variables)]
+    fn park(end: &TVector<Real>, axes: hwa::CoordSel) -> Option<TVector<Real>> {
+        let mut park = *end;
+        #[cfg(all(
+            any(feature = "with-x-axis", feature = "with-y-axis"),
+            not(feature = "with-motion-anthropomorphic-kinematics")
+        ))]
+        for coord in [hwa::CoordSel::X, hwa::CoordSel::Y] {
+            if axes.contains(coord) && end.get_coord(coord).is_some() {
+                park.set_coord(coord, Contract::DEFAULT_WORLD_ORIGIN_WU.get_coord(coord));
+            }
+        }
+        (park != *end).then_some(park)
+    }
+
+    /// A park: a rapid move of X and Y to `xy` (logical, the coordinates it has; Z stays) at the
+    /// default travel speed, in the current G90/G91 mode. After a homing (queued right behind it,
+    /// see [motion_control::HomingPlan::park]) and a bed probing (`G29`)
+    #[cfg(any(feature = "with-homing", feature = "with-mesh-leveling"))]
+    pub async fn plan_park(
+        &self,
+        channel: hwa::CommChannel,
+        xy: &TVector<Real>,
+        event_bus: &hwa::types::EventBus,
+        order_num: u32,
+        line: Option<u32>,
+    ) -> Result<processing::CodeExecutionSuccess, processing::CodeExecutionFailure> {
+        let planned = self.motion_status.get_last_planned_position().world_pos;
+        let absolute = self.motion_status.is_absolute_positioning();
+        let mut target: TVector<Real> = TVector::new();
+        for coord in [hwa::CoordSel::X, hwa::CoordSel::Y] {
+            if let Some(v) = xy.get_coord(coord) {
+                let current = planned.get_coord(coord).unwrap_or(math::ZERO);
+                target.set_coord(coord, Some(if absolute { v } else { v - current }));
+            }
+        }
+        let speed = self.motion_config.get_default_travel_speed();
+        self.plan_rapid_move(channel, target, Some(speed), event_bus, order_num, line).await
     }
 
     /// The (logical) position after the homing of `plan`, from `position`: only the coordinates
@@ -2225,6 +2403,13 @@ impl MotionQueue {
         plan: &motion_control::HomingPlan,
     ) -> hwa::controllers::Position {
         let logical = self.motion_config.logical_from_native(&plan.end);
+        // The homing finds where the motors are: with the bed leveling, the logical Z follows
+        #[cfg(feature = "with-mesh-leveling")]
+        return match plan.full {
+            true => hwa::controllers::Position::new().complete_from_physical(&logical),
+            false => position.complete_from_physical(&logical),
+        };
+        #[cfg(not(feature = "with-mesh-leveling"))]
         match plan.full {
             true => hwa::controllers::Position::new_with_world_projection(&logical),
             false => position.complete_and_project(&logical),

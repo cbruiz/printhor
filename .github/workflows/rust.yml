@@ -50,7 +50,7 @@ jobs:
             exit 1
           fi
           if [ $end -gt $bank2 ]; then
-            echo "::warning::The image reaches flash bank 2 by $((end - bank2)) bytes (constants only, the prefetch stays on)"
+            echo "::notice::The image reaches flash bank 2 by $((end - bank2)) bytes (constants only, the prefetch stays on)"
           fi
       - name: Generate doc
         env:

@@ -59,7 +59,7 @@ Two independent settings decide how `G28` moves an axis, and they must not be mi
   happened to move.
 * **Which way the motor turns** (`INVERT_X_DIR`, `INVERT_Y_DIR`, `INVERT_Z_DIR`, build time): read
   it from a short relative move before any homing (the axes about the middle of their travel by
-  hand, then `G92` there, `G91`, `G1 Y10`, `G90`; printhor-studio's *Verify and calibrate*,
+  hand, then `G92` there, `G91`, `G1 Y10`, `G90`; printhor-studio's *Verify and adjust*,
   *Directions*, does the same): `Y+` must take the nozzle towards the back of the bed (a bed
   slinger brings the bed towards you).
 
@@ -109,7 +109,7 @@ All of them are per axis (`<NAME>_X`, `<NAME>_Y`, `<NAME>_Z` at build time, see 
 | Parameter | Meaning | Runtime |
 |-----------|---------|---------|
 | `DEFAULT_WORLD_SIZE_FU` (**S**), *world size* | The travel of each axis, from the minimum to the maximum, which is the **printable** (machinable, engravable) area. The machine bounds | – |
-| `DEFAULT_WORLD_ORIGIN_WU` (**H**), *offset to origin* | The physical distance from the point of **minimum** travel of each axis (the homing point, where the tool is when it touches an end-stop placed at the minimum) to the world origin `(0, 0, 0)` in world units, the corner of the world size: the native coordinate of the homing point. Marlin's `X_MIN_POS`, `Y_MIN_POS`, `Z_MIN_POS`. Default 0 | – |
+| `DEFAULT_WORLD_ORIGIN_WU` (**H**), *offset to origin* | The physical distance from the world origin `(0, 0, 0)` in world units, the corner of the world size (the printable area), to the point of **minimum** travel of each axis (the homing point, where the tool is when it touches an end-stop placed at the minimum): the native coordinate of the homing point, negative when the end-stops are before the corner. Marlin's `X_MIN_POS`, `Y_MIN_POS`, `Z_MIN_POS`. Default 0 | – |
 | `X_HOME_TO_MAX`, `Y_HOME_TO_MAX` | The end-stop of X/Y is at the **maximum** of the travel (Marlin's `X_HOME_DIR 1`, e.g. a Voron): the tool is at the right end (X) or over the back edge of the bed (Y) when it triggers. Not for a bed slinger whose bed homes to the back: that is the Y minimum (section 1). Z always homes downwards | – |
 | `INVERT_X_DIR`, `INVERT_Y_DIR`, `INVERT_Z_DIR` | The motor turns the other way round (Marlin's `INVERT_X_DIR`...). Right when `X+` moves the head right, `Y+` the nozzle towards the back of the bed, `Z+` the nozzle away from the bed (section 1) | – |
 | `DEFAULT_HOME_OFFSET_FU` (**O**), *home offset* | Where the **logical origin** of the machine is (X0 Y0 Z0 of the G-code, the origin of every Frame Units value), from the world origin (Marlin's `M206`). Applied at boot and by `M502`. Default 0 on every board (`DEFAULT_HOME_OFFSET_FU_<AXIS>`) | `M206`, saved with `M500` |
@@ -117,13 +117,14 @@ All of them are per axis (`<NAME>_X`, `<NAME>_Y`, `<NAME>_Z` at build time, see 
 | `DEFAULT_Z_PROBE_POINT_FU` | The X, Y of the bed where the probe homes Z (Marlin's `Z_SAFE_HOMING_X/Y_POINT`), in G-code coordinates. Default: the center of the travel (section 5) | – |
 | `HOMING_Z_RAISE_MM` | Z raise before homing X and Y (default 10) | – |
 | `Z_AFTER_HOMING_MM` | Height above the bed plane where `G28` leaves the tool (default 10) | – |
-| `DEFAULT_WORLD_CENTER_FU` (**C**), *world center* | The reference point of the kinematics, from the logical origin: `S/2 − O`, the center of the world size box (computed by printhor-studio, read-only). Only the robot kinematics compute positions from it (section 8) | – |
+| `DEFAULT_WORLD_CENTER_FU` (**C**), *world center* | The reference point of the kinematics, from the logical origin: `S/2 − O`, the center of the world size box (computed by printhor-studio, read-only). Only the robot kinematics compute positions from it (section 8); on Cartesian and Core-XY machines it places the bed for the bed mesh (`G29`) | – |
 
 printhor-studio draws them in world coordinates (its 3D schematic):
 
 * the **world origin**, `(0, 0, 0)` in world units, with its x, y, z locator: the corner of the world
   size box, the printable area, drawn from it to S;
-* the **homing point** at H, and the offset to origin as a vector from it to the world origin;
+* the **homing point** at H, and the offset to origin as a vector from the world origin to it (towards
+  the end-stops);
 * the **logical origin** (X0 Y0 Z0) at O, with a second locator (x′ y′ z′), on the world origin when
   O = 0. Every Frame Units value (the world center, the Z probe point) is drawn from it, and so is
   the grid of the bed;
@@ -159,8 +160,9 @@ Until the position is set, printhor refuses every move with `HomingRequired`. Tw
 * **`G28`** (homing). Each axis moves towards its end-stop until it triggers; at that instant the
   firmware **declares** that the tool is at the native coordinate `E` of that axis. That is the
   only moment a G-code coordinate is tied to a physical place. Then the machine is moved to the
-  post-homing position below, and its logical coordinates (native + O) become the planned and the
-  current position. The motors' step counts start again from there.
+  post-homing position below, and its logical coordinates (native + O) become the current
+  position. The motors' step counts start again from there. The park that follows is a planned
+  move: its end is the planned position from the moment `G28` is answered.
 * **`G92 X… Y… Z…`** declares the current position to be the given logical coordinates, without
   moving. It is useful to work without end-stops (manual positioning), but it does not tell where
   the end-stops are: the soft end-stops (section 6) keep the travel computed from H, S and O.
@@ -172,14 +174,27 @@ The sequence of a full `G28` on a Cartesian or Core-XY machine:
 3. X and Y go to the **safe homing point** (section 5), Z homes downwards there (with its end-stop,
    or with the probe), and the plane where it triggers is the bed plane.
 4. Z rises `Z_AFTER_HOMING_MM` above that plane.
+5. X and Y **park** at the minimum of their travel (`H.x`, `H.y`, also for an axis homed towards
+   its maximum): the head is left at a corner, out of the way. Z stays. This is a planned rapid
+   move at the default travel speed (with its acceleration ramps), queued right behind the homing:
+   `G28` is answered when the homing ends, while the park may still be running. `M400` waits for
+   it, and `M114` already reports the parked position. A homing that fails, or is stopped
+   (`M410`, `M112`), discards it.
 
-The resulting native position (`get_native_post_homing_position`) is:
+The safe homing point (`get_native_safe_homing_point`), where Z is sampled, is:
 
 ```
 X = H.x + clamp(target.x − P.x, 0, S.x)        target = Z probe point − H, or S/2 by default
 Y = H.y + clamp(target.y − P.y, 0, S.y)        (P = 0 without a probe)
 Z = H.z − P.z + Z_AFTER_HOMING_MM              (P.z = 0 without a probe)
 ```
+
+and the native position after the homing is `(H.x, H.y, Z)`: the logical `(H.x + O.x, H.y + O.y)`,
+the start of the X/Y travel. A homing of some axes parks the X/Y that moved (homed, or taken to the
+safe homing point for Z), once every axis is known: `G28 X Y` before Z is known leaves X and Y at
+their end-stops (no move is planned until Z is known). `G28 X` alone on an axis homed towards its
+minimum ends where it is. A `G30` without X/Y right after `G28` probes at the parked corner: give
+the point (`G30 X… Y…`).
 
 The tool goes to the probe point **minus** the probe offset, so that the probe (not the nozzle) is
 over it. The Z of the bed plane is `H.z` by definition: with `H.z = 0`, a nozzle touching a flat
@@ -195,9 +210,9 @@ C = H + S / 2          (native coordinates)
 C + O                  (logical coordinates, what G0 would take)
 ```
 
-It is the default **Z probe point**: where `G28` homes Z with the probe, and so where X and Y park
-after the homing (minus the probe offset). Set `DEFAULT_Z_PROBE_POINT_FU_X/_Y` to use another
-point of the bed (in G-code coordinates).
+It is the default **Z probe point**: where `G28` homes Z with the probe (minus the probe offset),
+before X and Y park at the start of their travel. Set `DEFAULT_Z_PROBE_POINT_FU_X/_Y` to use
+another point of the bed (in G-code coordinates).
 
 The world size is the printable area, so this is also the center of the printable area. When the
 bed does not fill the whole travel (an end-stop 17 mm to the left of the bed, for instance), the
@@ -290,9 +305,11 @@ Y0 Z0` is the foot at the center point of the leg, not at a corner. There are no
 kinematics clamps the target to the reachable workspace.
 
 **`DEFAULT_WORLD_CENTER_FU` on Cartesian and Core-XY machines**: every board defines it and the
-firmware logs it at boot ("World center (reference zero)"), but **no position is computed from it**
-on these kinematics. It is the center of the world size box, `S/2 − O`: printhor-studio computes it
-(read-only) from the world size and the home offset.
+firmware logs it at boot ("World center (reference zero)"), but **the kinematics computes no
+position from it**. It only places the bed for the bed mesh (`G29`, `with-mesh-leveling`): the world
+size box around it, within which the probed area is ([MESH_LEVELING.md](MESH_LEVELING.md)). It is
+the center of the world size box, `S/2 − O`: printhor-studio computes it (read-only) from the world
+size and the home offset.
 
 ## 9. Quick reference
 

@@ -85,6 +85,14 @@ impl SdCardBus {
     }
 }
 
+fn one_extruder() -> u32 {
+    1
+}
+
+fn is_one_extruder(n: &u32) -> bool {
+    *n == 1
+}
+
 /// Two features that exclude each other on a board
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct BoardConflict {
@@ -388,6 +396,14 @@ pub struct Board {
     /// Features the board crate declares that do not build on this board yet, with the reason
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub broken_features: BTreeMap<String, String>,
+    /// The extruders the board drives (`NUM_EXTRUDERS` at most, its `MAX_EXTRUDERS`): 1 when not
+    /// given
+    #[serde(default = "one_extruder", skip_serializing_if = "is_one_extruder")]
+    pub max_extruders: u32,
+    /// Features whose outputs the extra extruders take (more than one extruder excludes them),
+    /// with the reason
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extruder_conflicts: BTreeMap<String, String>,
     /// The machine profiles: presets of firmware features (expanded into fine-grained ones when
     /// the board has [Board::board_features])
     pub profiles: Vec<Profile>,
@@ -895,6 +911,7 @@ pub fn translatable_texts(catalog: &Catalog) -> std::collections::BTreeSet<Strin
     for board in &catalog.boards {
         texts.extend(board.resource_labels.values().cloned());
         texts.extend(board.conflicts.iter().map(|c| c.reason.clone()));
+        texts.extend(board.extruder_conflicts.values().cloned());
         texts.extend(board.skip_defaults.iter().map(|c| c.reason.clone()));
         for method in &board.flash {
             if let FlashMethod::SdCard { variants, .. } = method {

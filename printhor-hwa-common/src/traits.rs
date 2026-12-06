@@ -61,6 +61,14 @@ cfg_if::cfg_if! {
                 self.set_enabled(channels, false)
             }
 
+            /// The E motor the steps of E go to from now on (`T<n>`, 0 to `NUM_EXTRUDERS` - 1):
+            /// called with the motion stopped, so the step pulses are not slower with more
+            /// extruders (the board keeps the pin of the selected motor where the one of E is).
+            /// [Self::set_enabled] and [Self::set_forward_direction] of E apply to every E
+            /// motor: the selected one is already enabled and pointing the right way
+            #[cfg(all(feature = "with-e-axis", multi_extruder))]
+            fn select_extruder(&mut self, index: u8);
+
             fn set_enabled(&mut self, _channels: hwa::CoordSel, _enabled: bool);
             fn set_forward_direction(&mut self, _channels: hwa::CoordSel, _mask: hwa::CoordSel);
             fn step_toggle(&mut self, _channels: hwa::CoordSel);
@@ -84,6 +92,12 @@ cfg_if::cfg_if! {
             fn select_stepper_of_axis(&mut self, _channel: hwa::CoordSel) -> Result<(), ()> {
                 Ok(())
             }
+            /// The driver addressed as E from now on (`NUM_EXTRUDERS` > 1): the one of the
+            /// extruder `index` (0 to `NUM_EXTRUDERS` - 1), each extruder its own driver. Only to
+            /// configure them, one after the other (the steps go to the selected motor, see
+            /// [StepActuatorTrait::select_extruder])
+            #[cfg(all(feature = "with-e-axis", multi_extruder))]
+            fn select_extruder_driver(&mut self, index: u8) -> Result<(), ()>;
             /// Gets the TMC Adddress of given coordinate axis
             fn get_tmc_address(&self, _channel: hwa::CoordSel) -> Result<u8, ()>;
             fn read_until_idle(&mut self, buffer: &mut [u8]) -> impl core::future::Future<Output=Result<usize, hwa::uart::SerialError>>;
@@ -97,7 +111,7 @@ cfg_if::cfg_if! {
 
 cfg_if::cfg_if! {
     if #[cfg(any(
-        feature = "with-hot-end", feature = "with-hot-bed",
+        feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber",
         feature = "with-fan-layer", feature="with-fan-extra-1", feature = "with-coolant",
         feature = "with-laser-or-spindle", feature = "with-probe"
     ))] {
@@ -106,7 +120,7 @@ cfg_if::cfg_if! {
 }
 
 cfg_if::cfg_if! {
-    if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))] {
+    if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
 
         /// A work in progress unified trait for `ADC`s
         pub trait UnifiedAdc16 {

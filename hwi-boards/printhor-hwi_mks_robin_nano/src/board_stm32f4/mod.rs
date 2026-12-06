@@ -64,6 +64,11 @@ impl HwiContract for Contract {
 
     const PROCESSOR_SYS_CK_MHZ: u32 = 168_000_000;
 
+    /// Two extruders (`NUM_EXTRUDERS`): the E0 and E1 sockets, the second hot-end on HE1 + TH2
+    /// (instead of the chamber or the coolant)
+    #[cfg(feature = "with-e-axis")]
+    const MAX_EXTRUDERS: usize = 2;
+
     //#endregion
 
     //#region "Watchdog settings"
@@ -283,6 +288,26 @@ impl HwiContract for Contract {
             const HOT_BED_THERM_PULL_UP_RESISTANCE: f32 = 4685.0;
         }
     }
+    cfg_if::cfg_if! {
+        if #[cfg(feature="with-chamber")] {
+            // TH2: 4.7K pull-up to 3.3V (R57), NTC to GND, ratiometric as the others
+            #[const_env::env_item("CHAMBER_ADC_V_REF_DEFAULT_MV")]
+            const CHAMBER_ADC_V_REF_DEFAULT_MV: u16 = 3300;
+
+            #[const_env::env_item("CHAMBER_ADC_V_REF_DEFAULT_SAMPLE")]
+            const CHAMBER_ADC_V_REF_DEFAULT_SAMPLE: u16 = 4095;
+
+            /// NTC 100K B3950
+            #[const_env::env_item("CHAMBER_THERM_BETA")]
+            const CHAMBER_THERM_BETA: f32 = 3950.0;
+
+            #[const_env::env_item("CHAMBER_THERM_NOMINAL_RESISTANCE")]
+            const CHAMBER_THERM_NOMINAL_RESISTANCE: f32 = 100000.0;
+
+            #[const_env::env_item("CHAMBER_THERM_PULL_UP_RESISTANCE")]
+            const CHAMBER_THERM_PULL_UP_RESISTANCE: f32 = 4700.0;
+        }
+    }
 
     //#endregion
 
@@ -292,7 +317,7 @@ impl HwiContract for Contract {
     type WatchDogMutexStrategy = types::WatchDogMutexStrategy;
 
     cfg_if::cfg_if! {
-        if #[cfg(any(feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed"))] {
+        if #[cfg(any(feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
             type DeferChannelMutexType = types::DeferChannelMutexType;
         }
     }
@@ -441,6 +466,24 @@ impl HwiContract for Contract {
         if #[cfg(feature = "with-coolant")] {
             type CoolantPwm = types::CoolantPwmMutexStrategy;
             type CoolantPwmChannel = hwa::HwiResource<device::CoolantPwmChannel>;
+        }
+    }
+
+    cfg_if::cfg_if! {
+        if #[cfg(all(feature = "with-hot-end", multi_extruder))] {
+            type ExtraHotEndAdc = types::ExtraHotEndAdcMutexStrategy;
+            type ExtraHotEndAdcPin = hwa::HwiResource<device::ExtraHotEndAdcPin>;
+            type ExtraHotEndPwm = types::ExtraHotEndPwmMutexStrategy;
+            type ExtraHotEndPwmChannel = hwa::HwiResource<device::ExtraHotEndPwmChannel>;
+        }
+    }
+
+    cfg_if::cfg_if! {
+        if #[cfg(feature = "with-chamber")] {
+            type ChamberAdc = types::ChamberAdcMutexStrategy;
+            type ChamberAdcPin = hwa::HwiResource<device::ChamberAdcPin>;
+            type ChamberPwm = types::ChamberPwmMutexStrategy;
+            type ChamberPwmChannel = hwa::HwiResource<device::ChamberPwmChannel>;
         }
     }
 
@@ -790,6 +833,8 @@ impl HwiContract for Contract {
                     comm::trinamic::AnyPinWrapper(embassy_stm32::gpio::Flex::new(p.PD4)),
                     #[cfg(feature = "with-e-axis")]
                     comm::trinamic::AnyPinWrapper(embassy_stm32::gpio::Flex::new(p.PD9)),
+                    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+                    comm::trinamic::AnyPinWrapper(embassy_stm32::gpio::Flex::new(p.PD8)),
                 );
             }
         }
@@ -834,6 +879,15 @@ impl HwiContract for Contract {
                     z_dir_pin: embassy_stm32::gpio::Output::new(p.PB4, embassy_stm32::gpio::Level::Low, embassy_stm32::gpio::Speed::VeryHigh),
                     #[cfg(feature = "with-e-axis")]
                     e_dir_pin: embassy_stm32::gpio::Output::new(p.PD3, embassy_stm32::gpio::Level::Low, embassy_stm32::gpio::Speed::VeryHigh),
+                    // The E1 socket (`NUM_EXTRUDERS` 2)
+                    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+                    e1_step_pin: embassy_stm32::gpio::Output::new(p.PD15, embassy_stm32::gpio::Level::Low, embassy_stm32::gpio::Speed::VeryHigh),
+                    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+                    e1_dir_pin: embassy_stm32::gpio::Output::new(p.PA1, embassy_stm32::gpio::Level::Low, embassy_stm32::gpio::Speed::VeryHigh),
+                    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+                    e1_enable_pin: embassy_stm32::gpio::Output::new(p.PA3, embassy_stm32::gpio::Level::High, embassy_stm32::gpio::Speed::VeryHigh),
+                    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+                    active_extruder: 0,
                 };
             }
         }
@@ -879,10 +933,10 @@ impl HwiContract for Contract {
         //#region "Heaters, fans and thermistors"
 
         // MKS Robin Nano V3.1: HE0 PE5 (TIM9_CH1), H-BED PA0 (TIM5_CH1), FAN2 PB1 (TIM3_CH4),
-        // FAN1 PC14 (no timer: on/off), TH1 PC1 and TB PC0 (ADC1).
+        // FAN1 PC14 (no timer: on/off), TH1 PC1, TB PC0 and TH2 PA2 (ADC1), HE1 PB0 (TIM3_CH3).
         // Low frequency PWM: it is fine for the heater MOSFETs (low switching losses) and fans.
         cfg_if::cfg_if!{
-            if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))] {
+            if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
                 use embassy_stm32::adc::AdcChannel;
                 let hotend_hotbed_adc = hwa::make_static_async_controller!(
                     "AdcHotendHotbedController",
@@ -931,9 +985,10 @@ impl HwiContract for Contract {
         }
 
         // TIM3: FAN2 (PB1, CH4) for the layer fan, HE1 (PB0, CH3: the heater of the second
-        // extruder, not supported) for the coolant pump or valve. On/off: M7/M8 full on
+        // extruder, not supported) for the coolant pump or valve (on/off: M7/M8 full on) or the
+        // chamber heater
         cfg_if::cfg_if! {
-            if #[cfg(any(feature = "with-fan-layer", feature = "with-coolant"))] {
+            if #[cfg(any(feature = "with-fan-layer", feature = "with-coolant", feature = "with-chamber", all(feature = "with-hot-end", multi_extruder)))] {
                 let pwm_tim3 = hwa::make_static_sync_controller!(
                     "PwmTim3",
                     types::Tim3PwmMutexStrategy,
@@ -942,9 +997,9 @@ impl HwiContract for Contract {
                         None,
                         None,
                         {
-                            #[cfg(feature = "with-coolant")]
+                            #[cfg(any(feature = "with-coolant", feature = "with-chamber", all(feature = "with-hot-end", multi_extruder)))]
                             { Some(embassy_stm32::timer::simple_pwm::PwmPin::new(p.PB0, embassy_stm32::gpio::OutputType::PushPull)) }
-                            #[cfg(not(feature = "with-coolant"))]
+                            #[cfg(not(any(feature = "with-coolant", feature = "with-chamber", all(feature = "with-hot-end", multi_extruder))))]
                             { None }
                         },
                         {
@@ -971,6 +1026,27 @@ impl HwiContract for Contract {
             if #[cfg(feature = "with-coolant")] {
                 let coolant_pwm = pwm_tim3.clone();
                 let coolant_pwm_channel = hwa::HwiResource::new(embassy_stm32::timer::Channel::Ch3);
+            }
+        }
+
+        // The hot-end of the second extruder (`NUM_EXTRUDERS` 2): TH2 (PA2) and HE1 (PB0, TIM3_CH3)
+        cfg_if::cfg_if! {
+            if #[cfg(all(feature = "with-hot-end", multi_extruder))] {
+                let extra_hot_end_adc = hotend_hotbed_adc.clone();
+                let extra_hot_end_pwm = pwm_tim3.clone();
+                let extra_hot_end_pins = [(
+                    hwa::HwiResource::new(p.PA2.degrade_adc()),
+                    hwa::HwiResource::new(embassy_stm32::timer::Channel::Ch3),
+                )];
+            }
+        }
+
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "with-chamber")] {
+                let chamber_adc = hotend_hotbed_adc.clone();
+                let chamber_adc_pin = hwa::HwiResource::new(p.PA2.degrade_adc());
+                let chamber_pwm = pwm_tim3.clone();
+                let chamber_pwm_channel = hwa::HwiResource::new(embassy_stm32::timer::Channel::Ch3);
             }
         }
 
@@ -1114,6 +1190,20 @@ impl HwiContract for Contract {
             hot_bed_pwm,
             #[cfg(feature = "with-hot-bed")]
             hot_bed_pwm_channel,
+            #[cfg(feature = "with-chamber")]
+            chamber_adc,
+            #[cfg(feature = "with-chamber")]
+            chamber_adc_pin,
+            #[cfg(feature = "with-chamber")]
+            chamber_pwm,
+            #[cfg(feature = "with-chamber")]
+            chamber_pwm_channel,
+            #[cfg(all(feature = "with-hot-end", multi_extruder))]
+            extra_hot_end_adc,
+            #[cfg(all(feature = "with-hot-end", multi_extruder))]
+            extra_hot_end_pwm,
+            #[cfg(all(feature = "with-hot-end", multi_extruder))]
+            extra_hot_end_pins,
             #[cfg(feature = "with-motion-broadcast")]
             high_priority_core: hwa::NoDevice,
         }

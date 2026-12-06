@@ -44,7 +44,7 @@ mod persistent_state;
 pub use persistent_state::PersistentState;
 
 cfg_if::cfg_if! {
-    if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))] {
+    if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
         mod thermistor;
         pub use thermistor::*;
     }
@@ -84,6 +84,22 @@ compile_error!("with-sd-card needs the bus of the SD card of the board: `sd-card
 
 pub use crate::math::CoordSel;
 pub use event_bus_channel::*;
+
+/// The extruders of the machine (Incubation beyond one): an E motor each, and a hot-end each with
+/// `with-hot-end`, `T<n>` selecting the one that extrudes. A build-time parameter rather than a
+/// feature: more than one sets `cfg(multi_extruder)` (see `build.rs`), so that their code is not
+/// even compiled with one, the default. At most the drivers and heaters of the board
+/// ([HwiContract::MAX_EXTRUDERS]). Only with an E axis.
+#[cfg(feature = "with-e-axis")]
+#[const_env::env_item("NUM_EXTRUDERS")]
+pub const NUM_EXTRUDERS: usize = 1;
+
+#[cfg(feature = "with-e-axis")]
+const _: () = assert!(NUM_EXTRUDERS >= 1 && NUM_EXTRUDERS <= 8, "NUM_EXTRUDERS: from 1 to 8 extruders");
+#[cfg(all(feature = "with-e-axis", multi_extruder))]
+const _: () = assert!(NUM_EXTRUDERS > 1, "NUM_EXTRUDERS: cfg(multi_extruder) without more than one extruder");
+#[cfg(all(feature = "with-e-axis", not(multi_extruder)))]
+const _: () = assert!(NUM_EXTRUDERS == 1, "NUM_EXTRUDERS: more than one extruder without cfg(multi_extruder)");
 
 /// Represents a logical channel where the request(s) come from
 #[derive(strum::EnumCount, Clone, Copy, PartialEq, Debug)]

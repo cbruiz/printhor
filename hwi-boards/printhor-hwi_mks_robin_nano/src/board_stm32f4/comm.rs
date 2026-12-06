@@ -45,6 +45,12 @@ pub(crate) mod trinamic {
         z_stepper_uart: soft_uart::HalfDuplexSerial<AnyPinWrapper>,
         #[cfg(feature = "with-e-axis")]
         e_stepper_uart: soft_uart::HalfDuplexSerial<AnyPinWrapper>,
+        /// The driver of the E1 socket (`NUM_EXTRUDERS` 2): the one of the extruder selected is
+        /// in `e_stepper_uart` (see [TrinamicUartTrait::select_extruder_driver])
+        #[cfg(all(feature = "with-e-axis", multi_extruder))]
+        e1_stepper_uart: soft_uart::HalfDuplexSerial<AnyPinWrapper>,
+        #[cfg(all(feature = "with-e-axis", multi_extruder))]
+        e_driver: u8,
     }
 
     impl SingleWireSoftwareUart {
@@ -58,6 +64,8 @@ pub(crate) mod trinamic {
             z_stepper_pin: AnyPinWrapper,
             #[cfg(feature = "with-e-axis")]
             e_stepper_pin: AnyPinWrapper,
+            #[cfg(all(feature = "with-e-axis", multi_extruder))]
+            e1_stepper_pin: AnyPinWrapper,
         ) -> Self {
             Self {
                 #[cfg(feature = "with-x-axis")]
@@ -68,12 +76,28 @@ pub(crate) mod trinamic {
                 z_stepper_uart: soft_uart::HalfDuplexSerial::new(z_stepper_pin, baud_rate),
                 #[cfg(feature = "with-e-axis")]
                 e_stepper_uart: soft_uart::HalfDuplexSerial::new(e_stepper_pin, baud_rate),
+                #[cfg(all(feature = "with-e-axis", multi_extruder))]
+                e1_stepper_uart: soft_uart::HalfDuplexSerial::new(e1_stepper_pin, baud_rate),
+                #[cfg(all(feature = "with-e-axis", multi_extruder))]
+                e_driver: 0,
                 selected: None,
             }
         }
     }
 
     impl TrinamicUartTrait for SingleWireSoftwareUart {
+        #[cfg(all(feature = "with-e-axis", multi_extruder))]
+        fn select_extruder_driver(&mut self, index: u8) -> Result<(), ()> {
+            if index >= 2 {
+                return Err(());
+            }
+            if index != self.e_driver {
+                core::mem::swap(&mut self.e_stepper_uart, &mut self.e1_stepper_uart);
+                self.e_driver = index;
+            }
+            Ok(())
+        }
+
         fn select_stepper_of_axis(&mut self, channel: CoordSel) -> Result<(), ()> {
             if channel.is_empty() {
                 self.selected = None;

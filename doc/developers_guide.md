@@ -56,9 +56,11 @@ the board crate (`printhor-hwi_xxx?/with-...`).
   `with-motion-delta-kinematics` is a stub (TODO).
 - **Motion**: `with-motion`, `with-motion-chaining` (look-ahead), `with-arcs`, `with-beziers`,
   `with-pressure-advance`, `with-input-shaping`, `with-motion-core` (SKR Pico dual core, in its
-  profiles); `with-mesh-leveling` has no implementation yet.
+  profiles), `with-mesh-leveling` (bilinear mesh, `G29`/`M420`: see
+  [MESH_LEVELING.md](MESH_LEVELING.md)), `with-firmware-retraction` (`G10`/`G11`, `M207`/`M208`; on
+  in the FDM profiles).
 - **Peripherals**: `with-serial-usb`, `with-serial-port-1/2`, `with-endstops`, `with-homing`, `with-hot-end`, `with-hot-bed`,
-  `with-fan-layer`, `with-fan-extra-1`, `with-probe`, `with-laser-or-spindle`, `with-coolant`, `with-sd-card`, `with-print-job`,
+  `with-chamber` (heated chamber, Incubation: native and MKS Robin Nano V3.1), `with-fan-layer`, `with-fan-extra-1`, `with-probe`, `with-laser-or-spindle`, `with-coolant`, `with-sd-card`, `with-print-job`,
   `with-trinamic`, `with-eeprom`, `with-ps-on` (with `with-ps-on-default-on`, a default of every board, the power
   supply is switched on at boot: `ATX_ON` without an `M80`; `M81`/`M80` as usual)...
 - **Precision**: `float-point-f32-impl` (default), `float-point-f64-impl`, `fixed-point-128-impl`.
@@ -85,6 +87,21 @@ The machine parameters that are not features (frequencies, queue sizes, thermist
 homing...) are build-time environment variables read with `const_env`: see the `[env]` section of
 `.cargo/config.toml` and each board README. Cargo does not rebuild when they change: touch the
 board `mod.rs` or use another `--target-dir`.
+
+The number of extruders is one of them, `NUM_EXTRUDERS` (1 by default; Incubation beyond), and an
+exception: the `build.rs` of `printhor-hwa-common`, of the firmware and of the boards that drive
+more than one set `cfg(multi_extruder)` when it is above 1 (and cargo rebuilds them when it
+changes). The code of the extra extruders (their hot-ends, `T<n>`, the `T`/`E` words, the extra
+EEPROM records) is under that cfg, so that a build with one extruder is the same as before.
+The step pulses cost the same: `T<n>` swaps the step pin of the selected motor into the E slot of
+the board's `StepActuator` (`StepActuatorTrait::select_extruder`), the direction and enable pins
+drive every E motor. A board declares the extruders it drives with `HwiContract::MAX_EXTRUDERS` (1
+by default), checks the variable in its `build.rs` for a clear message, and gives the extra
+hot-ends in `HwiContext::extra_hot_end_pins` (`ExtraHotEnd*` types). The extra extruders share the
+position, the flow, the pressure advance and the firmware retraction of the first; their hot-ends
+take its thermistor model and PID defaults, with their own PID (`M301 E<n>`, stored by `M500`).
+Native: `NUM_EXTRUDERS=2 cargo test --bin printhor --features integration-test integration` runs
+the scenario `T47`.
 
 ## The native simulator
 

@@ -44,6 +44,7 @@ with-spi = ["printhor-hwa-common/with-spi"]
 with-i2c = ["printhor-hwa-common/with-i2c"]
 with-hot-end = ["printhor-hwa-common/with-hot-end"]
 with-hot-bed = ["printhor-hwa-common/with-hot-bed"]
+with-chamber = ["printhor-hwa-common/with-chamber"]
 with-motion = ["printhor-hwa-common/with-motion"]
 # The curves of the motion (G2/G3, G5): the chordal tolerance of this board (ARC_CHORD_TOLERANCE_STEPS)
 with-arcs = ["printhor-hwa-common/with-arcs"]

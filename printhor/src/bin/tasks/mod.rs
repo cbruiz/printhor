@@ -19,7 +19,7 @@ pub mod task_motion_core;
 pub mod task_print_job;
 #[cfg(feature = "with-motion")]
 pub mod task_stepper;
-#[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+#[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
 pub mod task_temperature;
 #[cfg(all(feature = "with-motion", feature = "with-trinamic"))]
 pub mod task_trinamic;

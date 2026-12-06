@@ -59,6 +59,10 @@ impl hwa::HwiContract for Contract {
 
     //#endregion
 
+    /// The simulator drives up to four extruders (E motors and hot-ends): see `NUM_EXTRUDERS`
+    #[cfg(feature = "with-e-axis")]
+    const MAX_EXTRUDERS: usize = crate::simulation::MAX_EXTRUDERS;
+
     //#region "Memory management/tracking settings"
 
     #[const_env::env_item("MAX_HEAP_SIZE_BYTES")]
@@ -303,13 +307,37 @@ impl hwa::HwiContract for Contract {
 
     //#endregion
 
+    //#region Constant settings for with-chamber feature [...]
+
+    cfg_if::cfg_if! {
+        if #[cfg(feature="with-chamber")] {
+
+            #[const_env::env_item("CHAMBER_ADC_V_REF_DEFAULT_MV")]
+            const CHAMBER_ADC_V_REF_DEFAULT_MV: u16 = 4096;
+
+            #[const_env::env_item("CHAMBER_ADC_V_REF_DEFAULT_SAMPLE")]
+            const CHAMBER_ADC_V_REF_DEFAULT_SAMPLE: u16 = 4096;
+
+            #[const_env::env_item("CHAMBER_THERM_BETA")]
+            const CHAMBER_THERM_BETA: f32 = 3950.0;
+
+            #[const_env::env_item("CHAMBER_THERM_NOMINAL_RESISTANCE")]
+            const CHAMBER_THERM_NOMINAL_RESISTANCE: f32 = 100_000.0;
+
+            #[const_env::env_item("CHAMBER_THERM_PULL_UP_RESISTANCE")]
+            const CHAMBER_THERM_PULL_UP_RESISTANCE: f32 = 4700.0;
+        }
+    }
+
+    //#endregion
+
     //#region Customization of Mutex types [...]
 
     type EventBusPubSubMutexType = types::EventBusPubSubMutexType;
     type WatchDogMutexStrategy = types::WatchDogMutexStrategy;
 
     cfg_if::cfg_if! {
-        if #[cfg(any(feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed"))] {
+        if #[cfg(any(feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
             type DeferChannelMutexType = types::DeferChannelMutexType;
         }
     }
@@ -424,6 +452,24 @@ impl hwa::HwiContract for Contract {
             type HotBedAdcPin = hwa::HwiResource<device::HotBedAdcPin>;
             type HotBedPwm = types::HotBedPwmMutexStrategy;
             type HotBedPwmChannel = hwa::HwiResource<device::HotBedPwmChannel>;
+        }
+    }
+
+    cfg_if::cfg_if! {
+        if #[cfg(all(feature = "with-hot-end", multi_extruder))] {
+            type ExtraHotEndAdc = types::HotEndAdcMutexStrategy;
+            type ExtraHotEndAdcPin = hwa::HwiResource<device::HotEndAdcPin>;
+            type ExtraHotEndPwm = types::HotEndPwmMutexStrategy;
+            type ExtraHotEndPwmChannel = hwa::HwiResource<device::HotEndPwmChannel>;
+        }
+    }
+
+    cfg_if::cfg_if! {
+        if #[cfg(feature = "with-chamber")] {
+            type ChamberAdc = types::ChamberAdcMutexStrategy;
+            type ChamberAdcPin = hwa::HwiResource<device::ChamberAdcPin>;
+            type ChamberPwm = types::ChamberPwmMutexStrategy;
+            type ChamberPwmChannel = hwa::HwiResource<device::ChamberPwmChannel>;
         }
     }
 
@@ -602,6 +648,15 @@ impl hwa::HwiContract for Contract {
                     y_dir_pin: mocked_peripherals::MockedIOPin::new(17, _pin_state),
                     z_dir_pin: mocked_peripherals::MockedIOPin::new(18, _pin_state),
                     e_dir_pin: mocked_peripherals::MockedIOPin::new(19, _pin_state),
+                    // The extra extruders: pins 40 (step), 50 (dir), 60 (enable) and on
+                    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+                    extra_e_step_pins: core::array::from_fn(|i| mocked_peripherals::MockedIOPin::new(40 + i as u8, _pin_state)),
+                    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+                    extra_e_dir_pins: core::array::from_fn(|i| mocked_peripherals::MockedIOPin::new(50 + i as u8, _pin_state)),
+                    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+                    extra_e_enable_pins: core::array::from_fn(|i| mocked_peripherals::MockedIOPin::new(60 + i as u8, _pin_state)),
+                    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+                    active_extruder: 0,
                 };
 
                 cfg_if::cfg_if! {
@@ -615,8 +670,7 @@ impl hwa::HwiContract for Contract {
 
         #[cfg(any(
             feature = "with-probe",
-            feature = "with-hot-end",
-            feature = "with-hot-bed",
+            feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber",
             feature = "with-fan-layer",
             feature = "with-fan-extra-1",
             feature = "with-laser-or-spindle",
@@ -628,7 +682,7 @@ impl hwa::HwiContract for Contract {
             device::Pwm1::new(20, _pin_state)
         );
 
-        #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+        #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
         let adc_any = hwa::make_static_async_controller!(
             "Adc1Controller",
             types::Adc1MutexStrategy,
@@ -660,6 +714,28 @@ impl hwa::HwiContract for Contract {
                 let hot_bed_adc_pin = hwa::HwiResource::new(mocked_peripherals::MockedIOPin::new(crate::simulation::HEATER_ADC_PIN[crate::simulation::Heater::HotBed as usize], _pin_state));
                 let hot_bed_pwm= pwm1.clone();
                 let hot_bed_pwm_channel = hwa::HwiResource::new(crate::simulation::HEATER_PWM_CHANNEL[crate::simulation::Heater::HotBed as usize]);
+            }
+        }
+        cfg_if::cfg_if! {
+            if #[cfg(all(feature = "with-hot-end", multi_extruder))] {
+                use crate::simulation::{Heater, HEATER_ADC_PIN, HEATER_PWM_CHANNEL};
+                let extra_hot_end_adc = adc_any.clone();
+                let extra_hot_end_pwm = pwm1.clone();
+                let extra_hot_end_pins = core::array::from_fn(|i| {
+                    let heater = Heater::hot_end(i + 1) as usize;
+                    (
+                        hwa::HwiResource::new(mocked_peripherals::MockedIOPin::new(HEATER_ADC_PIN[heater], _pin_state)),
+                        hwa::HwiResource::new(HEATER_PWM_CHANNEL[heater]),
+                    )
+                });
+            }
+        }
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "with-chamber")] {
+                let chamber_adc = adc_any.clone();
+                let chamber_adc_pin = hwa::HwiResource::new(mocked_peripherals::MockedIOPin::new(crate::simulation::HEATER_ADC_PIN[crate::simulation::Heater::Chamber as usize], _pin_state));
+                let chamber_pwm = pwm1.clone();
+                let chamber_pwm_channel = hwa::HwiResource::new(crate::simulation::HEATER_PWM_CHANNEL[crate::simulation::Heater::Chamber as usize]);
             }
         }
         cfg_if::cfg_if! {
@@ -769,6 +845,20 @@ impl hwa::HwiContract for Contract {
             hot_bed_pwm,
             #[cfg(feature = "with-hot-bed")]
             hot_bed_pwm_channel,
+            #[cfg(all(feature = "with-hot-end", multi_extruder))]
+            extra_hot_end_adc,
+            #[cfg(all(feature = "with-hot-end", multi_extruder))]
+            extra_hot_end_pwm,
+            #[cfg(all(feature = "with-hot-end", multi_extruder))]
+            extra_hot_end_pins,
+            #[cfg(feature = "with-chamber")]
+            chamber_adc,
+            #[cfg(feature = "with-chamber")]
+            chamber_adc_pin,
+            #[cfg(feature = "with-chamber")]
+            chamber_pwm,
+            #[cfg(feature = "with-chamber")]
+            chamber_pwm_channel,
             #[cfg(feature = "with-fan-layer")]
             fan_layer_pwm,
             #[cfg(feature = "with-fan-layer")]

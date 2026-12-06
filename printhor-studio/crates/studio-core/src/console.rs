@@ -249,20 +249,34 @@ pub fn parse_report<S: AsRef<str>>(lines: &[S]) -> Report {
             _ => continue,
         };
         for part in text.split(';') {
-            if let Some((code, words)) = parse_command(part.trim()) {
-                report.entry(code).or_default().extend(words);
+            if let Some((code, mut words)) = parse_command(part.trim()) {
+                report.entry(report_key(&code, &mut words)).or_default().extend(words);
             }
         }
     }
     report
 }
 
-/// The commands `M503` reports (a setting applied with another command cannot be checked there)
-pub const REPORTED: [&str; 14] = ["M92", "M203", "M201", "M204", "M205", "M800", "M851", "M206", "M900", "M907", "M593", "M301", "M304", "M302"];
+/// Where a command goes in a [Report]: its code, but `M301 E<n>` (the PID of the hot-end of
+/// another extruder, `NUM_EXTRUDERS` > 1) apart from the first one's (`M301` or `M301 E0`), its
+/// `E` word taken out
+pub fn report_key(code: &str, words: &mut BTreeMap<char, f64>) -> String {
+    if code == "M301"
+        && let Some(e) = words.remove(&'E')
+        && e != 0.0
+    {
+        return format!("M301 E{}", e);
+    }
+    code.to_string()
+}
+
+/// The commands `M503` reports (a setting applied with another command cannot be checked there).
+/// `M301` stands for `M301 E<n>` too (see [report_key])
+pub const REPORTED: [&str; 15] = ["M92", "M203", "M201", "M204", "M205", "M800", "M851", "M206", "M900", "M907", "M593", "M301", "M304", "M309", "M302"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Check {
-    /// `M203`
+    /// `M203` (`M301 E1`: see [report_key])
     pub code: String,
     /// `X`
     pub word: char,
@@ -285,11 +299,12 @@ pub enum CheckStatus {
 pub fn verify(script: &str, report: &Report) -> Vec<Check> {
     let mut checks = Vec::new();
     for command in script_commands(script) {
-        let Some((code, words)) = parse_command(&command) else { continue };
+        let Some((code, mut words)) = parse_command(&command) else { continue };
         if matches!(code.as_str(), "M500" | "M501" | "M502" | "M503") {
             continue;
         }
-        let reported_words = report.get(&code).filter(|_| REPORTED.contains(&code.as_str()));
+        let key = report_key(&code, &mut words);
+        let reported_words = report.get(&key).filter(|_| REPORTED.contains(&code.as_str()));
         for (word, expected) in words {
             let reported = reported_words.and_then(|w| w.get(&word)).copied();
             let status = match reported {
@@ -297,7 +312,7 @@ pub fn verify(script: &str, report: &Report) -> Vec<Check> {
                 Some(value) if (value - expected).abs() <= (expected.abs() * 1e-4).max(5e-4) => CheckStatus::Same,
                 Some(_) => CheckStatus::Different,
             };
-            checks.push(Check { code: code.clone(), word, expected, reported, status });
+            checks.push(Check { code: key.clone(), word, expected, reported, status });
         }
     }
     checks
@@ -429,5 +444,17 @@ ok";
         assert_eq!(status("M851", 'Z'), Some(CheckStatus::Same));
         assert!(!checks.iter().any(|c| c.code == "M500" || c.code == "M503"));
         assert_eq!(checks.len(), 4 + 4 + 2 + 2 + 3);
+
+        // Two extruders (printhor's `M503`): the PID of each hot-end apart, and the chamber's
+        let report = parse_report(&[
+            "echo:  M301 P30.00 I2.000 D80.00",
+            "echo:  M301 E1 P21.73 I1.540 D76.55",
+            "echo:  M309 P37.04 I1.400 D655.17",
+        ]);
+        assert_eq!((report["M301"][&'P'], report["M301 E1"][&'P']), (30.0, 21.73));
+        assert!(!report["M301 E1"].contains_key(&'E'));
+        let checks = verify("M301 P30 I2 D80\nM301 E0 D80\nM301 E1 P21.73\nM309 D655.17\n", &report);
+        assert!(checks.iter().all(|c| c.status == CheckStatus::Same), "{checks:?}");
+        assert_eq!(checks.len(), 6);
     }
 }

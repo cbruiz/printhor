@@ -383,7 +383,7 @@ impl Stepper {
         // The fan speed ratio of the windows: in dynamic mode, along the moves that extrude
         let extruding = segment.unit_vector_dir.get_coord(CoordSel::E).is_some_and(|u| u > math::ZERO);
         let fan_scale = match self.fan_dynamic && extruding {
-            true => controllers::fan_speed_ratio_scale(),
+            true => controllers::fan_segment_scale(controllers::fan_speed_ratio_scale(), &segment.unit_vector_dir),
             false => None,
         };
         // A new line: the one before ends at its whole filament

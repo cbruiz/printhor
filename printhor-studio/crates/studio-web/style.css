@@ -279,7 +279,7 @@ pre {
   white-space: nowrap;
 }
 
-/* ---------- Verify and calibrate ---------- */
+/* ---------- Verify and adjust ---------- */
 /* Always in sight, at the right of the page head: what runs and the STOP */
 .page-actions:has(.verify-bar) {
   flex-shrink: 1;
@@ -2406,6 +2406,36 @@ input.value.invalid {
 .picotool-flash p {
   margin: 0 0 8px;
 }
+/* The flashing through a debug probe: its steps and the share of the current one done */
+.probe-progress {
+  margin: 10px 0;
+}
+.probe-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin: 0 0 8px;
+  padding: 0;
+  list-style: none;
+}
+.probe-steps .done {
+  color: var(--ok);
+}
+.probe-steps .current {
+  color: var(--accent);
+  font-weight: 600;
+}
+.probe-steps .pending {
+  color: var(--muted);
+}
+.probe-progress progress {
+  width: 100%;
+  height: 10px;
+  accent-color: var(--accent);
+}
+.probe-progress p {
+  margin: 4px 0 0;
+}
 .picotool-log .log {
   max-height: 220px;
   overflow: auto;
@@ -2814,7 +2844,7 @@ button.info-btn::before {
   vertical-align: middle;
 }
 
-/* Verify and calibrate: the head button connects when there is no connection */
+/* Verify and adjust: the head button connects when there is no connection */
 .btn.btn-disconnect.btn-connect {
   background: var(--accent);
   border-color: var(--accent);
@@ -3166,4 +3196,83 @@ button.info-btn::before {
   .phone-tab-indicator {
     transition: none;
   }
+}
+
+/* Calibration tests: the settings in a grid, the bed seen from above, the progress */
+.tests-material {
+  align-items: center;
+  margin: 8px 0;
+}
+.tests-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.tests-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(13rem, 1fr));
+  gap: 8px 16px;
+  margin: 10px 0;
+}
+.tests-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 0.85rem;
+}
+.tests-field-label {
+  color: var(--muted);
+}
+.tests-field-input {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.tests-field .verify-number {
+  width: 7rem;
+}
+.tests-preview {
+  display: block;
+  width: 100%;
+  max-width: 420px;
+  margin: 10px 0;
+}
+.tests-bed {
+  fill: var(--surface-2);
+  stroke: var(--border-strong);
+  stroke-width: 0.6;
+}
+.tests-prime {
+  fill: var(--muted);
+}
+.tests-result {
+  fill: var(--accent-soft);
+  stroke: var(--accent);
+  stroke-width: 0.5;
+}
+.tests-result.tests-first {
+  fill: var(--accent);
+}
+.tests-label {
+  fill: var(--text);
+}
+.tests-progress {
+  width: 100%;
+  margin: 8px 0;
+  accent-color: var(--accent);
+}
+.tests-outcome {
+  margin-top: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+/* Verify: the bed mesh, its lowest and highest points */
+.verify-mesh td {
+  font-variant-numeric: tabular-nums;
+}
+.verify-mesh .verify-mesh-high {
+  color: var(--axis-x);
+}
+.verify-mesh .verify-mesh-low {
+  color: var(--axis-z);
 }

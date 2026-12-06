@@ -646,7 +646,8 @@ pub async fn task_stepper(
                         let extruding = segment.speed_programmed_su_s.is_defined_positive();
                         #[cfg(feature = "with-fan-layer")]
                         let fan_scale = match fan_dynamic && extruding {
-                            true => fan_ratio_scale,
+                            // Of the head along its path (a Core-XY: not of the motors)
+                            true => hwa::controllers::fan_segment_scale(fan_ratio_scale, &segment.unit_vector_dir),
                             false => None,
                         };
 
@@ -1127,10 +1128,16 @@ pub async fn task_stepper(
                     // homing point, Z at the clearance above the bed plane, or the end-stops of the
                     // axes homed alone) plus the home offsets (M206)
                     let status = motion_planner.motion_status();
+                    let parks = plan.park.is_some();
                     let plan = hwa::controllers::HomingPlan { end: homed_native, ..plan };
                     let position = motion_planner
                         .homing_end_position(&status.get_current_position(), &plan);
-                    status.update_last_planned_position(_order_num, &position);
+                    // The park is planned behind the homing already, from where it was expected to
+                    // end: the last planned position is the park's. Its start deviation (the
+                    // rounding of the motors) is corrected as the one of any segment
+                    if !parks {
+                        status.update_last_planned_position(_order_num, &position);
+                    }
                     status.update_current_position(_order_num, &position);
                     status.set_homed_axes(plan.homed);
                     // Some axes are still unknown (e.g. `G28 X Y` before Z is homed)
@@ -1410,7 +1417,33 @@ static MOTION_ABORT: core::sync::atomic::AtomicBool = core::sync::atomic::Atomic
 /// position is kept consistent with the steps actually performed) and every queued plan is
 /// discarded without being executed.
 pub fn abort_motion(abort: bool) {
+    #[cfg(feature = "with-homing")]
+    if abort {
+        // A load and a store: no read-modify-write atomics on the Cortex-M0+ (only the aborts,
+        // in turn, write it)
+        let aborts = ABORTS.load(core::sync::atomic::Ordering::Relaxed);
+        ABORTS.store(aborts.wrapping_add(1), core::sync::atomic::Ordering::Release);
+    }
     MOTION_ABORT.store(abort, core::sync::atomic::Ordering::Release);
+}
+
+/// The motion aborts so far (M410/M112). The abort request only lasts while the motion stops: a
+/// command made of several motions (G29, G30) compares this count to know it was aborted meanwhile
+#[cfg(feature = "with-homing")]
+static ABORTS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// The motion aborts so far (see [ABORTS])
+#[cfg(feature = "with-homing")]
+pub fn aborts() -> u32 {
+    ABORTS.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Whether the motion was aborted since `aborts` (a count of [aborts()]) or an abort is in
+/// progress: what a sequence of moves checks, as the request is cleared once the motion stopped
+/// (a move suspended meanwhile, e.g. the probing of G29 while the stop runs, does not see it)
+#[cfg(feature = "with-homing")]
+pub fn aborted_since(aborts: u32) -> bool {
+    motion_aborted() || self::aborts() != aborts
 }
 
 /// Whether a motion abort (M410/M112) is in progress

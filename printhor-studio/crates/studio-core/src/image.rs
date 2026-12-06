@@ -2,8 +2,8 @@
 //! (the published builds), turned into what a board takes (a raw binary from that base, or UF2
 //! blocks), with a size report.
 
-use object::elf::{EM_ARM, FileHeader32, PT_LOAD};
-use object::read::elf::{FileHeader, ProgramHeader};
+use object::elf::{EM_ARM, FileHeader32, PF_X, PT_LOAD, SHF_ALLOC, SHF_EXECINSTR, SHT_NOBITS};
+use object::read::elf::{FileHeader, ProgramHeader, SectionHeader};
 use object::Endianness;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -53,12 +53,20 @@ pub struct Firmware {
     /// address comes from the catalog, not from the image, and its static RAM from its build, when
     /// told ([Firmware::static_ram_known])
     pub raw: bool,
+    /// Where the code that runs from flash ends (`__etext`): an ELF tells it, a raw binary only
+    /// when its build did ([Firmware::with_code_size])
+    pub code_end: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SizeReport {
     /// Bytes from the application base to the end of the image
     pub flash_bytes: u32,
+    /// Bytes from the application base to the end of the code (`.text`, without the constant data
+    /// and the initial values of `.data` after it): `None` when unknown (a raw binary whose build
+    /// did not tell it)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_bytes: Option<u32>,
     /// Statically allocated RAM (data + bss)
     pub ram_bytes: u32,
     pub flash_capacity: u32,
@@ -92,7 +100,8 @@ const RAM_END: u32 = 0x4000_0000;
 const BOOT2_SIZE: usize = 256;
 
 impl Firmware {
-    /// Reads the loadable segments of an ARM ELF
+    /// Reads the loadable segments of an ARM ELF, and where its code ends: its executable sections
+    /// in flash, else (no section headers) its executable segments there
     pub fn from_elf(bytes: &[u8]) -> Result<Self, ImageError> {
         let header = FileHeader32::<Endianness>::parse(bytes).map_err(|e| ImageError::NotElf(e.to_string()))?;
         let endian = header.endian().map_err(|e| ImageError::NotElf(e.to_string()))?;
@@ -118,7 +127,24 @@ impl Firmware {
             return Err(ImageError::Empty);
         }
         segments.sort_by_key(|s| s.load_addr);
-        Ok(Firmware { entry: header.e_entry(endian), segments, raw: false })
+        let in_flash = |addr: u32| !(RAM_START..RAM_END).contains(&addr);
+        let executable = SHF_ALLOC | SHF_EXECINSTR;
+        let sections = header.section_headers(endian, bytes).map_err(|e| ImageError::NotElf(e.to_string()))?;
+        let code_end = sections
+            .iter()
+            .filter(|s| s.sh_flags(endian) & executable == executable && s.sh_type(endian) != SHT_NOBITS)
+            .filter(|s| s.sh_size(endian) > 0 && in_flash(s.sh_addr(endian)))
+            .map(|s| s.sh_addr(endian) + s.sh_size(endian))
+            .max()
+            .or_else(|| {
+                program_headers
+                    .iter()
+                    .filter(|ph| ph.p_type(endian) == PT_LOAD && ph.p_flags(endian) & PF_X == PF_X)
+                    .filter(|ph| ph.p_filesz(endian) > 0 && in_flash(ph.p_vaddr(endian)))
+                    .map(|ph| ph.p_paddr(endian) + ph.p_filesz(endian))
+                    .max()
+            });
+        Ok(Firmware { entry: header.e_entry(endian), segments, raw: false, code_end })
     }
 
     /// A raw binary (`objcopy -O binary`, as the published builds), placed at the application base
@@ -148,7 +174,16 @@ impl Firmware {
         if let Some(ram) = static_ram.filter(|ram| *ram > 0) {
             segments.push(Segment { load_addr: RAM_START, run_addr: RAM_START, data: Vec::new(), mem_size: ram });
         }
-        Ok(Firmware { entry, segments, raw: true })
+        Ok(Firmware { entry, segments, raw: true, code_end: None })
+    }
+
+    /// A raw binary whose build told where its code ends (`code`: bytes from the application base
+    /// to the end of `.text`, the `Code:` of its description). An ELF keeps what it tells
+    pub fn with_code_size(mut self, memory: &Memory, code: Option<u32>) -> Self {
+        if self.raw {
+            self.code_end = code.map(|code| memory.app_base() + code);
+        }
+        self
     }
 
     /// Whether [Firmware::size_report] knows the static RAM: from an ELF, or a raw binary whose
@@ -173,6 +208,7 @@ impl Firmware {
             .sum();
         SizeReport {
             flash_bytes: end.saturating_sub(base),
+            code_bytes: self.code_end.map(|code| code.saturating_sub(base)),
             ram_bytes,
             flash_capacity: memory.app_capacity(),
             ram_capacity: memory.ram_size,
@@ -263,10 +299,21 @@ pub(crate) mod tests {
 
     const SKR: Memory = Memory { flash_base: 0x0800_0000, flash_size: 512 * 1024, app_offset: 8 * 1024, ram_size: 128 * 1024 };
 
-    /// A minimal little-endian ARM ELF with the given PT_LOAD segments (paddr, vaddr, data, memsz)
+    /// A minimal little-endian ARM ELF with the given PT_LOAD segments (paddr, vaddr, data, memsz),
+    /// all of them executable, and no section headers
     pub(crate) fn elf(machine: u16, segments: &[(u32, u32, &[u8], u32)]) -> Vec<u8> {
+        elf_with_sections(machine, segments, &[])
+    }
+
+    /// [elf] with section headers (type, flags, addr, size) after a null one
+    fn elf_with_sections(
+        machine: u16,
+        segments: &[(u32, u32, &[u8], u32)],
+        sections: &[(object::elf::SectionType, object::elf::SectionFlags, u32, u32)],
+    ) -> Vec<u8> {
         let phoff = 52u32;
         let data_start = phoff + 32 * segments.len() as u32;
+        let shoff = data_start + segments.iter().map(|s| s.2.len() as u32).sum::<u32>();
         let mut out = Vec::new();
         out.extend_from_slice(b"\x7fELF\x01\x01\x01\0\0\0\0\0\0\0\0\0");
         let half = |v: u16| v.to_le_bytes();
@@ -276,13 +323,13 @@ pub(crate) mod tests {
         out.extend_from_slice(&word(1)); // version
         out.extend_from_slice(&word(SKR.app_base() + 0x101)); // entry
         out.extend_from_slice(&word(phoff));
-        out.extend_from_slice(&word(0)); // shoff
+        out.extend_from_slice(&word(if sections.is_empty() { 0 } else { shoff }));
         out.extend_from_slice(&word(0x0500_0200)); // flags
         out.extend_from_slice(&half(52));
         out.extend_from_slice(&half(32));
         out.extend_from_slice(&half(segments.len() as u16));
         out.extend_from_slice(&half(40));
-        out.extend_from_slice(&half(0));
+        out.extend_from_slice(&half(if sections.is_empty() { 0 } else { sections.len() as u16 + 1 }));
         out.extend_from_slice(&half(0));
         let mut offset = data_start;
         for (paddr, vaddr, data, memsz) in segments {
@@ -293,6 +340,14 @@ pub(crate) mod tests {
         }
         for (_, _, data, _) in segments {
             out.extend_from_slice(data);
+        }
+        if !sections.is_empty() {
+            out.extend_from_slice(&[0u8; 40]);
+        }
+        for (kind, flags, addr, size) in sections {
+            for v in [0u32, kind.0, flags.0 as u32, *addr, 0, *size, 0, 0, 4, 0] {
+                out.extend_from_slice(&word(v));
+            }
         }
         out
     }
@@ -323,6 +378,32 @@ pub(crate) mod tests {
         assert_eq!(report.flash_bytes, 0x208);
         assert_eq!(report.ram_bytes, 1032);
         assert_eq!(report.flash_capacity, 504 * 1024);
+        // No section headers: the executable segment in flash (not .data, run from RAM)
+        assert_eq!(report.code_bytes, Some(300));
+    }
+
+    /// The code ends with `.text`: the constant data and the initial values of `.data` after it,
+    /// and the code copied to RAM, are not code in flash
+    #[test]
+    fn the_code_ends_with_its_executable_sections() {
+        use object::elf::{SHF_WRITE, SHT_PROGBITS};
+        let image = [0xAAu8; 0x400];
+        let data = [0xBBu8; 0x20];
+        let segments: [(u32, u32, &[u8], u32); 2] = [(0x0800_2000, 0x0800_2000, &image, 0x400), (0x0800_2400, 0x2000_0000, &data, 0x20)];
+        let sections = [
+            (SHT_PROGBITS, SHF_ALLOC, 0x0800_2000, 0xC0),                 // .vector_table
+            (SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 0x0800_20C0, 0x200), // .text
+            (SHT_PROGBITS, SHF_ALLOC, 0x0800_22C0, 0x140),                // .rodata
+            (SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 0x2000_0000, 0x10),      // .data
+            (SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR | SHF_WRITE, 0x2000_0010, 0x10), // .data.ramfunc
+            (SHT_NOBITS, SHF_ALLOC | SHF_WRITE, 0x2000_0020, 0x100),       // .bss
+        ];
+        let fw = Firmware::from_elf(&elf_with_sections(EM_ARM.0, &segments, &sections)).unwrap();
+        assert_eq!(fw.code_end, Some(0x0800_22C0));
+        let report = fw.size_report(&SKR);
+        assert_eq!((report.flash_bytes, report.code_bytes), (0x420, Some(0x2C0)));
+        // Without the sections: the whole executable segment
+        assert_eq!(Firmware::from_elf(&elf(EM_ARM.0, &segments)).unwrap().size_report(&SKR).code_bytes, Some(0x400));
     }
 
     #[test]
@@ -364,12 +445,16 @@ pub(crate) mod tests {
         assert_eq!(fw.entry, 0x0800_2101);
         assert_eq!(fw.to_bin(&SKR).unwrap(), bin);
         let report = fw.size_report(&SKR);
-        assert_eq!((report.flash_bytes, report.ram_bytes), (0x208, 1032));
+        assert_eq!((report.flash_bytes, report.ram_bytes, report.code_bytes), (0x208, 1032, None));
+        // Where its code ends, told by its build
+        assert_eq!(fw.with_code_size(&SKR, Some(0x180)).size_report(&SKR).code_bytes, Some(0x180));
         // Without the static RAM of its build: unknown
         let fw = Firmware::from_bin(&bin, &SKR, None).unwrap();
         assert!(!fw.static_ram_known());
         assert_eq!(fw.size_report(&SKR).ram_bytes, 0);
         assert!(firmware().static_ram_known());
+        // An ELF tells it itself
+        assert_eq!(firmware().with_code_size(&SKR, Some(4)).size_report(&SKR).code_bytes, Some(300));
     }
 
     #[test]

@@ -881,6 +881,16 @@ impl SoftTimer {
         critical_section::with(|cs| self.0.borrow_ref(cs).watch_triggered)
     }
 
+    /// Whether steps are still queued or being executed (what [Self::flush] waits for): the
+    /// motors may be moving
+    #[cfg(test)]
+    pub fn is_busy(&self) -> bool {
+        critical_section::with(|cs| {
+            let r = self.0.borrow_ref(cs);
+            r.num_queued > 0 || r.state != StepPlannerExecutorState::Idle
+        })
+    }
+
     /// Ends a move of the motion driver, once flushed: whether an end-stop triggered, and the
     /// steps emitted per motor
     pub fn end_watch(&self) -> (bool, hwa::math::TVector<u32>) {

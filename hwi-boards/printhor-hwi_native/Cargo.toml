@@ -32,6 +32,7 @@ with-serial-port-2 = ["smol", "printhor-hwa-common/with-serial-port-2"]
 with-print-job = ["printhor-hwa-common/with-print-job"]
 with-hot-end = ["embedded-hal-1", "printhor-hwa-common/with-hot-end"]
 with-hot-bed = ["embedded-hal-1", "printhor-hwa-common/with-hot-bed"]
+with-chamber = ["embedded-hal-1", "printhor-hwa-common/with-chamber"]
 with-motion = ["printhor-hwa-common/with-motion"]
 # The curves of the motion (G2/G3, G5): the chordal tolerance of this board (ARC_CHORD_TOLERANCE_STEPS)
 with-arcs = ["printhor-hwa-common/with-arcs"]

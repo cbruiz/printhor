@@ -83,6 +83,7 @@ use hwa::CommChannel;
 /// * `Dwell` - Dwell action, for pausing or waiting, within the motion feature.
 /// * `HotEndTemperature` - Action to set or monitor hot-end temperature.
 /// * `HotBedTemperature` - Action to set or monitor hot-bed temperature.
+/// * `ChamberTemperature` - Action to set or monitor the chamber temperature.
 ///
 /// # Examples
 ///
@@ -117,6 +118,15 @@ pub enum DeferAction {
     /// Action to set or monitor hotbed temperature.
     #[cfg(feature = "with-hot-bed")]
     HotBedTemperature,
+
+    /// Action to set or monitor the chamber temperature.
+    #[cfg(feature = "with-chamber")]
+    ChamberTemperature,
+
+    /// Action to set or monitor the temperature of the hot-end of an extra extruder (1 to
+    /// `NUM_EXTRUDERS` - 1)
+    #[cfg(all(feature = "with-hot-end", multi_extruder))]
+    ExtraHotEndTemperature(u8),
 }
 
 #[cfg(feature = "with-motion")]

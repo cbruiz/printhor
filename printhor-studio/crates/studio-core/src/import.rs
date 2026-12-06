@@ -511,6 +511,35 @@ fn fit_nearest(points: &[(f64, f64)], work: f64) -> Option<(f64, f64)> {
 /// The work temperature of each heater the beta is fit at
 const HOT_END_WORK_C: f64 = 220.0;
 const HOT_BED_WORK_C: f64 = 70.0;
+const CHAMBER_WORK_C: f64 = 40.0;
+
+/// A heater of the machine, for its thermistor parameters and its pins
+#[derive(Clone, Copy, PartialEq)]
+enum Heater {
+    HotEnd,
+    HotBed,
+    Chamber,
+}
+
+impl Heater {
+    /// Its thermistor parameters (beta, nominal resistance, pull-up) and the temperature it works at
+    fn thermistor(self) -> (&'static str, &'static str, &'static str, f64) {
+        match self {
+            Heater::HotEnd => ("HOT_END_THERM_BETA", "HOT_END_THERM_NOMINAL_RESISTANCE", "HOT_END_THERM_PULL_UP_RESISTANCE", HOT_END_WORK_C),
+            Heater::HotBed => ("HOT_BED_THERM_BETA", "HOT_BED_THERM_NOMINAL_RESISTANCE", "HOT_BED_THERM_PULL_UP_RESISTANCE", HOT_BED_WORK_C),
+            Heater::Chamber => ("CHAMBER_THERM_BETA", "CHAMBER_THERM_NOMINAL_RESISTANCE", "CHAMBER_THERM_PULL_UP_RESISTANCE", CHAMBER_WORK_C),
+        }
+    }
+
+    /// Its heater and sensor pins, checked against the board (the chamber's are the board's own)
+    fn pins(self) -> Option<(PinFunction, PinFunction)> {
+        match self {
+            Heater::HotEnd => Some((PinFunction::HotEndHeater, PinFunction::HotEndSensor)),
+            Heater::HotBed => Some((PinFunction::HotBedHeater, PinFunction::HotBedSensor)),
+            Heater::Chamber => None,
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // Klipper
@@ -929,10 +958,19 @@ mod klipper {
         {
             m.set("Z_ENDSTOP_INVERTED", None, bool_text(sensor.inverted), format!("{}: {}", sensor.from, sensor.text));
         }
-        for extra in ["stepper_z1", "stepper_z2", "stepper_z3", "extruder1", "dual_carriage"] {
+        for extra in ["stepper_z1", "stepper_z2", "stepper_z3", "dual_carriage"] {
             if ini.has(extra) {
                 m.note(crate::t!("[{section}]: printhor drives one motor per axis and one extruder.", section = extra));
             }
+        }
+        // More extruders: [extruder1], [extruder2]...
+        let extruders = 1 + (1..8).take_while(|n| ini.has(&format!("extruder{n}"))).count();
+        if extruders > 1 {
+            m.set("NUM_EXTRUDERS", None, extruders.to_string(), format!("[extruder{}]", extruders - 1));
+            m.note(crate::t!(
+                "{n} extruders (Incubation in printhor): the extra ones take the settings of [extruder] (temperatures, current) but their PID, and only some boards drive them.",
+                n = extruders
+            ));
         }
 
         // The extruder and the hot-end
@@ -956,13 +994,23 @@ mod klipper {
                 }
                 None => m.feature("with-pressure-advance", false, crate::t!("no pressure_advance in [extruder]")),
             }
-            heater(&mut m, &ini, e, true);
+            heater(&mut m, &ini, e, Heater::HotEnd);
         }
         if ini.has("heater_bed") {
             m.feature("with-hot-bed", true, "[heater_bed]");
-            heater(&mut m, &ini, "heater_bed", false);
+            heater(&mut m, &ini, "heater_bed", Heater::HotBed);
         } else if m.purpose == Purpose::Fdm {
             m.feature("with-hot-bed", false, crate::t!("no [heater_bed]"));
+        }
+        // The chamber: Klipper has none of its own, a [heater_generic] named after it
+        let chamber = ini
+            .sections
+            .iter()
+            .find(|(name, _)| name.starts_with("heater_generic ") && name.to_ascii_lowercase().contains("chamber"))
+            .map(|(name, _)| name.clone());
+        if let Some(name) = &chamber {
+            m.feature("with-chamber", true, format!("[{name}]"));
+            heater(&mut m, &ini, name, Heater::Chamber);
         }
         if let Some(pin) = ini.get("fan", "pin") {
             m.feature("with-fan-layer", true, "[fan]");
@@ -1058,8 +1106,11 @@ mod klipper {
             m.feature("with-arcs", true, "[gcode_arcs]");
         }
 
-        // PID: set at runtime
-        for (section, code) in [("extruder", "M301"), ("heater_bed", "M304")] {
+        // PID: set at runtime (each extruder its own, the chamber's)
+        let mut pid: Vec<(String, String)> = vec![("extruder".into(), "M301".into()), ("heater_bed".into(), "M304".into())];
+        pid.extend((1..extruders).map(|n| (format!("extruder{n}"), format!("M301 E{n}"))));
+        pid.extend(chamber.map(|name| (name, "M309".to_string())));
+        for (section, code) in &pid {
             if ini.get(section, "control").is_some_and(|c| c.trim() == "pid")
                 && let (Some(p), Some(i), Some(d)) = (ini.num(section, "pid_kp"), ini.num(section, "pid_ki"), ini.num(section, "pid_kd"))
             {
@@ -1098,13 +1149,46 @@ mod klipper {
             m.host_baud = Some((250000, crate::t!("[mcu] serial, at Klipper's default baud: 250000")));
         }
 
-        // What is not imported
+        // The bed mesh: Klipper's is bilinear, as printhor's (with-mesh-leveling)
         if ini.has("bed_mesh") {
-            m.note(crate::t!("[bed_mesh]: not imported (printhor's mesh leveling is the feature with-mesh-leveling)."));
+            m.feature("with-mesh-leveling", true, "[bed_mesh]");
+            if let Some(count) = ini.get("bed_mesh", "probe_count") {
+                let n: Vec<f64> = count.split(',').filter_map(|v| parse_number(v.trim())).collect();
+                if let Some(&x) = n.first() {
+                    let y = n.get(1).copied().unwrap_or(x);
+                    m.set_num("MESH_LEVELING_POINTS_X", None, x.round().clamp(2.0, 15.0), from("bed_mesh", "probe_count", count));
+                    m.set_num("MESH_LEVELING_POINTS_Y", None, y.round().clamp(2.0, 15.0), from("bed_mesh", "probe_count", count));
+                }
+            }
+            match ini.num("bed_mesh", "fade_end") {
+                Some(v) => m.set_num("MESH_LEVELING_FADE_HEIGHT_MM", None, v.max(0.0), from("bed_mesh", "fade_end", &number(v))),
+                None => m.set_num("MESH_LEVELING_FADE_HEIGHT_MM", None, 0.0, crate::t!("[bed_mesh] without fade_end: no fade (Klipper's default)")),
+            }
+            if ini.get("bed_mesh", "mesh_min").is_some() || ini.get("bed_mesh", "mesh_max").is_some() {
+                m.note(crate::t!("[bed_mesh] mesh_min/mesh_max: not imported, printhor probes the travel within MESH_LEVELING_INSET_MM where the probe can go."));
+            }
         }
+        // The firmware retraction (with-firmware-retraction): Klipper's defaults where not given
         if ini.has("firmware_retraction") {
-            m.note(crate::t!("[firmware_retraction]: printhor has no firmware retraction (G10/G11): let the slicer retract."));
+            m.feature("with-firmware-retraction", true, "[firmware_retraction]");
+            for (key, param, default) in [
+                ("retract_length", "DEFAULT_RETRACT_LENGTH_MM", 0.0),
+                ("retract_speed", "DEFAULT_RETRACT_SPEED_PS", 20.0),
+                ("unretract_extra_length", "DEFAULT_RECOVER_EXTRA_MM", 0.0),
+                ("unretract_speed", "DEFAULT_RECOVER_SPEED_PS", 10.0),
+            ] {
+                match ini.num("firmware_retraction", key) {
+                    Some(v) => m.set_num(param, None, v, from("firmware_retraction", key, &number(v))),
+                    None => m.set_num(param, None, default, crate::t!("[firmware_retraction] {key}: Klipper's default", key = key)),
+                }
+            }
+            // Kalico's Z lift (Klipper has none)
+            if let Some(v) = ini.num("firmware_retraction", "z_hop_height") {
+                m.set_num("DEFAULT_RETRACT_Z_HOP_MM", None, v.abs(), from("firmware_retraction", "z_hop_height", &number(v)));
+            }
         }
+
+        // What is not imported
         for (section, key) in [("extruder", "max_temp"), ("heater_bed", "max_temp")] {
             if let Some(v) = ini.get(section, key) {
                 m.note(crate::t!("[{section}] {key}: {value} \u{b0}C is not a build-time parameter of printhor.", section = section, key = key, value = v));
@@ -1115,7 +1199,8 @@ mod klipper {
             READ.contains(&name)
                 || matches!(kind, "tmc2208" | "tmc2209" | "tmc2225" | "tmc2226" | "tmc2130" | "tmc2240" | "tmc2660" | "tmc5160" | "thermistor")
                 || matches!(kind, "heater_fan" | "controller_fan" | "fan_generic" | "output_pin" | "static_digital_output")
-                || matches!(kind, "homing_override" | "bed_mesh" | "firmware_retraction" | "stepper_z1" | "stepper_z2" | "stepper_z3" | "extruder1" | "dual_carriage")
+                || matches!(kind, "homing_override" | "bed_mesh" | "firmware_retraction" | "stepper_z1" | "stepper_z2" | "stepper_z3" | "dual_carriage")
+                || kind.strip_prefix("extruder").is_some_and(|n| n.parse::<u8>().is_ok())
         };
         let mut ignored: Vec<String> = Vec::new();
         let mut macros = 0;
@@ -1139,17 +1224,15 @@ mod klipper {
     }
 
     /// The heater, its thermistor and its pins
-    fn heater(m: &mut Machine, ini: &Ini, s: &str, hot_end: bool) {
-        let (beta_param, r25_param, pull_up_param, work) = if hot_end {
-            ("HOT_END_THERM_BETA", "HOT_END_THERM_NOMINAL_RESISTANCE", "HOT_END_THERM_PULL_UP_RESISTANCE", HOT_END_WORK_C)
-        } else {
-            ("HOT_BED_THERM_BETA", "HOT_BED_THERM_NOMINAL_RESISTANCE", "HOT_BED_THERM_PULL_UP_RESISTANCE", HOT_BED_WORK_C)
-        };
-        if let Some(pin) = ini.get(s, "heater_pin") {
-            pin_use(m, if hot_end { PinFunction::HotEndHeater } else { PinFunction::HotBedHeater }, s, "heater_pin", pin);
-        }
-        if let Some(pin) = ini.get(s, "sensor_pin") {
-            pin_use(m, if hot_end { PinFunction::HotEndSensor } else { PinFunction::HotBedSensor }, s, "sensor_pin", pin);
+    fn heater(m: &mut Machine, ini: &Ini, s: &str, which: Heater) {
+        let (beta_param, r25_param, pull_up_param, work) = which.thermistor();
+        if let Some((heater_pin, sensor_pin)) = which.pins() {
+            if let Some(pin) = ini.get(s, "heater_pin") {
+                pin_use(m, heater_pin, s, "heater_pin", pin);
+            }
+            if let Some(pin) = ini.get(s, "sensor_pin") {
+                pin_use(m, sensor_pin, s, "sensor_pin", pin);
+            }
         }
         if let Some(v) = ini.num(s, "pullup_resistor") {
             m.set_num(pull_up_param, None, v, from(s, "pullup_resistor", &number(v)));
@@ -1202,7 +1285,10 @@ mod klipper {
                 continue;
             }
             let Some(axis) = stepper_axis(stepper) else {
-                m.note(crate::t!("[{section}]: printhor drives one motor per axis and one extruder.", section = name.clone()));
+                // The drivers of the extra extruders take the settings of the first one
+                if !stepper.starts_with("extruder") {
+                    m.note(crate::t!("[{section}]: printhor drives one motor per axis and one extruder.", section = name.clone()));
+                }
                 continue;
             };
             if spi {
@@ -1819,7 +1905,11 @@ mod marlin {
             Purpose::Fdm
         };
         if extruders > 1.0 {
-            m.note(crate::t!("{n} extruders: printhor drives one.", n = extruders));
+            m.set_num("NUM_EXTRUDERS", None, extruders, defv(&d, "EXTRUDERS"));
+            m.note(crate::t!(
+                "{n} extruders (Incubation in printhor): the extra ones take the settings of the first one (temperatures, PID, current), and only some boards drive them.",
+                n = extruders
+            ));
         }
 
         // The index of E in the arrays: after the linear axes
@@ -2048,14 +2138,18 @@ mod marlin {
                 false => m.feature("with-volumetric-extrusion", false, crate::t!("VOLUMETRIC_DEFAULT_ON not enabled")),
             }
         }
-        thermistor(&mut m, &d, "TEMP_SENSOR_0", "HOTEND0", true);
+        thermistor(&mut m, &d, "TEMP_SENSOR_0", "HOTEND0", Heater::HotEnd);
         match d.num("TEMP_SENSOR_BED") {
             Some(v) if v != 0.0 => {
                 m.feature("with-hot-bed", true, defv(&d, "TEMP_SENSOR_BED"));
-                thermistor(&mut m, &d, "TEMP_SENSOR_BED", "BED", false);
+                thermistor(&mut m, &d, "TEMP_SENSOR_BED", "BED", Heater::HotBed);
             }
             Some(_) if m.purpose == Purpose::Fdm => m.feature("with-hot-bed", false, defv(&d, "TEMP_SENSOR_BED")),
             _ => {}
+        }
+        if d.num("TEMP_SENSOR_CHAMBER").is_some_and(|v| v != 0.0) {
+            m.feature("with-chamber", true, defv(&d, "TEMP_SENSOR_CHAMBER"));
+            thermistor(&mut m, &d, "TEMP_SENSOR_CHAMBER", "CHAMBER", Heater::Chamber);
         }
         if d.enabled("PIDTEMP")
             && let (Some(p), Some(i), Some(dd)) = (d.num("DEFAULT_Kp"), d.num("DEFAULT_Ki"), d.num("DEFAULT_Kd"))
@@ -2066,6 +2160,11 @@ mod marlin {
             && let (Some(p), Some(i), Some(dd)) = (d.num("DEFAULT_bedKp"), d.num("DEFAULT_bedKi"), d.num("DEFAULT_bedKd"))
         {
             m.runtime.push(format!("M304 P{} I{} D{}", number(p), number(i), number(dd)));
+        }
+        if d.enabled("PIDTEMPCHAMBER")
+            && let (Some(p), Some(i), Some(dd)) = (d.num("DEFAULT_chamberKp"), d.num("DEFAULT_chamberKi"), d.num("DEFAULT_chamberKd"))
+        {
+            m.runtime.push(format!("M309 P{} I{} D{}", number(p), number(i), number(dd)));
         }
         for name in ["HEATER_0_MAXTEMP", "BED_MAXTEMP"] {
             if let Some(v) = d.text(name) {
@@ -2188,14 +2287,51 @@ mod marlin {
             let off = d.enabled("PSU_DEFAULT_OFF");
             m.feature("with-ps-on-default-on", !off, if off { def("PSU_DEFAULT_OFF", "") } else { crate::t!("no PSU_DEFAULT_OFF") });
         }
-        for (name, text) in [
-            ("MESH_BED_LEVELING", crate::t!("Bed leveling: not imported (printhor's mesh leveling is the feature with-mesh-leveling).")),
-            ("AUTO_BED_LEVELING_BILINEAR", crate::t!("Bed leveling: not imported (printhor's mesh leveling is the feature with-mesh-leveling).")),
-            ("AUTO_BED_LEVELING_UBL", crate::t!("Bed leveling: not imported (printhor's mesh leveling is the feature with-mesh-leveling).")),
-            ("FWRETRACT", crate::t!("[firmware_retraction]: printhor has no firmware retraction (G10/G11): let the slicer retract.")),
-        ] {
-            if d.enabled(name) {
-                m.note(text);
+        // The bed leveling with a probe: printhor's bilinear mesh (with-mesh-leveling), which also
+        // levels a plane (the linear and 3-point leveling) and stands in for the unified one
+        let leveling = ["AUTO_BED_LEVELING_BILINEAR", "AUTO_BED_LEVELING_UBL", "AUTO_BED_LEVELING_LINEAR", "AUTO_BED_LEVELING_3POINT"]
+            .into_iter()
+            .find(|name| d.enabled(name));
+        if let Some(name) = leveling {
+            m.feature("with-mesh-leveling", true, def(name, ""));
+            if name != "AUTO_BED_LEVELING_BILINEAR" {
+                m.note(crate::t!("{name}: imported as printhor's bilinear mesh (G29 probes the whole grid, M420 applies it).", name = name));
+            }
+            let x = d.num("GRID_MAX_POINTS_X");
+            if let Some(x) = x {
+                m.set_num("MESH_LEVELING_POINTS_X", None, x.round().clamp(2.0, 15.0), defv(&d, "GRID_MAX_POINTS_X"));
+            }
+            if let Some(y) = d.num("GRID_MAX_POINTS_Y").or(x) {
+                m.set_num("MESH_LEVELING_POINTS_Y", None, y.round().clamp(2.0, 15.0), defv(&d, "GRID_MAX_POINTS_Y"));
+            }
+            if let Some(margin) = d.num("PROBING_MARGIN") {
+                m.set_num("MESH_LEVELING_INSET_MM", None, margin.max(0.0), defv(&d, "PROBING_MARGIN"));
+            }
+            match d.enabled("ENABLE_LEVELING_FADE_HEIGHT") {
+                true => {
+                    if let Some(h) = d.num("DEFAULT_LEVELING_FADE_HEIGHT") {
+                        m.set_num("MESH_LEVELING_FADE_HEIGHT_MM", None, h.max(0.0), defv(&d, "DEFAULT_LEVELING_FADE_HEIGHT"));
+                    }
+                }
+                false => m.set_num("MESH_LEVELING_FADE_HEIGHT_MM", None, 0.0, crate::t!("ENABLE_LEVELING_FADE_HEIGHT not enabled: no fade")),
+            }
+        }
+        if d.enabled("MESH_BED_LEVELING") {
+            m.note(crate::t!("MESH_BED_LEVELING: not imported, printhor's mesh is probed (G29 with a probe, with-mesh-leveling), not measured by hand."));
+        }
+        // The firmware retraction (with-firmware-retraction, on by default on an FDM machine)
+        if d.enabled("FWRETRACT") {
+            m.feature("with-firmware-retraction", true, def("FWRETRACT", ""));
+            for (name, param) in [
+                ("RETRACT_LENGTH", "DEFAULT_RETRACT_LENGTH_MM"),
+                ("RETRACT_FEEDRATE", "DEFAULT_RETRACT_SPEED_PS"),
+                ("RETRACT_ZRAISE", "DEFAULT_RETRACT_Z_HOP_MM"),
+                ("RETRACT_RECOVER_LENGTH", "DEFAULT_RECOVER_EXTRA_MM"),
+                ("RETRACT_RECOVER_FEEDRATE", "DEFAULT_RECOVER_SPEED_PS"),
+            ] {
+                if let Some(v) = d.num(name) {
+                    m.set_num(param, None, v, defv(&d, name));
+                }
             }
         }
         // The link with the host: the baud rate of printhor's console
@@ -2205,12 +2341,8 @@ mod marlin {
         m
     }
 
-    fn thermistor(m: &mut Machine, d: &Defines, sensor: &str, custom: &str, hot_end: bool) {
-        let (beta_param, r25_param, pull_up_param, work) = if hot_end {
-            ("HOT_END_THERM_BETA", "HOT_END_THERM_NOMINAL_RESISTANCE", "HOT_END_THERM_PULL_UP_RESISTANCE", HOT_END_WORK_C)
-        } else {
-            ("HOT_BED_THERM_BETA", "HOT_BED_THERM_NOMINAL_RESISTANCE", "HOT_BED_THERM_PULL_UP_RESISTANCE", HOT_BED_WORK_C)
-        };
+    fn thermistor(m: &mut Machine, d: &Defines, sensor: &str, custom: &str, which: Heater) {
+        let (beta_param, r25_param, pull_up_param, work) = which.thermistor();
         let Some(id) = d.num(sensor) else { return };
         let f = format!("#define {sensor} {}", d.text(sensor).unwrap_or_default());
         if id == 1000.0 {
@@ -3294,6 +3426,50 @@ gcode:
         let off = format!("{MARLIN}\n#define PSU_CONTROL\n#define PSU_DEFAULT_OFF\n");
         assert_eq!(feature(&off, "with-ps-on"), (Some(true), true));
         assert_eq!(feature(&off, "with-ps-on-default-on"), (Some(false), false));
+    }
+
+    /// The extruders: Marlin's `EXTRUDERS`, Klipper's `[extruder1]`...: `NUM_EXTRUDERS`
+    #[test]
+    fn extruders() {
+        let catalog = real_catalog();
+        let marlin = |text: &str| parse(&catalog, &[file("Configuration.h", text)]).unwrap();
+        assert_eq!(value(&marlin(MARLIN), "NUM_EXTRUDERS", None), None);
+        let two = marlin(&format!("{MARLIN}\n#undef EXTRUDERS\n#define EXTRUDERS 2\n"));
+        assert_eq!(value(&two, "NUM_EXTRUDERS", None), Some("2"));
+        let klipper = |text: &str| parse(&catalog, &[file("printer.cfg", text)]).unwrap();
+        assert_eq!(value(&klipper(SAPPHIRE_PRO), "NUM_EXTRUDERS", None), None);
+        let two = klipper(&format!("{SAPPHIRE_PRO}\n[extruder1]\nstep_pin: PB0\n\n[tmc2209 extruder1]\nuart_pin: PC11\n"));
+        assert_eq!(value(&two, "NUM_EXTRUDERS", None), Some("2"));
+        assert!(!two.notes.iter().any(|n| n.contains("one motor per axis")), "{:?}", two.notes);
+    }
+
+    /// The PID of each extruder (`M301 E<n>`) and the chamber: Marlin's `TEMP_SENSOR_CHAMBER` and
+    /// `PIDTEMPCHAMBER`, Klipper's `[heater_generic chamber]`
+    #[test]
+    fn extruder_pids_and_the_chamber() {
+        let catalog = real_catalog();
+        let on = |m: &Machine, f: &str| m.features.iter().find(|u| u.feature == f).map(|u| u.on);
+        let marlin = |text: &str| parse(&catalog, &[file("Configuration.h", text)]).unwrap();
+        assert_eq!(on(&marlin(MARLIN), "with-chamber"), None);
+        let heated = marlin(&format!(
+            "{MARLIN}\n#define TEMP_SENSOR_CHAMBER 1\n#define PIDTEMPCHAMBER\n#define DEFAULT_chamberKp 37.04\n\
+             #define DEFAULT_chamberKi 1.40\n#define DEFAULT_chamberKd 655.17\n"
+        ));
+        assert_eq!(on(&heated, "with-chamber"), Some(true));
+        assert!(value(&heated, "CHAMBER_THERM_BETA", None).is_some());
+        assert!(heated.runtime.contains(&"M309 P37.04 I1.4 D655.17".to_string()), "{:?}", heated.runtime);
+        let klipper = |text: &str| parse(&catalog, &[file("printer.cfg", text)]).unwrap();
+        let m = klipper(&format!(
+            "{SAPPHIRE_PRO}\n[extruder1]\nstep_pin: PB0\ncontrol: pid\npid_kp: 21.73\npid_ki: 1.54\npid_kd: 76.55\n\n\
+             [heater_generic chamber]\nsensor_type: EPCOS 100K B57560G104F\npullup_resistor: 2200\ncontrol: pid\n\
+             pid_kp: 37.04\npid_ki: 1.4\npid_kd: 655.17\n"
+        ));
+        assert_eq!(on(&m, "with-chamber"), Some(true));
+        assert_eq!(value(&m, "CHAMBER_THERM_PULL_UP_RESISTANCE", None), Some("2200"));
+        assert!(value(&m, "CHAMBER_THERM_BETA", None).is_some());
+        for pid in ["M301 E1 P21.73 I1.54 D76.55", "M309 P37.04 I1.4 D655.17"] {
+            assert!(m.runtime.contains(&pid.to_string()), "{pid}: {:?}", m.runtime);
+        }
     }
 
     /// The baud rate of the link with the host (Klipper's `[mcu] baud`, Marlin's `BAUDRATE`): the

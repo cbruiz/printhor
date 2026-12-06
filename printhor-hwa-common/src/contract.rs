@@ -124,7 +124,17 @@ pub trait HwiContract: Sized {
 
     cfg_if::cfg_if! {
         if #[cfg(feature = "with-e-axis")] {
-            const EXTRUDER_COUNT: &'static str = "1";
+            /// [hwa::NUM_EXTRUDERS], as `M115` reports it (`EXTRUDER_COUNT:`)
+            const EXTRUDER_COUNT: &'static str = match hwa::NUM_EXTRUDERS {
+                1 => "1",
+                2 => "2",
+                3 => "3",
+                4 => "4",
+                5 => "5",
+                6 => "6",
+                7 => "7",
+                _ => "8",
+            };
         }
         else {
             const EXTRUDER_COUNT: &'static str = "0";
@@ -235,9 +245,10 @@ pub trait HwiContract: Sized {
             /// - Robot kinematics (anthropomorphic, the legs of a quadruped): the frame coordinates
             ///   are relative to it, the kinematics receives `frame + center` (`G0 X0 Y0 Z0` is the
             ///   tool at the center, the rest pose).
-            /// - Cartesian and Core-XY: no position is computed from it (it is only reported at
-            ///   boot). By convention it is the center of the world size box, from the logical origin:
-            ///   `DEFAULT_WORLD_SIZE_FU / 2 - DEFAULT_HOME_OFFSET_FU`.
+            /// - Cartesian and Core-XY: the kinematics computes no position from it. It places the bed
+            ///   for the bed mesh (`G29`, `with-mesh-leveling`): the world size box around it, within
+            ///   which the probed area is. By convention it is the center of the world size box, from
+            ///   the logical origin: `DEFAULT_WORLD_SIZE_FU / 2 - DEFAULT_HOME_OFFSET_FU`.
             const DEFAULT_WORLD_CENTER_FU: hwa::math::TVector<hwa::math::Real>;
 
             /// Offset to origin in World Units ([hwa::HwiContract::WORLD_UNIT_MAGNITUDE]): the
@@ -298,6 +309,13 @@ pub trait HwiContract: Sized {
             /// motor B (`X - Y`). See [hwa::kinematics::core_xy] for how to check the wiring.
             const STEPPER_DIR_INVERTED: hwa::CoordSel = STEPPER_DIR_INVERTED_FROM_ENV;
 
+            /// The extruders the board drives: an E driver each (and a hot-end heater and
+            /// thermistor each, with `with-hot-end`). [hwa::NUM_EXTRUDERS] cannot exceed it. One
+            /// by default: a board with more drives the steps of the extra E motors (see
+            /// [hwa::traits::StepActuatorTrait::select_extruder]) and maps their heaters
+            #[cfg(feature = "with-e-axis")]
+            const MAX_EXTRUDERS: usize = 1;
+
             /// The end-stops whose signal is inverted, as Marlin's `X_MIN_ENDSTOP_INVERTING`...: the
             /// board reads a triggered end-stop as a high level (a normally open switch to the
             /// signal, an optical or Hall sensor that pulls up), and an inverted one as a low level
@@ -317,10 +335,10 @@ pub trait HwiContract: Sized {
                 hwa::make_vector_real!(env = "DEFAULT_PROBE_OFFSET_FU", all=0.0)
             };
 
-            /// The Z probe point in Frame Units: the X, Y where the probe touches the bed to home Z
-            /// (and where `G28` leaves the head), as Marlin's `Z_SAFE_HOMING_X_POINT` /
-            /// `Z_SAFE_HOMING_Y_POINT`: the head goes to this point minus the probe offset
-            /// ([hwa::HwiContract::DEFAULT_PROBE_OFFSET_FU]), within the travel. An axis without a
+            /// The Z probe point in Frame Units: the X, Y where the probe touches the bed to home Z, as
+            /// Marlin's `Z_SAFE_HOMING_X_POINT` / `Z_SAFE_HOMING_Y_POINT`: the head goes to this point
+            /// minus the probe offset ([hwa::HwiContract::DEFAULT_PROBE_OFFSET_FU]), within the travel
+            /// (`G28` then parks it at the start of the X/Y travel). An axis without a
             /// value: the center of its travel (none by default). Overridable at build time with
             /// `DEFAULT_Z_PROBE_POINT_FU_X` / `_Y` on every board.
             #[cfg(feature = "with-probe")]
@@ -633,12 +651,66 @@ pub trait HwiContract: Sized {
     }
     //#endregion
 
+    //#region "with-chamber feature"
+
+    cfg_if::cfg_if! {
+        if #[cfg(feature="with-chamber")] {
+
+            const CHAMBER_ADC_V_REF_DEFAULT_MV: u16;
+
+            const CHAMBER_ADC_V_REF_DEFAULT_SAMPLE: u16;
+
+            /// The `Beta` value of the thermistor of the **Chamber** (see thermistor specs).
+            const CHAMBER_THERM_BETA: f32;
+
+            /// The nominal resistance (Ω at 25ºC) of the thermistor of the **Chamber**
+            const CHAMBER_THERM_NOMINAL_RESISTANCE: f32;
+
+            /// The pull-up of the thermistor of the **Chamber**. See
+            /// [HwiContract::HOT_BED_THERM_PULL_UP_RESISTANCE]
+            const CHAMBER_THERM_PULL_UP_RESISTANCE: f32;
+
+            /// Max temperature (ºC) of the **Chamber** (MAXTEMP): its air, not a heater block.
+            /// See [HwiContract::HOT_END_MAX_TEMP]
+            const CHAMBER_MAX_TEMP: f32 = 80.0;
+
+            /// Min temperature (ºC) of the **Chamber** (MINTEMP). See [HwiContract::HOT_END_MIN_TEMP]
+            const CHAMBER_MIN_TEMP: f32 = 5.0;
+
+            /// See [HwiContract::HOT_END_THERMAL_PROTECTION_HYSTERESIS]
+            const CHAMBER_THERMAL_PROTECTION_HYSTERESIS: f32 = 2.0;
+
+            /// See [HwiContract::HOT_END_THERMAL_PROTECTION_PERIOD_S]
+            const CHAMBER_THERMAL_PROTECTION_PERIOD_S: u32 = 20;
+
+            /// See [HwiContract::HOT_END_WATCH_TEMP_INCREASE]. A chamber heats slowly: 2ºC per
+            /// minute (Marlin's `WATCH_CHAMBER_TEMP_*`)
+            const CHAMBER_WATCH_TEMP_INCREASE: f32 = 2.0;
+
+            /// See [HwiContract::HOT_END_WATCH_TEMP_PERIOD_S]
+            const CHAMBER_WATCH_TEMP_PERIOD_S: u32 = 60;
+
+            /// See [HwiContract::HOT_END_TEMP_WINDOW]
+            const CHAMBER_TEMP_WINDOW: f32 = 2.0;
+
+            /// See [HwiContract::HOT_END_PID_KP]. Marlin's `DEFAULT_chamberKp`
+            const CHAMBER_PID_KP: f32 = 37.04;
+
+            /// See [HwiContract::HOT_END_PID_KI]. Marlin's `DEFAULT_chamberKi`
+            const CHAMBER_PID_KI: f32 = 1.40;
+
+            /// See [HwiContract::HOT_END_PID_KD]. Marlin's `DEFAULT_chamberKd`
+            const CHAMBER_PID_KD: f32 = 655.17;
+        }
+    }
+    //#endregion
+
     //#region "Custom MutexTypes"
 
     type EventBusPubSubMutexType: hwa::AsyncRawMutex;
 
     cfg_if::cfg_if! {
-        if #[cfg(any(feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed"))] {
+        if #[cfg(any(feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
             type DeferChannelMutexType: hwa::AsyncRawMutex;
         }
     }
@@ -754,6 +826,27 @@ pub trait HwiContract: Sized {
             type HotBedAdcPin: hwa::RawHwiResource;
             type HotBedPwm: hwa::SyncMutexStrategy;
             type HotBedPwmChannel: hwa::RawHwiResource + Copy;
+        }
+    }
+
+    cfg_if::cfg_if! {
+    if #[cfg(all(feature = "with-hot-end", multi_extruder))] {
+            /// The hot-ends of the extruders past the first (`NUM_EXTRUDERS` > 1): one ADC and one
+            /// PWM for all of them (a pin and a channel each). Their thermistor model, limits and
+            /// PID defaults are those of the first ([HwiContract::HOT_END_THERM_BETA]...)
+            type ExtraHotEndAdc: hwa::AsyncMutexStrategy;
+            type ExtraHotEndAdcPin: hwa::RawHwiResource;
+            type ExtraHotEndPwm: hwa::SyncMutexStrategy;
+            type ExtraHotEndPwmChannel: hwa::RawHwiResource + Copy;
+        }
+    }
+
+    cfg_if::cfg_if! {
+    if #[cfg(feature = "with-chamber")] {
+            type ChamberAdc: hwa::AsyncMutexStrategy;
+            type ChamberAdcPin: hwa::RawHwiResource;
+            type ChamberPwm: hwa::SyncMutexStrategy;
+            type ChamberPwmChannel: hwa::RawHwiResource + Copy;
         }
     }
 
@@ -953,6 +1046,31 @@ where
 
     #[cfg(feature = "with-hot-bed")]
     pub hot_bed_pwm_channel: C::HotBedPwmChannel,
+
+    /// The ADC of the thermistors of the extra hot-ends
+    #[cfg(all(feature = "with-hot-end", multi_extruder))]
+    pub extra_hot_end_adc: hwa::StaticAsyncController<C::ExtraHotEndAdc>,
+
+    /// The PWM of the heaters of the extra hot-ends
+    #[cfg(all(feature = "with-hot-end", multi_extruder))]
+    pub extra_hot_end_pwm: hwa::StaticSyncController<C::ExtraHotEndPwm>,
+
+    /// The thermistor (ADC pin) and the heater (PWM channel) of the hot-end of each extra
+    /// extruder (1 to `NUM_EXTRUDERS` - 1)
+    #[cfg(all(feature = "with-hot-end", multi_extruder))]
+    pub extra_hot_end_pins: [(C::ExtraHotEndAdcPin, C::ExtraHotEndPwmChannel); hwa::NUM_EXTRUDERS - 1],
+
+    #[cfg(feature = "with-chamber")]
+    pub chamber_adc: hwa::StaticAsyncController<C::ChamberAdc>,
+
+    #[cfg(feature = "with-chamber")]
+    pub chamber_adc_pin: C::ChamberAdcPin,
+
+    #[cfg(feature = "with-chamber")]
+    pub chamber_pwm: hwa::StaticSyncController<C::ChamberPwm>,
+
+    #[cfg(feature = "with-chamber")]
+    pub chamber_pwm_channel: C::ChamberPwmChannel,
 
     #[cfg(feature = "with-fan-layer")]
     pub fan_layer_pwm: hwa::StaticSyncController<C::FanLayerPwm>,

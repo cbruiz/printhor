@@ -74,15 +74,15 @@ min = 0
 
 [params.DEFAULT_WORLD_ORIGIN_WU]
 label = "Offset to origin"
-help = "World Units (WU): the physical distance from the point of minimum travel of each axis, the homing point (where an end-stop at the minimum is), to the world origin (0, 0, 0 in world units, the corner of the world size). Marlin's X/Y/Z_MIN_POS. An axis homed towards its maximum has its end-stop at the end of the world size."
+help = "World Units (WU): the physical distance from the world origin (0, 0, 0 in world units, the corner of the world size, the operating area) to the point of minimum travel of each axis, the homing point (where an end-stop at the minimum is): the coordinate of the end-stops, negative when they are before the corner. Marlin's X/Y/Z_MIN_POS. An axis homed towards its maximum has its end-stop at the end of the world size."
 
 [params.DEFAULT_WORLD_SIZE_FU]
 label = "World size"
-help = "Frame Units (FU): the size of each axis, which is the operating area (printable, machinable or engravable: it depends on the tool), from the world origin (0, 0, 0 in world units, where the offset to origin leads)."
+help = "Frame Units (FU): the size of each axis, which is the operating area (printable, machinable or engravable: it depends on the tool), from the world origin (0, 0, 0 in world units, where the offset to origin starts)."
 
 [params.DEFAULT_WORLD_CENTER_FU]
 label = "World center"
-help = "Frame Units (FU): the reference point of the kinematics, as a coordinate of the frame. Robot kinematics (anthropomorphic arm, quadruped legs) take the G-code coordinates relative to it (X0 Y0 Z0 is the rest pose). Cartesian and Core-XY compute no position from it (only reported at boot); by convention it is the center of the world size box: world size / 2 - home offset."
+help = "Frame Units (FU): the reference point of the kinematics, as a coordinate of the frame. Robot kinematics (anthropomorphic arm, quadruped legs) take the G-code coordinates relative to it (X0 Y0 Z0 is the rest pose). Cartesian and Core-XY compute no position from it; it only places the bed for the bed mesh (G29: the world size box around it). By convention it is the center of the world size box: world size / 2 - home offset."
 
 [params.DEFAULT_HOME_OFFSET_FU]
 label = "Home offset"
@@ -98,17 +98,17 @@ help = "Where the X end-stop is, told by where the head is when it triggers. Max
 [params.X_ENDSTOP_INVERTED]
 label = "X end-stop signal"
 group = "homing"
-help = "Inverted: the X end-stop reads as triggered on a low level (a normally closed switch, the safer wiring: a broken wire stops the axis). Normal: on a high level (a normally open switch, most optical and Hall sensors). Check it with M119, or in Verify and calibrate: an end-stop TRIGGERED while nothing presses it is inverted."
+help = "Inverted: the X end-stop reads as triggered on a low level (a normally closed switch, the safer wiring: a broken wire stops the axis). Normal: on a high level (a normally open switch, most optical and Hall sensors). Check it with M119, or in Verify and adjust: an end-stop TRIGGERED while nothing presses it is inverted."
 
 [params.Y_ENDSTOP_INVERTED]
 label = "Y end-stop signal"
 group = "homing"
-help = "Inverted: the Y end-stop reads as triggered on a low level (a normally closed switch, the safer wiring: a broken wire stops the axis). Normal: on a high level (a normally open switch, most optical and Hall sensors). Check it with M119, or in Verify and calibrate: an end-stop TRIGGERED while nothing presses it is inverted."
+help = "Inverted: the Y end-stop reads as triggered on a low level (a normally closed switch, the safer wiring: a broken wire stops the axis). Normal: on a high level (a normally open switch, most optical and Hall sensors). Check it with M119, or in Verify and adjust: an end-stop TRIGGERED while nothing presses it is inverted."
 
 [params.Z_ENDSTOP_INVERTED]
 label = "Z end-stop signal"
 group = "homing"
-help = "Inverted: the Z end-stop reads as triggered on a low level (a normally closed switch, the safer wiring: a broken wire stops the axis). Normal: on a high level (a normally open switch, most optical and Hall sensors). Check it with M119, or in Verify and calibrate: an end-stop TRIGGERED while nothing presses it is inverted."
+help = "Inverted: the Z end-stop reads as triggered on a low level (a normally closed switch, the safer wiring: a broken wire stops the axis). Normal: on a high level (a normally open switch, most optical and Hall sensors). Check it with M119, or in Verify and adjust: an end-stop TRIGGERED while nothing presses it is inverted."
 
 [params.Y_HOME_TO_MAX]
 label = "Y end-stop at the maximum"
@@ -116,16 +116,16 @@ group = "homing"
 help = "Where the Y end-stop is, told by where the nozzle is over the bed when it triggers (not by which way the bed moves). Min: over the front edge of the bed, the homing point; on a moving bed printer (an Ender-3, a Prusa i3), the bed is then at the back. Max: over the back edge, and Y homes towards it (Marlin's Y_HOME_DIR 1, e.g. a Voron); a moving bed is then at the front. A homing that runs away from the end-stop is the Y motor turning the wrong way (Motor direction, in Stepper drivers): switching the end-stop to the other side instead would mirror Y. Z always homes downwards."
 
 [params.INVERT_X_DIR]
-help = "Inverted: the X motor turns the other way (Marlin's INVERT_X_DIR), for a motor wired the other way round. Right when G1 X+ moves the head to the right. On Core-XY it is the motor A (X + Y). Check it before the first homing (Verify and calibrate, Directions): with the motor inverted, the homing runs away from the end-stop."
+help = "Inverted: the X motor turns the other way (Marlin's INVERT_X_DIR), for a motor wired the other way round. Right when G1 X+ moves the head to the right. On Core-XY it is the motor A (X + Y). Check it before the first homing (Verify and adjust, Directions): with the motor inverted, the homing runs away from the end-stop."
 
 [params.INVERT_Y_DIR]
-help = "Inverted: the Y motor turns the other way (Marlin's INVERT_Y_DIR), for a motor wired the other way round. Right when G1 Y+ moves the nozzle towards the back of the bed: on a moving bed printer, the bed comes towards you. On Core-XY it is the motor B (X - Y). Check it before the first homing (Verify and calibrate, Directions): with the motor inverted, the homing runs away from the end-stop. Fix it here, not by switching the end-stop to the other side."
+help = "Inverted: the Y motor turns the other way (Marlin's INVERT_Y_DIR), for a motor wired the other way round. Right when G1 Y+ moves the nozzle towards the back of the bed: on a moving bed printer, the bed comes towards you. On Core-XY it is the motor B (X - Y). Check it before the first homing (Verify and adjust, Directions): with the motor inverted, the homing runs away from the end-stop. Fix it here, not by switching the end-stop to the other side."
 
 [params.INVERT_Z_DIR]
-help = "Inverted: the Z motor turns the other way (Marlin's INVERT_Z_DIR), for a motor wired the other way round. Right when G1 Z+ moves the nozzle away from the bed (the head up, or a moving bed down). Check it before the first homing (Verify and calibrate, Directions)."
+help = "Inverted: the Z motor turns the other way (Marlin's INVERT_Z_DIR), for a motor wired the other way round. Right when G1 Z+ moves the nozzle away from the bed (the head up, or a moving bed down). Check it before the first homing (Verify and adjust, Directions)."
 
 [params.INVERT_E_DIR]
-help = "Inverted: the extruder motor turns the other way (Marlin's INVERT_E0_DIR). Right when G1 E+ pushes the filament into the hot-end. Check it in Verify and calibrate (Extrusion), with the hot-end hot."
+help = "Inverted: the extruder motor turns the other way (Marlin's INVERT_E0_DIR). Right when G1 E+ pushes the filament into the hot-end. Check it in Verify and adjust (Extrusion), with the hot-end hot."
 
 [params.HOMING_FEED_RATE_PS]
 help = "Homing speed of each axis (Marlin's HOMING_FEEDRATE_MM_M divided by 60): the fast approach to the end-stop; the slow approach is this speed divided by 2 (X, Y) or 4 (Z). Without a value, the axis homes at fixed step rates. The homing moves have no acceleration ramp: keep it within what the motor starts at once."
@@ -144,7 +144,84 @@ help = "Where the probe is relative to the tool tip (the nozzle, laser or spindl
 label = "Z probe point"
 unit = "mm"
 group = "geometry"
-help = "The X, Y of the bed where the probe touches to home Z, and where G28 leaves the head (Marlin's Z_SAFE_HOMING_X_POINT / Y_POINT): the head goes to this point minus the tool to probe offset, within the travel. In G-code coordinates. Empty: the center of the travel (the value shown)."
+help = "The X, Y of the bed where the probe touches to home Z (Marlin's Z_SAFE_HOMING_X_POINT / Y_POINT): the head goes to this point minus the tool to probe offset, within the travel; G28 then parks it at the start of the X and Y travel. In G-code coordinates. Empty: the center of the travel (the value shown)."
+
+[params.NUM_EXTRUDERS]
+label = "Extruders"
+group = "dynamics"
+min = 1
+max = 4
+help = "The extruders of the machine (Incubation beyond one): an E motor and a hot-end each, T0, T1... selecting the one that extrudes (M104/M109 T, M301 E, M303 E<n>, M105 T0:/T1:). On the boards with the drivers and heaters for them: the MKS Robin Nano V3.1 (2: the E1 socket, HE1 and TH2, instead of the chamber or the coolant) and the native simulator (4); 1 on the others. With one, the extra code is not even built: nothing changes. The position, the flow (M221), the pressure advance and the firmware retraction are shared by every extruder, and the nozzle offsets are the slicer's."
+
+[params.DEFAULT_RETRACT_LENGTH_MM]
+label = "Firmware retraction length"
+unit = "mm"
+group = "dynamics"
+min = 0
+max = 20
+help = "The filament the firmware retraction pulls back (G10), as Marlin's RETRACT_LENGTH: a Bowden needs 3-6 mm, a direct drive 0.5-1.5 mm. With the slicer's firmware retraction (G10/G11), the retraction is tuned in the printer, for every G-code. Also settable at runtime with M207 S and stored with M500: the retraction test (Calibration tests) finds it."
+
+[params.DEFAULT_RETRACT_SPEED_PS]
+label = "Firmware retraction speed"
+unit = "mm/s"
+group = "dynamics"
+min = 1
+max = 200
+help = "The speed of the filament in the firmware retraction (G10), as Marlin's RETRACT_FEEDRATE. Too fast grinds the filament. Also settable at runtime with M207 F (mm/min) and stored with M500."
+
+[params.DEFAULT_RETRACT_Z_HOP_MM]
+label = "Firmware retraction Z lift"
+unit = "mm"
+group = "dynamics"
+min = 0
+max = 5
+help = "How much the firmware retraction (G10) lifts the nozzle, lowered back by the recover (G11), as Marlin's RETRACT_ZRAISE: it keeps the nozzle off the part over the travel. 0: no lift. Also settable at runtime with M207 Z and stored with M500."
+
+[params.DEFAULT_RECOVER_EXTRA_MM]
+label = "Firmware recover extra length"
+unit = "mm"
+group = "dynamics"
+min = -5
+max = 5
+help = "The filament the recover (G11) pushes beyond what the retraction took, as Marlin's RETRACT_RECOVER_LENGTH: it makes up for the oozing during the travel (negative: less). Also settable at runtime with M208 S and stored with M500."
+
+[params.DEFAULT_RECOVER_SPEED_PS]
+label = "Firmware recover speed"
+unit = "mm/s"
+group = "dynamics"
+min = 1
+max = 200
+help = "The speed of the filament in the recover (G11), as Marlin's RETRACT_RECOVER_FEEDRATE. Also settable at runtime with M208 F (mm/min) and stored with M500."
+
+[params.MESH_LEVELING_POINTS_X]
+label = "Bed mesh points along X"
+group = "homing"
+min = 2
+max = 15
+help = "The points of the bed mesh along X that G29 probes (Marlin's GRID_MAX_POINTS_X, Klipper's probe_count): 3 is enough for a tilted bed, a warped one needs 5 or more. Each point takes 4 bytes of RAM and of EEPROM, and a probing more in every G29."
+
+[params.MESH_LEVELING_POINTS_Y]
+label = "Bed mesh points along Y"
+group = "homing"
+min = 2
+max = 15
+help = "The points of the bed mesh along Y that G29 probes (Marlin's GRID_MAX_POINTS_Y)."
+
+[params.MESH_LEVELING_INSET_MM]
+label = "Bed mesh margin"
+unit = "mm"
+group = "homing"
+min = 0
+max = 100
+help = "The margin of the probed area to the edges of the bed (the world size box around the world center), as Marlin's PROBING_MARGIN: the mesh covers the bed within this margin, each side as far as the probe can go (the probe offset limits only the side it can not reach). Outside the mesh, the height of its nearest edge applies."
+
+[params.MESH_LEVELING_FADE_HEIGHT_MM]
+label = "Bed mesh fade height"
+unit = "mm"
+group = "homing"
+min = 0
+max = 100
+help = "The correction of the bed mesh fades out up to this height, as Marlin's DEFAULT_LEVELING_FADE_HEIGHT: the whole correction on the first layer, none from here up, so the part ends square. 0: it never fades. Also settable at runtime with M420 Z and stored with M500."
 
 # Thermal
 
@@ -153,6 +230,9 @@ help = "The resistor of the board between 3.3 V and the thermistor input: the to
 
 [params.HOT_BED_THERM_PULL_UP_RESISTANCE]
 help = "The resistor of the board between 3.3 V and the thermistor input: the top of the voltage divider, from the board schematic (4.7 kΩ on most boards, as Klipper's and Marlin's default). Not the internal pull-up of the MCU (an analog input has none) nor a correction of the reading: the temperature comes from the resistance that this value gives and the thermistor model (nominal resistance and beta)."
+
+[params.CHAMBER_THERM_PULL_UP_RESISTANCE]
+help = "The resistor of the board between 3.3 V and the thermistor input of the chamber: the top of the voltage divider, from the board schematic (4.7 kΩ on most boards, as Klipper's and Marlin's default). Not the internal pull-up of the MCU (an analog input has none) nor a correction of the reading: the temperature comes from the resistance that this value gives and the thermistor model (nominal resistance and beta)."
 
 [params.HOT_END_FAN_TEMP]
 label = "Hot-end fan temperature"
@@ -171,7 +251,7 @@ max = 100
 help = "The power of the hot-end fan while it runs (Klipper's fan_speed × 100, Marlin's EXTRUDER_AUTO_FAN_SPEED × 100 / 255). Below 100 it starts at full power for half a second, to spin up. M106 P1 can raise it, not lower it."
 
 [params.FAN_LAYER_FULL_POWER_SPEED_PS]
-label = "Layer fan full-power speed"
+label = "Head speed for the layer fan at 100%"
 unit = "mm/s"
 group = "thermal"
 min = 1

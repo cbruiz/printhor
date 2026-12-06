@@ -55,7 +55,7 @@ impl Field {
     fn help(&self) -> Vec<String> {
         match self {
             Field::HomeOffset => vec![
-                t!("Where the logical origin of the machine is, the point X0 Y0 Z0 of the G-code: its x, y, z from the world origin (the point the offset to origin leads to). Every Frame Units (FU) value is relative to it: the world center, the Z probe point. Drawn as a second x, y, z locator (x' y' z'), on the world origin when it is 0."),
+                t!("Where the logical origin of the machine is, the point X0 Y0 Z0 of the G-code: its x, y, z from the world origin (the point the offset to origin starts from). Every Frame Units (FU) value is relative to it: the world center, the Z probe point. Drawn as a second x, y, z locator (x' y' z'), on the world origin when it is 0."),
                 t!("0: the logical origin is the world origin, the corner of the world size box. Applied at boot and by M502, settable at runtime with M206 and stored with M500."),
             ],
             Field::WorldSize => vec![

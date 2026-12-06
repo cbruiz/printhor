@@ -25,6 +25,10 @@ const MAX_LINES: usize = 5_000;
 const IDENTIFY_TIMEOUT_MS: u32 = 5_000;
 const SETTING_TIMEOUT_MS: u32 = 30_000;
 const CONSOLE_TIMEOUT_MS: u32 = 120_000;
+/// A line of a print: a heating (`M190`, `M109`) or a bed probing (`G29`) takes minutes
+const STREAM_TIMEOUT_MS: u32 = 600_000;
+/// The commands after a cancelled print
+const SHORT_TIMEOUT_MS: u32 = 10_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Link {
@@ -75,6 +79,32 @@ pub struct Console {
     /// Where the up/down keys are in the history
     history_at: StoredValue<usize>,
     next_id: StoredValue<u64>,
+    /// A print is streamed: its lines and their `ok` are not logged (thousands of them)
+    quiet: StoredValue<bool>,
+    /// The print being streamed (it goes on while other pages are shown)
+    pub printing: RwSignal<Option<PrintJob>>,
+    /// Stop the print (see [cancel_print])
+    cancel: StoredValue<Halt>,
+    /// A stop (STOP, Cancel) realigns the replies: the commands wait meanwhile (one sent would get
+    /// the late reply of another, or none)
+    stopping: StoredValue<bool>,
+}
+
+/// A print streamed to the board
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrintJob {
+    pub name: String,
+    pub sent: usize,
+    pub total: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Halt {
+    No,
+    /// Stop it, and send its cancel commands
+    Cancel,
+    /// The emergency stop: nothing else is sent
+    Stopped,
 }
 
 impl Console {
@@ -92,6 +122,10 @@ impl Console {
             history: StoredValue::new(Vec::new()),
             history_at: StoredValue::new(0),
             next_id: StoredValue::new(0),
+            quiet: StoredValue::new(false),
+            printing: RwSignal::new(None),
+            cancel: StoredValue::new(Halt::No),
+            stopping: StoredValue::new(false),
         }
     }
 
@@ -100,7 +134,7 @@ impl Console {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.task.with(|t| t.is_some())
+        self.task.with(|t| t.is_some()) || self.printing.with(|p| p.is_some())
     }
 
     fn push(&self, kind: LineKind, text: impl Into<String>) {
@@ -126,11 +160,19 @@ impl Console {
     }
 }
 
-/// The guided tests of Verify and calibrate: a command and its reply (the `ok` line too when it
+/// The guided tests of Verify and adjust: a command and its reply (the `ok` line too when it
 /// carries data, as `M105`), logged in the console
 pub async fn request(studio: Studio, text: &str, timeout_ms: u32) -> Result<Vec<String>, String> {
     if !studio.console.is_open() {
         return Err(t!("The board is not connected"));
+    }
+    if studio.console.printing.with_untracked(Option::is_some) {
+        return Err(t!("A print is running"));
+    }
+    // What an action sends after a stop cut it (its settings back) waits until the replies are in
+    // step again: it gets its own reply
+    while studio.console.stopping.get_value() {
+        glue::sleep(50).await;
     }
     studio.console.command(text, timeout_ms).await
 }
@@ -151,6 +193,110 @@ pub async fn send_all(studio: Studio, commands: &[String], timeout_ms: u32) -> R
     Ok(out)
 }
 
+/// Streams a print: a line at a time, each after the `ok` of the last (printhor plans the moves
+/// meanwhile), without logging the lines nor their `ok` (what else the board says is). Its progress
+/// is [Console::printing]; [cancel_print] stops it before its next line. Cancelled or failed, it
+/// sends `on_cancel` (stop the motion, the heaters off, the settings back). It runs on whatever page
+/// is shown
+pub async fn stream(studio: Studio, name: String, lines: Vec<String>, on_cancel: Vec<String>) -> Result<(), String> {
+    let console = studio.console;
+    if !console.is_open() {
+        return Err(t!("The board is not connected"));
+    }
+    if console.printing.with_untracked(Option::is_some) {
+        return Err(t!("A print is running"));
+    }
+    let total = lines.len();
+    console.push(LineKind::Note, t!("Printing {name}: {n} lines", name = name.clone(), n = total));
+    console.cancel.set_value(Halt::No);
+    console.quiet.set_value(true);
+    console.printing.set(Some(PrintJob { name, sent: 0, total }));
+    let mut result = Ok(());
+    for (i, line) in lines.iter().enumerate() {
+        if console.cancel.get_value() != Halt::No {
+            result = Err("cancelled".to_string());
+            break;
+        }
+        // The heating and the homing take minutes: every line received restarts the wait
+        let replies = match glue::serial_command(line, STREAM_TIMEOUT_MS).await {
+            Ok(replies) => replies,
+            // Not waited for any more: the quick stop of the cancel went past it
+            Err(_) if console.cancel.get_value() != Halt::No => {
+                result = Err("cancelled".to_string());
+                break;
+            }
+            Err(error) => {
+                result = Err(format!("{line}: {error}"));
+                break;
+            }
+        };
+        if let Some(error) = replies.iter().find_map(|l| match classify(l) {
+            Reply::Error(e) => Some(e),
+            _ => None,
+        }) {
+            result = Err(t!("Line {n} ({line}): {error}", n = i + 1, line = line.clone(), error = error));
+            break;
+        }
+        // The progress shown at most every few lines (no redraw per line)
+        if i % 10 == 0 || i + 1 == total {
+            console.printing.update(|p| {
+                if let Some(p) = p {
+                    p.sent = i + 1;
+                }
+            });
+        }
+    }
+    console.quiet.set_value(false);
+    console.printing.set(None);
+    match &result {
+        Ok(()) => console.push(LineKind::Note, t!("Print sent: the board finishes its last moves")),
+        Err(error) => {
+            if error != "cancelled" {
+                console.push(LineKind::Error, error.as_str());
+            }
+            if console.cancel.get_value() != Halt::Stopped && console.is_open() {
+                console.push(LineKind::Note, t!("Print stopped: motion, heaters and fan off"));
+                // The late replies of what the quick stop cut must not answer the cancel commands
+                // (nor another command meanwhile)
+                console.stopping.set_value(true);
+                if console.cancel.get_value() == Halt::Cancel {
+                    let _ = glue::serial_sync(800, 5000).await;
+                }
+                for command in &on_cancel {
+                    let _ = console.command(command, SHORT_TIMEOUT_MS).await;
+                }
+                console.stopping.set_value(false);
+            }
+        }
+    }
+    result
+}
+
+/// Stops the print being streamed: a quick stop (`M410`) past the queue of commands, so that it
+/// does not wait for the line that runs (a heating, a homing, a probing that take minutes), and
+/// no line more; then its cancel commands
+pub fn cancel_print(studio: Studio) {
+    let console = studio.console;
+    if console.printing.with_untracked(Option::is_none) || console.cancel.get_value() != Halt::No {
+        return;
+    }
+    console.cancel.set_value(Halt::Cancel);
+    console.push(LineKind::Sent, studio_core::verify::QUICK_STOP);
+    spawn_local(async move {
+        if let Err(error) = glue::serial_urgent(studio_core::verify::QUICK_STOP).await {
+            console.push(LineKind::Note, format!("{}: {error}", studio_core::verify::QUICK_STOP));
+        }
+    });
+}
+
+/// The Cancel of what runs (Verify and adjust): a quick stop (`M410`) past the queue of commands,
+/// the machine kept on (printhor ends the probing, the homing or the moves; a heating goes on),
+/// then the replies realigned and `undo` sent (the heater of an autotune off)
+pub async fn quick_stop(studio: Studio, undo: &[String]) -> Result<(), String> {
+    studio.console.push(LineKind::Sent, studio_core::verify::QUICK_STOP);
+    urgent(studio, studio_core::verify::QUICK_STOP, t!("Quick stop sent"), undo).await
+}
+
 /// The emergency stop: `M112` past the queue of commands (whatever runs or waits, it gets there at
 /// once), then the replies realigned. printhor stops the motion, turns the heaters, the fans and
 /// the tool off and releases the motors
@@ -158,10 +304,34 @@ pub async fn emergency_stop(studio: Studio) -> Result<(), String> {
     let console = studio.console;
     console.push(LineKind::Sent, studio_core::verify::STOP);
     console.task.set(None);
-    glue::serial_urgent(studio_core::verify::STOP).await?;
-    console.push(LineKind::Note, t!("Emergency stop sent"));
-    // The late replies of the dropped commands come right after: they must not answer the next ones
-    glue::serial_sync(800, 5000).await
+    if console.printing.with_untracked(Option::is_some) {
+        console.cancel.set_value(Halt::Stopped);
+    }
+    urgent(studio, studio_core::verify::STOP, t!("Emergency stop sent"), &[]).await
+}
+
+/// A stop past the queue of commands (`line`, then `sent` noted), and the replies realigned: the
+/// late replies of the dropped commands come right after, they must not answer the next ones. Then
+/// `undo`, and the replies realigned again: what it ends answers late (an autotune, its deferred
+/// `ok` at the next control period of printhor, 500 ms)
+async fn urgent(studio: Studio, line: &str, sent: String, undo: &[String]) -> Result<(), String> {
+    let console = studio.console;
+    console.stopping.set_value(true);
+    let result: Result<(), String> = async {
+        glue::serial_urgent(line).await?;
+        console.push(LineKind::Note, sent);
+        glue::serial_sync(800, 5000).await?;
+        if !undo.is_empty() {
+            for command in undo {
+                console.command(command, SHORT_TIMEOUT_MS).await?;
+            }
+            glue::serial_sync(800, 5000).await?;
+        }
+        Ok(())
+    }
+    .await;
+    console.stopping.set_value(false);
+    result
 }
 
 impl Default for Console {
@@ -202,6 +372,7 @@ pub fn connect(studio: Studio) {
             baud,
             move |line| {
                 let kind = match classify(&line) {
+                    Reply::Ok if console.quiet.get_value() => return,
                     Reply::Ok => LineKind::Ok,
                     Reply::Error(_) => LineKind::Error,
                     _ => LineKind::Received,
@@ -614,6 +785,9 @@ pub fn ConsolePanel() -> impl IntoView {
                 }}
             </p>
             {move || console.task.get().map(|t| view! { <p class="small console-task" id="console-task">{t}</p> })}
+            {move || console.printing.get().map(|p| view! {
+                <p class="small console-task">{t!("Printing {name}: {sent}/{total} lines", name = p.name, sent = p.sent, total = p.total)}</p>
+            })}
             {move || {
                 let failures = console.failures.get();
                 (!failures.is_empty()).then(|| view! {

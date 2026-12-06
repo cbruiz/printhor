@@ -4,8 +4,8 @@
 //!
 //! - `DEFAULT_WORLD_SIZE_FU` (world size): the operating area (printable, machinable or engravable: it depends on the tool), from the
 //!   world origin `(0, 0, 0)` in world units
-//! - `DEFAULT_WORLD_ORIGIN_WU` (offset to origin): the physical distance from the point of
-//!   minimum travel, the homing point (where the end-stops at the minimum are), to the world origin
+//! - `DEFAULT_WORLD_ORIGIN_WU` (offset to origin): the physical distance from the world origin to the
+//!   point of minimum travel, the homing point (where the end-stops at the minimum are)
 //! - `DEFAULT_HOME_OFFSET_FU` (home offset, `M206`): where the logical origin of the machine is
 //!   (X0 Y0 Z0, the origin of every Frame Units value), from the world origin
 //! - `DEFAULT_WORLD_CENTER_FU` (world center): computed, not edited: the center of the world size
@@ -103,6 +103,18 @@ impl GeometryLayout {
     /// on Cartesian and Core-XY machines
     pub fn box_center(&self) -> [f64; 3] {
         std::array::from_fn(|i| self.world_size[i] / 2.0 - self.home_offset[i])
+    }
+
+    /// The minimum corner of the printable area the tool reaches, as Frame Units: the world size box
+    /// (the bed) within the travel. The travel starts at the homing point, usually off the bed (the
+    /// end-stops on the left of it and in front of it: a negative offset to origin)
+    pub fn reachable_min(&self) -> [f64; 3] {
+        std::array::from_fn(|i| self.box_min()[i].max(self.travel_min()[i]))
+    }
+
+    /// The maximum corner of the printable area the tool reaches (see [Self::reachable_min])
+    pub fn reachable_max(&self) -> [f64; 3] {
+        std::array::from_fn(|i| self.box_max()[i].min(self.travel_max()[i]))
     }
 
     /// The value of a firmware parameter of the layout
@@ -278,6 +290,14 @@ mod tests {
         let shifted = GeometryLayout { home_offset: [5.0, 0.0, 0.0], ..layout };
         assert_eq!((shifted.box_min(), shifted.box_max()), ([-5.0, 0.0, 0.0], [232.3, 241.0, 220.0]));
         assert_eq!(shifted.box_center(), [113.65, 120.5, 110.0]);
+        // The printable area it reaches: the bed within the travel
+        assert_eq!((layout.reachable_min(), layout.reachable_max()), ([0.0; 3], [220.0, 220.0, 220.0]));
+        // A P3Steel: a 220 mm bed, the end-stops 18.2 mm left and 21 mm in front of it. The travel
+        // (from the end-stops, as long as the bed) misses the right and the back of the bed
+        let p3steel = GeometryLayout { world_size: [220.0; 3], homing_point: [-18.2, -21.0, 0.0], ..Default::default() };
+        let (lo, hi) = (p3steel.reachable_min(), p3steel.reachable_max());
+        assert_eq!(lo, [0.0; 3]);
+        assert!((hi[0] - 201.8).abs() < 1e-9 && hi[1] == 199.0 && hi[2] == 220.0, "{hi:?}");
     }
 
     #[test]

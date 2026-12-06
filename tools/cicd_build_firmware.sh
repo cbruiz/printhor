@@ -164,6 +164,13 @@ else
     [ -n "$sizetool" ] || { echo "error: no llvm-size: rustup component add llvm-tools" >&2; exit 1; }
 fi
 ram=$("$sizetool" -A -d "$elf" | awk '$3 >= 536870912 && $3 < 1073741824 { ram += $2 } END { print ram + 0 }')
+# Where the code ends: bytes from the start of the image (the lowest section in flash) to the end of
+# .text. The STM32G0B1 keeps the flash prefetch on only when the code fits in its first flash bank
+# (the constant data after it does not count): Printhor Studio warns of it
+code=$("$sizetool" -A -d "$elf" | awk '$2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && $3 > 0 && $3 < 536870912 {
+        if (start == "" || $3 < start) start = $3
+        if ($1 == ".text") end = $3 + $2
+    } END { if (start != "" && end != "") print end - start }')
 sha256=$( (sha256sum "$out.bin" 2>/dev/null || shasum -a 256 "$out.bin") | cut -d' ' -f1)
 
 # Read by Printhor Studio (studio-core `prebuilt`): `Key: value` lines, then the sections, their
@@ -185,6 +192,9 @@ sha256=$( (sha256sum "$out.bin" 2>/dev/null || shasum -a 256 "$out.bin") | cut -
     echo "Toolchain:   $(rustc --version)"
     echo "Size:        $size bytes"
     echo "Static RAM:  $ram bytes"
+    if [ -n "$code" ]; then
+        echo "Code:        $code bytes"
+    fi
     echo "SHA-256:     $sha256"
     echo "Description: $(basename "$conf")"
     echo
@@ -220,6 +230,7 @@ cat > "$out.json" <<EOF
   "built": "$built",
   "size": $size,
   "ram": $ram,
+  "code": ${code:-null},
   "sha256": "$sha256"
 }
 EOF

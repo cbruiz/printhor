@@ -242,10 +242,23 @@ pub async fn task_control(
     let mut stream_start = StreamStartFilter::default();
     #[cfg(feature = "with-sd-card")]
     let mut writing: Option<SDWriting> = None;
+    // What acts on the stops of a host while the probing runs (see [execute_stoppable]), and the
+    // line read meanwhile that waits for its turn
+    #[cfg(all(feature = "with-probe", feature = "with-z-axis"))]
+    let mut stopper = processor.clone();
+    #[cfg(all(feature = "with-probe", feature = "with-z-axis"))]
+    let mut stashed: Option<(processing::InputEvent, hwa::CommChannel)> = None;
 
     // The task loop
     loop {
-        let input = match do_with_timeout(Duration::from_secs(30), gcode_input_stream.next_gcode()).await {
+        #[cfg(all(feature = "with-probe", feature = "with-z-axis"))]
+        let next = match stashed.take() {
+            Some(next) => Ok(next),
+            None => do_with_timeout(Duration::from_secs(30), gcode_input_stream.next_gcode()).await,
+        };
+        #[cfg(not(all(feature = "with-probe", feature = "with-z-axis")))]
+        let next = do_with_timeout(Duration::from_secs(30), gcode_input_stream.next_gcode()).await;
+        let input = match next {
             Err(e) => Err(e),
             #[cfg(feature = "with-sd-card")]
             Ok((processing::InputEvent::Raw(Ok(range)), channel)) => {
@@ -355,7 +368,7 @@ pub async fn task_control(
             Ok((Ok(gc), channel)) => {
                 stream_start.start(channel);
                 hwa::debug!("{:?} got {:?}", channel, gc);
-                let response = execute(
+                let execution = execute(
                     &mut processor,
                     channel,
                     &gc,
@@ -363,12 +376,70 @@ pub async fn task_control(
                     &mut card_controller,
                     #[cfg(feature = "with-print-job")]
                     &mut printer_controller,
-                )
-                .await;
+                );
+                #[cfg(all(feature = "with-probe", feature = "with-z-axis"))]
+                let response = match runs_long(&gc.value) {
+                    true => execute_stoppable(execution, &mut stopper, &mut gcode_input_stream, &mut stashed).await,
+                    false => execution.await,
+                };
+                #[cfg(not(all(feature = "with-probe", feature = "with-z-axis")))]
+                let response = execution.await;
                 report(response, &gc, channel, &mut processor).await;
             }
         }
     }
+}
+
+/// Whether a command keeps this task for long: the probing (`G29`, `G30`) runs here, not in the
+/// motion queue nor deferred as the homing, the dwells (`M400` too), the heating waits and the
+/// autotune of a host. Meanwhile a host may stop it (see [execute_stoppable])
+#[cfg(all(feature = "with-probe", feature = "with-z-axis"))]
+fn runs_long(value: &processing::GCodeValue) -> bool {
+    #[cfg(feature = "with-mesh-leveling")]
+    if matches!(value, processing::GCodeValue::G29) {
+        return true;
+    }
+    matches!(value, processing::GCodeValue::G30(_))
+}
+
+/// Runs a command that keeps this task for long (see [runs_long]) reading the input meanwhile:
+/// the stops of a host (`M410`, `M112`) act at once, as with Marlin's emergency parser (the
+/// command sees the abort, or the alarm, and ends); any other line (a host sends the next one after
+/// the `ok`) waits in `stashed` for its turn, read no further
+#[cfg(all(feature = "with-probe", feature = "with-z-axis"))]
+async fn execute_stoppable(
+    execution: impl core::future::Future<Output = processing::CodeExecutionResult>,
+    stopper: &mut processing::GCodeProcessor,
+    input: &mut processing::GCodeMultiplexedInputStream,
+    stashed: &mut Option<(processing::InputEvent, hwa::CommChannel)>,
+) -> processing::CodeExecutionResult {
+    use embassy_futures::select::{Either, select};
+    let mut execution = core::pin::pin!(execution);
+    while stashed.is_none() {
+        match select(execution.as_mut(), input.next_gcode()).await {
+            Either::First(result) => return result,
+            Either::Second((processing::InputEvent::GCode(Ok(gc)), channel)) => {
+                let emergency = match &gc.value {
+                    processing::GCodeValue::M112 => Some(true),
+                    #[cfg(feature = "with-motion")]
+                    processing::GCodeValue::M410 => Some(false),
+                    _ => None,
+                };
+                match emergency {
+                    Some(true) => stopper.emergency_stop("Emergency stop (M112)").await,
+                    #[cfg(feature = "with-motion")]
+                    Some(false) => stopper.quick_stop().await,
+                    _ => {
+                        *stashed = Some((processing::InputEvent::GCode(Ok(gc)), channel));
+                        continue;
+                    }
+                }
+                report(Ok(processing::CodeExecutionSuccess::OK), &gc, channel, stopper).await;
+            }
+            Either::Second(other) => *stashed = Some(other),
+        }
+    }
+    execution.await
 }
 
 /// Without host channels it is not used. Only `dead_code` is allowed: the whole `unused` group

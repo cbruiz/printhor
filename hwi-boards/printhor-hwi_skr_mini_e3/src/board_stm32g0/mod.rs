@@ -111,10 +111,10 @@ impl HwiContract for Contract {
                         hwa::make_vector_real!(env = "DEFAULT_PROBE_OFFSET_FU", x=33.0, y=-4.0, z=-4.8)
                     };
 
-                    /// The Z probe point in Frame Units: the X, Y where the probe touches the bed to home Z
-                    /// (and where `G28` leaves the head), as Marlin's `Z_SAFE_HOMING_X_POINT` /
-                    /// `Z_SAFE_HOMING_Y_POINT`: the head goes to this point minus the probe offset
-                    /// ([hwa::HwiContract::DEFAULT_PROBE_OFFSET_FU]), within the travel. An axis without a
+                    /// The Z probe point in Frame Units: the X, Y where the probe touches the bed to home Z, as
+                    /// Marlin's `Z_SAFE_HOMING_X_POINT` / `Z_SAFE_HOMING_Y_POINT`: the head goes to this point
+                    /// minus the probe offset ([hwa::HwiContract::DEFAULT_PROBE_OFFSET_FU]), within the travel
+                    /// (`G28` then parks it at the start of the X/Y travel). An axis without a
                     /// value: the center of its travel (none by default). Overridable at build time with
                     /// `DEFAULT_Z_PROBE_POINT_FU_X` / `_Y` on every board.
                     #[cfg(feature="with-probe")]
@@ -230,10 +230,10 @@ impl HwiContract for Contract {
                         hwa::make_vector_real!(env = "DEFAULT_PROBE_OFFSET_FU", x=33.0, y=-4.0, z=-4.8)
                     };
 
-                    /// The Z probe point in Frame Units: the X, Y where the probe touches the bed to home Z
-                    /// (and where `G28` leaves the head), as Marlin's `Z_SAFE_HOMING_X_POINT` /
-                    /// `Z_SAFE_HOMING_Y_POINT`: the head goes to this point minus the probe offset
-                    /// ([hwa::HwiContract::DEFAULT_PROBE_OFFSET_FU]), within the travel. An axis without a
+                    /// The Z probe point in Frame Units: the X, Y where the probe touches the bed to home Z, as
+                    /// Marlin's `Z_SAFE_HOMING_X_POINT` / `Z_SAFE_HOMING_Y_POINT`: the head goes to this point
+                    /// minus the probe offset ([hwa::HwiContract::DEFAULT_PROBE_OFFSET_FU]), within the travel
+                    /// (`G28` then parks it at the start of the X/Y travel). An axis without a
                     /// value: the center of its travel (none by default). Overridable at build time with
                     /// `DEFAULT_Z_PROBE_POINT_FU_X` / `_Y` on every board.
                     #[cfg(feature="with-probe")]

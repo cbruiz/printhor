@@ -11,7 +11,22 @@ fn board_memory_x(dep_env: &str) -> std::path::PathBuf {
     )
 }
 
+/// `NUM_EXTRUDERS` (see `printhor_hwa_common::NUM_EXTRUDERS`): more than one extruder sets
+/// `cfg(multi_extruder)`, so that the code of the extra extruders is not even compiled with one
+/// (the default). Cargo reruns this, and rebuilds the crate, when the variable changes (also when
+/// it comes from `[env]` of `.cargo/config.toml`)
+fn multi_extruder_cfg() {
+    println!("cargo::rustc-check-cfg=cfg(multi_extruder)");
+    println!("cargo::rerun-if-env-changed=NUM_EXTRUDERS");
+    println!("cargo::rerun-if-changed=build.rs");
+    let extruders = std::env::var("NUM_EXTRUDERS").ok().and_then(|v| v.trim().parse::<usize>().ok());
+    if extruders.is_some_and(|n| n > 1) {
+        println!("cargo::rustc-cfg=multi_extruder");
+    }
+}
+
 fn main() {
+    multi_extruder_cfg();
     // The class diagram of the documentation (design/architecture.md), where the rustdoc output
     // expects it (`target/doc/img`). In the repository checkout only: built from the crates.io
     // registry, `..` is the registry itself (and docs.rs does not document binary crates)

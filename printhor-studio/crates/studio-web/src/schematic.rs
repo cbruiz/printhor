@@ -182,7 +182,7 @@ fn scene(g: &MachineGeometry) -> Scene {
     let mut items = Vec::new();
     let size = g.size;
     // World coordinates: the world origin, (0, 0, 0) in world units, where the offset to origin
-    // points to. The world size box (the operating area) is drawn from it, the homing point (the
+    // starts (towards the end-stops). The world size box (the operating area) is drawn from it, the homing point (the
     // end-stops at the minimum) is at the offset to origin, and the logical origin (X0 Y0 Z0 of the
     // G-code, the origin of every Frame Units value) at the home offset
     let world_origin: P3 = [0.0; 3];
@@ -629,15 +629,16 @@ fn scene(g: &MachineGeometry) -> Scene {
         items.push(locator);
     }
 
-    // --- The offset to origin: a vector from the homing point to the world origin
+    // --- The offset to origin: a vector from the world origin (the corner of the operating area) to
+    // the homing point (the end-stops)
     if g.min.iter().any(|v| v.abs() > 1e-9) {
         items.push(
             Item::new(
                 "sx-homing",
-                t!("Offset to origin, from the homing point (where the end-stops at the minimum are) to the world origin: X {x} Y {y} Z {z}", x = fmt_mm(g.min[0]), y = fmt_mm(g.min[1]), z = fmt_mm(g.min[2])),
+                t!("Offset to origin, from the world origin (the corner of the operating area) to the homing point (where the end-stops at the minimum are): X {x} Y {y} Z {z}", x = fmt_mm(g.min[0]), y = fmt_mm(g.min[1]), z = fmt_mm(g.min[2])),
                 Some(param_or(targets::HOMING_POINT, None, geometry_panel())),
             )
-            .with([Shape::Arrow { a: homing, b: world_origin }, Shape::Dot { at: homing, radius: 0.25 }]),
+            .with([Shape::Arrow { a: world_origin, b: homing }, Shape::Dot { at: homing, radius: 0.25 }]),
         );
     }
 
@@ -730,7 +731,7 @@ fn scene(g: &MachineGeometry) -> Scene {
     items.push(
         Item::new(
             "sx-origin",
-            t!("World origin (0, 0, 0 in world units), where the offset to origin points to. ENU, seen from the front: X+ right, Y+ the nozzle towards the back of the bed, Z+ up"),
+            t!("World origin (0, 0, 0 in world units), where the offset to origin starts (towards the end-stops). ENU, seen from the front: X+ right, Y+ the nozzle towards the back of the bed, Z+ up"),
             Some(param_or(targets::HOMING_POINT, None, geometry_panel())),
         )
             .with([Shape::Dot { at: origin, radius: 0.32 }, Shape::Text { at: origin, text: "0".into(), anchor: "end", dy: 1.3 }]),

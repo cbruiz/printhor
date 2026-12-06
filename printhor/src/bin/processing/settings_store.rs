@@ -32,7 +32,8 @@ const MAGIC: [u8; 4] = *b"PTHR";
 /// section (see [LAYOUT_PRESSURE_ADVANCE]).
 /// 3: retract acceleration (M204 R) added; the motor currents (M907) are an optional section
 /// (see [LAYOUT_TRINAMIC])
-/// 4: corner speed change (M205 X/Y, Marlin's classic jerk) added
+/// 4: corner speed change (M205 X/Y, Marlin's classic jerk) added. The bed mesh (M420, G29) is an
+/// optional section, flagged in the extended layout byte (see [LAYOUT_EXT_MESH])
 const VERSION: u8 = 4;
 const HEADER_LEN: usize = 12;
 /// Exact payload length of this firmware (enabled features). The image buffers are sized with
@@ -45,9 +46,10 @@ const PAYLOAD_LEN: usize = {
         // steps per unit, max speed, max accel, max jerk, home offset; print, travel and retract
         // accel, corner speed change
         len += 5 * CoordSel::num_axis() * 4 + 4 * 4;
-        // retraction: length, feed rate, z hop, recover extra, recover feed rate; volumetric
-        // extrusion: enabled, diameter, flow limit (empty without with-volumetric-extrusion: the
-        // same layout, an image is restored whether the feature is built or not)
+        // retraction: length, feed rate, z hop, recover extra, recover feed rate (empty without
+        // with-firmware-retraction); volumetric extrusion: enabled, diameter, flow limit (empty
+        // without with-volumetric-extrusion): the same layout, an image is restored whether the
+        // features are built or not
         #[cfg(feature = "with-e-axis")]
         {
             len += 5 * 4 + 3 * 4;
@@ -72,6 +74,11 @@ const PAYLOAD_LEN: usize = {
         {
             len += CoordSel::num_axis() * 4;
         }
+        // the bed mesh (M420, G29)
+        #[cfg(feature = "with-mesh-leveling")]
+        {
+            len += hwa::controllers::motion_control::bed_mesh::BedMesh::WORDS * 4;
+        }
     }
     #[cfg(feature = "with-hot-end")]
     {
@@ -84,6 +91,16 @@ const PAYLOAD_LEN: usize = {
     #[cfg(all(feature = "with-hot-end", feature = "with-e-axis"))]
     {
         len += 2 * 4;
+    }
+    // the PID of the chamber (M309)
+    #[cfg(feature = "with-chamber")]
+    {
+        len += 3 * 4;
+    }
+    // the PID of the hot-end of each extruder past the first (M301 E<n>)
+    #[cfg(all(feature = "with-hot-end", multi_extruder))]
+    {
+        len += (hwa::NUM_EXTRUDERS - 1) * 3 * 4;
     }
     len
 };
@@ -104,6 +121,35 @@ const LAYOUT_PRESSURE_ADVANCE: u8 = 1 << 5;
 const LAYOUT_INPUT_SHAPING: u8 = 1 << 6;
 #[allow(unused)]
 const LAYOUT_TRINAMIC: u8 = 1 << 7;
+
+/// The extended layout byte (the 8th of the header, 0 before it was used): the optional sections
+/// beyond [layout_flags]
+#[allow(unused)]
+const LAYOUT_EXT_MESH: u8 = 1 << 0;
+#[allow(unused)]
+const LAYOUT_EXT_CHAMBER: u8 = 1 << 1;
+/// The extruders past the first (bits 2 to 4: 0 to 7), with a hot-end each: the PIDs of their
+/// hot-ends follow the chamber's. An image of another number of extruders is not restored
+#[allow(unused)]
+const LAYOUT_EXT_EXTRA_HOT_ENDS_SHIFT: u8 = 2;
+
+const fn layout_ext_flags() -> u8 {
+    #[allow(unused_mut)]
+    let mut flags = 0u8;
+    #[cfg(feature = "with-mesh-leveling")]
+    {
+        flags |= LAYOUT_EXT_MESH;
+    }
+    #[cfg(feature = "with-chamber")]
+    {
+        flags |= LAYOUT_EXT_CHAMBER;
+    }
+    #[cfg(all(feature = "with-hot-end", multi_extruder))]
+    {
+        flags |= ((hwa::NUM_EXTRUDERS - 1) as u8) << LAYOUT_EXT_EXTRA_HOT_ENDS_SHIFT;
+    }
+    flags
+}
 
 const fn layout_flags() -> u8 {
     #[allow(unused_mut)]
@@ -256,6 +302,10 @@ struct Settings {
     hot_bed_pid: (Option<f32>, Option<f32>, Option<f32>),
     #[cfg(all(feature = "with-hot-end", feature = "with-e-axis"))]
     cold_extrusion: (Option<f32>, Option<f32>),
+    #[cfg(feature = "with-chamber")]
+    chamber_pid: (Option<f32>, Option<f32>, Option<f32>),
+    #[cfg(all(feature = "with-hot-end", multi_extruder))]
+    extra_hot_end_pids: [(Option<f32>, Option<f32>, Option<f32>); hwa::NUM_EXTRUDERS - 1],
 }
 
 #[cfg(feature = "with-motion")]
@@ -272,7 +322,10 @@ struct MotionSettings {
     home_offset: TVector<Real>,
     #[cfg(feature = "with-probe")]
     probe_offset: TVector<Real>,
+    /// Length, feed rate, z hop, recover extra, recover feed rate (`None` without
+    /// `with-firmware-retraction`)
     #[cfg(feature = "with-e-axis")]
+    #[cfg_attr(not(feature = "with-firmware-retraction"), allow(dead_code))]
     retraction: [Option<Real>; 5],
     /// Enabled (1/0), diameter, flow limit (`None` without `with-volumetric-extrusion`)
     #[cfg(feature = "with-e-axis")]
@@ -286,6 +339,9 @@ struct MotionSettings {
     /// Run current of the Trinamic drivers (mA RMS)
     #[cfg(feature = "with-trinamic")]
     motor_current: TVector<Real>,
+    /// The bed mesh and its state (M420)
+    #[cfg(feature = "with-mesh-leveling")]
+    mesh: hwa::controllers::motion_control::bed_mesh::BedMesh,
 }
 
 /// Encodes the current settings. Returns the payload and the length written (`PAYLOAD_LEN`)
@@ -313,9 +369,16 @@ async fn encode(processor: &processing::GCodeProcessor) -> ([u8; PAYLOAD_LEN], u
         w.vector(&cfg.get_probe_offset());
         #[cfg(feature = "with-e-axis")]
         {
-            let r = cfg.get_retraction();
-            for v in [r.length, r.feed_rate, r.z_hop, r.recover_extra, r.recover_feed_rate] {
-                w.real(Some(v));
+            #[cfg(feature = "with-firmware-retraction")]
+            {
+                let r = cfg.get_retraction();
+                for v in [r.length, r.feed_rate, r.z_hop, r.recover_extra, r.recover_feed_rate] {
+                    w.real(Some(v));
+                }
+            }
+            #[cfg(not(feature = "with-firmware-retraction"))]
+            for _ in 0..5 {
+                w.real(None);
             }
             #[cfg(feature = "with-volumetric-extrusion")]
             {
@@ -340,6 +403,8 @@ async fn encode(processor: &processing::GCodeProcessor) -> ([u8; PAYLOAD_LEN], u
         }
         #[cfg(feature = "with-trinamic")]
         w.vector(&cfg.get_motor_current_ma().map_values(|_, ma| Some(Real::from_f32(ma as f32))));
+        #[cfg(feature = "with-mesh-leveling")]
+        hwa::controllers::motion_control::bed_mesh::with(|m| m.store(|v| w.real(v)));
     }
     #[cfg(feature = "with-hot-end")]
     {
@@ -360,6 +425,20 @@ async fn encode(processor: &processing::GCodeProcessor) -> ([u8; PAYLOAD_LEN], u
         let (min_temp, allowed) = super::gcode_processor::cold_extrusion_settings();
         w.f32(min_temp);
         w.f32(allowed as u8 as f32);
+    }
+    #[cfg(feature = "with-chamber")]
+    {
+        let (kp, ki, kd) = processor.chamber.lock().await.get_pid();
+        w.f32(kp);
+        w.f32(ki);
+        w.f32(kd);
+    }
+    #[cfg(all(feature = "with-hot-end", multi_extruder))]
+    for h in processor.extra_hot_ends.iter() {
+        let (kp, ki, kd) = h.lock().await.get_pid();
+        w.f32(kp);
+        w.f32(ki);
+        w.f32(kd);
     }
     (w.buf, w.len)
 }
@@ -393,6 +472,8 @@ fn decode(payload: &[u8]) -> Settings {
             input_shaping: [[r.real(), r.real(), r.real()], [r.real(), r.real(), r.real()]],
             #[cfg(feature = "with-trinamic")]
             motor_current: r.vector(),
+            #[cfg(feature = "with-mesh-leveling")]
+            mesh: hwa::controllers::motion_control::bed_mesh::BedMesh::restore(|| r.real()),
         });
     }
     #[cfg(feature = "with-hot-end")]
@@ -406,6 +487,14 @@ fn decode(payload: &[u8]) -> Settings {
     #[cfg(all(feature = "with-hot-end", feature = "with-e-axis"))]
     {
         s.cold_extrusion = (r.opt_f32(), r.opt_f32());
+    }
+    #[cfg(feature = "with-chamber")]
+    {
+        s.chamber_pid = (r.opt_f32(), r.opt_f32(), r.opt_f32());
+    }
+    #[cfg(all(feature = "with-hot-end", multi_extruder))]
+    for pid in s.extra_hot_end_pids.iter_mut() {
+        *pid = (r.opt_f32(), r.opt_f32(), r.opt_f32());
     }
     s
 }
@@ -438,16 +527,19 @@ async fn apply(processor: &processing::GCodeProcessor, s: Settings) {
         cfg.update_probe_offset(&m.probe_offset);
         #[cfg(feature = "with-e-axis")]
         {
-            let mut r = cfg.get_retraction();
-            let [length, feed_rate, z_hop, recover_extra, recover_feed_rate] = m.retraction;
-            r.length = length.unwrap_or(r.length);
-            r.feed_rate = feed_rate.filter(|x| x.is_defined_positive()).unwrap_or(r.feed_rate);
-            r.z_hop = z_hop.unwrap_or(r.z_hop);
-            r.recover_extra = recover_extra.unwrap_or(r.recover_extra);
-            r.recover_feed_rate = recover_feed_rate
-                .filter(|x| x.is_defined_positive())
-                .unwrap_or(r.recover_feed_rate);
-            cfg.set_retraction(r);
+            #[cfg(feature = "with-firmware-retraction")]
+            {
+                let mut r = cfg.get_retraction();
+                let [length, feed_rate, z_hop, recover_extra, recover_feed_rate] = m.retraction;
+                r.length = length.unwrap_or(r.length);
+                r.feed_rate = feed_rate.filter(|x| x.is_defined_positive()).unwrap_or(r.feed_rate);
+                r.z_hop = z_hop.unwrap_or(r.z_hop);
+                r.recover_extra = recover_extra.unwrap_or(r.recover_extra);
+                r.recover_feed_rate = recover_feed_rate
+                    .filter(|x| x.is_defined_positive())
+                    .unwrap_or(r.recover_feed_rate);
+                cfg.set_retraction(r);
+            }
             #[cfg(feature = "with-volumetric-extrusion")]
             {
                 let mut v = cfg.get_volumetric();
@@ -479,6 +571,9 @@ async fn apply(processor: &processing::GCodeProcessor, s: Settings) {
             }
             cfg.set_input_shaping(shapers);
         }
+        // The bed mesh: the motors stay where they are, the logical Z follows it
+        #[cfg(feature = "with-mesh-leveling")]
+        processor.rebase_mesh(0, |mesh| *mesh = m.mesh);
         // The run currents: written to the drivers as M907 does, at the end (not awaited here:
         // the settings would stay alive across the wait, in the state of every task that runs it)
         #[cfg(feature = "with-trinamic")]
@@ -505,6 +600,15 @@ async fn apply(processor: &processing::GCodeProcessor, s: Settings) {
         let (min_temp, allowed) = s.cold_extrusion;
         super::gcode_processor::set_cold_extrusion_settings(min_temp, allowed.map(|v| v != 0.0));
     }
+    #[cfg(feature = "with-chamber")]
+    {
+        let (kp, ki, kd) = s.chamber_pid;
+        processor.chamber.lock().await.set_pid(kp, ki, kd);
+    }
+    #[cfg(all(feature = "with-hot-end", multi_extruder))]
+    for (h, (kp, ki, kd)) in processor.extra_hot_ends.iter().zip(s.extra_hot_end_pids) {
+        h.lock().await.set_pid(kp, ki, kd);
+    }
     #[cfg(all(feature = "with-motion", feature = "with-trinamic"))]
     if !_current_axes.is_empty() && !processor.apply_motor_currents(_current_axes).await {
         hwa::warn!("[settings] The stored motor currents could not be applied");
@@ -524,7 +628,7 @@ pub async fn store(processor: &processing::GCodeProcessor) -> Result<SettingsInf
         let crc = crc16(&payload);
         let mut image = [0u8; HEADER_LEN + PAYLOAD_LEN];
         image[0..4].copy_from_slice(&MAGIC);
-        image[4..8].copy_from_slice(&[VERSION, layout_flags(), CoordSel::num_axis() as u8, 0]);
+        image[4..8].copy_from_slice(&[VERSION, layout_flags(), CoordSel::num_axis() as u8, layout_ext_flags()]);
         image[8..10].copy_from_slice(&(PAYLOAD_LEN as u16).to_le_bytes());
         image[10..12].copy_from_slice(&crc.to_le_bytes());
         image[HEADER_LEN..].copy_from_slice(&payload);
@@ -565,6 +669,7 @@ pub async fn retrieve(
         if header[4] != VERSION
             || header[5] != layout_flags()
             || header[6] as usize != CoordSel::num_axis()
+            || header[7] != layout_ext_flags()
             || len != PAYLOAD_LEN
         {
             return Err(SettingsError::LayoutMismatch);

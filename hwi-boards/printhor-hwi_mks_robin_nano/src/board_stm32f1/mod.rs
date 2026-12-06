@@ -13,6 +13,11 @@
 //! cube, BLTouch homing Z, the drivers on the WiFi header), as its Klipper configuration. Every one
 //! is a build-time parameter (Printhor Studio, `firmwares/SapphirePro-mks_robin_nano_v1_2.conf`).
 
+#[cfg(feature = "with-chamber")]
+compile_error!("MKS Robin Nano V1.2: the chamber (`with-chamber`) is not implemented on this board yet (only the V3.1, on HE1 + TH2)");
+#[cfg(multi_extruder)]
+compile_error!("MKS Robin Nano V1.2: more than one extruder (`NUM_EXTRUDERS`) is not implemented on this board yet (only the V3.1, on E1 + HE1 + TH2)");
+
 use hwa::HwiContract;
 use printhor_hwa_common as hwa;
 

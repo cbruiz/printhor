@@ -30,6 +30,10 @@ pub mod motion_metrics;
 /// The plane of the arcs (G17/G18/G19) and the geometry of an arc (G2/G3).
 mod arc;
 
+/// Bilinear mesh bed leveling (G29, M420)
+#[cfg(feature = "with-mesh-leveling")]
+pub mod bed_mesh;
+
 use crate::hwa;
 pub use motion_config::*;
 pub use motion_planner::*;
@@ -48,8 +52,9 @@ pub(in crate::hwa) use motion_ring_buffer::RingBuffer;
 ///
 /// `G28` alone (or with every axis) is the full homing. With some axes (Marlin's semantics, with
 /// `Z_SAFE_HOMING`): Z is raised first (never lowered), the given X/Y axes are homed and left at
-/// their end-stops, and Z (when given) is sampled at the safe homing point, where the machine is
-/// left as after the full homing (the probe over the bed center).
+/// their end-stops, and Z (when given) is sampled at the safe homing point (the probe over the bed
+/// center). Then, when the position is known, the X/Y that moved park at the minimum of their
+/// travel: a planned move queued right behind the homing ([HomingPlan::park]).
 #[derive(Clone, Copy, Debug)]
 pub struct HomingPlan {
     /// The axes homed. Every homing axis for the full homing
@@ -61,8 +66,13 @@ pub struct HomingPlan {
     /// The native Z to raise to before homing X and Y (never lower), when Z is known. Otherwise
     /// it is raised `HOMING_Z_RAISE_MM` from where it is (unknown)
     pub z_clearance: Option<hwa::math::Real>,
-    /// The native position after the homing: only the known coordinates
+    /// The native position where the homing leaves the machine: only the known coordinates
     pub end: hwa::math::TVector<hwa::math::Real>,
+    /// The native position X and Y park at afterwards (the minimum of their travel, Z as `end`):
+    /// a rapid move at the default travel speed, planned right behind the homing from `end`, so
+    /// the planned position after the homing is this one. `None`: no park (nothing to move, or the
+    /// position still unknown, e.g. `G28 X Y` before Z is known)
+    pub park: Option<hwa::math::TVector<hwa::math::Real>>,
     /// The axes whose position comes from a homing, afterwards
     pub homed: hwa::CoordSel,
 }

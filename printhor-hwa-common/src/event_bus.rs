@@ -51,6 +51,7 @@ bitflags::bitflags! {
     /// - `JOB_COMPLETED`: Job completed.
     /// - `DRY_RUN`: Do nothing. Just interpret.
     /// - `HOT_BED_TEMP_OK`: HotBed temperature is okay.
+    /// - `CHAMBER_TEMP_OK`: The chamber temperature is okay.
     /// - `HOT_END_TEMP_OK`: HotEnd temperature is okay.
     ///
     /// # Examples
@@ -75,9 +76,11 @@ bitflags::bitflags! {
     /// flags.remove(EventFlags::ATX_ON);
     /// ```
     #[derive(Clone, Copy, PartialEq)]
-    pub struct EventFlags: u16 {
+    pub struct EventFlags: u32 {
         /// Special flag meaning no expectations
         const NOTHING          =  0b0000000000000000;
+        /// The chamber temperature is okay
+        const CHAMBER_TEMP_OK  =  0b1_0000000000000000;
         /// System alarm flag
         const SYS_ALARM        =  0b1000000000000000;
         /// System is booting
@@ -112,10 +115,35 @@ bitflags::bitflags! {
         const HOT_BED_TEMP_OK   = 0b0000000000000010;
         /// HotEnd temperature is okay
         const HOT_END_TEMP_OK   = 0b0000000000000001;
+        /// The temperature of the hot-end of each extra extruder is okay (`NUM_EXTRUDERS` > 1):
+        /// see [EventFlags::hot_end_temp_ok]
+        #[cfg(multi_extruder)]
+        const HOT_END_1_TEMP_OK = 1 << 17;
+        #[cfg(multi_extruder)]
+        const HOT_END_2_TEMP_OK = 1 << 18;
+        #[cfg(multi_extruder)]
+        const HOT_END_3_TEMP_OK = 1 << 19;
+        #[cfg(multi_extruder)]
+        const HOT_END_4_TEMP_OK = 1 << 20;
+        #[cfg(multi_extruder)]
+        const HOT_END_5_TEMP_OK = 1 << 21;
+        #[cfg(multi_extruder)]
+        const HOT_END_6_TEMP_OK = 1 << 22;
+        #[cfg(multi_extruder)]
+        const HOT_END_7_TEMP_OK = 1 << 23;
     }
 }
 
 impl EventFlags {
+    /// The flag of the temperature of the hot-end of the extruder `index` (0: [EventFlags::HOT_END_TEMP_OK])
+    #[cfg(multi_extruder)]
+    pub const fn hot_end_temp_ok(index: usize) -> EventFlags {
+        match index {
+            0 => EventFlags::HOT_END_TEMP_OK,
+            i => EventFlags::from_bits_retain(1 << (16 + i)),
+        }
+    }
+
     /// The status the event bus starts with. Without `with-trinamic` nothing manages the drivers:
     /// [EventFlags::TMC_OK] is set from the start (the motion waits for it). With it, the drivers
     /// task sets it once every driver is configured.

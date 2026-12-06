@@ -83,6 +83,30 @@ pub fn fan_speed_ratio_scale() -> Option<hwa::math::Real> {
     speed_ratio_scale(hwa::math::Real::from_f32(hwa::Contract::FAN_LAYER_FULL_POWER_SPEED_PS))
 }
 
+/// The scale of the fan speed ratio of the windows of a move ([fan_speed_ratio_scale]) along `u`,
+/// its unit vector in space. The profile speeds of the windows are of the space (the motors and the
+/// extruder), the speed of the full power of the fan is of the head along its path. On a Core-XY
+/// the motors A = X + Y and B = X − Y move up to √2 times as much as the head (a move along X turns
+/// both by its length): the scale is multiplied by the path of the head per space unit, the length
+/// of `((uA + uB) / 2, (uA − uB) / 2, uZ...)` (see `kinematics::core_xy`), once per move. On a
+/// Cartesian machine the path is the space but for the extruder share (`1 − (e/l)²/2`, negligible):
+/// unchanged
+#[cfg(feature = "with-fan-layer")]
+#[inline]
+pub fn fan_segment_scale(scale: Option<hwa::math::Real>, _u: &hwa::math::TVector<hwa::math::Real>) -> Option<hwa::math::Real> {
+    #[cfg(feature = "with-motion-core-xy-kinematics")]
+    let scale = scale.map(|scale| {
+        let mut path = _u.selecting(hwa::CoordSel::motion_relevant_axis());
+        if path.x.is_some() || path.y.is_some() {
+            let (a, b) = (path.x.unwrap_or(hwa::math::ZERO), path.y.unwrap_or(hwa::math::ZERO));
+            path.x = Some((a + b) / hwa::math::TWO);
+            path.y = Some((a - b) / hwa::math::TWO);
+        }
+        scale * path.norm2().unwrap_or(hwa::math::ZERO)
+    });
+    scale
+}
+
 /// The mean speed of a step window relative to a reference speed, in thousandths: `(v_start +
 /// v_end) · scale` (`scale` from [speed_ratio_scale]; `v_start`, `v_end` the profile speed at both
 /// ends of the window), saturated to the `u16` range. For the laser dynamic power the reference is

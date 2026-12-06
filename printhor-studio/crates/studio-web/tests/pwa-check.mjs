@@ -27,7 +27,8 @@
 // PICOTOOL_FLASH=1 (with the helper) also builds skr_pico_v1_fdm and flashes the SKR Pico plugged in
 // over USB with the helper's picotool (it replaces the firmware on the board).
 // With the simulator (from the printhor/ directory of the checkout):
-//   cargo build --bin printhor --no-default-features --features native,cartessian-fdm --target-dir ../target/studio/native-sim
+//   cargo build --bin printhor --no-default-features --features native,cartessian-fdm,motion-metrics,mcu-bench \
+//     --target-dir ../target/studio/native-sim (the metrics and the micro-benchmarks: the MCU bench)
 //   PRINTHOR_SIM=../target/studio/native-sim/debug/printhor node .../pwa-check.mjs ...
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
@@ -247,7 +248,9 @@ try {
   expect("dark background", await evaluate("getComputedStyle(document.body).backgroundColor"), (await evaluate("getComputedStyle(document.body).backgroundColor")) === "rgb(11, 15, 22)");
   expect("color-scheme", await evaluate("getComputedStyle(document.documentElement).colorScheme"), (await evaluate("getComputedStyle(document.documentElement).colorScheme")) === "dark");
   expect("schematic placeholder before a purpose", await evaluate("!!document.querySelector('.topbar .schematic-empty')"), await evaluate("!!document.querySelector('.topbar .schematic-empty')"));
-  expect("steps locked before a board", await evaluate("[...document.querySelectorAll('.stepper .step.disabled')].length"), (await evaluate("[...document.querySelectorAll('.stepper .step.disabled')].length")) === 7);
+  // Every step after the board
+  const lockedSteps = "document.querySelectorAll('.stepper .step.disabled').length === document.querySelectorAll('.stepper .step').length - 1";
+  expect("steps locked before a board", await evaluate("[...document.querySelectorAll('.stepper .step.disabled')].length"), await evaluate(lockedSteps));
   console.log("     boards:", await evaluate("[...document.querySelectorAll('.board-name')].map(e => e.textContent).join(' | ')"));
   await shot("01-board");
 
@@ -563,12 +566,15 @@ try {
     console.log("     flash facts:", await evaluate("[...document.querySelectorAll('.facts')].map(f => f.textContent).join(' / ')"));
     console.log("     flash methods:", await evaluate("[...document.querySelectorAll('.panel-head h2')].map(h => h.textContent).join(' | ')"));
     expect("size check", await evaluate("document.querySelector('.ok.small, .field-error')?.textContent"), !!(await evaluate("document.querySelector('.ok.small')")));
-    // Writing to the SD card: the image, and what the card holds
-    const binSize = await evaluate("Number((document.querySelector('#section-method-0').textContent.match(/\\((\\d+) bytes\\)/) || [])[1])");
-    await click("document.querySelector('#section-method-0 .btn-primary')");
-    await waitFor("document.querySelector('#section-method-0 .write-notes')", 5000);
+    // The debug probe first, then writing to the SD card: the image, and what the card holds
+    expect("the debug probe first", await evaluate("document.querySelector('#section-method-0 .panel-head h2')?.textContent"),
+      await evaluate("/probe-rs/.test(document.querySelector('#section-method-0 .panel-head h2')?.textContent)"));
+    const sd = "[...document.querySelectorAll('section.method')].find(s => /SD/.test(s.querySelector('.panel-head h2')?.textContent))";
+    const binSize = await evaluate(`Number((${sd}.textContent.match(/\\((\\d+) bytes\\)/) || [])[1])`);
+    await click(`${sd}.querySelector('.btn-primary')`);
+    await waitFor(`${sd}.querySelector('.write-notes')`, 5000);
     const written = await evaluate("JSON.stringify(window.__written)");
-    const notes = await evaluate("[...document.querySelectorAll('#section-method-0 .write-notes li')].map(l => l.textContent).join(' / ')");
+    const notes = await evaluate(`[...${sd}.querySelectorAll('.write-notes li')].map(l => l.textContent).join(' / ')`);
     expect("written to the card", written, await evaluate(`window.__written['firmware.bin'] === ${binSize}`) && binSize > 100000);
     expect("notes about the card", notes, /had not flashed it/.test(notes) && /FIRMWARE.CUR/.test(notes) && /Robin_nano_v3.bin/.test(notes) && !/config.txt/.test(notes));
   }
@@ -630,12 +636,12 @@ try {
     expect("disconnect", closed, closed);
     expect("no BOOTSEL button for the SKR Mini (no reset interface)", await evaluate("!!document.getElementById('usb-bootsel')"), !(await evaluate("!!document.getElementById('usb-bootsel')")));
 
-    // 7c. Verify and calibrate against the simulator: end-stops, the direction test from the middle,
+    // 7c. Verify and adjust against the simulator: end-stops, the direction test from the middle,
     // homing, the thermistors (M802), then STOP in the middle of the speed test and resume
     await evaluate("location.hash = '#/verify'");
     await waitFor("document.getElementById('verify-connect')");
     expect("the wizard ends with: Finally 7 Flash 8 Verify", await evaluate("document.querySelector('.stepper-finally')?.textContent"),
-      /Finally:.*7.*Flash.*8.*Verify and calibrate/.test(await evaluate("document.querySelector('.stepper-finally')?.textContent || ''")));
+      /Finally:.*7.*Flash.*8.*Verify and adjust/.test(await evaluate("document.querySelector('.stepper-finally')?.textContent || ''")));
     expect("STOP disabled without a connection", await evaluate("document.getElementById('verify-stop').disabled"), await evaluate("document.getElementById('verify-stop').disabled"));
     await click("document.getElementById('verify-connect')");
     await waitFor("!document.getElementById('verify-stop').disabled", 15000);
@@ -717,6 +723,20 @@ try {
     const kept = (await consoleText()).split("M400").pop();
     expect("the limits kept with E computed (M201, M800, M203 E, M500)", kept.split("\n").filter(l => /M20[13]|M800|M500/.test(l)).join(" / "),
       /M201 X1234 Y1234 Z[\d.]+ E[\d.]+/.test(kept) && /M800 X[\d.]+ Y[\d.]+ Z[\d.]+ E[\d.]+/.test(kept) && /^> ?M203 E[\d.]+$/m.test(kept) && /M500/.test(kept));
+    // Cancel while the speed test runs: a quick stop (M410) past the queue, the machine kept on (no
+    // Resume), the limits of the board sent back once the replies are in step again
+    await waitFor(idle, 10000);
+    await click("document.getElementById('verify-speed-50')");
+    await waitFor("!!document.getElementById('verify-cancel')", 5000);
+    await sleep(700);
+    await click("document.getElementById('verify-cancel')");
+    await waitFor(idle, 20000);
+    const speedNote = await evaluate("document.querySelector('#section-speed .verify-note')?.textContent || ''");
+    const afterCancel = (await consoleText()).split("M410").pop();
+    expect("Cancel stops what runs (M410), the machine on, the limits back", `${speedNote} / ${afterCancel.split("\n").slice(0, 10).join(" / ")}`,
+      (await consoleText()).includes("M410") && /Cancelled/.test(speedNote) && !(await evaluate("!!document.getElementById('verify-resume')"))
+        && /M201 X[\d.]+ Y[\d.]+/.test(afterCancel) && !/Printer halted/.test(afterCancel));
+    await shot("09d3-verify-cancelled");
     // STOP while the speed test runs: everything halts at once, then resume and the queue is in step
     await waitFor(idle, 10000);
     await click("document.getElementById('verify-speed-50')");
@@ -739,6 +759,52 @@ try {
     await waitFor(idle, 10000);
     await sleep(300);
     expect("after resume the replies are in step", `${before} -> ${await m802()}`, (await m802()) > before && !(await evaluate("!!document.querySelector('#section-heaters .field-error.verify-note')")));
+    // The leveling (no bed mesh in this build: "Leveling"), with a homing of its own: G28 parks the
+    // head at the start of the X/Y travel (the firmware), the tramming last, without the mesh check
+    const leveling = await evaluate("document.querySelector('#section-leveling h2')?.textContent");
+    expect("the leveling section (no mesh: Leveling), the tramming its last step", leveling,
+      leveling === "5. Leveling" && (await evaluate("[...document.querySelectorAll('#section-leveling .verify-step-n')].map(n => n.textContent).join('')")) === "123"
+        && /tramming/.test(await evaluate("[...document.querySelectorAll('#section-leveling .verify-step p')].pop()?.textContent || ''"))
+        && !(await evaluate("!!document.getElementById('verify-tram-mesh')")));
+    await click("document.getElementById('verify-level-home')");
+    await waitFor(idle, 60000);
+    const parked = await evaluate("document.querySelector('#section-leveling .mono')?.textContent || ''");
+    expect("G28 parks X and Y at the start of their travel", `${parked} / ${(await consoleText()).split("\n").slice(-6).join(" / ")}`, /^X0 Y0 Z/.test(parked));
+    // The MCU bench: only in the advanced view with motion-metrics or mcu-bench
+    expect("no MCU bench without its features", await evaluate("!!document.getElementById('section-mcu')"), !(await evaluate("!!document.getElementById('section-mcu')")));
+    if (!(await evaluate("document.getElementById('advanced-toggle').checked"))) await click("document.getElementById('advanced-toggle')");
+    const benchFeatures = ["motion-metrics", "mcu-bench"];
+    const setBenchFeatures = async (on) => {
+      await evaluate("location.hash = '#/features'");
+      await waitFor("document.getElementById('feature-motion-metrics') && document.getElementById('feature-mcu-bench')", 10000);
+      for (const f of benchFeatures) {
+        if ((await evaluate(`document.querySelector('#feature-${f} input').checked`)) !== on) await click(`document.querySelector('#feature-${f} input')`);
+      }
+      await sleep(300);
+      await evaluate("location.hash = '#/verify'");
+      await waitFor("document.getElementById('verify-stop')", 10000);
+      await waitFor(idle, 15000);
+    };
+    await setBenchFeatures(true);
+    await waitFor("document.getElementById('section-mcu')", 10000);
+    const mcuTitle = await evaluate("document.querySelector('#section-mcu h2')?.textContent");
+    expect("the MCU bench with its features, in the advanced view", mcuTitle, mcuTitle === "8. MCU performance");
+    await click("document.getElementById('verify-mcu-home')");
+    await waitFor(idle, 60000);
+    await click("document.getElementById('verify-mcu-run')");
+    await waitFor("!!document.querySelector('.verify-running')", 5000);
+    const benched = await waitFor("!!document.getElementById('verify-mcu-verdict') || !!document.querySelector('#section-mcu .field-error.verify-note')", 240000);
+    const verdict = await evaluate("document.getElementById('verify-mcu-verdict')?.textContent || document.querySelector('#section-mcu .verify-note')?.textContent || ''");
+    const rows = await evaluate("[...document.querySelectorAll('#verify-mcu-report tr')].map(r => r.textContent).join(' | ')");
+    const benchLog = (await consoleText()).split("M800 S0").pop();
+    expect("the MCU bench: the moves without extruding, then its verdict and figures", `${verdict} / ${rows}`,
+      benched && /The MCU/.test(verdict) && /X step rate/.test(rows) && /Step interrupt/.test(rows) && /Planner/.test(rows)
+        && /> ?M801/.test(benchLog) && !/^> ?G1 [^\n]*E/m.test(benchLog));
+    await evaluate("document.getElementById('section-mcu').scrollIntoView({ block: 'start' })");
+    await sleep(300);
+    await shot("09f-verify-mcu");
+    await setBenchFeatures(false);
+    expect("no MCU bench once its features are off", await evaluate("!!document.getElementById('section-mcu')"), !(await evaluate("!!document.getElementById('section-mcu')")));
     // Disconnect, beside the STOP
     expect("the head button disconnects while connected", await evaluate("document.getElementById('verify-disconnect').textContent"), await evaluate("document.getElementById('verify-disconnect').textContent.trim() === 'Disconnect'"));
     await click("document.getElementById('verify-disconnect')");
@@ -1127,7 +1193,7 @@ try {
   await sleep(500);
   expect("start over (asks, then forgets the configuration)", `${asks} -> ${await evaluate("location.hash")}`,
     /again/.test(asks) && (await evaluate("location.hash")) === "#/board" && !(await evaluate("!!document.querySelector('.card.board.selected')"))
-      && (await evaluate("document.querySelectorAll('.stepper .step.disabled').length")) === 7);
+      && (await evaluate(lockedSteps)));
 
   const errors = consoleLines.filter((l) => !l.startsWith("debug") && !l.startsWith("log"));
   expect("console", errors.slice(0, 10).join("\n  ") || "(nothing)", errors.length === 0);

@@ -28,11 +28,24 @@ fn thermistor(heater: Heater) -> Option<Thermistor> {
             nominal_resistance: <C as HwiContract>::HOT_END_THERM_NOMINAL_RESISTANCE,
             pull_up_resistance: <C as HwiContract>::HOT_END_THERM_PULL_UP_RESISTANCE,
         }),
+        // The extra hot-ends: the thermistor of the first one
+        #[cfg(all(feature = "with-hot-end", multi_extruder))]
+        Heater::HotEnd1 | Heater::HotEnd2 | Heater::HotEnd3 => Some(Thermistor {
+            beta: <C as HwiContract>::HOT_END_THERM_BETA,
+            nominal_resistance: <C as HwiContract>::HOT_END_THERM_NOMINAL_RESISTANCE,
+            pull_up_resistance: <C as HwiContract>::HOT_END_THERM_PULL_UP_RESISTANCE,
+        }),
         #[cfg(feature = "with-hot-bed")]
         Heater::HotBed => Some(Thermistor {
             beta: <C as HwiContract>::HOT_BED_THERM_BETA,
             nominal_resistance: <C as HwiContract>::HOT_BED_THERM_NOMINAL_RESISTANCE,
             pull_up_resistance: <C as HwiContract>::HOT_BED_THERM_PULL_UP_RESISTANCE,
+        }),
+        #[cfg(feature = "with-chamber")]
+        Heater::Chamber => Some(Thermistor {
+            beta: <C as HwiContract>::CHAMBER_THERM_BETA,
+            nominal_resistance: <C as HwiContract>::CHAMBER_THERM_NOMINAL_RESISTANCE,
+            pull_up_resistance: <C as HwiContract>::CHAMBER_THERM_PULL_UP_RESISTANCE,
         }),
         #[allow(unreachable_patterns)]
         _ => None,

@@ -9,7 +9,7 @@ pub type EventBusLockType = hwa::AsyncNoopMutexType;
 pub type WatchDogLockType = hwa::AsyncNoopMutexType;
 
 cfg_if::cfg_if! {
-    if #[cfg(any(feature = "with-motion", feature = "with-hot-end", feature="with-hot-bed"))] {
+    if #[cfg(any(feature = "with-motion", feature = "with-hot-end", feature="with-hot-bed", feature = "with-chamber"))] {
         pub type DeferChannelMutexType = hwa::AsyncNoopMutexType;
     }
 }
@@ -51,7 +51,7 @@ cfg_if::cfg_if! {
 }
 
 cfg_if::cfg_if! {
-    if #[cfg(any(feature = "with-probe", feature = "with-hot-end",feature = "with-hot-bed",
+    if #[cfg(any(feature = "with-probe", feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber",
         feature = "with-laser-or-spindle", feature = "with-fan-layer", feature = "with-fan-extra-1",
         feature = "with-coolant"))] {
         /// A critical section mutex: the fans and the laser are also switched by the step
@@ -61,7 +61,7 @@ cfg_if::cfg_if! {
 }
 
 cfg_if::cfg_if! {
-    if #[cfg(any(feature = "with-hot-end",feature = "with-hot-bed"))] {
+    if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
         pub type Adc1LockType = hwa::AsyncNoopMutexType;
     }
 }
@@ -121,7 +121,7 @@ cfg_if::cfg_if! {
 }
 
 cfg_if::cfg_if! {
-    if #[cfg(any(feature = "with-probe", feature = "with-hot-end",feature = "with-hot-bed",
+    if #[cfg(any(feature = "with-probe", feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber",
         feature = "with-laser-or-spindle", feature = "with-fan-layer", feature = "with-fan-extra-1",
         feature = "with-coolant"))] {
         pub type Pwm1MutexStrategy = hwa::SyncStandardStrategy<Pwm1LockType, super::device::Pwm1>;
@@ -135,7 +135,7 @@ cfg_if::cfg_if! {
 }
 
 cfg_if::cfg_if! {
-    if #[cfg(any(feature = "with-hot-end",feature = "with-hot-bed"))] {
+    if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
         pub type Adc1MutexStrategy = hwa::AsyncStandardStrategy<Adc1LockType, super::device::Adc1>;
     }
 }
@@ -151,6 +151,13 @@ cfg_if::cfg_if! {
     if #[cfg(feature = "with-hot-bed")] {
         pub type HotBedAdcMutexStrategy = Adc1MutexStrategy;
         pub type HotBedPwmMutexStrategy = Pwm1MutexStrategy;
+    }
+}
+
+cfg_if::cfg_if! {
+    if #[cfg(feature = "with-chamber")] {
+        pub type ChamberAdcMutexStrategy = Adc1MutexStrategy;
+        pub type ChamberPwmMutexStrategy = Pwm1MutexStrategy;
     }
 }
 

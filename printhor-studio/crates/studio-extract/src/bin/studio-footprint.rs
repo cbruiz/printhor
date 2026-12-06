@@ -240,7 +240,7 @@ fn check_builds(catalog_path: &Path, footprint_path: &Path, builds: &[PathBuf], 
             let fw = Firmware::from_elf(&std::fs::read(&elf).map_err(|e| format!("{}: {e}", elf.display()))?).map_err(|e| e.to_string())?;
             let report = fw.size_report(&r.board.memory);
             let name = txt.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            Ok((name, Size { flash: report.flash_bytes, ram: report.ram_bytes }, e.flash, e.ram))
+            Ok((name, Size { flash: report.flash_bytes, ram: report.ram_bytes, code: report.code_bytes }, e.flash, e.ram))
         })();
         match result {
             Ok((name, real, flash, ram)) => {
@@ -368,7 +368,7 @@ fn measure(catalog: &Catalog, printhor: &Path, target_dir: &Path, job: &Job) -> 
     match Firmware::from_elf(&bytes) {
         Ok(fw) => {
             let report = fw.size_report(&r.board.memory);
-            m.size = Some(Size { flash: report.flash_bytes, ram: report.ram_bytes });
+            m.size = Some(Size { flash: report.flash_bytes, ram: report.ram_bytes, code: report.code_bytes });
             m
         }
         Err(e) => fail(m, format!("not a firmware: {e}")),

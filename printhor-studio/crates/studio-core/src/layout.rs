@@ -96,7 +96,8 @@ pub const AXIS_COLUMNS: [&str; 13] = ["x", "y", "z", "e", "a", "b", "c", "i", "j
 const MIN_MAX: Option<(&str, &str)> = Some((crate::n!("min"), crate::n!("max")));
 const SIGNAL: Option<(&str, &str)> = Some((crate::n!("normal"), crate::n!("inverted")));
 const DIRECTION: Option<(&str, &str)> = Some((crate::n!("normal"), crate::n!("inverted")));
-const HEATERS: &[(&str, &str)] = &[("hot_end", crate::n!("Hot end")), ("hot_bed", crate::n!("Hot bed"))];
+const HEATERS: &[(&str, &str)] =
+    &[("hot_end", crate::n!("Hot end")), ("hot_bed", crate::n!("Hot bed")), ("chamber", crate::n!("Chamber"))];
 /// The USB port: its baud rate and buffer, where it is a USB to serial converter (the CH340 of the
 /// MKS Robin Nano V1.2)
 const PORTS: &[(&str, &str)] =
@@ -109,7 +110,7 @@ pub const PANELS: &[Panel] = &[
     Panel {
         id: "geometry",
         title: crate::n!("Machine geometry"),
-        intro: crate::n!("The offset to origin (from the homing point to the world origin), the world size (the operating area, from the world origin), the home offset (the logical origin X0 Y0 Z0, from the world origin), the world center and the margin after the area (soft bounds). _WU values are World Units (magnitudes of the machine); _FU values are Frame Units (coordinates relative to the logical origin)."),
+        intro: crate::n!("The offset to origin (from the world origin to the homing point, where the end-stops are), the world size (the operating area, from the world origin), the home offset (the logical origin X0 Y0 Z0, from the world origin), the world center and the margin after the area (soft bounds). _WU values are World Units (magnitudes of the machine); _FU values are Frame Units (coordinates relative to the logical origin)."),
         columns: Columns::Axes,
         rows: &[
             Row::Vector("DEFAULT_WORLD_ORIGIN_WU"),
@@ -156,6 +157,14 @@ pub const PANELS: &[Panel] = &[
         columns: Columns::Axes,
         rows: &[Row::Vector("DEFAULT_PROBE_OFFSET_FU"), Row::Vector("DEFAULT_Z_PROBE_POINT_FU")],
         scalars: &["PROBE_DEPLOY_CLEARANCE_MM"],
+    },
+    Panel {
+        id: "mesh",
+        title: crate::n!("Bed mesh"),
+        intro: crate::n!("The grid of the bed that G29 probes and M420 applies (with-mesh-leveling), and the height its correction fades out at."),
+        columns: Columns::Axes,
+        rows: &[],
+        scalars: &["MESH_LEVELING_POINTS_X", "MESH_LEVELING_POINTS_Y", "MESH_LEVELING_INSET_MM", "MESH_LEVELING_FADE_HEIGHT_MM"],
     },
     Panel {
         id: "steps",
@@ -232,44 +241,53 @@ pub const PANELS: &[Panel] = &[
         rows: &[
             Row::Cells {
                 label: crate::n!("Thermistor beta"),
-                cells: &[("hot_end", "HOT_END_THERM_BETA"), ("hot_bed", "HOT_BED_THERM_BETA")],
+                cells: &[("hot_end", "HOT_END_THERM_BETA"), ("hot_bed", "HOT_BED_THERM_BETA"), ("chamber", "CHAMBER_THERM_BETA")],
                 choices: None,
                 notes: &[],
             },
             Row::Cells {
                 label: crate::n!("Nominal resistance (25 °C)"),
-                cells: &[("hot_end", "HOT_END_THERM_NOMINAL_RESISTANCE"), ("hot_bed", "HOT_BED_THERM_NOMINAL_RESISTANCE")],
+                cells: &[("hot_end", "HOT_END_THERM_NOMINAL_RESISTANCE"), ("hot_bed", "HOT_BED_THERM_NOMINAL_RESISTANCE"), ("chamber", "CHAMBER_THERM_NOMINAL_RESISTANCE")],
                 choices: None,
                 notes: &[],
             },
             Row::Cells {
                 label: crate::n!("Pull-up resistance"),
-                cells: &[("hot_end", "HOT_END_THERM_PULL_UP_RESISTANCE"), ("hot_bed", "HOT_BED_THERM_PULL_UP_RESISTANCE")],
+                cells: &[("hot_end", "HOT_END_THERM_PULL_UP_RESISTANCE"), ("hot_bed", "HOT_BED_THERM_PULL_UP_RESISTANCE"), ("chamber", "CHAMBER_THERM_PULL_UP_RESISTANCE")],
                 choices: None,
                 notes: &[],
             },
             Row::Cells {
                 label: crate::n!("ADC reference"),
-                cells: &[("hot_end", "HOT_END_ADC_V_REF_DEFAULT_MV"), ("hot_bed", "HOT_BED_ADC_V_REF_DEFAULT_MV")],
+                cells: &[("hot_end", "HOT_END_ADC_V_REF_DEFAULT_MV"), ("hot_bed", "HOT_BED_ADC_V_REF_DEFAULT_MV"), ("chamber", "CHAMBER_ADC_V_REF_DEFAULT_MV")],
                 choices: None,
                 notes: &[],
             },
             Row::Cells {
                 label: crate::n!("ADC reference sample"),
-                cells: &[("hot_end", "HOT_END_ADC_V_REF_DEFAULT_SAMPLE"), ("hot_bed", "HOT_BED_ADC_V_REF_DEFAULT_SAMPLE")],
+                cells: &[("hot_end", "HOT_END_ADC_V_REF_DEFAULT_SAMPLE"), ("hot_bed", "HOT_BED_ADC_V_REF_DEFAULT_SAMPLE"), ("chamber", "CHAMBER_ADC_V_REF_DEFAULT_SAMPLE")],
                 choices: None,
                 notes: &[],
             },
         ],
-        scalars: &["HOT_END_FAN_TEMP", "HOT_END_FAN_POWER"],
+        scalars: &["HOT_END_FAN_TEMP", "HOT_END_FAN_POWER", "FAN_LAYER_FULL_POWER_SPEED_PS"],
     },
     Panel {
         id: "extrusion",
         title: crate::n!("Extrusion"),
-        intro: crate::n!("The filament and the pressure advance of the extruder."),
+        intro: crate::n!("The filament, the pressure advance and the firmware retraction (G10/G11) of the extruder."),
         columns: Columns::Axes,
         rows: &[],
-        scalars: &["DEFAULT_FILAMENT_DIAMETER_MM", "DEFAULT_PRESSURE_ADVANCE_K"],
+        scalars: &[
+            "NUM_EXTRUDERS",
+            "DEFAULT_FILAMENT_DIAMETER_MM",
+            "DEFAULT_PRESSURE_ADVANCE_K",
+            "DEFAULT_RETRACT_LENGTH_MM",
+            "DEFAULT_RETRACT_SPEED_PS",
+            "DEFAULT_RETRACT_Z_HOP_MM",
+            "DEFAULT_RECOVER_EXTRA_MM",
+            "DEFAULT_RECOVER_SPEED_PS",
+        ],
     },
     Panel {
         id: "shaping",

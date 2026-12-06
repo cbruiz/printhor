@@ -18,7 +18,13 @@ use crate::processing::S;
 #[cfg(feature = "with-motion")]
 use crate::processing::SJ;
 #[allow(unused)]
-use crate::processing::{DSLT, ESC, PID, SBR, SFZ, SP, SPD, SPRT, SR, ST};
+use crate::processing::{DSLT, ESC, PID, SBR, SP, SPD, SPRT, SR, ST};
+#[cfg(feature = "with-hot-end")]
+use crate::processing::{HotEndPID, HotEndS, HotEndSR};
+#[cfg(feature = "with-firmware-retraction")]
+use crate::processing::SFZ;
+#[cfg(feature = "with-mesh-leveling")]
+use crate::processing::SVZ;
 #[cfg(all(feature = "with-arcs", feature = "with-motion"))]
 use crate::processing::ARC;
 // The I and J words of G2/G3 are the arc center (offsets from the start point), while with an I or
@@ -494,14 +500,14 @@ fn init_current(ch: char, frx: Option<(i32, u8)>) -> Option<GCodeValue> {
         ('m', Some((92, 0))) => Some(GCodeValue::M92(EXYZ::new())),
         ('m', Some((100, 0))) => Some(GCodeValue::M100),
         #[cfg(feature = "with-hot-end")]
-        ('m', Some((104, 0))) => Some(GCodeValue::M104(S::new())),
+        ('m', Some((104, 0))) => Some(GCodeValue::M104(HotEndS::new())),
         ('m', Some((105, 0))) => Some(GCodeValue::M105),
         #[cfg(any(feature = "with-fan-layer", feature = "with-fan-extra-1"))]
         ('m', Some((106, 0))) => Some(GCodeValue::M106(SPD::new())),
         #[cfg(any(feature = "with-fan-layer", feature = "with-fan-extra-1"))]
         ('m', Some((107, 0))) => Some(GCodeValue::M107),
         #[cfg(feature = "with-hot-end")]
-        ('m', Some((109, 0))) => Some(GCodeValue::M109(SR::new())),
+        ('m', Some((109, 0))) => Some(GCodeValue::M109(HotEndSR::new())),
         ('m', Some((110, 0))) => Some(GCodeValue::M110(N::new())),
         #[cfg(feature = "with-motion")]
         ('m', Some((114, 0))) => Some(GCodeValue::M114),
@@ -520,6 +526,12 @@ fn init_current(ch: char, frx: Option<(i32, u8)>) -> Option<GCodeValue> {
         ('m', Some((140, 0))) => Some(GCodeValue::M140(S::new())),
         #[cfg(feature = "with-hot-bed")]
         ('m', Some((190, 0))) => Some(GCodeValue::M190(SR::new())),
+        #[cfg(feature = "with-chamber")]
+        ('m', Some((141, 0))) => Some(GCodeValue::M141(S::new())),
+        #[cfg(feature = "with-chamber")]
+        ('m', Some((191, 0))) => Some(GCodeValue::M191(SR::new())),
+        #[cfg(feature = "with-chamber")]
+        ('m', Some((309, 0))) => Some(GCodeValue::M309(PID::new())),
         #[cfg(all(feature = "with-motion", feature = "with-volumetric-extrusion"))]
         ('m', Some((200, 0))) => Some(GCodeValue::M200(DSLT::new())),
         #[cfg(feature = "with-motion")]
@@ -533,23 +545,28 @@ fn init_current(ch: char, frx: Option<(i32, u8)>) -> Option<GCodeValue> {
         ('m', Some((206, 0))) => Some(GCodeValue::M206(EXYZ::new())),
         #[cfg(feature = "with-motion")]
         ('m', Some((851, 0))) => Some(GCodeValue::M851(EXYZ::new())),
-        #[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
+        #[cfg(feature = "with-mesh-leveling")]
+        ('m', Some((420, 0))) => Some(GCodeValue::M420(SVZ::new())),
+        #[cfg(feature = "with-firmware-retraction")]
         ('m', Some((207, 0))) => Some(GCodeValue::M207(SFZ::new())),
-        #[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
+        #[cfg(feature = "with-firmware-retraction")]
         ('m', Some((208, 0))) => Some(GCodeValue::M208(SFZ::new())),
         ('m', Some((211, 0))) => Some(GCodeValue::M211(S::new())),
         ('m', Some((220, 0))) => Some(GCodeValue::M220(SBR::new())),
         ('m', Some((221, 0))) => Some(GCodeValue::M221(ST::new())),
         #[cfg(feature = "with-hot-end")]
-        ('m', Some((301, 0))) => Some(GCodeValue::M301(PID::new())),
+        ('m', Some((301, 0))) => Some(GCodeValue::M301(HotEndPID::new())),
         #[cfg(all(feature = "with-hot-end", feature = "with-e-axis"))]
         ('m', Some((302, 0))) => Some(GCodeValue::M302(SP::new())),
-        #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+        #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
         ('m', Some((303, 0))) => Some(GCodeValue::M303(ESC::new())),
         #[cfg(feature = "with-hot-bed")]
         ('m', Some((304, 0))) => Some(GCodeValue::M304(PID::new())),
         #[cfg(feature = "with-motion")]
         ('m', Some((400, 0))) => Some(GCodeValue::M400),
+        // The extruder (`T0`... as slicers send it before extruding)
+        #[cfg(feature = "with-e-axis")]
+        ('t', Some((tool, 0))) if (0..=u8::MAX as i32).contains(&tool) => Some(GCodeValue::T(tool as u8)),
         #[cfg(feature = "with-motion")]
         ('m', Some((410, 0))) => Some(GCodeValue::M410),
         #[cfg(feature = "with-eeprom")]
@@ -562,7 +579,7 @@ fn init_current(ch: char, frx: Option<(i32, u8)>) -> Option<GCodeValue> {
         ('m', Some((800, 0))) => Some(GCodeValue::M800(SJ::new())),
         #[cfg(feature = "with-motion")]
         ('m', Some((801, 0))) => Some(GCodeValue::M801),
-        #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+        #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
         ('m', Some((802, 0))) => Some(GCodeValue::M802),
         #[cfg(feature = "with-motion")]
         ('m', Some((8621, 1))) => Some(GCodeValue::M862_1),
@@ -750,11 +767,20 @@ fn update_current(
                 _ => {}
             }
         }
-        #[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
+        #[cfg(feature = "with-firmware-retraction")]
         GCodeValue::M207(p) | GCodeValue::M208(p) => {
             set_word(&mut p.s, 's', ch, frx);
             set_word(&mut p.f, 'f', ch, frx);
             set_word(&mut p.z, 'z', ch, frx);
+        }
+        #[cfg(feature = "with-mesh-leveling")]
+        GCodeValue::M420(p) => {
+            set_word(&mut p.s, 's', ch, frx);
+            set_word(&mut p.z, 'z', ch, frx);
+            // A flag (`M420 V`), also with a value (`V1`, Marlin's verbosity)
+            if ch == 'v' {
+                p.v = Some(hwa::math::ONE);
+            }
         }
         #[cfg(feature = "with-probe")]
         GCodeValue::M280(p) => {
@@ -775,6 +801,8 @@ fn update_current(
         }
         #[cfg(feature = "with-hot-end")]
         GCodeValue::M301(p) => {
+            #[cfg(multi_extruder)]
+            set_word(&mut p.e, 'e', ch, frx);
             set_word(&mut p.p, 'p', ch, frx);
             set_word(&mut p.i, 'i', ch, frx);
             set_word(&mut p.d, 'd', ch, frx);
@@ -785,13 +813,26 @@ fn update_current(
             set_word(&mut p.i, 'i', ch, frx);
             set_word(&mut p.d, 'd', ch, frx);
         }
+        #[cfg(feature = "with-chamber")]
+        GCodeValue::M309(p) => {
+            set_word(&mut p.p, 'p', ch, frx);
+            set_word(&mut p.i, 'i', ch, frx);
+            set_word(&mut p.d, 'd', ch, frx);
+        }
+        #[cfg(feature = "with-chamber")]
+        GCodeValue::M141(coord) => set_word(&mut coord.s, 's', ch, frx),
+        #[cfg(feature = "with-chamber")]
+        GCodeValue::M191(coord) => {
+            set_word(&mut coord.s, 's', ch, frx);
+            set_word(&mut coord.r, 'r', ch, frx);
+        }
         GCodeValue::M73(p) => {
             set_word(&mut p.p, 'p', ch, frx);
             set_word(&mut p.r, 'r', ch, frx);
         }
         #[cfg(all(feature = "with-sd-card", feature = "with-print-job"))]
         GCodeValue::M27(p) => set_word(&mut p.s, 's', ch, frx),
-        #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+        #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
         GCodeValue::M303(p) => {
             set_word(&mut p.e, 'e', ch, frx);
             set_word(&mut p.s, 's', ch, frx);
@@ -962,12 +1003,18 @@ fn update_current(
             ('s', Some(val)) => {
                 coord.s.replace(helpers::to_fixed(val));
             }
+            #[cfg(multi_extruder)]
+            ('t', Some(val)) => {
+                coord.t.replace(helpers::to_fixed(val));
+            }
             _ => {}
         },
         #[cfg(feature = "with-hot-end")]
         GCodeValue::M109(coord) => {
             set_word(&mut coord.s, 's', ch, frx);
             set_word(&mut coord.r, 'r', ch, frx);
+            #[cfg(multi_extruder)]
+            set_word(&mut coord.t, 't', ch, frx);
         }
         #[cfg(feature = "with-hot-bed")]
         GCodeValue::M190(coord) => {
@@ -2050,7 +2097,7 @@ mod tests {
             }
             other => panic!("{:?}", other),
         }
-        #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+        #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
         {
             match parse("M303 E-1 S60 C8 U\n").await {
                 GCodeValue::M303(p) => assert!(p.u == one && p.c == Some(hwa::math::EIGHT)),
@@ -2297,7 +2344,7 @@ mod tests {
             ('m', Some((84, 0))) => Some(GCodeValue::M84),
             ('m', Some((100, 0))) => Some(GCodeValue::M100),
             #[cfg(feature = "with-hot-end")]
-            ('m', Some((104, 0))) => Some(GCodeValue::M104(S::new())),
+            ('m', Some((104, 0))) => Some(GCodeValue::M104(HotEndS::new())),
             ('m', Some((105, 0))) => Some(GCodeValue::M105),
             #[cfg(feature = "with-fan-layer")]
             ('m', Some((106, 0))) => Some(GCodeValue::M106),
@@ -2527,7 +2574,7 @@ mod tests {
             // M18 is M84
             assert!(matches!(parse_one(b"M18\n").await, Ok(GCodeValue::M84)));
             assert!(matches!(parse_one(b"M801\n").await, Ok(GCodeValue::M801)));
-            #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+            #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
             assert!(matches!(parse_one(b"M802\n").await, Ok(GCodeValue::M802)));
         }
         #[cfg(feature = "with-probe")]

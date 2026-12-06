@@ -58,6 +58,8 @@ with-arcs = []
 with-beziers = []
 with-hot-end = ["embedded-hal-0"]
 with-hot-bed = ["embedded-hal-0"]
+# A heated chamber: its heater and thermistor (Incubation)
+with-chamber = ["embedded-hal-0"]
 with-sd-card = ["async-gcode", "embedded-sdmmc", "heapless"]
 with-print-job = []
 with-trinamic = []

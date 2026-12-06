@@ -11,7 +11,7 @@ const TEMPERATURE_CONTROL_PERIOD_MS: u64 = 500;
 
 /// While autotuning, the temperatures are reported every this many control periods (2 s, as
 /// Marlin does)
-#[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+#[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
 const AUTOTUNE_REPORT_PERIODS: u32 = 4;
 
 // ── The hot-end fan ──────────────────────────────────────────────────────────────────────────
@@ -65,7 +65,7 @@ fn hot_end_fan_power(temp: f32, heating: bool, shutdown: bool, last: u8, on_temp
 ///
 /// The temperature control task. Every [TEMPERATURE_CONTROL_PERIOD_MS] milliseconds:
 ///
-/// 1. Updates every heater (hot-end and hot-bed, if enabled): temperature sampling, safety checks
+/// 1. Updates every heater (hot-end, hot-bed and chamber, if enabled): temperature sampling, safety checks
 ///    and PID control.
 /// 2. When a heater reports a fault (thermal runaway, MAXTEMP, MINTEMP, heating failed...), halts
 ///    the machine (see [processing::GCodeProcessor::emergency_stop]) and reports the error to the
@@ -83,16 +83,16 @@ pub async fn task_temperature(processor: processing::GCodeProcessor) {
     #[cfg(all(feature = "with-hot-end", feature = "with-fan-extra-1"))]
     let mut hot_end_fan: u8 = 0;
     let mut ticker = Ticker::every(Duration::from_millis(TEMPERATURE_CONTROL_PERIOD_MS));
-    #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+    #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
     let mut periods: u32 = 0;
 
     loop {
         ticker.next().await;
-        #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+        #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
         {
             periods = periods.wrapping_add(1);
         }
-        #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+        #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
         #[allow(unused_mut)]
         let mut autotune_channel: Option<hwa::CommChannel> = None;
 
@@ -112,10 +112,26 @@ pub async fn task_temperature(processor: processing::GCodeProcessor) {
             autotune_channel = autotune_channel.or(running);
         }
 
+        // The hot-ends of the other extruders (Marlin's heater ids 1, 2...)
+        #[cfg(all(feature = "with-hot-end", multi_extruder))]
+        for (heater, id) in processor.extra_hot_ends.iter().zip(["1", "2", "3", "4", "5", "6", "7"]) {
+            let (f, running) = control_heater(&processor, heater, &event_bus, "").await;
+            fault = fault.or(f.map(|f| (id, f)));
+            autotune_channel = autotune_channel.or(running);
+        }
+
         #[cfg(feature = "with-hot-bed")]
         {
             let (f, running) = control_heater(&processor, &processor.hot_bed, &event_bus, "bed").await;
             fault = fault.or(f.map(|f| ("-1", f)));
+            autotune_channel = autotune_channel.or(running);
+        }
+
+        // The chamber (Marlin's heater id -2, `DEFAULT_chamberKp`)
+        #[cfg(feature = "with-chamber")]
+        {
+            let (f, running) = control_heater(&processor, &processor.chamber, &event_bus, "chamber").await;
+            fault = fault.or(f.map(|f| ("-2", f)));
             autotune_channel = autotune_channel.or(running);
         }
 
@@ -125,10 +141,18 @@ pub async fn task_temperature(processor: processing::GCodeProcessor) {
         #[cfg(all(feature = "with-hot-end", feature = "with-fan-extra-1"))]
         {
             use core::sync::atomic::Ordering;
-            let (temp, heating) = {
+            #[allow(unused_mut)]
+            let (mut temp, mut heating) = {
                 let mut h = processor.hot_end.lock().await;
                 (h.get_current_temp(), h.get_target_temp() > 0.0 || h.is_autotuning())
             };
+            // With more than one extruder, the hottest hot-end (one fan for all of them)
+            #[cfg(multi_extruder)]
+            for h in processor.extra_hot_ends.iter() {
+                let mut h = h.lock().await;
+                temp = temp.max(h.get_current_temp());
+                heating |= h.get_target_temp() > 0.0 || h.is_autotuning();
+            }
             let shutdown = fault.is_some() || event_bus.has_flags(hwa::EventFlags::SYS_ALARM).await;
             hot_end_fan = hot_end_fan_power(temp, heating, shutdown, hot_end_fan, HOT_END_FAN_TEMP, HOT_END_FAN_POWER);
             processing::FAN_EXTRA1_AUTO_POWER.store(hot_end_fan, Ordering::Relaxed);
@@ -137,7 +161,7 @@ pub async fn task_temperature(processor: processing::GCodeProcessor) {
         }
 
         // While autotuning, the temperatures (as Marlin, the host gets no response meanwhile)
-        #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+        #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
         if let Some(channel) = autotune_channel {
             if periods % AUTOTUNE_REPORT_PERIODS == 0 {
                 let mut report = processing::LineBuf::<{ processing::M105_CAPACITY }>::new();
@@ -163,7 +187,7 @@ pub async fn task_temperature(processor: processing::GCodeProcessor) {
 /// [hwa::controllers::HeaterController::update]), then reports its autotune (`defaults`: see
 /// [report_autotune]). Returns its fault, if any, and the channel of its autotune while it runs.
 /// One code for both heaters: compiled once when they are of the same type (most boards)
-#[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+#[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
 #[inline(never)]
 async fn control_heater<HA, HP>(
     processor: &processing::GCodeProcessor,
@@ -197,7 +221,7 @@ where
 /// `#define DEFAULT_<defaults>Kp` lines (Marlin: empty for the hot-end, `bed` for the bed).
 /// `running` is the channel of the autotune of the heater, while it runs. Returns the end of
 /// the autotune, if it ended: its response is to be completed then.
-#[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+#[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
 async fn report_autotune(
     processor: &processing::GCodeProcessor,
     defaults: &str,
@@ -280,7 +304,7 @@ async fn report_autotune(
 }
 
 /// ` Kp: 1.00 Ki: 2.00 Kd: 3.00`
-#[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+#[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
 fn gains_line(
     p: &str,
     i: &str,
@@ -300,7 +324,7 @@ fn gains_line(
 
 /// The longest autotune report line: ` bias: 255 d: 255 min: <n> max: <n> Ku: <n> Tu: <n>`
 /// (10 chars per number at most)
-#[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+#[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
 const AUTOTUNE_LINE_CAPACITY: usize = 7 + 11 + 4 + 11 + 6 + 10 + 6 + 10 + 5 + 10 + 5 + 10 + 1;
 
 #[cfg(all(test, feature = "with-hot-end", feature = "with-fan-extra-1"))]

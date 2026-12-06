@@ -51,6 +51,20 @@ Cargo does not rebuild when one of them changes: touch the board `mod.rs` (or bu
 Everything else (steps per mm, speeds, accelerations, offsets, PID constants...) can be changed at
 run time and stored, see below.
 
+### Several extruders (Incubation)
+
+`NUM_EXTRUDERS` (1 by default) is the number of extruders: an E motor and a hot-end each. It needs
+a board with the drivers and heaters for them: the MKS Robin Nano V3.1 drives 2 (E1, with its
+hot-end on HE1 and TH2, so neither the chamber nor the coolant), the native simulator 4; the other
+boards stop the build with a message. Unlike the other parameters, cargo rebuilds when it changes.
+
+- `T0`, `T1`...: the extruder that extrudes from now on (after the queued moves).
+- `M104`/`M109` `T<n>`: the temperature of a hot-end (the active one without `T`); `M301 E<n>` its
+  PID, `M303 E<n>` its autotune; `M105` reports every hot-end (`T0:`, `T1:`..., as Marlin).
+- Shared by every extruder: the position, the flow (`M221`), the pressure advance (`M900`) and the
+  firmware retraction (`M207`). The nozzle offsets are left to the slicer, as are the purge and the
+  wipe of a tool change (its tool change G-code).
+
 # Settings
 
 With `with-eeprom` the settings survive a reset: in the I2C EEPROM of the SKR Mini E3 V3 and the
@@ -67,7 +81,8 @@ the MKS Robin Nano V1.2 and the Nucleo-64 boards (the build stops with a message
 What is stored: steps per unit (`M92`), max feed rates (`M203`), max accelerations (`M201`), the
 starting accelerations (`M204`), the corner speed change (`M205 X Y`, Marlin's classic jerk), the
 S-curve jerk (`M800`), home offsets (`M206`), firmware retraction (`M207`/`M208`), PID constants
-(`M301`/`M304`), cold extrusion (`M302`), and, when built in, the probe offset (`M851`), the motor
+(`M301`/`M304`; `M301 E<n>` of every hot-end, `M309` of the chamber), cold extrusion (`M302`), and,
+when built in, the probe offset (`M851`), the motor
 currents (`M907`), pressure advance (`M900`), input shaping (`M593`) and volumetric extrusion
 (`M200`).
 
@@ -102,7 +117,9 @@ A typical order for a printer:
    resistance.
 4. **PID**. `M303 E0 S210 C8 U1` (hot-end) or `M303 E-1 S60 C8 U1` (bed), then `M500`. See
    [PID_AUTOTUNE.md](PID_AUTOTUNE.md).
-5. **Probe** (`with-probe`). Set its offset with `M851` and test it with `G30`.
+5. **Probe** (`with-probe`). Set its offset with `M851` and test it with `G30`. With
+   `with-mesh-leveling`, `G28` + `G29` probes the bed mesh and `M500` keeps it; start the prints
+   with `G28` + `M420 S1` (or a new `G29`). See [MESH_LEVELING.md](MESH_LEVELING.md).
 6. **Input shaping** (`with-input-shaping`). `M593 F<Hz> D<damping>` with the resonance of the frame.
    See [INPUT_SHAPING.md](INPUT_SHAPING.md).
 7. **Pressure advance** (`with-pressure-advance`). Print a test pattern and set `M900 K<seconds>`.

@@ -129,7 +129,7 @@ impl Purpose {
     /// Marlin compatibility (hosts and displays) on the FDM and the CNC; the print jobs from the SD
     /// card on the FDM, the CNC and the laser (the SD card brings SPI and the SD over SPI; a board
     /// without them goes without SPI too); the asynchronous ADC, the pressure advance, the input
-    /// shaping and the volumetric extrusion on the FDM
+    /// shaping, the volumetric extrusion and the firmware retraction on the FDM
     pub fn defaults(&self) -> &'static [&'static str] {
         match self {
             Purpose::Fdm => &[
@@ -138,6 +138,7 @@ impl Purpose {
                 "with-print-job", "with-sd-card",
                 "with-arcs", "with-trinamic", "with-eeprom",
                 "adc-is-async", "with-pressure-advance", "with-input-shaping", "with-volumetric-extrusion",
+                "with-firmware-retraction",
             ],
             Purpose::Cnc => &[
                 "with-motion-chaining", "with-ps-on", "with-probe", "with-homing", "with-endstops",
@@ -1180,13 +1181,22 @@ mod visibility_tests {
     fn flash_bank_of_the_stm32g0b1() {
         let catalog = catalog();
         let skr = catalog.board("skr_mini_e3_v3").unwrap();
+        use crate::validate::{Severity, flash_bank_issue};
         // 512 KB in two banks of 256 KB, the firmware at 8 KB
-        assert!(crate::validate::flash_bank_issue(skr, 248 * 1024).is_none());
-        let issue = crate::validate::flash_bank_issue(skr, 250 * 1024).unwrap();
+        assert!(flash_bank_issue(skr, 248 * 1024, Some(240 * 1024)).is_none());
+        assert!(flash_bank_issue(skr, 248 * 1024, None).is_none());
+        // Only the code counts: an image past the bank with its code before it is fine
+        assert!(flash_bank_issue(skr, 260 * 1024, Some(248 * 1024)).is_none());
+        let issue = flash_bank_issue(skr, 260 * 1024, Some(250 * 1024)).unwrap();
+        assert_eq!(issue.severity, Severity::Warning);
         assert!(issue.message.contains("2.2.10") && issue.url.as_deref().is_some_and(|u| u.contains("es0548")));
-        assert!(issue.message.contains("2 KB past"), "{}", issue.message);
+        assert!(issue.message.contains("code of the firmware ends 2 KB past"), "{}", issue.message);
+        // Where the code ends unknown: a note
+        let issue = flash_bank_issue(skr, 250 * 1024, None).unwrap();
+        assert_eq!(issue.severity, Severity::Info);
+        assert!(issue.message.contains("image ends 2 KB past"), "{}", issue.message);
         let pico = catalog.board("skr_pico_v1").unwrap();
-        assert!(crate::validate::flash_bank_issue(pico, 1 << 20).is_none());
+        assert!(flash_bank_issue(pico, 1 << 20, Some(1 << 20)).is_none());
     }
 
     /// The build is the board alone plus explicit fine-grained features: no profile features

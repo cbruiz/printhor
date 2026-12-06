@@ -34,7 +34,7 @@ use axum::{Json, Router};
 use futures_util::stream::{self, Stream, StreamExt};
 use serde::Deserialize;
 use studio_core::catalog::{FlashMethod, ImageFormat, Memory, UsbDevice};
-use studio_core::helper::{API_VERSION, ApiError, BuildStatus, CCompiler, Health, PicotoolRun, SANDBOX_PARTS, SandboxUsage};
+use studio_core::helper::{API_VERSION, ApiError, BuildStatus, CCompiler, Health, PicotoolRun, ProbeProgress, ProbeStep, SANDBOX_PARTS, SandboxUsage};
 use studio_core::i18n::{self, Lang};
 use studio_core::image::{FileKind, Firmware, detect};
 use studio_core::{n, t};
@@ -79,13 +79,37 @@ pub struct AppState {
     c_compiler: Mutex<Option<CCompiler>>,
     /// Held while picotool runs: one board operation at a time
     picotool: Arc<tokio::sync::Mutex<()>>,
+    /// The probe-rs flashing running: since when, its step and the share of it done
+    probe_progress: Mutex<Option<(std::time::Instant, ProbeStep, Option<u8>)>>,
 }
 
 pub type Shared = Arc<AppState>;
 
 impl AppState {
     pub fn new(config: Config) -> Shared {
-        Arc::new(AppState { config, builds: builds::Registry::default(), c_compiler: Mutex::default(), picotool: Arc::default() })
+        Arc::new(AppState {
+            config,
+            builds: builds::Registry::default(),
+            c_compiler: Mutex::default(),
+            picotool: Arc::default(),
+            probe_progress: Mutex::default(),
+        })
+    }
+
+    /// Where the probe-rs flashing is (`None`: it ended), see [Self::probe_progress]
+    fn set_probe_step(&self, step: Option<(ProbeStep, Option<u8>)>) {
+        let mut progress = self.probe_progress.lock().unwrap_or_else(|e| e.into_inner());
+        *progress = step.map(|(step, percent)| (progress.map_or_else(std::time::Instant::now, |(since, ..)| since), step, percent));
+    }
+
+    /// How far the probe-rs flashing running is
+    pub fn probe_progress(&self) -> ProbeProgress {
+        match *self.probe_progress.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some((since, step, percent)) => {
+                ProbeProgress { step: Some(step), percent, elapsed_ms: since.elapsed().as_millis() as u64 }
+            }
+            None => ProbeProgress::default(),
+        }
     }
 
     /// The catalog of the checkout as it is now
@@ -175,6 +199,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/picotool/load", axum::routing::post(picotool_load).layer(DefaultBodyLimit::max(64 << 20)))
         .route("/api/picotool/reboot", axum::routing::post(picotool_reboot))
         .route("/api/probe-rs/download", axum::routing::post(probe_rs_download).layer(DefaultBodyLimit::max(64 << 20)))
+        .route("/api/probe-rs/progress", get(probe_rs_progress))
         .route("/api/sandbox", get(sandbox_usage))
         .route("/api/sandbox/{part}", axum::routing::delete(clean_sandbox))
         .fallback(|| async { Failure::new(StatusCode::NOT_FOUND, ApiError::new("not-found", "no such endpoint")) })
@@ -537,19 +562,27 @@ async fn probe_rs_download(
         })
     };
     let file = image.clone();
+    state.set_probe_step(Some((ProbeStep::Connecting, None)));
+    let progress = state.clone();
     let result = tokio::task::spawn_blocking(move || i18n::with_lang(lang, || {
         let _running = running;
         let probe_rs = crate::probe_rs::ProbeRs::find().ok_or_else(crate::probe_rs::install_hint)?;
-        probe_rs.download(&chip, &file, bin_base, &log)
+        probe_rs.download(&chip, &file, bin_base, &log, &|step, percent| progress.set_probe_step(Some((step, percent))))
     }))
-    .await
-    .map_err(|e| Failure::internal(e.to_string()))?;
+    .await;
+    state.set_probe_step(None);
+    let result = result.map_err(|e| Failure::internal(e.to_string()))?;
     let _ = tokio::fs::remove_file(&image).await;
     let log = std::mem::take(&mut *lines.lock().unwrap_or_else(|e| e.into_inner()));
     Ok(Json(match result {
         Ok(()) => PicotoolRun { ok: true, message: text(&|| t!("Flashed: the board runs the new firmware.")), log },
         Err(message) => PicotoolRun { ok: false, message, log },
     }))
+}
+
+/// How far the probe-rs flashing running is (polled by the web app while it flashes)
+async fn probe_rs_progress(State(state): State<Shared>) -> Json<ProbeProgress> {
+    Json(state.probe_progress())
 }
 
 /// Reboots a running printhor (RP2040) into BOOTSEL mode

@@ -6,11 +6,17 @@
 //! The one in `PATH`, else the one `cargo install probe-rs-tools` puts in `~/.cargo/bin` (or
 //! `$CARGO_HOME/bin`). The helper does not download it: it would need a checksum pinned per
 //! release and platform, as picotool has.
+//!
+//! Its progress: probe-rs only draws its progress bars (`Erasing`, `Programming`, `Verifying`...)
+//! on a terminal, and has no machine-readable output. On Unix it runs on a terminal of its own (a
+//! pseudo-terminal) and the helper reads the step and its percentage from the bars
+//! ([parse_progress]). Elsewhere only the steps the helper takes are known.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use studio_core::helper::ProbeStep;
 use studio_core::t;
 
 use crate::sandbox::{Log, run_logged_for};
@@ -58,8 +64,8 @@ impl ProbeRs {
     }
 
     /// Writes, verifies and starts a firmware: its ELF, or a raw binary at `bin_base` (a published
-    /// build)
-    pub fn download(&self, chip: &str, image: &Path, bin_base: Option<u32>, log: &Log) -> Result<(), String> {
+    /// build). `step` follows it: the step and the share of it done, when known
+    pub fn download(&self, chip: &str, image: &Path, bin_base: Option<u32>, log: &Log, step: &dyn Fn(ProbeStep, Option<u8>)) -> Result<(), String> {
         // What probe-rs said, to explain a failure (the error is its exit status)
         let said = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let log: Log = {
@@ -79,11 +85,177 @@ impl ProbeRs {
             args.extend(["--binary-format", "bin", "--base-address", base]);
         }
         args.push(&path);
+        step(ProbeStep::Connecting, None);
         log(&format!("$ probe-rs {}", args.join(" ")));
-        run_logged_for(self.command(&args), &log, Some(DOWNLOAD_TIMEOUT)).map_err(fail)?;
+        run_with_progress(self.command(&args), &log, step, DOWNLOAD_TIMEOUT).map_err(fail)?;
+        step(ProbeStep::Restarting, None);
         log(&format!("$ probe-rs reset --chip {chip}"));
         run_logged_for(self.command(&["reset", "--chip", chip]), &log, Some(RESET_TIMEOUT)).map_err(fail)
     }
+}
+
+/// The step, and the share of it done, of a progress bar of probe-rs as it draws them on a terminal:
+/// the step right aligned, a spinner, the percentage... (`      Erasing ⠁  45% [#########-----------]
+/// 12.00 KiB @ 30.00 KiB/s (ETA 1s)`; a second bar of a step is numbered: `Programming 2`). `None`
+/// for any other line
+pub fn parse_progress(line: &str) -> Option<(ProbeStep, Option<u8>)> {
+    const STEPS: [(&str, ProbeStep); 4] = [
+        ("Erasing", ProbeStep::Erasing),
+        ("Reading flash", ProbeStep::Reading),
+        ("Programming", ProbeStep::Programming),
+        ("Verifying", ProbeStep::Verifying),
+    ];
+    let line = line.trim_start();
+    let (step, rest) = STEPS.into_iter().find_map(|(label, step)| line.strip_prefix(label).map(|rest| (step, rest)))?;
+    // The label alone, or followed by a space (its number, the spinner): not a word that begins so
+    if !(rest.is_empty() || rest.starts_with(' ')) {
+        return None;
+    }
+    let percent = rest.split_whitespace().find_map(|w| w.strip_suffix('%')).and_then(|n| n.parse::<u8>().ok()).filter(|p| *p <= 100);
+    Some((step, percent))
+}
+
+/// The text of terminal output without its escape sequences (colors, cursor moves, line clears)
+/// nor control characters
+fn strip_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // CSI (`ESC [`, parameters, up to its final byte, `@` to `~`), or a two characters one
+            if chars.next() == Some('[') {
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+        } else if !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Runs probe-rs following its progress (see [parse_progress]): on a terminal of its own on Unix,
+/// where it draws its progress bars. Every bar is redrawn several times a second, the finished ones
+/// too: the step only goes forward, and only the last state of each bar goes to the log (`(took
+/// ...)`, once), with every other line
+fn run_with_progress(command: Command, log: &Log, step: &dyn Fn(ProbeStep, Option<u8>), timeout: Duration) -> Result<(), String> {
+    let mut last = String::new();
+    let mut finished = std::collections::HashSet::new();
+    let mut current = None;
+    let mut on_line = |line: &str| {
+        let line = strip_escapes(line);
+        let line = line.trim();
+        if line.is_empty() {
+            return;
+        }
+        match parse_progress(line) {
+            Some((s, percent)) => {
+                if current.is_none_or(|c| s >= c) {
+                    current = Some(s);
+                    step(s, percent);
+                }
+                if line.contains("(took ") && finished.insert(line.to_string()) {
+                    log(line);
+                }
+            }
+            None if line != last => {
+                log(line);
+                last = line.to_string();
+            }
+            None => {}
+        }
+    };
+    #[cfg(unix)]
+    {
+        run_on_terminal(command, &mut on_line, timeout)
+    }
+    #[cfg(not(unix))]
+    {
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let collect: Log = {
+            let lines = lines.clone();
+            std::sync::Arc::new(move |line: &str| lines.lock().unwrap_or_else(|e| e.into_inner()).push(line.to_string()))
+        };
+        let result = run_logged_for(command, &collect, Some(timeout));
+        for line in std::mem::take(&mut *lines.lock().unwrap_or_else(|e| e.into_inner())) {
+            on_line(&line);
+        }
+        result
+    }
+}
+
+/// Runs `command` with a pseudo-terminal as its standard output and error (stdin: none), passing
+/// each line it draws (split at `\r` and `\n`, as raw text) to `on_line` as it comes, and stops
+/// it after `timeout`
+#[cfg(unix)]
+fn run_on_terminal(mut command: Command, on_line: &mut dyn FnMut(&str), timeout: Duration) -> Result<(), String> {
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    let program = Path::new(command.get_program()).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let (mut controller, mut terminal): (libc::c_int, libc::c_int) = (-1, -1);
+    // Wide enough for a whole progress bar (probe-rs fits them to the width)
+    let mut size = libc::winsize { ws_row: 24, ws_col: 160, ws_xpixel: 0, ws_ypixel: 0 };
+    // SAFETY: openpty only writes the two descriptors (owned by the files below) and reads the size
+    let opened = unsafe { libc::openpty(&mut controller, &mut terminal, std::ptr::null_mut(), std::ptr::null_mut(), &mut size) };
+    if opened != 0 {
+        return Err(format!("cannot open a terminal for {program}: {}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: both descriptors were just opened, and nothing else owns them
+    let (mut controller, terminal) = unsafe { (std::fs::File::from_raw_fd(controller), std::fs::File::from_raw_fd(terminal)) };
+    let error = terminal.try_clone().map_err(|e| format!("cannot open a terminal for {program}: {e}"))?;
+    command.stdin(Stdio::null()).stdout(Stdio::from(terminal)).stderr(Stdio::from(error));
+    let mut child = command.spawn().map_err(|e| format!("cannot run {program}: {e}"))?;
+    // Our copies of its terminal closed: the reading ends when the program does
+    drop(command);
+    let (lines, received) = std::sync::mpsc::channel::<String>();
+    let reader = std::thread::spawn(move || {
+        let mut pending = Vec::new();
+        let mut buffer = [0u8; 4096];
+        // Ok(0) or an error (EIO on Linux) once the program closed its terminal
+        while let Ok(n) = controller.read(&mut buffer) {
+            if n == 0 {
+                break;
+            }
+            for &b in &buffer[..n] {
+                if b == b'\n' || b == b'\r' {
+                    if !pending.is_empty() {
+                        let _ = lines.send(String::from_utf8_lossy(&pending).into_owned());
+                        pending.clear();
+                    }
+                } else {
+                    pending.push(b);
+                }
+            }
+        }
+        if !pending.is_empty() {
+            let _ = lines.send(String::from_utf8_lossy(&pending).into_owned());
+        }
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        while let Ok(line) = received.try_recv() {
+            on_line(&line);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("{program} did not return in {} s: stopped", timeout.as_secs()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => break Err(format!("{program} did not finish: {e}")),
+        }
+    };
+    let _ = reader.join();
+    while let Ok(line) = received.try_recv() {
+        on_line(&line);
+    }
+    let status = status?;
+    if status.success() { Ok(()) } else { Err(format!("{program} exited with {status}")) }
 }
 
 /// The bin directory of the cargo home (`$CARGO_HOME/bin`, else `~/.cargo/bin`)
@@ -108,6 +280,54 @@ fn explain(error: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_progress_bars() {
+        let bar = "      Erasing \u{2819}  45% [#########-----------]  12.00 KiB @  30.00 KiB/s (ETA 1s)";
+        assert_eq!(parse_progress(bar), Some((ProbeStep::Erasing, Some(45))));
+        assert_eq!(parse_progress("  Programming 2 \u{2801}   7% [#-------] 1 KiB @ 2 KiB/s (ETA 3s)"), Some((ProbeStep::Programming, Some(7))));
+        assert_eq!(parse_progress("Reading flash \u{2714} 100% [####################] 4 KiB @ 9 KiB/s (took 0s)"), Some((ProbeStep::Reading, Some(100))));
+        // Before its length is known: the step alone
+        assert_eq!(parse_progress("    Verifying \u{2801}"), Some((ProbeStep::Verifying, None)));
+        assert_eq!(parse_progress("     Finished in 2.31s"), None);
+        assert_eq!(parse_progress("Erasingly"), None);
+        // As the terminal receives them: colors and line clears around
+        let drawn = "\u{1b}[2K\u{1b}[1A\u{1b}[32;1m  Programming\u{1b}[0m \u{2802}  60% [##]";
+        assert_eq!(parse_progress(&strip_escapes(drawn)), Some((ProbeStep::Programming, Some(60))));
+    }
+
+    /// The program runs on a terminal (probe-rs draws its bars there): its bars are followed as
+    /// they come, the log keeps the last state of each one and the other lines
+    #[cfg(unix)]
+    #[test]
+    fn follows_a_program_on_a_terminal() {
+        let script = r#"[ -t 2 ] && echo "on a terminal" >&2
+printf '\033[2K      Erasing \342\240\201  10%% [##--] 1 KiB @ 2 KiB/s (ETA 1s)\r' >&2
+printf '\033[2K      Erasing \342\234\224 100%% [####] 4 KiB @ 2 KiB/s (took 1s)\n' >&2
+printf '\033[2K  Programming \342\240\201  50%% [##--] 2 KiB @ 2 KiB/s (ETA 1s)\r' >&2
+printf '\033[1A\033[2K      Erasing \342\234\224 100%% [####] 4 KiB @ 2 KiB/s (took 1s)\n' >&2
+printf '\033[2K  Programming \342\240\201  80%% [###-] 3 KiB @ 2 KiB/s (ETA 1s)\r' >&2
+printf '     \033[32;1mFinished\033[0m in 2.00s\n' >&2"#;
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log: Log = {
+            let lines = lines.clone();
+            std::sync::Arc::new(move |line: &str| lines.lock().unwrap().push(line.to_string()))
+        };
+        let steps = std::sync::Mutex::new(Vec::new());
+        run_with_progress(command, &log, &|s, p| steps.lock().unwrap().push((s, p)), Duration::from_secs(10)).unwrap();
+        let lines = lines.lock().unwrap().clone();
+        assert_eq!(
+            lines,
+            ["on a terminal", "Erasing \u{2714} 100% [####] 4 KiB @ 2 KiB/s (took 1s)", "Finished in 2.00s"],
+            "{lines:?}"
+        );
+        assert_eq!(
+            *steps.lock().unwrap(),
+            [(ProbeStep::Erasing, Some(10)), (ProbeStep::Erasing, Some(100)), (ProbeStep::Programming, Some(50)), (ProbeStep::Programming, Some(80))]
+        );
+    }
 
     #[test]
     fn explains_a_missing_probe() {

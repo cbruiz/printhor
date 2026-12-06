@@ -317,6 +317,24 @@ impl TrinamicController {
             }
         }
 
+        // The E drivers of the other extruders (`NUM_EXTRUDERS` > 1): as the first one
+        #[cfg(all(feature = "with-e-axis", multi_extruder))]
+        {
+            let address = self.uart.get_tmc_address(CoordSel::E).map_err(|_| TrinamicError::BadSettings)?;
+            let micro_steps = micro_steps_setting.get_coord(CoordSel::E).ok_or(TrinamicError::BadSettings)?;
+            for index in 1..hwa::NUM_EXTRUDERS as u8 {
+                let configured = self.uart.select_extruder_driver(index).is_ok()
+                    && Self::init_channel(&mut self.uart, CoordSel::E, address, micro_steps, currents.get_coord(CoordSel::E))
+                        .await
+                        .is_ok();
+                if !configured {
+                    hwa::debug!("[TrinamicController] The E driver of the extruder {} not configured", index);
+                    failed.set(CoordSel::E, true);
+                }
+            }
+            let _ = self.uart.select_extruder_driver(0);
+        }
+
         for (k, axis) in TMC_AXES.iter().enumerate().take(self.applied.len()) {
             if !failed.contains(*axis) {
                 self.applied[k] = CurrentScale::of_ma(currents.get_coord(*axis));
@@ -392,7 +410,20 @@ impl TrinamicController {
                     None => Sequence::Current,
                 },
             };
-            let result = Self::write_registers(&mut self.uart, address, &writes).await;
+            #[allow(unused_mut)]
+            let mut result = Self::write_registers(&mut self.uart, address, &writes).await;
+            // The E drivers of the other extruders: the same current (`NUM_EXTRUDERS` > 1)
+            #[cfg(all(feature = "with-e-axis", multi_extruder))]
+            if axis == CoordSel::E && result.is_ok() {
+                for index in 1..hwa::NUM_EXTRUDERS as u8 {
+                    let selected = self.uart.select_extruder_driver(index).is_ok()
+                        && self.uart.select_stepper_of_axis(axis).is_ok();
+                    if !selected || Self::write_registers(&mut self.uart, address, &writes).await.is_err() {
+                        result = Err(TrinamicError::Timeout);
+                    }
+                }
+                let _ = self.uart.select_extruder_driver(0);
+            }
             hwa::debug!(
                 "[TrinamicController] {:?}: run current {:?} mA RMS (IRUN {}, IHOLD {}, vsense {}): {}",
                 axis,

@@ -10,6 +10,7 @@
 //! - [layout]: the parameter panels of the UI and the order of their inputs
 //! - [validate]: checks before building (features, values, motion timing)
 //! - [verify]: the guided tests and calibrations against a running printhor
+//! - [mcu]: the MCU bench (motion metrics and micro-benchmarks) against the limits of the machine
 //! - [settings]: the runtime settings script (G-code + `M500`)
 //! - [image]: ELF → BIN / UF2, size report
 //! - [import]: the configuration of another firmware (Klipper's `printer.cfg`, Marlin's
@@ -35,7 +36,9 @@ pub mod image;
 pub mod import;
 pub mod layout;
 pub mod machine;
+pub mod mcu;
 pub mod prebuilt;
+pub mod print_tests;
 pub mod settings;
 pub mod spec;
 pub mod validate;

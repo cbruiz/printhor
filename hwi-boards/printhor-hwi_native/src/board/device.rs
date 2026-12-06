@@ -106,10 +106,47 @@ pub struct StepActuator {
     pub y_dir_pin: board::mocked_peripherals::MockedIOPin,
     pub z_dir_pin: board::mocked_peripherals::MockedIOPin,
     pub e_dir_pin: board::mocked_peripherals::MockedIOPin,
+
+    /// The E motors of the extra extruders (`NUM_EXTRUDERS` > 1). The step pin of the selected
+    /// extruder is the one in `e_step_pin`: [hwa::traits::StepActuatorTrait::select_extruder]
+    /// swaps them, so the step pulses are not slower
+    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+    pub extra_e_step_pins: [board::mocked_peripherals::MockedIOPin; hwa::NUM_EXTRUDERS - 1],
+    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+    pub extra_e_dir_pins: [board::mocked_peripherals::MockedIOPin; hwa::NUM_EXTRUDERS - 1],
+    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+    pub extra_e_enable_pins: [board::mocked_peripherals::MockedIOPin; hwa::NUM_EXTRUDERS - 1],
+    /// The extruder whose step pin is in `e_step_pin`
+    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+    pub active_extruder: u8,
+}
+
+#[cfg(feature = "with-motion")]
+impl StepActuator {
+    /// A step of the selected E motor in the simulation (with more than one extruder)
+    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+    fn count_extruder_step(&self) {
+        simulation::step_extruder(self.active_extruder, self.e_dir_pin.is_high());
+    }
 }
 
 #[cfg(feature = "with-motion")]
 impl hwa::traits::StepActuatorTrait for StepActuator {
+    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+    fn select_extruder(&mut self, index: u8) {
+        if index == self.active_extruder || index as usize >= hwa::NUM_EXTRUDERS {
+            return;
+        }
+        // The step pin of the first extruder back in its place, then the one selected in E's
+        if let Some(pin) = (self.active_extruder as usize).checked_sub(1).and_then(|i| self.extra_e_step_pins.get_mut(i)) {
+            core::mem::swap(&mut self.e_step_pin, pin);
+        }
+        if let Some(pin) = (index as usize).checked_sub(1).and_then(|i| self.extra_e_step_pins.get_mut(i)) {
+            core::mem::swap(&mut self.e_step_pin, pin);
+        }
+        self.active_extruder = index;
+    }
+
     fn set_enabled(&mut self, _channels: hwa::CoordSel, _enabled: bool) {
         #[cfg(feature = "with-x-axis")]
         if _channels.contains(hwa::CoordSel::X) {
@@ -145,6 +182,14 @@ impl hwa::traits::StepActuatorTrait for StepActuator {
             }
             else {
                 self.e_enable_pin.set_high();
+            }
+            // Every E motor (the selected one is already enabled)
+            #[cfg(all(feature = "with-e-axis", multi_extruder))]
+            for pin in self.extra_e_enable_pins.iter_mut() {
+                match _enabled {
+                    true => pin.set_low(),
+                    false => pin.set_high(),
+                }
             }
         }
     }
@@ -188,6 +233,14 @@ impl hwa::traits::StepActuatorTrait for StepActuator {
             else {
                 self.e_dir_pin.set_low();
             }
+            // Every E motor (the selected one already points the right way)
+            #[cfg(all(feature = "with-e-axis", multi_extruder))]
+            for pin in self.extra_e_dir_pins.iter_mut() {
+                match _channels.contains(hwa::CoordSel::E) {
+                    true => pin.set_high(),
+                    false => pin.set_low(),
+                }
+            }
         }
     }
 
@@ -214,6 +267,8 @@ impl hwa::traits::StepActuatorTrait for StepActuator {
         #[cfg(feature = "with-e-axis")]
         if _channels.contains(hwa::CoordSel::E) {
             self.e_step_pin.toggle();
+            #[cfg(all(feature = "with-e-axis", multi_extruder))]
+            self.count_extruder_step();
         }
     }
 
@@ -246,6 +301,10 @@ impl hwa::traits::StepActuatorTrait for StepActuator {
         pulsed.apply();
         #[cfg(feature = "with-e-axis")]
         if _channels.contains(hwa::CoordSel::E) {
+            #[cfg(all(feature = "with-e-axis", multi_extruder))]
+            if self.e_step_pin.is_low() {
+                self.count_extruder_step();
+            }
             self.e_step_pin.set_high();
         }
     }
@@ -315,7 +374,7 @@ cfg_if::cfg_if! {
 }
 
 cfg_if::cfg_if! {
-    if #[cfg(any(feature = "with-probe", feature = "with-hot-end",feature = "with-hot-bed",
+    if #[cfg(any(feature = "with-probe", feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber",
         feature = "with-laser-or-spindle", feature = "with-fan-layer", feature = "with-fan-extra-1",
         feature = "with-coolant"))] {
 
@@ -326,7 +385,7 @@ cfg_if::cfg_if! {
 }
 
 cfg_if::cfg_if! {
-    if #[cfg(any(feature = "with-hot-end",feature = "with-hot-bed"))] {
+    if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
 
         pub type Adc1 = board::mocked_peripherals::MockedAdc<u8>;
         //pub type Adc2 = board::mocked_peripherals::MockedAdc<u8>;
@@ -356,6 +415,13 @@ cfg_if::cfg_if! {
         pub type HotBedPwm = Pwm1;
         pub type HotBedPwmChannel = <HotBedPwm as hwa::traits::Pwm>::Channel;
 
+    }
+}
+cfg_if::cfg_if! {
+    if #[cfg(feature = "with-chamber")] {
+        pub type ChamberAdcPin = board::mocked_peripherals::MockedIOPin;
+        pub type ChamberPwm = Pwm1;
+        pub type ChamberPwmChannel = <ChamberPwm as hwa::traits::Pwm>::Channel;
     }
 }
 

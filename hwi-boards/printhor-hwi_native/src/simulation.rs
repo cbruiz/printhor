@@ -45,14 +45,38 @@ pub const DEFAULT_HEAD_POSITION_STEPS: [i64; NUM_AXES] = [100; NUM_AXES];
 pub enum Heater {
     HotEnd = 0,
     HotBed = 1,
+    /// The air of a heated enclosure (`with-chamber`)
+    Chamber = 2,
+    /// The hot-ends of the extra extruders (`NUM_EXTRUDERS` > 1): the second, third and fourth
+    HotEnd1 = 3,
+    HotEnd2 = 4,
+    HotEnd3 = 5,
 }
 
-const NUM_HEATERS: usize = 2;
+impl Heater {
+    const ALL: [Heater; NUM_HEATERS] =
+        [Heater::HotEnd, Heater::HotBed, Heater::Chamber, Heater::HotEnd1, Heater::HotEnd2, Heater::HotEnd3];
+
+    /// The hot-end of the extruder `index` (0 to [MAX_EXTRUDERS] - 1)
+    pub const fn hot_end(index: usize) -> Heater {
+        match index {
+            0 => Heater::HotEnd,
+            1 => Heater::HotEnd1,
+            2 => Heater::HotEnd2,
+            _ => Heater::HotEnd3,
+        }
+    }
+}
+
+const NUM_HEATERS: usize = 6;
+
+/// The extruders the simulator drives (`NUM_EXTRUDERS` at most): an E motor and a hot-end each
+pub const MAX_EXTRUDERS: usize = 4;
 
 /// The PWM channel that powers each heater (see the board setup)
-pub(crate) const HEATER_PWM_CHANNEL: [u8; NUM_HEATERS] = [1, 2];
+pub(crate) const HEATER_PWM_CHANNEL: [u8; NUM_HEATERS] = [1, 2, 7, 8, 9, 10];
 /// The ADC pin that samples the thermistor of each heater (see the board setup)
-pub(crate) const HEATER_ADC_PIN: [u8; NUM_HEATERS] = [23, 24];
+pub(crate) const HEATER_ADC_PIN: [u8; NUM_HEATERS] = [23, 24, 25, 26, 27, 28];
 
 /// The thermal behavior of a heater, as a first order model:
 ///
@@ -99,6 +123,17 @@ impl ThermalProfile {
         heating_rate_c_per_s: 3.0,
         cooling_coefficient: 0.02,
         sensor_lag_s: 0.0,
+    };
+
+    /// A heated chamber: a big volume of air, slow (at full power it would settle at 75ºC, with a
+    /// time constant of almost 3 minutes: about a minute from 25ºC to 40ºC), and its thermistor
+    /// in the air, away from the heater (a lag of 20 s)
+    pub const CHAMBER: Self = Self {
+        ambient_c: 25.0,
+        initial_c: 25.0,
+        heating_rate_c_per_s: 0.3,
+        cooling_coefficient: 0.006,
+        sensor_lag_s: 20.0,
     };
 
     /// The temperature reached after `dt_s` seconds at constant `power`, from `temp`.
@@ -209,7 +244,14 @@ struct Machine {
     /// Thermal profile of each heater the machine starts with
     profiles: [ThermalProfile; NUM_HEATERS],
     heaters: [HeaterState; NUM_HEATERS],
+    /// The filament pushed by each E motor (steps, signed): only with more than one extruder
+    extruders: [i64; MAX_EXTRUDERS],
+    /// The surface of the bed (see [configure_bed]); `None`: flat, at Z 0
+    bed: Option<BedSurface>,
 }
+
+/// The height of the bed (Z steps) under the head at X, Y (steps from the end-stops)
+pub type BedSurface = fn(i64, i64) -> i64;
 
 impl Machine {
     const fn new() -> Self {
@@ -218,17 +260,31 @@ impl Machine {
             travel: None,
             motors: head_to_motors(DEFAULT_HEAD_POSITION_STEPS),
             forward: [true; NUM_AXES],
-            profiles: [ThermalProfile::HOT_END, ThermalProfile::HOT_BED],
+            profiles: [
+                ThermalProfile::HOT_END,
+                ThermalProfile::HOT_BED,
+                ThermalProfile::CHAMBER,
+                ThermalProfile::HOT_END,
+                ThermalProfile::HOT_END,
+                ThermalProfile::HOT_END,
+            ],
             heaters: [
                 HeaterState::new(ThermalProfile::HOT_END),
                 HeaterState::new(ThermalProfile::HOT_BED),
+                HeaterState::new(ThermalProfile::CHAMBER),
+                HeaterState::new(ThermalProfile::HOT_END),
+                HeaterState::new(ThermalProfile::HOT_END),
+                HeaterState::new(ThermalProfile::HOT_END),
             ],
+            extruders: [0; MAX_EXTRUDERS],
+            bed: None,
         }
     }
 
     fn reset(&mut self) {
         self.motors = head_to_motors(self.initial_head);
         self.forward = [true; NUM_AXES];
+        self.extruders = [0; MAX_EXTRUDERS];
         for (h, profile) in self.heaters.iter_mut().zip(self.profiles.iter()) {
             *h = HeaterState::new(*profile);
         }
@@ -373,13 +429,35 @@ fn end_stop_at_max(axis: Axis) -> bool {
     }
 }
 
+/// Sets the surface of the bed (a bed that is not flat, for the bed leveling): the Z end-stop (the
+/// probe) triggers where the head is at it or below, under the head (the probe offset is part of
+/// the surface). It must be at Z 0 or above (the end of the Z travel). `None`: flat, at Z 0
+pub fn configure_bed(surface: Option<BedSurface>) {
+    machine().bed = surface;
+}
+
+/// The height of the bed (Z steps) under the head at X, Y (steps): 0 on a flat bed
+pub fn bed_height(x: i64, y: i64) -> i64 {
+    machine().bed.map_or(0, |surface| surface(x, y))
+}
+
 /// Whether the end-stop of the axis is active (the head is at it)
 pub fn end_stop_active(axis: Axis) -> bool {
     let m = machine();
     let head = motors_to_head(m.motors)[axis as usize];
+    // The Z end-stop (the probe) touches the bed under the head
+    let floor = match (axis as usize, m.bed) {
+        (2, Some(surface)) => {
+            let at = motors_to_head(m.motors);
+            #[cfg(feature = "with-motion-core-xy-kinematics")]
+            let at = [at[0] / 2, at[1] / 2, at[2]];
+            surface(at[0], at[1])
+        }
+        _ => 0,
+    };
     match end_stop_at_max(axis) {
         true => head >= head_limits(&m)[axis as usize],
-        false => head <= 0,
+        false => head <= floor,
     }
 }
 
@@ -422,6 +500,21 @@ pub(crate) fn step_motors(motors: &[Axis]) {
             m.motors = next;
         }
     }
+}
+
+/// A step pulse on the E motor of the extruder `index` (`NUM_EXTRUDERS` > 1), towards extrusion
+/// when `forward`
+#[cfg(all(feature = "with-e-axis", multi_extruder))]
+pub(crate) fn step_extruder(index: u8, forward: bool) {
+    if let Some(e) = machine().extruders.get_mut(index as usize) {
+        *e += if forward { 1 } else { -1 };
+    }
+}
+
+/// The filament pushed by the E motor of the extruder `index` since the last reset (steps,
+/// signed). Counted with more than one extruder only (`NUM_EXTRUDERS` > 1)
+pub fn extruder_position(index: usize) -> i64 {
+    machine().extruders.get(index).copied().unwrap_or(0)
 }
 
 //#endregion
@@ -473,7 +566,7 @@ pub(crate) fn set_pwm_power(channel: u8, power: f32) {
 /// The heater whose thermistor is read by the ADC pin (if any) and its current temperature
 pub(crate) fn thermistor_temperature(adc_pin: u8) -> Option<(Heater, f32)> {
     let i = HEATER_ADC_PIN.iter().position(|p| *p == adc_pin)?;
-    let heater = [Heater::HotEnd, Heater::HotBed][i];
+    let heater = Heater::ALL[i];
     Some((heater, heater_temperature(heater)))
 }
 

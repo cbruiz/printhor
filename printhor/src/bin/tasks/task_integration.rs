@@ -361,8 +361,9 @@ pub async fn task_integration(
                     &processing::GCodeCmd::new(
                         0,
                         None,
-                        processing::GCodeValue::M104(processing::S {
+                        processing::GCodeValue::M104(processing::HotEndS {
                             s: hwa::make_optional_real!(1.0),
+                            ..processing::HotEndS::new()
                         }),
                     ),
                     false,
@@ -412,9 +413,9 @@ pub async fn task_integration(
                     &processing::GCodeCmd::new(
                         0,
                         None,
-                        processing::GCodeValue::M109(processing::SR {
+                        processing::GCodeValue::M109(processing::HotEndSR {
                             s: hwa::make_optional_real!(1.0),
-                            r: None,
+                            ..processing::HotEndSR::new()
                         }),
                     ),
                     false,
@@ -607,7 +608,10 @@ pub async fn task_integration(
             }
         }
 
+        // With the bed leveling it probes the bed (see T45)
+        #[cfg(not(feature = "with-mesh-leveling"))]
         hwa::info!("## {} - G29", test_name);
+        #[cfg(not(feature = "with-mesh-leveling"))]
         step_ok!(
             test_name,
             processor
@@ -1582,9 +1586,12 @@ pub async fn task_integration(
             send!("G5 I1 J1 P-1 Q1 X20 Y10 E1\n", &["cold extrusion prevented"]);
             check!(near(status.get_logical_e(), 7.0), "A cold Bézier curve advances the logical E");
         }
-        let e_before = status.get_logical_e();
-        send!("G11\n", &["cold extrusion prevented"]);
-        check!(status.get_logical_e() == e_before, "A cold G11 keeps the logical E");
+        #[cfg(feature = "with-firmware-retraction")]
+        {
+            let e_before = status.get_logical_e();
+            send!("G11\n", &["cold extrusion prevented"]);
+            check!(status.get_logical_e() == e_before, "A cold G11 keeps the logical E");
+        }
         send!("M82\n", &[]);
         send!("G92 E0\n", &[]);
 
@@ -1619,7 +1626,9 @@ pub async fn task_integration(
             "M92 X100"
         );
         cfg.update_steps_per_space_unit(&original_steps);
-        send!("M503\n", &["M92", "M203", "M201", "M204", "M301", "M207"]);
+        send!("M503\n", &["M92", "M203", "M201", "M204", "M301"]);
+        #[cfg(feature = "with-firmware-retraction")]
+        send!("M503\n", &["M207 S", "M208 S"]);
 
         // Arc: half circle from X15 Y10 to X25 Y10, center at X20 Y10
         send!("G2 X25 Y10 I5 J0 F3000\n", &[]);
@@ -1693,15 +1702,33 @@ pub async fn task_integration(
             send!("M106 P1 S0\n", &[]);
         }
 
-        // Firmware retraction
-        send!("M302 P1\n", &[]);
-        send!("M207 S2 F1800\n", &[]);
-        check!(near(cfg.get_retraction().length, 2.0), "M207 S2");
-        send!("G10\n", &[]);
-        check!(status.is_retracted(), "G10 retracts");
-        send!("G11\n", &[]);
-        check!(!status.is_retracted(), "G11 recovers");
-        send!("M302 P0\n", &[]);
+        // Firmware retraction: G11 recovers what G10 took (its length and its Z lift), whatever
+        // M207 says by then (as Marlin); a G10 while retracted does nothing
+        #[cfg(feature = "with-firmware-retraction")]
+        {
+            use hwa::controllers::step_trace;
+            let spm = cfg.get_steps_per_space_unit_as_vector();
+            let (e_spm, z_spm) = (spm.e.map_or(0.0, |v| v.to_f64()), spm.z.map_or(0.0, |v| v.to_f64()));
+            send!("M302 P1\n", &[]);
+            send!("M207 S2 F1800 Z0.4\n", &[]);
+            check!(near(cfg.get_retraction().length, 2.0), "M207 S2");
+            send!("M400\n", &[]);
+            let (e0, z0) = (step_trace::extruder().0, step_trace::current()[2]);
+            send!("G10\n", &[]);
+            send!("G10\n", &[]);
+            send!("M400\n", &[]);
+            check!(status.is_retracted(), "G10 retracts");
+            check!(((e0 - step_trace::extruder().0) as f64 - 2.0 * e_spm).abs() <= 1.0, "G10 retracts 2 mm, once");
+            check!(((step_trace::current()[2] - z0) as f64 - 0.4 * z_spm).abs() <= 1.0, "G10 lifts Z 0.4 mm");
+            send!("M207 S4 Z0\n", &[]);
+            send!("G11\n", &[]);
+            send!("M400\n", &[]);
+            check!(!status.is_retracted(), "G11 recovers");
+            check!((step_trace::extruder().0 - e0).abs() <= 1, "G11 recovers what G10 took, not M207 S4");
+            check!((step_trace::current()[2] - z0).abs() <= 1, "G11 lowers the lift of G10");
+            send!("M207 S2 F1800 Z0\n", &[]);
+            send!("M302 P0\n", &[]);
+        }
         send!("M400\n", &[]);
 
         // Emergency stop and recovery
@@ -2009,16 +2036,19 @@ pub async fn task_integration(
         // M207/M208: firmware retraction settings (F in units/min)
         #[cfg(feature = "with-e-axis")]
         {
-            check!("M207 S2.5 F1800 Z0.4\n", &["ok"]);
-            check!("M208 S0.1 F1200\n", &["ok"]);
-            let r = cfg.get_retraction();
-            ensure!(
-                close(r.length, 2.5) && close(r.feed_rate, 30.0) && close(r.z_hop, 0.4)
-                    && close(r.recover_extra, 0.1) && close(r.recover_feed_rate, 20.0),
-                "M207/M208 not applied"
-            );
-            check!("M207 S-3\n", &["ok"]);
-            ensure!(close(cfg.get_retraction().length, 3.0), "M207 negative length not made positive");
+            #[cfg(feature = "with-firmware-retraction")]
+            {
+                check!("M207 S2.5 F1800 Z0.4\n", &["ok"]);
+                check!("M208 S0.1 F1200\n", &["ok"]);
+                let r = cfg.get_retraction();
+                ensure!(
+                    close(r.length, 2.5) && close(r.feed_rate, 30.0) && close(r.z_hop, 0.4)
+                        && close(r.recover_extra, 0.1) && close(r.recover_feed_rate, 20.0),
+                    "M207/M208 not applied"
+                );
+                check!("M207 S-3\n", &["ok"]);
+                ensure!(close(cfg.get_retraction().length, 3.0), "M207 negative length not made positive");
+            }
             // M302: cold extrusion protection
             check!("M302\n", &["Cold extrudes are disabled"]);
             check!("M302 P1\n", &["ok"]);
@@ -2026,7 +2056,7 @@ pub async fn task_integration(
             check!("M302 S170 P0\n", &["ok"]);
             check!("M302\n", &["Cold extrudes are disabled", "170"]);
             check!("M302 P1\n", &["ok"]);
-            // G10/G11: firmware retract and recover
+            // G10/G11: firmware retract and recover (accepted without effect without the feature)
             check!("G10\n", &["ok"]);
             check!("G11\n", &["ok"]);
         }
@@ -3879,17 +3909,18 @@ pub async fn task_integration(
         #[cfg(feature = "with-ps-on")]
         let _ = serial_until("M80\n", "ok", wait).await;
         let _ = serial_until("M206 Z0\n", "ok", wait).await;
-        // After G28 the probe is over the safe homing point (the bed center, as Marlin's
-        // Z_SAFE_HOMING): G30 at the current XY probes there
+        // After G28 the head is parked at the minimum of the X/Y travel (Z sampled at the safe
+        // homing point, as Marlin's Z_SAFE_HOMING): G30 at the current XY probes there
         let homed = {
             let cfg = processor.motion_planner.motion_config();
-            let (p, o) = (cfg.get_post_homing_position(), cfg.get_probe_offset());
+            let (p, o) = (cfg.get_logical_travel().0, cfg.get_probe_offset());
             let at = |c: hwa::CoordSel| {
                 (p.get_coord(c).unwrap_or(math::ZERO) + o.get_coord(c).unwrap_or(math::ZERO)).to_f64()
             };
             alloc::format!("Bed X: {:.2} Y: {:.2} Z: ", at(hwa::CoordSel::X), at(hwa::CoordSel::Y))
         };
         // Sent right after G28: G30 waits for the homing
+        let _ = hwa::controllers::take_deployed_while_moving();
         printhor_hwi_native::test_hooks::serial_port_1_input(b"G28\n").await;
         let out = expect!("G30\n", "Bed X", [homed.as_str()]);
         // Z0 is the bed (the plane where the probe triggers at homing), as in Marlin: a flat bed
@@ -3937,6 +3968,12 @@ pub async fn task_integration(
         let after = expect!("M114\n", "ok", ["X:"]);
         if !z.is_some_and(|z| z.abs() < 0.05) || !z_of(&after).is_some_and(|z| (z - clearance).abs() < 0.05) {
             hwa::error!("{}: G30 from Z0.3: {:?} then {:?}", test_name, out, after);
+            finish_task(Err(test_name));
+            return;
+        }
+        // The probe is deployed once the head stands still (after the raise), never while moving
+        if hwa::controllers::take_deployed_while_moving() {
+            hwa::error!("{}: the probe was deployed while moving", test_name);
             finish_task(Err(test_name));
             return;
         }
@@ -4024,14 +4061,15 @@ pub async fn task_integration(
         expect!("G30\n", "ok", [homed.as_str()]);
 
         // M851: the probe offset is configurable and used by the positioning: the probe (not the
-        // nozzle) goes to the requested point, and the homing puts the probe over the bed center
+        // nozzle) goes to the requested point, and the homing samples Z with the probe over the
+        // bed center (then parks the nozzle)
         expect!("M851 X-10 Y5 Z-1.5\n", "ok", ["ok"]);
         expect!("M851\n", "ok", ["Probe Offset X-10.00 Y5.00 Z-1.50"]);
         expect!("G30 X50 Y60\n", "ok", ["Bed X: 50.00 Y: 60.00 Z: "]);
         expect!("G28\n", "ok", ["ok"]);
         let homed = {
             let cfg = processor.motion_planner.motion_config();
-            let (p, o) = (cfg.get_post_homing_position(), cfg.get_probe_offset());
+            let (p, o) = (cfg.get_logical_travel().0, cfg.get_probe_offset());
             let at = |c: hwa::CoordSel| {
                 (p.get_coord(c).unwrap_or(math::ZERO) + o.get_coord(c).unwrap_or(math::ZERO)).to_f64()
             };
@@ -4105,7 +4143,7 @@ pub async fn task_integration(
         expect!("M400\n", ["ok"]);
         #[cfg(feature = "motion-metrics")]
         {
-            let out = expect!("M800\n", ["echo:M800 window=", "echo:M800 isr ticks=", "echo:M800 planner n=", "ok"]);
+            let out = expect!("M800\n", ["echo:M800 timing clock=", "echo:M800 window=", "echo:M800 isr ticks=", "echo:M800 planner n=", "ok"]);
             // The two moves since the reset are accounted
             let segments = out
                 .lines()
@@ -4243,9 +4281,11 @@ pub async fn task_integration(
         send!("M80\n");
         send!("M206 X0 Y0\n");
         // The firmware reports (M114) where the head is (the head steps count from the minimum of
-        // the travel, the homing point): within a step
+        // the travel, the homing point): within a step, once the motion ended (the park after a
+        // homing is a planned move behind it)
         macro_rules! check_position {
             ($what:expr) => {{
+                send!("M400\n");
                 let (lx, ly) = match logical_xy(send!("M114\n").as_str()) {
                     Some(xy) => xy,
                     None => fail!("{}: M114 without X/Y", $what),
@@ -4277,24 +4317,38 @@ pub async fn task_integration(
         }
         check_position!("G28 from the corner");
 
-        // 2. Each axis homed alone, the other one away and then at its end-stop
+        // 2. Each axis homed alone, the other one away and then at the minimum of its travel. The
+        // position is known: the axis homed parks at the minimum of its travel afterwards (a planned
+        // move behind the homing, M400 waits for it), where its end-stop is unless it is homed
+        // towards its maximum
+        let to_max = hwa::controllers::HomingPlan::homed_to_max();
+        let at_min = |i: usize, axis: simulation::Axis, coord: hwa::CoordSel| {
+            simulation::head_position()[i].abs() <= 1 && simulation::end_stop_active(axis) != to_max.contains(coord)
+        };
+        let (at_min_x, at_min_y) = (
+            || at_min(0, simulation::Axis::X, hwa::CoordSel::X),
+            || at_min(1, simulation::Axis::Y, hwa::CoordSel::Y),
+        );
         send!("G90\n");
         send!("G1 X30 Y40 F6000\n");
         send!("M400\n");
         let before = motor_offset();
         let at_xy = simulation::head_position();
         send!("G28 X\n");
+        send!("M400\n");
         let head = simulation::head_position();
-        if !simulation::end_stop_active(simulation::Axis::X) || head[1] != at_xy[1] {
-            fail!("G28 X: the head is at {:?} (from {:?}): X at its end-stop and Y unchanged expected", head, at_xy);
+        if !at_min_x() || head[1] != at_xy[1] {
+            fail!("G28 X: the head is at {:?} (from {:?}): X at the minimum of its travel and Y unchanged expected", head, at_xy);
         }
         send!("G28 Y\n");
+        send!("M400\n");
         let head = simulation::head_position();
-        if !simulation::end_stop_active(simulation::Axis::X) || !simulation::end_stop_active(simulation::Axis::Y) {
-            fail!("G28 Y (X at its end-stop): the head is at {:?}: both at their end-stops expected", head);
+        if !at_min_x() || !at_min_y() {
+            fail!("G28 Y (X at the minimum): the head is at {:?}: both at the minimum of their travel expected", head);
         }
-        // Y again, now with X at its end-stop: the head goes back and forth along Y only
+        // Y again, now with X at the minimum: the head goes back and forth along Y only
         send!("G28 Y\n");
+        send!("M400\n");
         if simulation::head_position()[..2] != head[..2] {
             fail!("G28 Y repeated: the head moved from {:?} to {:?}", head, simulation::head_position());
         }
@@ -4740,10 +4794,11 @@ pub async fn task_integration(
     // Separator
     hwa::info!("##");
 
-    // T35: selective homing (Marlin's, with Z_SAFE_HOMING): `G28 X Y` homes X and Y and leaves
-    // them at their end-stops (not at the safe homing point of the probe), raising Z first (up to
-    // the homing height above the bed when Z is known, never lower); `G28 Z` needs X and Y known
-    // and ends as the full homing; with the three axes it is the full homing
+    // T35: selective homing (Marlin's, with Z_SAFE_HOMING): `G28 X Y` homes X and Y and parks
+    // them at the minimum of their travel (not at the safe homing point of the probe), raising Z
+    // first (up to the homing height above the bed when Z is known, never lower); `G28 Z` needs X
+    // and Y known, samples Z at the safe homing point and ends as the full homing (X and Y parked);
+    // with the three axes it is the full homing
     #[cfg(all(
         test,
         feature = "native",
@@ -4784,15 +4839,44 @@ pub async fn task_integration(
             }};
         }
         let near = |a: f64, b: Option<Real>| b.is_some_and(|b| (a - b.to_f64()).abs() < 1e-2);
+        // The planned logical position (X, Y): a park is planned as soon as G28 is answered
+        macro_rules! planned {
+            () => {{
+                let p = processor.motion_planner.motion_status().get_last_planned_position().world_pos;
+                let c = |v: Option<Real>| v.unwrap_or(math::ZERO).to_f64();
+                (c(p.x), c(p.y))
+            }};
+        }
+        // A homing: answered when it ends, the park (a planned move queued behind it) is checked
+        // as planned then, and the position read once it ended (M400)
+        macro_rules! homing {
+            ($line:expr, $what:expr, $park:expr) => {{
+                answered!($line, $what);
+                let (px, py) = planned!();
+                if let Some((x, y)) = $park {
+                    if !near(px, x) || !near(py, y) {
+                        fail!("the park was not planned behind the homing", ($line, (px, py)));
+                    }
+                }
+                answered!("M400\n", "M400 failed");
+            }};
+        }
         #[cfg(feature = "with-ps-on")]
         let _ = serial_until("M80\n", "ok", wait).await;
         let _ = serial_until("M206 X0 Y0 Z0\n", "ok", wait).await;
         let cfg = processor.motion_planner.motion_config().clone();
         let home = cfg.get_logical_homing_point();
-        // Where the X/Y end-stops are (the minimum of the axes, or their maximum when homed
-        // towards it)
-        let endstop = cfg.logical_from_native(&cfg.get_native_endstop_position());
-        let post = cfg.get_post_homing_position();
+        // Where the homing parks X and Y: the minimum of their travel (the homing point), also
+        // when homed towards their maximum
+        let park = home;
+        let parked = Some((park.x, park.y));
+        // Where the X/Y homed are left by the homing itself: their end-stops (the end of the
+        // travel for those homed towards their maximum)
+        let endstops = cfg.logical_from_native(&cfg.get_native_endstop_position());
+        // After the full homing: X and Y parked, Z the clearance above the bed (as at the safe
+        // homing point, where it was sampled)
+        let post = cfg.get_safe_homing_point();
+        let post = post.with_coord(hwa::CoordSel::X, park.x).with_coord(hwa::CoordSel::Y, park.y);
         let raise = hwa::drivers::motion_driver::homing_z_raise();
         // The position is unknown (as after power on)
         processor.motion_planner.motion_status().invalidate_position();
@@ -4801,15 +4885,15 @@ pub async fn task_integration(
         if !out.contains("Home XY first") || !out.contains("rror") {
             fail!("G28 Z was accepted with X and Y unknown", out);
         }
-        // X and Y: homed and left at their end-stops. Z is still unknown: no moves
-        answered!("G28 X Y\n", "G28 X Y failed");
+        // X and Y: homed and left at their end-stops. Z is still unknown: no park, no moves
+        homing!("G28 X Y\n", "G28 X Y failed", None::<(Option<Real>, Option<Real>)>);
         let head = printhor_hwi_native::simulation::head_position();
         let at_endstops = {
             use printhor_hwi_native::simulation::{Axis, end_stop_active};
             end_stop_active(Axis::X) && end_stop_active(Axis::Y)
         };
         let (x, y, _) = position!();
-        if !at_endstops || !near(x, endstop.x) || !near(y, endstop.y) {
+        if !at_endstops || !near(x, endstops.x) || !near(y, endstops.y) {
             fail!("G28 X Y did not leave X and Y at their end-stops", (head, x, y));
         }
         if processor.motion_planner.motion_status().get_last_planned_position().is_set {
@@ -4820,8 +4904,9 @@ pub async fn task_integration(
         if !out.contains("HomingRequired") {
             fail!("a move was accepted with Z unknown", out);
         }
-        // Z: at the safe homing point (the probe over the bed center), as the full homing
-        answered!("G28 Z\n", "G28 Z failed");
+        // Z: sampled at the safe homing point (the probe over the bed center), then X and Y
+        // parked, as the full homing
+        homing!("G28 Z\n", "G28 Z failed", parked);
         let (x, y, z) = position!();
         if !near(x, post.x) || !near(y, post.y) || !near(z, post.z) {
             fail!("G28 Z did not end as the full homing", ((x, y, z), post));
@@ -4829,25 +4914,25 @@ pub async fn task_integration(
         if !processor.motion_planner.motion_status().is_homed() {
             fail!("not homed after G28 X Y and G28 Z", position!());
         }
-        // Homed and low: Z up to the homing height above the bed, X and Y to their end-stops
+        // Homed and low: Z up to the homing height above the bed, X and Y homed and parked
         answered!("G1 X40 Y40 Z0.5 F3000\n", "G1 failed");
-        answered!("G28 X Y\n", "G28 X Y failed");
+        homing!("G28 X Y\n", "G28 X Y failed", parked);
         let (x, y, z) = position!();
         let bed = home.z.unwrap_or(math::ZERO);
-        if !near(x, endstop.x) || !near(y, endstop.y) || !near(z, Some(bed + raise)) {
+        if !near(x, park.x) || !near(y, park.y) || !near(z, Some(bed + raise)) {
             fail!("G28 X Y (homed) did not raise Z to the homing height", (x, y, z));
         }
         // Never lowered
         answered!("G1 Z50 F600\n", "G1 failed");
-        answered!("G28 X\n", "G28 X failed");
+        homing!("G28 X\n", "G28 X failed", parked);
         let (x, y, z) = position!();
-        if !near(x, endstop.x) || !near(y, endstop.y) || !near(z, Some(bed + Real::from_f32(50.0))) {
+        if !near(x, park.x) || !near(y, park.y) || !near(z, Some(bed + Real::from_f32(50.0))) {
             fail!("G28 X moved Z down (or Y)", (x, y, z));
         }
         // Still homed: moves are allowed
         answered!("G1 X20 Y20 F3000\n", "G1 after a selective homing failed");
         // The three axes: the full homing
-        answered!("G28 X Y Z\n", "G28 X Y Z failed");
+        homing!("G28 X Y Z\n", "G28 X Y Z failed", parked);
         let (x, y, z) = position!();
         if !near(x, post.x) || !near(y, post.y) || !near(z, post.z) {
             fail!("G28 X Y Z did not end as the full homing", ((x, y, z), post));
@@ -5105,7 +5190,16 @@ pub async fn task_integration(
         // Out of range (Marlin's 0 to 10) or another extruder: nothing changes
         check!("M900 K11\n", &["?K value out of range (0-10)."]);
         check!("M900 K-0.1\n", &["?K value out of range (0-10)."]);
+        #[cfg(not(multi_extruder))]
         check!("M900 T1 K0.2\n", &["?T value out of range."]);
+        // With more extruders, they share the factor: any of them sets it (the simulator drives
+        // four at most: T9 is not one)
+        #[cfg(multi_extruder)]
+        {
+            check!("M900 T9 K0.2\n", &["?T value out of range."]);
+            check!("M900 T1 K0.07\n", &["ok"]);
+            ensure!(k_is(0.07), "M900 T1 K0.07", cfg.get_pressure_advance());
+        }
         check!("M900 T0 K0.06\n", &["ok"]);
         ensure!(k_is(0.06), "M900 T0 K0.06", cfg.get_pressure_advance());
         check!("M503\n", &["Linear Advance:", "M900 K0.06"]);
@@ -5180,7 +5274,10 @@ pub async fn task_integration(
         check!("M900\n", &["echo:Advance K=0.07"]);
         check!("M572 D0 S0.08\n", &["ok"]);
         ensure!(k_is(0.08), "M572 D0 S0.08", cfg.get_pressure_advance());
+        #[cfg(not(multi_extruder))]
         check!("M572 D1 S0.2\n", &["?D value out of range."]);
+        #[cfg(multi_extruder)]
+        check!("M572 D9 S0.2\n", &["?D value out of range."]);
         check!("M572 S11\n", &["?S value out of range (0-10)."]);
         ensure!(k_is(0.08), "an M572 out of range changed K", cfg.get_pressure_advance());
         check!("M900 K0\n", &["ok"]);
@@ -5487,7 +5584,7 @@ pub async fn task_integration(
     // Commands answered through the host serial port that no other scenario sends: the probe
     // servo (M280: set, report, wrong index or angle), the probe deploy and stow (M401/M402), the
     // MCU micro-benchmarks without the mcu-bench feature (M801), the S-curve jerk (M800 J), the
-    // firmware retraction of a machine without extruder (G10/G11: nothing to do), the GRBL build
+    // G10/G11 of a machine without the firmware retraction (nothing to do), the GRBL build
     // info ($I) and a bed heating without power (M190 after M81)
     #[cfg(all(test, feature = "native", feature = "with-serial-port-1", feature = "with-motion"))]
     {
@@ -5582,7 +5679,7 @@ pub async fn task_integration(
             cfg.set_max_jerk(jerk_before);
             cfg.set_corner_speed_change(corner_before);
         }
-        #[cfg(not(feature = "with-e-axis"))]
+        #[cfg(not(feature = "with-firmware-retraction"))]
         {
             check!("G10\n", &["ok"]);
             check!("G11\n", &["ok"]);
@@ -5937,6 +6034,461 @@ pub async fn task_integration(
         ensure!(logical_xy(&m114).is_some_and(|(x, y)| (x - 30.0).abs() < 1e-3 && (y - 30.0).abs() < 1e-3), "M114 at the reference", m114);
         #[cfg(feature = "with-hot-end")]
         run!("M302 P0\n");
+        end_test(test_name);
+    }
+
+    // Separator
+    hwa::info!("##");
+
+    // T45: bed mesh leveling. A tilted bed in the simulator (the probe, the Z end-stop, touches it
+    // under the head): G29 measures it, the moves follow it with the motors while the logical Z
+    // stays (M114), the fade height, M420 S0, G30 with the mesh applied (the bed, not what is left),
+    // and the persistence of the mesh (M500, M502, M501)
+    #[cfg(all(
+        test,
+        feature = "native",
+        feature = "with-serial-port-1",
+        feature = "with-mesh-leveling",
+        feature = "with-x-axis",
+        feature = "with-y-axis",
+        feature = "with-z-axis"
+    ))]
+    {
+        let test_name = "T45 [Bed mesh leveling (G29, M420)]";
+        begin_test(test_name);
+        use embassy_time::Duration;
+        use hwa::controllers::motion_control::bed_mesh::{POINTS_X, POINTS_Y};
+        use printhor_hwi_native::simulation;
+        let wait = Duration::from_secs(120);
+        macro_rules! expect {
+            ($line:expr, $needle:expr, $must:expr) => {{
+                expect_err_if($line, &$must);
+                let out = serial_until($line, $needle, wait).await;
+                if !$must.iter().all(|m: &&str| out.contains(m)) {
+                    hwa::error!("{}: {:?} answered: {:?}", test_name, $line, out);
+                    simulation::configure_bed(None);
+                    finish_task(Err(test_name));
+                    return;
+                }
+                out
+            }};
+        }
+        macro_rules! ensure {
+            ($cond:expr, $what:expr, $out:expr) => {
+                if !$cond {
+                    hwa::error!("{}: {}: {:?}", test_name, $what, $out);
+                    simulation::configure_bed(None);
+                    finish_task(Err(test_name));
+                    return;
+                }
+            };
+        }
+        fn word(out: &str, key: &str) -> Option<f64> {
+            out.split_whitespace().find_map(|w| w.strip_prefix(key)).and_then(|v| v.parse::<f64>().ok())
+        }
+        // 0.5 mm up along the X travel (220 mm, 80 steps/mm), 0.25 mm along Y, 0.1 mm above the
+        // end of the Z travel (400 steps/mm)
+        fn tilted(x: i64, y: i64) -> i64 {
+            40 + x * 200 / 17_600 + y * 100 / 17_600
+        }
+        let spm = processor.motion_planner.motion_config().get_steps_per_space_unit_as_vector();
+        let z_spm = spm.z.map_or(400.0, |v| v.to_f64());
+        simulation::configure_bed(Some(tilted));
+        #[cfg(feature = "with-ps-on")]
+        let _ = serial_until("M80\n", "ok", wait).await;
+        // No mesh, whatever the EEPROM had (and the probe at the nozzle)
+        expect!("M502\n", "ok", ["ok"]);
+        expect!("M851 X0 Y0 Z0\n", "ok", ["ok"]);
+        expect!("M206 Z0\n", "ok", ["ok"]);
+        expect!("G28\n", "ok", ["ok"]);
+        // The head parked after the homing: where the steps of a logical X, Y are
+        let out = expect!("M114\n", "ok", ["X:"]);
+        let head = simulation::head_position();
+        let (Some(x0), Some(y0)) = (word(&out, "X:"), word(&out, "Y:")) else {
+            ensure!(false, "M114 after G28", out);
+            return;
+        };
+        let steps = |x: f64, y: f64| -> (i64, i64) {
+            (
+                head[0] + ((x - x0) * spm.x.map_or(80.0, |v| v.to_f64())).round() as i64,
+                head[1] + ((y - y0) * spm.y.map_or(80.0, |v| v.to_f64())).round() as i64,
+            )
+        };
+        // The height of the bed (mm) above the plane the homing found, at a logical X, Y
+        let bed_mm = |x: f64, y: f64| -> f64 {
+            let (sx, sy) = steps(x, y);
+            (simulation::bed_height(sx, sy) - simulation::bed_height(head[0], head[1])) as f64 / z_spm
+        };
+        expect_err("M420 S1 without a mesh");
+        expect!("M420 S1\n", "Fade Height", ["Bed leveling needs a mesh", "Bed Leveling OFF"]);
+        // G29: every point probed and reported, then the mesh (applied)
+        let _ = hwa::controllers::take_deployed_while_moving();
+        let out = expect!("G29\n", "ok", ["Bilinear Leveling Grid:", "Bed Leveling ON"]);
+        ensure!(out.matches("Bed X: ").count() == POINTS_X * POINTS_Y, "a report per point", out);
+        // The probe is deployed at each point once the head stands still, never along the travel
+        ensure!(!hwa::controllers::take_deployed_while_moving(), "the probe deployed while moving", out);
+        let area = out.lines().find_map(|l| l.strip_prefix("echo:Mesh X:")).unwrap_or_default();
+        let bounds: alloc::vec::Vec<f64> = area
+            .split(|c: char| c == ' ' || c == ':' || c == 'Y')
+            .flat_map(|w| w.split(".."))
+            .filter_map(|v| v.parse::<f64>().ok())
+            .collect();
+        ensure!(bounds.len() == 4, "the probed area", out);
+        let (lo, hi) = ([bounds[0], bounds[2]], [bounds[1], bounds[3]]);
+        let rows: alloc::vec::Vec<alloc::vec::Vec<f64>> = out
+            .lines()
+            .skip_while(|l| !l.starts_with("Bilinear Leveling Grid:"))
+            .skip(2)
+            .take(POINTS_Y)
+            .map(|l| l.split_whitespace().skip(1).filter_map(|v| v.parse::<f64>().ok()).collect())
+            .collect();
+        ensure!(rows.len() == POINTS_Y && rows.iter().all(|r| r.len() == POINTS_X), "the grid", out);
+        for (j, row) in rows.iter().enumerate() {
+            for (i, z) in row.iter().enumerate() {
+                let x = lo[0] + (hi[0] - lo[0]) * i as f64 / (POINTS_X - 1) as f64;
+                let y = lo[1] + (hi[1] - lo[1]) * j as f64 / (POINTS_Y - 1) as f64;
+                ensure!((z - bed_mm(x, y)).abs() < 0.01, alloc::format!("height at X{x} Y{y}: {z} vs {}", bed_mm(x, y)), out);
+            }
+        }
+        // The moves follow the bed: the nozzle at the logical Z above it wherever it is, with the
+        // share of the correction of the fade height (`fade`, 0: none)
+        let plane = simulation::bed_height(head[0], head[1]);
+        let at_z = |z: f64, fade: f64| -> i64 {
+            let h = simulation::head_position();
+            let bed = (simulation::bed_height(h[0], h[1]) - plane) as f64;
+            let share = if fade > 0.0 { (1.0 - z / fade).max(0.0) } else { 1.0 };
+            plane + (z * z_spm + bed * share).round() as i64
+        };
+        // The default fade height (10 mm): 97% of the correction at Z0.3
+        for (x, y) in [(lo[0], lo[1]), (hi[0], lo[1] + 15.0), (lo[0] + 40.0, hi[1]), (hi[0] - 5.0, hi[1] - 5.0)] {
+            let line = alloc::format!("G1 X{x:.2} Y{y:.2} Z0.3 F6000\n");
+            expect!(line.as_str(), "ok", ["ok"]);
+            expect!("M400\n", "ok", ["ok"]);
+            let h = simulation::head_position();
+            ensure!((h[2] - at_z(0.3, 10.0)).abs() <= 3, alloc::format!("Z0.3 at X{x} Y{y}: head {:?}, expected {}", h, at_z(0.3, 10.0)), h);
+            let out = expect!("M114\n", "ok", ["X:"]);
+            ensure!(word(&out, "Z:").is_some_and(|z| (z - 0.3).abs() < 0.005), "M114 reports the logical Z", out);
+        }
+        // The fade: half the correction at half the fade height, none above it
+        expect!("M420 Z1\n", "Fade Height", ["Fade Height 1.00"]);
+        let (x, y) = (hi[0] - 5.0, hi[1] - 5.0);
+        let correction = |share: f64| (bed_mm(x, y) * share * z_spm).round() as i64;
+        expect!("G1 Z0.5 F600\n", "ok", ["ok"]);
+        expect!("M400\n", "ok", ["ok"]);
+        let h = simulation::head_position();
+        ensure!((h[2] - (plane + 200 + correction(0.5))).abs() <= 3, "half the correction at Z0.5 (fade 1)", h);
+        expect!("G1 Z1.5 F600\n", "ok", ["ok"]);
+        expect!("M400\n", "ok", ["ok"]);
+        let h = simulation::head_position();
+        ensure!((h[2] - (plane + 600)).abs() <= 3, "no correction above the fade height", h);
+        expect!("M420 Z0\n", "ok", ["Fade Height 0.00"]);
+        expect!("G1 Z0.3 F600\n", "ok", ["ok"]);
+        expect!("M400\n", "ok", ["ok"]);
+        // Not applied (M420 S0): the motors as the plane of the homing, the logical Z the same
+        expect!("M420 S0\n", "Fade Height", ["Bed Leveling OFF"]);
+        let h = simulation::head_position();
+        ensure!((h[2] - at_z(0.3, 0.0)).abs() <= 3, "M420 S0 does not move the motors", h);
+        let out = expect!("M114\n", "ok", ["X:"]);
+        ensure!(word(&out, "Z:").is_some_and(|z| (z - 0.3 - bed_mm(x, y)).abs() < 0.01), "the logical Z without the mesh", out);
+        expect!("G1 Z0.3 F600\n", "ok", ["ok"]);
+        expect!("M400\n", "ok", ["ok"]);
+        let h = simulation::head_position();
+        ensure!((h[2] - (plane + 120)).abs() <= 3, "Z0.3 over the plane of the homing without the mesh", h);
+        // Kept by M500, gone with M502, back with M501 (not applied: as stored)
+        expect!("M500\n", "ok", ["ok"]);
+        expect!("M502\n", "ok", ["ok"]);
+        expect!("M420 V\n", "Fade Height", ["No mesh", "Bed Leveling OFF"]);
+        expect!("M501\n", "ok", ["ok"]);
+        expect!("M420 V\n", "Fade Height", ["Bed Leveling OFF", "Bilinear Leveling Grid:"]);
+        expect!("M420 S1 Z10\n", "Fade Height", ["Bed Leveling ON", "Fade Height 10.00"]);
+        expect!("M503\n", "ok", ["M420 S1 Z10.0"]);
+        // G30 with the mesh applied reports the bed, not what is left after the leveling
+        let (px, py) = (lo[0] + 25.0, lo[1] + 30.0);
+        let line = alloc::format!("G30 X{px:.2} Y{py:.2}\n");
+        let out = expect!(line.as_str(), "ok", ["Bed X: "]);
+        // `Bed X: <x> Y: <y> Z: <z>`
+        let probed = out.split("Z: ").nth(1).and_then(|r| r.split_whitespace().next()).and_then(|v| v.parse::<f64>().ok());
+        ensure!(probed.is_some_and(|z| (z - bed_mm(px, py)).abs() < 0.01), "G30 over the tilted bed", out);
+        expect!("M420 V\n", "Fade Height", ["Bed Leveling ON"]);
+        expect!("M420 S0\n", "Fade Height", ["Bed Leveling OFF"]);
+        // A stop of the host (M410) while G29 runs: read at once (G29 keeps the control task), the
+        // probing ends at the point it is at, G29 fails and leaves no mesh. Sent as the first point
+        // is reported: the travel to the next one
+        {
+            use embassy_time::{Instant, Timer};
+            use printhor_hwi_native::test_hooks;
+            let deadline = Instant::now() + wait;
+            test_hooks::serial_port_1_capture_start();
+            test_hooks::serial_port_1_input(b"G29\n").await;
+            while !test_hooks::serial_port_1_captured().contains("Bed X: ") && Instant::now() < deadline {
+                Timer::after(Duration::from_millis(2)).await;
+            }
+            test_hooks::serial_port_1_input(b"M410\n").await;
+            while test_hooks::serial_port_1_captured().lines().filter(|l| l.starts_with("ok")).count() < 2
+                && Instant::now() < deadline
+            {
+                Timer::after(Duration::from_millis(5)).await;
+            }
+            Timer::after(RESPONSE_GRACE).await;
+            let out = test_hooks::serial_port_1_capture_stop();
+            ensure!(out.contains("probing aborted"), "M410 ends G29", out);
+            ensure!(out.matches("Bed X: ").count() == 1, "G29 stops at the point it is at", out);
+            ensure!(!out.contains("Bilinear Leveling Grid:"), "no mesh from a stopped G29", out);
+        }
+        expect!("M420 V\n", "Fade Height", ["No mesh", "Bed Leveling OFF"]);
+        // M410 while the probe descends (G30): the descent stops there (it does not see the request,
+        // already cleared, when its future is polled again: the count of stops), not probed, the
+        // position lost
+        {
+            use embassy_time::{Instant, Timer};
+            use printhor_hwi_native::test_hooks;
+            let deadline = Instant::now() + wait;
+            let z0 = simulation::head_position()[2];
+            test_hooks::serial_port_1_capture_start();
+            test_hooks::serial_port_1_input(b"G30\n").await;
+            // Up the deploy clearance, then down
+            let mut top = z0;
+            while Instant::now() < deadline {
+                let z = simulation::head_position()[2];
+                top = top.max(z);
+                if top > z0 + 40 && z < top - 40 {
+                    break;
+                }
+                Timer::after(Duration::from_millis(1)).await;
+            }
+            test_hooks::serial_port_1_input(b"M410\n").await;
+            let stopped_at = simulation::head_position()[2];
+            while test_hooks::serial_port_1_captured().lines().filter(|l| l.starts_with("ok")).count() < 2
+                && Instant::now() < deadline
+            {
+                Timer::after(Duration::from_millis(5)).await;
+            }
+            Timer::after(RESPONSE_GRACE).await;
+            let out = test_hooks::serial_port_1_capture_stop();
+            ensure!(top > z0 + 40, "G30 raised and descended", (z0, top));
+            ensure!(out.contains("probing aborted. Homing (G28) is required"), "M410 ends the descent of G30", out);
+            ensure!(!out.contains("Bed X: "), "not probed after the stop", out);
+            let h = simulation::head_position();
+            // 20 steps/ms in the simulator: a few ms to read the stop, far from the 10 mm (4000 steps)
+            // left to the bed
+            ensure!(h[2] >= stopped_at - 2000, alloc::format!("the descent stops: {} -> {}", stopped_at, h[2]), out);
+        }
+        expect!("G28\n", "ok", ["ok"]);
+        simulation::configure_bed(None);
+        end_test(test_name);
+    }
+
+    // Separator
+    hwa::info!("##");
+
+    // T46: the heated chamber. Its target (M141), the wait for it (M191, with the simulated thermal
+    // model), the report (M105 `C:`), its PID (M309, M503, M500/M502/M501) and its autotune id
+    #[cfg(all(test, feature = "native", feature = "with-serial-port-1", feature = "with-chamber"))]
+    {
+        let test_name = "T46 [Heated chamber (M141, M191, M309)]";
+        begin_test(test_name);
+        use embassy_time::{Duration, Instant};
+        use printhor_hwi_native::simulation::{self, Heater, ThermalProfile};
+        let wait = Duration::from_secs(60);
+        macro_rules! expect {
+            ($line:expr, $needle:expr, $must:expr) => {{
+                expect_err_if($line, &$must);
+                let out = serial_until($line, $needle, wait).await;
+                if !$must.iter().all(|m: &&str| out.contains(m)) {
+                    hwa::error!("{}: {:?} answered: {:?}", test_name, $line, out);
+                    simulation::configure_heater(Heater::Chamber, ThermalProfile::CHAMBER);
+                    finish_task(Err(test_name));
+                    return;
+                }
+                out
+            }};
+        }
+        macro_rules! ensure {
+            ($cond:expr, $what:expr, $out:expr) => {
+                if !$cond {
+                    hwa::error!("{}: {}: {:?}", test_name, $what, $out);
+                    simulation::configure_heater(Heater::Chamber, ThermalProfile::CHAMBER);
+                    finish_task(Err(test_name));
+                    return;
+                }
+            };
+        }
+        // A small chamber, so that the test is short: 25ºC to 40ºC in about 8 s at full power
+        simulation::configure_heater(
+            Heater::Chamber,
+            ThermalProfile { heating_rate_c_per_s: 2.0, cooling_coefficient: 0.02, sensor_lag_s: 0.0, ..ThermalProfile::CHAMBER },
+        );
+        #[cfg(feature = "with-ps-on")]
+        let _ = serial_until("M80\n", "ok", wait).await;
+        let out = expect!("M105\n", "ok", ["ok T:", " C:"]);
+        // The ambient temperature within the quantization of the simulated ADC, no target
+        let chamber = out
+            .split(" C:")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(|v| v.parse::<f64>().ok());
+        ensure!(
+            chamber.is_some_and(|t| (t - 25.0).abs() < 0.5) && out.contains(" /0.00 C@:0.00"),
+            "M105: the chamber at the ambient temperature, off",
+            out
+        );
+        // Above its MAXTEMP (80ºC): rejected
+        expect!("M141 S999\n", "\n", [ERR]);
+        expect!("M141 S35\n", "ok", ["ok"]);
+        ensure!(processor.chamber.lock().await.get_target_temp() == 35.0, "M141 S35 not applied", ());
+        // M191 answers once the air reached the target
+        let t0 = Instant::now();
+        expect!("M191 S40\n", "ok", ["ok"]);
+        let (elapsed, temp) = (t0.elapsed(), simulation::heater_temperature(Heater::Chamber));
+        hwa::info!("{}: M191 S40 took {} ms, at {} ºC", test_name, elapsed.as_millis(), temp);
+        ensure!(elapsed >= Duration::from_secs(2), "M191 did not wait for the chamber", elapsed.as_millis());
+        ensure!((temp - 40.0).abs() <= 2.0, "M191 answered away from the target", temp);
+        ensure!(simulation::heater_power(Heater::Chamber) > 0.0, "the chamber target is not held", ());
+        let out = expect!("M105\n", "ok", [" C:"]);
+        ensure!(out.contains(" /40.00 C@:"), "M105: the chamber target", out);
+        expect!("M141 S0\n", "ok", ["ok"]);
+        ensure!(simulation::heater_power(Heater::Chamber) == 0.0, "M141 S0 did not cut the chamber power", ());
+        // Its PID: set, reported, stored, reset and restored
+        let defaults = processor.chamber.lock().await.get_pid();
+        expect!("M309 P10 I0.5 D100\n", "ok", ["ok"]);
+        ensure!(processor.chamber.lock().await.get_pid() == (10.0, 0.5, 100.0), "M309 not applied", ());
+        expect!("M503\n", "ok", ["M309 P10.0 I0.5 D100.0"]);
+        expect!("M500\n", "ok", ["ok"]);
+        expect!("M502\n", "ok", ["ok"]);
+        ensure!(processor.chamber.lock().await.get_pid() == defaults, "M502 did not reset the chamber PID", ());
+        expect!("M501\n", "ok", ["ok"]);
+        ensure!(processor.chamber.lock().await.get_pid() == (10.0, 0.5, 100.0), "M501 did not restore the chamber PID", ());
+        expect!("M502\n", "ok", ["ok"]);
+        expect!("M500\n", "ok", ["ok"]);
+        // The autotune of the chamber is heater -2 (as Marlin), within its MAXTEMP
+        expect!("M303 E-2 S999\n", "\n", [ERR, "PID Autotune failed! Temperature too high"]);
+        simulation::configure_heater(Heater::Chamber, ThermalProfile::CHAMBER);
+        end_test(test_name);
+    }
+
+    // Separator
+    hwa::info!("##");
+
+    // T47: more than one extruder (`NUM_EXTRUDERS` > 1). `T<n>` sends the steps of E to the motor
+    // of that extruder (once the queued moves end), M104/M109 heat its hot-end (`T`, or the active
+    // one), M105 reports every hot-end, M301/M303 `E<n>` its PID and autotune, M500 stores them
+    #[cfg(all(test, feature = "native", feature = "with-serial-port-1", feature = "with-hot-end", multi_extruder))]
+    {
+        let test_name = "T47 [Extruders (T<n>, M104/M109 T, M301 E)]";
+        begin_test(test_name);
+        use embassy_time::{Duration, Instant};
+        use printhor_hwi_native::simulation::{self, Heater, ThermalProfile};
+        let wait = Duration::from_secs(60);
+        let restore = || {
+            simulation::configure_heater(Heater::HotEnd1, ThermalProfile::HOT_END);
+        };
+        macro_rules! expect {
+            ($line:expr, $needle:expr, $must:expr) => {{
+                expect_err_if($line, &$must);
+                let out = serial_until($line, $needle, wait).await;
+                if !$must.iter().all(|m: &&str| out.contains(m)) {
+                    hwa::error!("{}: {:?} answered: {:?}", test_name, $line, out);
+                    restore();
+                    finish_task(Err(test_name));
+                    return;
+                }
+                out
+            }};
+        }
+        macro_rules! ensure {
+            ($cond:expr, $what:expr, $out:expr) => {
+                if !$cond {
+                    hwa::error!("{}: {}: {:?}", test_name, $what, $out);
+                    restore();
+                    finish_task(Err(test_name));
+                    return;
+                }
+            };
+        }
+        let extra = |i: usize| &processor.extra_hot_ends[i - 1];
+        // A light hot-end, so that the test is short: 25ºC to 60ºC in about 2 s at full power
+        simulation::configure_heater(
+            Heater::HotEnd1,
+            ThermalProfile { heating_rate_c_per_s: 20.0, cooling_coefficient: 0.05, ..ThermalProfile::HOT_END },
+        );
+        #[cfg(feature = "with-ps-on")]
+        let _ = serial_until("M80\n", "ok", wait).await;
+        expect!("G28\n", "ok", ["ok"]);
+        // The steps of E go to the motor of the active extruder only
+        expect!("M302 P1\n", "ok", ["ok"]);
+        expect!("M83\n", "ok", ["ok"]);
+        let e = || [simulation::extruder_position(0), simulation::extruder_position(1)];
+        let before = e();
+        expect!("G1 E2 F600\n", "ok", ["ok"]);
+        expect!("M400\n", "ok", ["ok"]);
+        let after = e();
+        let e0_steps = after[0] - before[0];
+        ensure!(e0_steps > 0 && after[1] == before[1], "G1 E2 with T0: only the motor of the first extruder", (before, after));
+        expect!("T1\n", "ok", ["ok"]);
+        expect!("G1 E2 F600\n", "ok", ["ok"]);
+        expect!("M400\n", "ok", ["ok"]);
+        let last = e();
+        ensure!(last[0] == after[0] && last[1] - after[1] == e0_steps, "G1 E2 with T1: only the motor of the second extruder", (after, last));
+        // Back: the retraction goes to the first one again
+        expect!("T0\n", "ok", ["ok"]);
+        expect!("G1 E-1 F600\n", "ok", ["ok"]);
+        expect!("M400\n", "ok", ["ok"]);
+        let back = e();
+        ensure!(back[0] < last[0] && back[1] == last[1], "G1 E-1 with T0 again", (last, back));
+        expect!("M302 P0\n", "ok", ["ok"]);
+        // An extruder the machine does not have
+        let missing = alloc::format!("T{}\n", hwa::NUM_EXTRUDERS);
+        expect!(missing.as_str(), "\n", [ERR, "Invalid extruder"]);
+        expect!("M104 T9 S100\n", "\n", [ERR, "Invalid extruder"]);
+        // M104 T1: the hot-end of the second extruder only
+        expect!("M104 T1 S60\n", "ok", ["ok"]);
+        ensure!(extra(1).lock().await.get_target_temp() == 60.0, "M104 T1 S60 not applied", ());
+        ensure!(processor.hot_end.lock().await.get_target_temp() == 0.0, "M104 T1 changed the first hot-end", ());
+        let out = expect!("M105\n", "ok", [" T0:", " T1:", " @1:"]);
+        ensure!(out.contains(" /60.00 @1:") && out.contains(" T:") , "M105: the target of T1", out);
+        // M109 T1 waits for it
+        let t0 = Instant::now();
+        expect!("M109 T1 S60\n", "ok", ["ok"]);
+        let temp = simulation::heater_temperature(Heater::HotEnd1);
+        hwa::info!("{}: M109 T1 S60 took {} ms, at {} ºC", test_name, t0.elapsed().as_millis(), temp);
+        ensure!((temp - 60.0).abs() <= 3.0, "M109 T1 answered away from the target", temp);
+        ensure!(simulation::heater_power(Heater::HotEnd) == 0.0, "M109 T1 heated the first hot-end", ());
+        // With T1 active, M104 without T heats it; T: reports it
+        expect!("T1\n", "ok", ["ok"]);
+        expect!("M104 S50\n", "ok", ["ok"]);
+        ensure!(extra(1).lock().await.get_target_temp() == 50.0, "M104 without T: the active extruder", ());
+        let out = expect!("M105\n", "ok", [" T:"]);
+        ensure!(out.split(" T:").nth(1).is_some_and(|r| r.contains(" /50.00")), "M105 T: the active hot-end", out);
+        expect!("M104 S0\n", "ok", ["ok"]);
+        expect!("T0\n", "ok", ["ok"]);
+        ensure!(simulation::heater_power(Heater::HotEnd1) == 0.0, "M104 S0 did not cut the power of T1", ());
+        // Its PID: set, reported, stored, reset and restored
+        let defaults = extra(1).lock().await.get_pid();
+        expect!("M301 E1 P10 I0.5 D100\n", "ok", ["ok"]);
+        ensure!(extra(1).lock().await.get_pid() == (10.0, 0.5, 100.0), "M301 E1 not applied", ());
+        ensure!(processor.hot_end.lock().await.get_pid() == defaults, "M301 E1 changed the first hot-end", ());
+        expect!("M503\n", "ok", ["M301 E1 P10.0 I0.5 D100.0"]);
+        expect!("M500\n", "ok", ["ok"]);
+        expect!("M502\n", "ok", ["ok"]);
+        ensure!(extra(1).lock().await.get_pid() == defaults, "M502 did not reset the PID of T1", ());
+        expect!("M501\n", "ok", ["ok"]);
+        ensure!(extra(1).lock().await.get_pid() == (10.0, 0.5, 100.0), "M501 did not restore the PID of T1", ());
+        expect!("M502\n", "ok", ["ok"]);
+        expect!("M500\n", "ok", ["ok"]);
+        // Its autotune: heater 1, within its MAXTEMP
+        expect!("M303 E1 S999\n", "\n", [ERR, "PID Autotune failed! Temperature too high"]);
+        // The driver of each extruder takes the current of E (M907 E: by default, the VREF one)
+        #[cfg(feature = "with-trinamic")]
+        {
+            use printhor_hwi_native::test_hooks::{trinamic_extruder_run_current, trinamic_run_current};
+            expect!("M907 E430\n", "ok", ["ok"]);
+            let first = trinamic_run_current(hwa::CoordSel::E);
+            ensure!(first == Some((true, 13, 6)), "M907 E430 on the driver of T0", first);
+            ensure!(trinamic_extruder_run_current(1) == first, "M907 E430 on the driver of T1", trinamic_extruder_run_current(1));
+            expect!("M502\n", "ok", ["ok"]);
+            ensure!(trinamic_extruder_run_current(1).is_none(), "M502 on the driver of T1", trinamic_extruder_run_current(1));
+        }
+        restore();
         end_test(test_name);
     }
 

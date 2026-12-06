@@ -1,4 +1,4 @@
-//! Verify and calibrate (the last step of the studio): what the guided tests send to the running
+//! Verify and adjust (the last step of the studio): what the guided tests send to the running
 //! printhor and how its replies are read, and the calculations of the calibrations. The page
 //! (`studio-web`, `pages/verify.rs`) drives them; everything here runs and is tested natively.
 //!
@@ -6,11 +6,13 @@
 //! - one STOP sends [STOP] (`M112`) past the queue of commands: printhor stops the motion, turns
 //!   the heaters, the fans and the tool off and releases the motors; [RESUME] (`M999`) leaves the
 //!   alarm, the position must be found again (homing);
+//! - the Cancel of what runs sends [QUICK_STOP] (`M410`) the same way: the motion stops (also a
+//!   probing, G29 or G30, which printhor reads while it runs), the machine stays on;
 //! - the moves are short, slow and relative ([jog]), and the direction test runs before any
 //!   homing, from the middle of each axis (`G92`, [middle_of_travel]), so that a motor turning the
 //!   wrong way cannot crash the head into an end;
-//! - the temperatures are capped ([MAX_HOT_END], [MAX_BED]) and the heaters turned off when a test
-//!   ends.
+//! - the temperatures are capped ([MAX_HOT_END], [MAX_BED], [MAX_CHAMBER]) and the heaters turned
+//!   off when a test ends ([heaters_off]).
 
 use crate::geometry::GeometryLayout;
 
@@ -18,10 +20,16 @@ use crate::geometry::GeometryLayout;
 pub const STOP: &str = "M112";
 /// Out of the emergency stop
 pub const RESUME: &str = "M999";
+/// The quick stop of what runs (Cancel): the queued moves discarded, the ongoing one interrupted
+/// (a probing too), the heaters and the motors kept
+pub const QUICK_STOP: &str = "M410";
 /// The highest hot-end temperature a test sets (°C)
 pub const MAX_HOT_END: f64 = 260.0;
 /// The highest bed temperature a test sets (°C)
 pub const MAX_BED: f64 = 100.0;
+/// The highest chamber temperature a test sets (°C): the air of the enclosure (printhor stops at
+/// its MAXTEMP, 80 °C by default)
+pub const MAX_CHAMBER: f64 = 60.0;
 /// The feed rate of the test moves (mm/min): slow enough to stop by hand
 pub const JOG_FEED: f64 = 600.0;
 /// The feed rate of the Z test moves (mm/min)
@@ -81,28 +89,86 @@ pub struct HeaterTemp {
     pub target: f64,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Temps {
+    /// The hot-end of the active extruder (`T:`)
     pub hot_end: Option<HeaterTemp>,
     pub bed: Option<HeaterTemp>,
+    /// The chamber (`C:`, `with-chamber`)
+    pub chamber: Option<HeaterTemp>,
+    /// The hot-end of every extruder (`T0:`, `T1:`..., with more than one): empty with one
+    pub hot_ends: Vec<HeaterTemp>,
 }
 
-/// Reads `M105` (` T:25.1 /0.0 T@:0 B:24.8 /60.0 B@:127`, after `ok` or alone)
+impl Temps {
+    /// Whether it reports any heater
+    pub fn any(&self) -> bool {
+        self.hot_end.is_some() || self.bed.is_some() || self.chamber.is_some()
+    }
+}
+
+/// Reads `M105` (` T:25.1 /0.0 T@:0 B:24.8 /60.0 B@:127`, after `ok` or alone; ` T0:… /… @0:…
+/// T1:…` with more than one extruder, ` C:… /… C@:…` with the chamber). The `echo:` lines are not
+/// temperatures (`M802` has a `C:`, the temperature of its thermistor)
 pub fn parse_m105<S: AsRef<str>>(lines: &[S]) -> Temps {
     let mut out = Temps::default();
     for line in lines.iter().map(|l| l.as_ref()) {
+        if line.trim_start().starts_with("echo:") {
+            continue;
+        }
         let words: Vec<&str> = line.split_whitespace().collect();
         for (i, word) in words.iter().enumerate() {
-            let target = |j: usize| words.get(j).and_then(|w| w.strip_prefix('/')).and_then(|v| v.parse::<f64>().ok());
-            if let Some(v) = word.strip_prefix("T:").and_then(|v| v.parse::<f64>().ok()) {
-                out.hot_end = Some(HeaterTemp { current: v, target: target(i + 1).unwrap_or(0.0) });
-            }
-            if let Some(v) = word.strip_prefix("B:").and_then(|v| v.parse::<f64>().ok()) {
-                out.bed = Some(HeaterTemp { current: v, target: target(i + 1).unwrap_or(0.0) });
+            let Some((name, value)) = word.split_once(':') else { continue };
+            let Ok(current) = value.parse::<f64>() else { continue };
+            let target = words.get(i + 1).and_then(|w| w.strip_prefix('/')).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+            let heater = HeaterTemp { current, target };
+            match name {
+                "T" => out.hot_end = Some(heater),
+                "B" => out.bed = Some(heater),
+                "C" => out.chamber = Some(heater),
+                _ => {
+                    // `T<n>:` in order (`T0:` first)
+                    if let Some(n) = name.strip_prefix('T').and_then(|n| n.parse::<usize>().ok())
+                        && n == out.hot_ends.len()
+                    {
+                        out.hot_ends.push(heater);
+                    }
+                }
             }
         }
     }
     out
+}
+
+/// The commands that turn every heater of a build off: the hot-end of each extruder (`M104 T<n>
+/// S0` with more than one), the bed and the chamber
+pub fn heaters_off(hot_end: bool, extruders: usize, bed: bool, chamber: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    if hot_end {
+        match extruders {
+            0 | 1 => out.push("M104 S0".to_string()),
+            n => out.extend((0..n).map(|t| format!("M104 T{t} S0"))),
+        }
+    }
+    if bed {
+        out.push("M140 S0".to_string());
+    }
+    if chamber {
+        out.push("M141 S0".to_string());
+    }
+    out
+}
+
+/// The command that turns off the heater of an autotune (`M303 E<heater>`): the hot-end of an
+/// extruder (0..., `M104 T<n> S0` with more than one), the bed (-1) or the chamber (-2). A new
+/// target ends the autotune that runs
+pub fn heater_off(heater: i32, extruders: usize) -> String {
+    match heater {
+        -2 => "M141 S0".to_string(),
+        -1 => "M140 S0".to_string(),
+        n if extruders > 1 => format!("M104 T{n} S0"),
+        _ => "M104 S0".to_string(),
+    }
 }
 
 /// A temperature a thermistor reads at room temperature, with the heater off: below it, an open
@@ -114,7 +180,7 @@ pub fn plausible_room_temp(t: f64) -> bool {
 /// A thermistor as `M802` reports it
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Thermistor {
-    /// `T` (hot-end) or `B` (bed)
+    /// `T` (hot-end), `B` (bed) or `C` (chamber)
     pub heater: char,
     /// Measured resistance (Ohm)
     pub resistance: f64,
@@ -268,6 +334,39 @@ pub fn extrude(mm: f64, feed: f64, volumetric: bool) -> Vec<String> {
 /// have been 0), as Marlin's `M851 Z` adjustment
 pub fn probe_z_after_paper(offset_z: f64, touch_z: f64) -> f64 {
     offset_z + touch_z
+}
+
+/// The query of the probe offset of the board: `M851` without words reports it
+pub const PROBE_OFFSET_QUERY: &str = "M851";
+
+/// The tool to probe offset a board reports (X, Y, Z; `None`: not in the reply): the
+/// `echo:Probe Offset X33.00 Y-4.00 Z-4.80` of `M851` without words, or the `M851 X33.00 Y-4.00
+/// Z-4.80` of `M503`. The offset the board uses now: its EEPROM (`M500`) may hold another one than
+/// the configuration
+pub fn parse_probe_offset<S: AsRef<str>>(lines: &[S]) -> Option<[Option<f64>; 3]> {
+    lines.iter().rev().find_map(|l| {
+        let text = l.as_ref().trim();
+        let text = text.strip_prefix("echo:").unwrap_or(text).trim();
+        let rest = text.strip_prefix("Probe Offset").or_else(|| text.strip_prefix("M851"))?;
+        let mut out = [None; 3];
+        for word in rest.split(';').next().unwrap_or_default().split_whitespace() {
+            let Some(i) = word.chars().next().and_then(|c| "XYZ".find(c.to_ascii_uppercase())) else { continue };
+            if let Ok(v) = word[1..].trim_start_matches(':').parse::<f64>() {
+                out[i] = Some(v);
+            }
+        }
+        out.iter().any(Option::is_some).then_some(out)
+    })
+}
+
+/// A probing (`G30`, each point of `G29`): where the probe touched the bed (X, Y) and the height
+/// of the bed there above the bed plane of the homing (Z), from `Bed X: 110.00 Y: 110.00 Z: 0.12`
+pub fn parse_probe<S: AsRef<str>>(lines: &[S]) -> Option<[f64; 3]> {
+    lines.iter().rev().find_map(|l| {
+        let words: Vec<&str> = l.as_ref().trim().strip_prefix("Bed")?.split_whitespace().collect();
+        let value = |key: &str| words.iter().position(|w| *w == key).and_then(|i| words.get(i + 1)).and_then(|v| v.parse::<f64>().ok());
+        Some([value("X:")?, value("Y:")?, value("Z:")?])
+    })
 }
 
 /// The geometry after measuring where the true origin is: the head reports `measured` (G-code
@@ -512,6 +611,20 @@ pub fn speed_test_z_stroke(layout: &GeometryLayout) -> Option<f64> {
     (stroke >= 2.0).then_some(stroke)
 }
 
+/// The homing before the speed test (`G28` parks the head at the start of the X/Y travel), then
+/// the nozzle over the center of the travel at [SPEED_TEST_Z]: where the test starts and ends
+pub fn speed_test_home(layout: &GeometryLayout) -> Vec<String> {
+    use crate::settings::gcode_number as n;
+    let c = layout.travel_center();
+    vec![
+        "G28".to_string(),
+        "G90".to_string(),
+        format!("G1 Z{} F300", n(SPEED_TEST_Z)),
+        format!("G1 X{} Y{} F3000", n(c[0]), n(c[1])),
+        "M400".to_string(),
+    ]
+}
+
 /// The moves of the speed test, from the center of the travel at [SPEED_TEST_Z]: three squares
 /// (`half` mm each side) and their diagonals, each line at the speed of the axis it moves (`xy`,
 /// mm/s; the diagonals at the lower of both, as a print line), then, with `z` (its speed in mm/s
@@ -546,10 +659,57 @@ pub fn speed_test_moves(layout: &GeometryLayout, half: f64, xy: [f64; 2], z: Opt
     moves
 }
 
-/// The corners for the bed tramming (leveling screws), `inset` mm inside the operating area
+/// The bed mesh off (`M420 S0`): the moves before the leveling go by the bed plane of the homing
+pub const MESH_OFF: &str = "M420 S0";
+
+/// The bed mesh applied (`M420 S1`: it fails without a valid mesh)
+pub const MESH_ON: &str = "M420 S1";
+
+/// How far inside the printable area the tramming corners are (mm, see [tramming_corners])
+pub const TRAMMING_INSET: f64 = 30.0;
+
+/// The corners for the bed tramming (leveling screws), `inset` mm inside the printable area the
+/// nozzle reaches (the bed, not the travel from the end-stops)
 pub fn tramming_corners(layout: &GeometryLayout, inset: f64) -> [[f64; 2]; 4] {
-    let (lo, hi) = (layout.travel_min(), layout.travel_max());
+    let (lo, hi) = (layout.reachable_min(), layout.reachable_max());
     [[lo[0] + inset, lo[1] + inset], [hi[0] - inset, lo[1] + inset], [hi[0] - inset, hi[1] - inset], [lo[0] + inset, hi[1] - inset]]
+}
+
+/// Where the probe measures the tramming corners (`G30 X Y`: the probe goes there): the
+/// [tramming_corners], each within the reach of the probe (`probe`, the tool to probe offset X
+/// and Y: the nozzle within the travel, as printhor checks it). The points the nozzle visits while
+/// tramming, unless the probe can not get there
+pub fn probe_corners(layout: &GeometryLayout, inset: f64, probe: [f64; 2]) -> [[f64; 2]; 4] {
+    let (lo, hi) = (layout.travel_min(), layout.travel_max());
+    tramming_corners(layout, inset).map(|c| std::array::from_fn(|k| c[k].min(hi[k] + probe[k]).max(lo[k] + probe[k])))
+}
+
+/// The difference to the bed plane of the homing up to which a tramming corner is level (mm): the
+/// drag of the paper tells no less
+pub const TRAMMING_TOLERANCE: f64 = 0.05;
+
+/// A tramming corner measured by the probe (`G30`)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CornerReading {
+    /// Where the probe touched (X, Y)
+    pub at: [f64; 2],
+    /// The height of the bed there above the bed plane of the homing (the Z probe point, where the
+    /// paper test sets Z0), as `G30` reports it: below zero the nozzle stays above the paper at Z0
+    /// there (that corner of the bed is low), above zero it presses it (high)
+    pub bed: f64,
+    /// The correction of the bed mesh there (`None`: no mesh)
+    pub mesh: Option<f64>,
+}
+
+impl CornerReading {
+    /// What the nozzle finds at Z0 there: the height of the bed, less the correction of the mesh
+    /// with it applied (`with_mesh`, when there is one)
+    pub fn left(&self, with_mesh: bool) -> f64 {
+        match (with_mesh, self.mesh) {
+            (true, Some(m)) => self.bed - m,
+            _ => self.bed,
+        }
+    }
 }
 
 /// The spread (max - min) of repeated probe measurements: under 0.02 mm is a good probe
@@ -568,8 +728,122 @@ pub fn parse_probe_z<S: AsRef<str>>(lines: &[S]) -> Option<f64> {
     })
 }
 
+/// The bed mesh a board reports (`M420 V`, the end of `G29`)
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MeshReport {
+    /// Applied (`echo:Bed Leveling ON`)
+    pub enabled: bool,
+    /// The fade height (mm, 0: no fade)
+    pub fade: Option<f64>,
+    /// The probed area: [[x min, x max], [y min, y max]]
+    pub area: Option<[[f64; 2]; 2]>,
+    /// The heights (mm), the rows from the front, the points from the left. Empty: no mesh
+    pub grid: Vec<Vec<f64>>,
+}
+
+impl MeshReport {
+    /// The lowest and the highest point
+    pub fn range(&self) -> Option<(f64, f64)> {
+        let mut all = self.grid.iter().flatten().copied();
+        let first = all.next()?;
+        Some(all.fold((first, first), |(lo, hi), h| (lo.min(h), hi.max(h))))
+    }
+
+    /// The correction of the mesh at `x`, `y`, as printhor applies it: bilinear between the four
+    /// points around it, the height of the nearest edge outside the probed area. `None` without a
+    /// grid (two points at least each way) or its area
+    pub fn height(&self, x: f64, y: f64) -> Option<f64> {
+        let [[x0, x1], [y0, y1]] = self.area?;
+        let (rows, columns) = (self.grid.len(), self.grid.first()?.len());
+        if rows < 2 || columns < 2 || self.grid.iter().any(|r| r.len() != columns) {
+            return None;
+        }
+        // The cell of a coordinate and where in it (0..1)
+        let cell = |v: f64, lo: f64, hi: f64, n: usize| {
+            let last = (n - 1) as f64;
+            let u = if hi > lo { ((v - lo) / (hi - lo) * last).clamp(0.0, last) } else { 0.0 };
+            let i = (u.floor() as usize).min(n - 2);
+            (i, u - i as f64)
+        };
+        let ((i, tx), (j, ty)) = (cell(x, x0, x1, columns), cell(y, y0, y1, rows));
+        let g = &self.grid;
+        let front = g[j][i] + (g[j][i + 1] - g[j][i]) * tx;
+        let back = g[j + 1][i] + (g[j + 1][i + 1] - g[j + 1][i]) * tx;
+        Some(front + (back - front) * ty)
+    }
+
+    /// Whether `x`, `y` is within the probed area (outside it the mesh holds the height of its
+    /// edge), up to the rounding of the report
+    pub fn covers(&self, x: f64, y: f64) -> bool {
+        self.area.is_some_and(|[[x0, x1], [y0, y1]]| (x0 - 0.01..=x1 + 0.01).contains(&x) && (y0 - 0.01..=y1 + 0.01).contains(&y))
+    }
+}
+
+/// Parses the bed mesh of a report (`M420 V`): the state, the fade, the area and the grid
+pub fn parse_mesh<S: AsRef<str>>(lines: &[S]) -> MeshReport {
+    let mut out = MeshReport::default();
+    let mut in_grid = false;
+    for line in lines.iter().map(|l| l.as_ref().trim()) {
+        let text = line.strip_prefix("echo:").unwrap_or(line).trim();
+        if text == "Bed Leveling ON" {
+            out.enabled = true;
+        } else if text == "Bed Leveling OFF" {
+            out.enabled = false;
+        } else if let Some(v) = text.strip_prefix("Fade Height") {
+            out.fade = v.trim().parse().ok();
+        } else if let Some(rest) = text.strip_prefix("Mesh X:") {
+            let range = |r: &str| -> Option<[f64; 2]> {
+                let (a, b) = r.trim().split_once("..")?;
+                Some([a.trim().parse().ok()?, b.trim().parse().ok()?])
+            };
+            out.area = rest.split_once(" Y:").and_then(|(x, y)| Some([range(x)?, range(y)?]));
+        } else if text.starts_with("Bilinear Leveling Grid") {
+            in_grid = true;
+            out.grid.clear();
+        } else if in_grid {
+            let mut words = text.split_whitespace();
+            // The header (the indices of the points), then a row per line: its index, its heights
+            if words.next().and_then(|w| w.parse::<u32>().ok()).is_none() {
+                in_grid = false;
+                continue;
+            }
+            let heights: Vec<&str> = words.collect();
+            if heights.is_empty() || !heights.iter().all(|w| w.starts_with('+') || w.starts_with('-')) {
+                continue;
+            }
+            match heights.iter().map(|w| w.parse::<f64>()).collect::<Result<Vec<_>, _>>() {
+                Ok(row) => out.grid.push(row),
+                Err(_) => in_grid = false,
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_mesh_report_is_read() {
+        let report = super::parse_mesh(&[
+            "echo:Bed Leveling ON",
+            "echo:Fade Height 10.00",
+            "echo:Mesh X:10.00..210.00 Y:10.00..210.00",
+            "Bilinear Leveling Grid:",
+            "        0      1      2",
+            " 0 +0.000 +0.114 +0.227",
+            " 1 +0.057 +0.170 -0.284",
+            " 2 +0.114 +0.227 +0.341",
+            "ok",
+        ]);
+        assert!(report.enabled);
+        assert_eq!(report.fade, Some(10.0));
+        assert_eq!(report.area, Some([[10.0, 210.0], [10.0, 210.0]]));
+        assert_eq!(report.grid, vec![vec![0.0, 0.114, 0.227], vec![0.057, 0.17, -0.284], vec![0.114, 0.227, 0.341]]);
+        assert_eq!(report.range(), Some((-0.284, 0.341)));
+        let none = super::parse_mesh(&["echo:Bed Leveling OFF", "echo:Fade Height 0.00", "echo:No mesh: probe it (G29)", "ok"]);
+        assert!(!none.enabled && none.grid.is_empty() && none.range().is_none());
+    }
+
     #[test]
     fn the_extruder_tests_feed_filament_lengths_whatever_the_extrusion_mode() {
         // printhor with with-volumetric-extrusion, enabled (as it boots) or not
@@ -600,6 +874,18 @@ mod tests {
         let t = parse_m105(&["ok T:25.10 /0.00 T@:0 B:24.80 /60.00 B@:127"]);
         assert_eq!(t.hot_end, Some(HeaterTemp { current: 25.1, target: 0.0 }));
         assert_eq!(t.bed, Some(HeaterTemp { current: 24.8, target: 60.0 }));
+        assert!(t.any() && t.chamber.is_none() && t.hot_ends.is_empty());
+        // Two extruders and the chamber (printhor, without marlin-compat: the thermistor
+        // resistances too)
+        let t = parse_m105(&["ok T:200.00 /200.00 T@:80.00 TZ:1000.00 B:60.00 /60.00 B@:40.00 BZ:2000.00 T0:24.00 /0.00 @0:0.00 T1:200.00 /200.00 @1:80.00 C:35.50 /40.00 C@:255.00 CZ:50000.00"]);
+        assert_eq!(t.hot_end, Some(HeaterTemp { current: 200.0, target: 200.0 }));
+        assert_eq!(t.hot_ends, vec![HeaterTemp { current: 24.0, target: 0.0 }, HeaterTemp { current: 200.0, target: 200.0 }]);
+        assert_eq!(t.chamber, Some(HeaterTemp { current: 35.5, target: 40.0 }));
+        // M802: not temperatures
+        assert!(!parse_m105(&["echo:M802 C R:98765.43 C:24.90 R25:100000.00 beta:3950.00 pullup:4700.00"]).any());
+        assert_eq!(heaters_off(true, 1, true, false), ["M104 S0", "M140 S0"]);
+        assert_eq!(heaters_off(true, 2, false, true), ["M104 T0 S0", "M104 T1 S0", "M141 S0"]);
+        assert_eq!([heater_off(0, 1), heater_off(1, 2), heater_off(-1, 2), heater_off(-2, 1)], ["M104 S0", "M104 T1 S0", "M140 S0", "M141 S0"]);
         assert!(plausible_room_temp(22.0) && !plausible_room_temp(-14.0) && !plausible_room_temp(310.0));
     }
 
@@ -657,6 +943,63 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_probe_offset_and_the_probings() {
+        // The replies of printhor (native simulator): M851 without words, the M851 of M503, G30
+        assert_eq!(parse_probe_offset(&["echo:Probe Offset X0.00 Y0.00 Z-1.50", "ok"]), Some([Some(0.0), Some(0.0), Some(-1.5)]));
+        assert_eq!(parse_probe_offset(&["echo:; Z-Probe Offset (mm):", "echo:  M851 X33.0 Y-4.0 Z-4.8"]), Some([Some(33.0), Some(-4.0), Some(-4.8)]));
+        // Marlin: a comment after the words; a Z only
+        assert_eq!(parse_probe_offset(&["echo:  M851 X-30.00 Y-10.00 Z-1.86 ; (mm)"]), Some([Some(-30.0), Some(-10.0), Some(-1.86)]));
+        assert_eq!(parse_probe_offset(&["M851 Z-2.1"]), Some([None, None, Some(-2.1)]));
+        assert_eq!(parse_probe_offset(&["error; M851 (NotImplemented)", "ok"]), None);
+        assert_eq!(parse_probe(&["Bed X: 170.00 Y: 30.00 Z: -0.30", "ok"]), Some([170.0, 30.0, -0.3]));
+        assert_eq!(parse_probe(&["echo: G30: probing aborted", "ok"]), None);
+    }
+
+    #[test]
+    fn the_mesh_is_interpolated_as_printhor_applies_it() {
+        // A plane rising 0.1 mm per 100 mm along X and 0.2 along Y, probed on 3×3 points
+        let plane = |x: f64, y: f64| 0.001 * (x - 10.0) + 0.002 * (y - 20.0);
+        let (xs, ys) = ([10.0, 110.0, 210.0], [20.0, 110.0, 200.0]);
+        let mesh = MeshReport {
+            enabled: true,
+            fade: Some(10.0),
+            area: Some([[10.0, 210.0], [20.0, 200.0]]),
+            grid: ys.iter().map(|y| xs.iter().map(|x| plane(*x, *y)).collect()).collect(),
+        };
+        for (x, y) in [(10.0, 20.0), (210.0, 200.0), (60.0, 155.0), (171.8, 30.0)] {
+            assert!((mesh.height(x, y).unwrap() - plane(x, y)).abs() < 1e-9, "{x} {y}");
+            assert!(mesh.covers(x, y));
+        }
+        // Outside the probed area: the height of the nearest edge (printhor does not extrapolate)
+        assert!((mesh.height(0.0, 210.0).unwrap() - plane(10.0, 200.0)).abs() < 1e-9);
+        assert!(!mesh.covers(0.0, 100.0) && !mesh.covers(100.0, 205.0));
+        // A warp: bilinear within each cell
+        let bowl = MeshReport { grid: vec![vec![0.2, 0.0, 0.2], vec![0.0, -0.1, 0.0], vec![0.2, 0.0, 0.2]], ..mesh.clone() };
+        assert!((bowl.height(60.0, 20.0).unwrap() - 0.1).abs() < 1e-9);
+        assert!((bowl.height(110.0, 110.0).unwrap() - -0.1).abs() < 1e-9);
+        assert_eq!(MeshReport::default().height(0.0, 0.0), None);
+        assert_eq!(MeshReport { area: None, ..mesh }.height(0.0, 0.0), None);
+    }
+
+    #[test]
+    fn the_tramming_corners_are_probed_where_the_probe_reaches() {
+        // P3Steel: a 220 mm bed, the end-stops at X -18.2 Y -21, the probe at X +33 Y -4: the probe
+        // reaches every corner, measured where the nozzle trams
+        let p3 = GeometryLayout { world_size: [220.0, 220.0, 220.0], homing_point: [-18.2, -21.0, 0.0], world_center: [110.0, 110.0, 110.0], ..Default::default() };
+        assert_eq!(probe_corners(&p3, TRAMMING_INSET, [33.0, -4.0]), tramming_corners(&p3, TRAMMING_INSET));
+        // A probe 40 mm left of the nozzle can not get to the right corners (the nozzle would pass
+        // the end of the X travel, 235): 195 at most
+        let sapphire = GeometryLayout { world_size: [235.0, 235.0, 235.0], world_center: [117.5, 117.5, 117.5], ..Default::default() };
+        let corners = probe_corners(&sapphire, TRAMMING_INSET, [-40.0, -10.0]);
+        assert_eq!(corners, [[30.0, 30.0], [195.0, 30.0], [195.0, 205.0], [30.0, 205.0]]);
+        // What the nozzle finds at Z0: the bed, less the mesh with it applied
+        let low = CornerReading { at: [171.8, 30.0], bed: -0.3, mesh: Some(-0.28) };
+        assert_eq!(low.left(false), -0.3);
+        assert!((low.left(true) - -0.02).abs() < 1e-9 && low.left(true).abs() <= TRAMMING_TOLERANCE);
+        assert_eq!(CornerReading { mesh: None, ..low }.left(true), -0.3);
+    }
+
+    #[test]
     fn the_origin_moves_with_the_measured_corner() {
         let layout = GeometryLayout { world_size: [237.3, 241.0, 220.0], homing_point: [-17.3, -21.0, 0.0], world_center: [101.35, 99.5, 110.0], ..Default::default() };
         // The true corner is at X 2.5: the end-stop is 2.5 mm farther
@@ -677,8 +1020,11 @@ mod tests {
         assert!((m[0] - 110.0).abs() < 1e-9 && (m[2] - 125.0).abs() < 1e-9);
         assert_eq!(speed_square(&layout, 50.0)[0], [60.0, 60.0]);
         assert_eq!(tramming_corners(&layout, 30.0)[2], [190.0, 190.0]);
+        // The end-stops off the bed (left, front): the corners of the bed, within the travel
         let shifted = GeometryLayout { homing_point: [-17.3, -21.0, 0.0], ..layout };
-        assert_eq!(tramming_corners(&shifted, 30.0)[0], [12.7, 9.0]);
+        let corners = tramming_corners(&shifted, 30.0);
+        assert_eq!(corners[0], [30.0, 30.0]);
+        assert!((corners[2][0] - 172.7).abs() < 1e-9 && corners[2][1] == 169.0, "{corners:?}");
         assert!((spread(&[0.11, 0.12, 0.10]).unwrap() - 0.02).abs() < 1e-9);
         assert_eq!(parse_probe_z(&["Bed X: 110.00 Y: 110.00 Z: 0.12"]), Some(0.12));
     }
@@ -768,5 +1114,8 @@ mod tests {
         assert_eq!(m.iter().filter(|l| *l == "G1 Z10 F600").count(), 3);
         assert_eq!(m[m.len() - 2..], ["G1 X110 Y110 F3000", "M400"]);
         assert!(!speed_test_moves(&layout, 50.0, [100.0, 100.0], None).iter().any(|l| l.contains('Z') && l != "G1 Z10 F300"));
+        // The homing parks the head at a corner: the nozzle back over the center, where the test
+        // starts and ends (and where the mark goes)
+        assert_eq!(speed_test_home(&layout), ["G28", "G90", "G1 Z10 F300", "G1 X110 Y110 F3000", "M400"]);
     }
 }

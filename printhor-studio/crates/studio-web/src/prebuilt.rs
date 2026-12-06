@@ -28,6 +28,8 @@ pub struct LoadedPrebuilt {
     pub file_name: String,
     /// Its static RAM, as its build description tells it (not the builds published before)
     pub static_ram: Option<u32>,
+    /// Where its code ends, as its build description tells it (not the builds published before)
+    pub code: Option<u32>,
     /// What could not be carried over exactly
     pub notes: Vec<String>,
 }
@@ -412,7 +414,8 @@ async fn load_prebuilt(studio: Studio, base: &str, entry: PrebuiltEntry) -> Resu
     let board = catalog.board(&imported.spec.board).ok_or_else(|| t!("The catalog has no board `{id}`.", id = imported.spec.board.clone()))?;
     let bin = glue::fetch_bytes(&entry.url(base, "bin")).await?;
     let firmware = studio_core::image::Firmware::from_bin(&bin, &board.memory, info.static_ram)
-        .map_err(|e| t!("The firmware is not valid: {error}", error = e))?;
+        .map_err(|e| t!("The firmware is not valid: {error}", error = e))?
+        .with_code_size(&board.memory, info.code);
 
     let mut notes = Vec::new();
     if catalog.source.version != entry.version {
@@ -445,6 +448,7 @@ async fn load_prebuilt(studio: Studio, base: &str, entry: PrebuiltEntry) -> Resu
         fingerprint: spec.fingerprint(),
         file_name: file_name.clone(),
         static_ram: info.static_ram,
+        code: info.code,
         notes,
     }));
     let fingerprint = spec.fingerprint();

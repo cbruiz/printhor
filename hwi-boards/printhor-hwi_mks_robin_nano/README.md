@@ -108,17 +108,17 @@ up, and at 19200 (Marlin's) the software UART misreads replies every few seconds
 | Y      | PE0  | PB9  | PE1  | PD7  | PD2             |                                |
 | Z      | PB5  | PB4  | PB8  | PD4  | PC8             |                                |
 | E0     | PD6  | PD3  | PB3  | PD9  | PC4             | PC4 is Marlin's Z max          |
-| E1     | PD15 | PA1  | PA3  | PD8  | PE7             | *reserved* (not supported yet) |
+| E1     | PD15 | PA1  | PA3  | PD8  | PE7             | the second extruder (`NUM_EXTRUDERS=2`, Incubation) |
 
 Other functions:
 
 | Function                      | Pin(s)                       | Status                          |
 |-------------------------------|------------------------------|---------------------------------|
 | Hot-end thermistor (TH1)      | PC1                          | `with-hot-end`                  |
-| Second thermistor (TH2)       | PA2                          | *reserved* (E1)                 |
+| Second thermistor (TH2)       | PA2                          | the hot-end of E1 (`NUM_EXTRUDERS=2`) or the chamber (`with-chamber`): one or the other |
 | Hot-bed thermistor (TB)       | PC0                          | `with-hot-bed`                  |
 | Hot-end heater (HE0)          | PE5 (TIM9_CH1)               | `with-hot-end`                  |
-| Second heater (HE1)           | PB0 (TIM3_CH3)               | coolant (`with-coolant`): `M7`/`M8` on, `M9` off; E1 is not supported |
+| Second heater (HE1)           | PB0 (TIM3_CH3)               | one of: the hot-end of E1 (`NUM_EXTRUDERS=2`), the chamber heater (`with-chamber`: `M141`/`M191`), the coolant (`with-coolant`: `M7`/`M8` on, `M9` off). The build stops with a message on two of them |
 | Hot-bed heater (H-BED)        | PA0 (TIM5_CH1)               | `with-hot-bed`                  |
 | FAN2 / FAN1                   | PB1 (TIM3_CH4) / PC14        | `with-fan-layer` / `with-fan-extra-1` |
 | BLTouch / servo header signal | PA8 (TIM1_CH1, 5 kHz)        | laser TTL input (`with-laser-or-spindle`): `M3`/`M4`/`M5`. 3.3 V logic (a 5 V-only module needs a level shifter). `with-probe` is not supported |
@@ -293,5 +293,6 @@ serial port 1 (`with-serial-port-1`, the default) or under the name of the USB p
 `SERIAL_USB_BAUD_RATE`), one or the other. The settings (`M500`) go to the AT24C16 of the board, as Marlin's I2C EEPROM.
 
 Not available (the build stops with a message): SPI, I2C for other devices (`with-i2c`), and the parallel (FSMC) touch
-screen, which printhor does not drive. The second extruder (E1) is not supported yet.
+screen, which printhor does not drive. The second extruder (E1, `NUM_EXTRUDERS` 2) and the chamber (`with-chamber`) are
+not supported yet.
 Marlin's SD detect (PD12), beeper (PC5), the WiFi reset (PA5) and SPI flash (SPI2, PB12-PB15) are not used.

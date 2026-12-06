@@ -533,6 +533,14 @@ impl<'a> ResolvedSpec<'a> {
         }
     }
 
+    /// The extruders of this build (`NUM_EXTRUDERS`, `T0`...): 0 without an E axis
+    pub fn extruders(&self) -> usize {
+        match self.has_feature("with-e-axis") {
+            true => self.scalar("NUM_EXTRUDERS").filter(|n| n.is_finite() && *n >= 1.0).map_or(1, |n| n.round() as usize),
+            false => 0,
+        }
+    }
+
     /// The numeric values of a vector parameter in this build, by axis
     pub fn vector(&self, name: &str) -> BTreeMap<String, f64> {
         let Some(param) = self.catalog.param(name) else { return BTreeMap::new() };
@@ -1044,6 +1052,8 @@ pub(crate) mod tests {
                 skip_defaults: vec![],
                 sd_card_bus: Default::default(),
                 broken_features: BTreeMap::new(),
+                max_extruders: 1,
+                extruder_conflicts: BTreeMap::new(),
                 profiles: vec![
                     Profile {
                         id: "test_board".into(),
