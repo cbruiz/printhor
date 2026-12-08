@@ -4261,6 +4261,12 @@ pub async fn task_integration(
         if !out.lines().any(|l| l.starts_with("ok")) {
             fail!("G28 failed", out);
         }
+        // G28 answers before its park ends (from the Z probe point to the start of the travel):
+        // the steps are counted, and the next scenario resets the simulator, once it ended
+        let out = serial_until("M400\n", "ok", Duration::from_secs(30)).await;
+        if !out.lines().any(|l| l.starts_with("ok")) {
+            fail!("M400 failed", out);
+        }
         let motors = simulation::motor_position();
         let trace = step_trace::current();
         let lost: [i64; 3] = core::array::from_fn(|i| offset_before[i] - (motors[i] - trace[i]));
@@ -4428,6 +4434,8 @@ pub async fn task_integration(
         if !out.lines().any(|l| l.starts_with("ok")) {
             fail!("final G28 failed: {:?}", out);
         }
+        // Its park ended before the next scenario resets the simulator
+        send!("M400\n");
         end_test(test_name);
     }
 
@@ -6363,6 +6371,8 @@ pub async fn task_integration(
             ensure!(h[2] >= stopped_at - 2000, alloc::format!("the descent stops: {} -> {}", stopped_at, h[2]), out);
         }
         expect!("G28\n", "ok", ["ok"]);
+        // Its park ended before the next scenario resets the simulator
+        expect!("M400\n", "ok", ["ok"]);
         simulation::configure_bed(None);
         end_test(test_name);
     }
@@ -6536,6 +6546,8 @@ pub async fn task_integration(
         expect!("M502\n", "ok", ["ok"]);
         simulation::configure_bed(None);
         expect!("G28\n", "ok", ["ok"]);
+        // Its park ended before the next scenario resets the simulator
+        expect!("M400\n", "ok", ["ok"]);
         end_test(test_name);
     }
 
