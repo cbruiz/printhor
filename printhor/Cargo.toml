@@ -14,8 +14,10 @@ categories = ["embedded", "no-std", "hardware-support"]
 description = "The highly reliable but not necessarily functional 3D Printer firmware"
 exclude = [
     # design/architecture.md is the crate documentation (src/bin/printhor.rs): the rest of design/ is
-    # left out (an 11 MB PlantUML jar among others)
-    "datasheets", "design/*", "!design/architecture.md", "package-publish-trick"
+    # left out (an 11 MB PlantUML jar among others), and of img/ the diagram it shows
+    "design/*", "!design/architecture.md", "img/*", "!img/contract-class-diagram.png",
+    # Local to this checkout: cargo reads them where it runs, never from a package
+    ".cargo", "rust-toolchain.toml",
 ]
 
 [badges.maintenance]
@@ -155,6 +157,11 @@ with-v-axis = ["printhor-hwi_native?/with-v-axis", "printhor-hwi_skr_mini_e3?/wi
 with-w-axis = ["printhor-hwi_native?/with-w-axis", "printhor-hwi_skr_mini_e3?/with-w-axis", "printhor-hwi_mks_robin_nano?/with-w-axis", "printhor-hwi_nucleo_64_arduino_cnc_hat?/with-w-axis", "printhor-hwi_rp_2040?/with-w-axis"]
 
 float-point-f32-impl = ["printhor-hwa-common/float-point-f32-impl", "printhor-hwi_native?/float-point-f32-impl", "printhor-hwi_nucleo_64_arduino_cnc_hat?/float-point-f32-impl", "printhor-hwi_skr_mini_e3?/float-point-f32-impl", "printhor-hwi_mks_robin_nano?/float-point-f32-impl", "printhor-hwi_rp_2040?/float-point-f32-impl"]
+# The f32 backend with the float routines of Qfplib-M0 instead of the compiler's: the boards with a
+# Cortex-M0+ (SKR Mini E3 V3, RP2040). Qfplib is licensed under the GNU GPL v2 only, unlike printhor
+# (MIT): a firmware built with it is GPL v2 as a whole (printhor-hwa-common, printhor-qfplib)
+float-point-f32-qfplib-impl = ["printhor-hwa-common/float-point-f32-qfplib-impl", "printhor-hwi_skr_mini_e3?/float-point-f32-qfplib-impl", "printhor-hwi_rp_2040?/float-point-f32-qfplib-impl"]
+fixed-point-i64-impl = ["printhor-hwa-common/fixed-point-i64-impl", "printhor-hwi_native?/fixed-point-i64-impl", "printhor-hwi_nucleo_64_arduino_cnc_hat?/fixed-point-i64-impl", "printhor-hwi_skr_mini_e3?/fixed-point-i64-impl", "printhor-hwi_mks_robin_nano?/fixed-point-i64-impl", "printhor-hwi_rp_2040?/fixed-point-i64-impl"]
 float-point-f64-impl = ["printhor-hwa-common/float-point-f64-impl", "printhor-hwi_native?/float-point-f64-impl", "printhor-hwi_nucleo_64_arduino_cnc_hat?/float-point-f64-impl", "printhor-hwi_skr_mini_e3?/float-point-f64-impl", "printhor-hwi_mks_robin_nano?/float-point-f64-impl", "printhor-hwi_rp_2040?/float-point-f64-impl"]
 fixed-point-128-impl = ["printhor-hwa-common/fixed-point-128-impl", "printhor-hwi_native?/fixed-point-128-impl", "printhor-hwi_nucleo_64_arduino_cnc_hat?/fixed-point-128-impl", "printhor-hwi_skr_mini_e3?/fixed-point-128-impl", "printhor-hwi_mks_robin_nano?/fixed-point-128-impl", "printhor-hwi_rp_2040?/fixed-point-128-impl", "rust_decimal", "rust_decimal_macros"]
 
@@ -188,8 +195,8 @@ step-isr-in-ram = []
 # chaining, the motion profiles, the step windows (sampling, interpolation, pressure advance, input
 # shaping), and the soft-float, integer division and memcpy routines they call. Only the SKR Mini E3
 # (STM32G0B1, no FPU), whose flash stalls the core (two wait states, and no prefetch once the code
-# reaches the second flash bank): its linker script `ram_code.x` places them (~40 KB of RAM). See
-# hwi-boards/printhor-hwi_skr_mini_e3/SKR_perf.md
+# reaches the second flash bank): its linker script `ram_code.x` places them (~40 KB of RAM). Off by
+# default: add it to the features. See hwi-boards/printhor-hwi_skr_mini_e3/SKR_perf.md
 motion-in-ram = ["step-isr-in-ram", "printhor-hwi_skr_mini_e3?/motion-in-ram"]
 # Soft-float operation counters (host measuring aid, see `math::op_count`)
 op-count = ["printhor-hwa-common/op-count"]
@@ -200,6 +207,10 @@ debug-motion-broadcast = []
 debug-homing-latency = []
 # A specific hack to verify motion distances match the expectations
 assert-motion = []
+# The step engine (isr_plan.md, Phase 3): a timer fed by circular DMA plays the step pulses, rendered
+# ahead of time by the step plan executor (the board provides its `StepEngineHw`: the SKR Mini E3 V3,
+# its STEP pins on timer outputs, and the MKS Robin Nano V3.1, its pins written through BSRR)
+step-engine-dma = ["printhor-hwi_skr_mini_e3?/step-engine-dma", "printhor-hwi_mks_robin_nano?/step-engine-dma"]
 # Timmins instrumentation
 verbose-timings = ["printhor-hwi_native?/verbose-timings", "printhor-hwi_skr_mini_e3?/verbose-timings", "printhor-hwi_mks_robin_nano?/verbose-timings", "printhor-hwi_nucleo_64_arduino_cnc_hat?/verbose-timings", "printhor-hwi_rp_2040?/verbose-timings"]
 
@@ -355,7 +366,8 @@ native = [
     "assert-motion", # default
     "with-motion-chaining", # default
     "with-homing", # default
-    "float-point-f32-impl", # default
+    #"float-point-f32-impl", # default
+    "fixed-point-i64-impl", # default
     "with-serial-usb", # default
     "with-serial-port-1", # default
     "with-serial-port-2", # default
@@ -479,7 +491,6 @@ skr_mini_e3_v3_base = [
     "with-serial-usb", # default
     "with-serial-port-2", # default
     "float-point-f32-impl", # default
-    "motion-in-ram", # default
 ]
 
 #### RASPBERRY PI PICO (RP2040) ####################################################################

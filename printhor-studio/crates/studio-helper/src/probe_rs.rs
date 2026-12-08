@@ -10,7 +10,10 @@
 //! Its progress: probe-rs only draws its progress bars (`Erasing`, `Programming`, `Verifying`...)
 //! on a terminal, and has no machine-readable output. On Unix it runs on a terminal of its own (a
 //! pseudo-terminal) and the helper reads the step and its percentage from the bars
-//! ([parse_progress]). Elsewhere only the steps the helper takes are known.
+//! ([parse_progress]). probe-rs adds every bar as soon as it knows the flash layout, and redraws
+//! them all together: the steps not started yet are drawn too, idle (`Verifying ⠁   0% [----]`).
+//! Only a bar that runs or is done tells the step. Elsewhere only the steps the helper takes are
+//! known.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -94,11 +97,33 @@ impl ProbeRs {
     }
 }
 
-/// The step, and the share of it done, of a progress bar of probe-rs as it draws them on a terminal:
-/// the step right aligned, a spinner, the percentage... (`      Erasing ⠁  45% [#########-----------]
-/// 12.00 KiB @ 30.00 KiB/s (ETA 1s)`; a second bar of a step is numbered: `Programming 2`). `None`
-/// for any other line
-pub fn parse_progress(line: &str) -> Option<(ProbeStep, Option<u8>)> {
+/// Where a progress bar of probe-rs is, by the style it is drawn with (probe-rs 0.31,
+/// `util/flash.rs`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarState {
+    /// Not started: the step comes later (`Verifying ⠁   0% [----]`, or the label and the spinner
+    /// alone when its length is not known)
+    Idle,
+    /// Running: the bytes, the rate and the time left (`(ETA 1s)`), or the time spent when its
+    /// length is not known (`Erasing ⠁ 3s`)
+    Running,
+    /// Done: the time it took (`(took 1s)`), or the check mark of the spinner (`Erasing ✔ 3s`)
+    Done,
+}
+
+/// A progress bar of probe-rs as it draws them on a terminal: the step right aligned, a spinner,
+/// the percentage... (`      Erasing ⠁  45% [#########-----------]  12.00 KiB @ 30.00 KiB/s (ETA
+/// 1s)`; a second bar of a step is numbered: `Programming 2`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProgressBar {
+    pub step: ProbeStep,
+    /// The share of the step done, when the bar has a length
+    pub percent: Option<u8>,
+    pub state: BarState,
+}
+
+/// The progress bar a line draws (see [ProgressBar]). `None` for any other line
+pub fn parse_progress(line: &str) -> Option<ProgressBar> {
     const STEPS: [(&str, ProbeStep); 4] = [
         ("Erasing", ProbeStep::Erasing),
         ("Reading flash", ProbeStep::Reading),
@@ -112,7 +137,17 @@ pub fn parse_progress(line: &str) -> Option<(ProbeStep, Option<u8>)> {
         return None;
     }
     let percent = rest.split_whitespace().find_map(|w| w.strip_suffix('%')).and_then(|n| n.parse::<u8>().ok()).filter(|p| *p <= 100);
-    Some((step, percent))
+    // The number of a second bar of the step, then the spinner, then what the style draws
+    let mut words = rest.split_whitespace().skip_while(|w| w.chars().all(|c| c.is_ascii_digit())).peekable();
+    let spinner = words.next();
+    let state = if spinner == Some("\u{2714}") || rest.contains("(took ") {
+        BarState::Done
+    } else if rest.contains("(ETA ") || (percent.is_none() && words.peek().is_some()) {
+        BarState::Running
+    } else {
+        BarState::Idle
+    };
+    Some(ProgressBar { step, percent, state })
 }
 
 /// The text of terminal output without its escape sequences (colors, cursor moves, line clears)
@@ -138,13 +173,14 @@ fn strip_escapes(text: &str) -> String {
 }
 
 /// Runs probe-rs following its progress (see [parse_progress]): on a terminal of its own on Unix,
-/// where it draws its progress bars. Every bar is redrawn several times a second, the finished ones
-/// too: the step only goes forward, and only the last state of each bar goes to the log (`(took
-/// ...)`, once), with every other line
+/// where it draws its progress bars. Every bar is redrawn several times a second, the idle and the
+/// finished ones too: the step is the one of the last bar that runs or is done, and only goes
+/// forward. `step` hears of each change. Only the last state of each bar goes to the log (done,
+/// once), with every other line
 fn run_with_progress(command: Command, log: &Log, step: &dyn Fn(ProbeStep, Option<u8>), timeout: Duration) -> Result<(), String> {
     let mut last = String::new();
     let mut finished = std::collections::HashSet::new();
-    let mut current = None;
+    let mut current: Option<(ProbeStep, Option<u8>)> = None;
     let mut on_line = |line: &str| {
         let line = strip_escapes(line);
         let line = line.trim();
@@ -152,12 +188,18 @@ fn run_with_progress(command: Command, log: &Log, step: &dyn Fn(ProbeStep, Optio
             return;
         }
         match parse_progress(line) {
-            Some((s, percent)) => {
-                if current.is_none_or(|c| s >= c) {
-                    current = Some(s);
-                    step(s, percent);
+            Some(bar) => {
+                let percent = match bar.state {
+                    // A step to come: it tells nothing of where the flashing is
+                    BarState::Idle => return,
+                    BarState::Running => bar.percent,
+                    BarState::Done => Some(100),
+                };
+                if current.is_none_or(|(s, p)| bar.step > s || (bar.step == s && percent != p)) {
+                    current = Some((bar.step, percent));
+                    step(bar.step, percent);
                 }
-                if line.contains("(took ") && finished.insert(line.to_string()) {
+                if bar.state == BarState::Done && finished.insert(line.to_string()) {
                     log(line);
                 }
             }
@@ -283,31 +325,49 @@ mod tests {
 
     #[test]
     fn reads_the_progress_bars() {
-        let bar = "      Erasing \u{2819}  45% [#########-----------]  12.00 KiB @  30.00 KiB/s (ETA 1s)";
-        assert_eq!(parse_progress(bar), Some((ProbeStep::Erasing, Some(45))));
-        assert_eq!(parse_progress("  Programming 2 \u{2801}   7% [#-------] 1 KiB @ 2 KiB/s (ETA 3s)"), Some((ProbeStep::Programming, Some(7))));
-        assert_eq!(parse_progress("Reading flash \u{2714} 100% [####################] 4 KiB @ 9 KiB/s (took 0s)"), Some((ProbeStep::Reading, Some(100))));
-        // Before its length is known: the step alone
-        assert_eq!(parse_progress("    Verifying \u{2801}"), Some((ProbeStep::Verifying, None)));
+        let bar = |step, percent, state| Some(ProgressBar { step, percent, state });
+        use BarState::*;
+        let running = "      Erasing \u{2819}  45% [#########-----------]  12.00 KiB @  30.00 KiB/s (ETA 1s)";
+        assert_eq!(parse_progress(running), bar(ProbeStep::Erasing, Some(45), Running));
+        assert_eq!(parse_progress("  Programming 2 \u{2801}   7% [#-------] 1 KiB @ 2 KiB/s (ETA 3s)"), bar(ProbeStep::Programming, Some(7), Running));
+        assert_eq!(parse_progress("Reading flash \u{2714} 100% [####################] 4 KiB @ 9 KiB/s (took 0s)"), bar(ProbeStep::Reading, Some(100), Done));
+        // Drawn before it starts: idle, with its length or without it
+        assert_eq!(parse_progress("    Verifying \u{2801}   0% [--------------------]"), bar(ProbeStep::Verifying, Some(0), Idle));
+        assert_eq!(parse_progress("  Programming 2 \u{2809}   0% [--------------------]"), bar(ProbeStep::Programming, Some(0), Idle));
+        assert_eq!(parse_progress("    Verifying \u{2801}"), bar(ProbeStep::Verifying, None, Idle));
+        // Without a length: the time spent while it runs, the check mark once done
+        assert_eq!(parse_progress("      Erasing \u{2819} 3s"), bar(ProbeStep::Erasing, None, Running));
+        assert_eq!(parse_progress("      Erasing 2 \u{2819} 3s"), bar(ProbeStep::Erasing, None, Running));
+        assert_eq!(parse_progress("      Erasing \u{2714} 4s"), bar(ProbeStep::Erasing, None, Done));
         assert_eq!(parse_progress("     Finished in 2.31s"), None);
         assert_eq!(parse_progress("Erasingly"), None);
         // As the terminal receives them: colors and line clears around
-        let drawn = "\u{1b}[2K\u{1b}[1A\u{1b}[32;1m  Programming\u{1b}[0m \u{2802}  60% [##]";
-        assert_eq!(parse_progress(&strip_escapes(drawn)), Some((ProbeStep::Programming, Some(60))));
+        let drawn = "\u{1b}[2K\u{1b}[1A\u{1b}[32;1m  Programming\u{1b}[0m \u{2802}  60% [##] 6 KiB @ 2 KiB/s (ETA 2s)";
+        assert_eq!(parse_progress(&strip_escapes(drawn)), bar(ProbeStep::Programming, Some(60), Running));
     }
 
     /// The program runs on a terminal (probe-rs draws its bars there): its bars are followed as
-    /// they come, the log keeps the last state of each one and the other lines
+    /// they come, the log keeps the last state of each one and the other lines. As probe-rs draws
+    /// them: every bar from the start, idle until its step starts, all redrawn on every frame
     #[cfg(unix)]
     #[test]
     fn follows_a_program_on_a_terminal() {
         let script = r#"[ -t 2 ] && echo "on a terminal" >&2
-printf '\033[2K      Erasing \342\240\201  10%% [##--] 1 KiB @ 2 KiB/s (ETA 1s)\r' >&2
-printf '\033[2K      Erasing \342\234\224 100%% [####] 4 KiB @ 2 KiB/s (took 1s)\n' >&2
-printf '\033[2K  Programming \342\240\201  50%% [##--] 2 KiB @ 2 KiB/s (ETA 1s)\r' >&2
-printf '\033[1A\033[2K      Erasing \342\234\224 100%% [####] 4 KiB @ 2 KiB/s (took 1s)\n' >&2
-printf '\033[2K  Programming \342\240\201  80%% [###-] 3 KiB @ 2 KiB/s (ETA 1s)\r' >&2
-printf '     \033[32;1mFinished\033[0m in 2.00s\n' >&2"#;
+frame() { printf '\033[2K%b\n\033[2K%b\n\033[2K%b\r\033[2A' "$1" "$2" "$3" >&2; }
+e0='      Erasing \342\240\201   0% [----]'
+p0='  Programming \342\240\201   0% [----]'
+v0='    Verifying \342\240\201   0% [----]'
+e9='      Erasing \342\234\224 100% [####] 4 KiB @ 2 KiB/s (took 1s)'
+p9='  Programming \342\234\224 100% [####] 4 KiB @ 2 KiB/s (took 2s)'
+v9='    Verifying \342\234\224 100% [####] 4 KiB @ 4 KiB/s (took 1s)'
+frame "$e0" "$p0" "$v0"
+frame '      Erasing \342\240\211  10% [#---] 1 KiB @ 2 KiB/s (ETA 1s)' "$p0" "$v0"
+frame "$e9" "$p0" "$v0"
+frame "$e9" '  Programming \342\240\201  50% [##--] 2 KiB @ 2 KiB/s (ETA 1s)' "$v0"
+frame "$e9" '  Programming \342\240\201  80% [###-] 3 KiB @ 2 KiB/s (ETA 1s)' "$v0"
+frame "$e9" "$p9" '    Verifying \342\240\201  30% [#---] 1 KiB @ 4 KiB/s (ETA 1s)'
+frame "$e9" "$p9" "$v9"
+printf '\033[3B     \033[32;1mFinished\033[0m in 4.00s\n' >&2"#;
         let mut command = Command::new("sh");
         command.args(["-c", script]);
         let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -320,12 +380,26 @@ printf '     \033[32;1mFinished\033[0m in 2.00s\n' >&2"#;
         let lines = lines.lock().unwrap().clone();
         assert_eq!(
             lines,
-            ["on a terminal", "Erasing \u{2714} 100% [####] 4 KiB @ 2 KiB/s (took 1s)", "Finished in 2.00s"],
+            [
+                "on a terminal",
+                "Erasing \u{2714} 100% [####] 4 KiB @ 2 KiB/s (took 1s)",
+                "Programming \u{2714} 100% [####] 4 KiB @ 2 KiB/s (took 2s)",
+                "Verifying \u{2714} 100% [####] 4 KiB @ 4 KiB/s (took 1s)",
+                "Finished in 4.00s"
+            ],
             "{lines:?}"
         );
         assert_eq!(
             *steps.lock().unwrap(),
-            [(ProbeStep::Erasing, Some(10)), (ProbeStep::Erasing, Some(100)), (ProbeStep::Programming, Some(50)), (ProbeStep::Programming, Some(80))]
+            [
+                (ProbeStep::Erasing, Some(10)),
+                (ProbeStep::Erasing, Some(100)),
+                (ProbeStep::Programming, Some(50)),
+                (ProbeStep::Programming, Some(80)),
+                (ProbeStep::Programming, Some(100)),
+                (ProbeStep::Verifying, Some(30)),
+                (ProbeStep::Verifying, Some(100))
+            ]
         );
     }
 

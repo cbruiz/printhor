@@ -112,6 +112,18 @@ fn move_accel_limit(
     }
 }
 
+/// The speed of a move along `u_abs` (its unit vector, in absolute values) capped so that all its
+/// motors together take `max_rate` steps per second at most ([HwiContract::MAX_STEP_RATE];
+/// `steps_per_su`: the microsteps of each motor per space unit). `0`: no cap
+fn step_rate_cap(speed: Real, u_abs: TVector<Real>, steps_per_su: TVector<Real>, max_rate: u32) -> Real {
+    // The steps of all the motors per space unit along the move
+    let steps = (u_abs * steps_per_su).sum();
+    match max_rate > 0 && steps.is_defined_positive() {
+        true => speed.min(Real::from_lit(max_rate as i64, 0) / steps),
+        false => speed,
+    }
+}
+
 /// Moves appended between two motion chainings. A chaining costs its window (the moves within
 /// braking distance of the end of the plan), so chaining every few moves divides its cost per
 /// move. The moves not chained yet keep their rest-to-rest plan, which is always valid; they are
@@ -435,6 +447,31 @@ impl MotionQueue {
     pub async fn num_queued(&self) -> u8 {
         let mut rb = self.ring_buffer.lock().await;
         rb.used
+    }
+
+    /// Runs `f` with the motion frozen and the motors parked (`M801`'s step interrupt benchmark,
+    /// which owns the step ticker meanwhile): the move queue locked and empty, so that nothing is
+    /// planned nor executed meanwhile, and the step ticker paused (the stepper task parks the
+    /// motors, disabled, a few seconds after the last move). Waits up to `park_wait` for that.
+    /// `None` when the motion did not stop in time
+    #[cfg(feature = "mcu-bench")]
+    pub async fn run_parked<R>(&self, park_wait: embassy_time::Duration, f: impl AsyncFnOnce() -> R) -> Option<R> {
+        use hwa::controllers::motion_control::ticker_running;
+        let deadline = embassy_time::Instant::now() + park_wait;
+        loop {
+            if !ticker_running() {
+                let rb = self.ring_buffer.lock().await;
+                if rb.used == 0 && !ticker_running() {
+                    let result = f().await;
+                    drop(rb);
+                    return Some(result);
+                }
+            }
+            if embassy_time::Instant::now() >= deadline {
+                return None;
+            }
+            embassy_time::Timer::after_millis(100).await;
+        }
     }
 
     /// Consumes the current segment data from the ring buffer.
@@ -2136,6 +2173,13 @@ impl MotionQueue {
             ),
             _ => module_target_speed,
         };
+        // The step rate the board keeps up with, all its motors together
+        let module_target_speed = step_rate_cap(
+            module_target_speed,
+            u_abs,
+            self.motion_config.get_steps_per_space_unit_as_vector(),
+            Contract::MAX_STEP_RATE,
+        );
         let module_target_accel = axis_cap(module_target_accel, max_accel);
         let module_target_jerk = axis_cap(module_target_jerk, max_jerk);
 
@@ -2558,5 +2602,34 @@ mod tests {
         assert_eq!(move_accel_limit(true, false, p, r, t), p);
         assert_eq!(move_accel_limit(false, false, p, r, t), t);
         assert_eq!(move_accel_limit(false, false, p, r, None), None);
+    }
+
+    /// The step rate cap: all the motors of a move together. X alone at 400 steps/mm takes it
+    /// whole; a diagonal of X and Y, half of it on each; an extruder adds its own steps; `0` caps
+    /// nothing
+    #[test]
+    fn test_step_rate_cap() {
+        let steps: TVector<Real> = hwa::make_vector_real!(x = 400.0, y = 400.0);
+        let fast = Real::from_f32(500.0);
+        let close = |a: Real, b: f64| (a.to_f64() - b).abs() < 1e-3 * b;
+        // X alone: 64000 steps/s are 160 mm/s
+        let x: TVector<Real> = hwa::make_vector_real!(x = 1.0);
+        assert!(close(step_rate_cap(fast, x, steps, 64000), 160.0));
+        // Slower than the cap: as it was
+        assert_eq!(step_rate_cap(Real::from_f32(100.0), x, steps, 64000), Real::from_f32(100.0));
+        // A diagonal (3-4-5): 64000 steps/s in all, 36571 on X and 27429 on Y
+        let xy: TVector<Real> = hwa::make_vector_real!(x = 0.8, y = 0.6);
+        let v = step_rate_cap(fast, xy, steps, 64000);
+        assert!(close(v, 64000.0 / (1.4 * 400.0)));
+        assert!(close(v * Real::from_f32(0.8 * 400.0), 64000.0 * 0.8 / 1.4));
+        // No cap
+        assert_eq!(step_rate_cap(fast, xy, steps, 0), fast);
+        // Extruding: the extruder's steps count too
+        #[cfg(feature = "with-e-axis")]
+        {
+            let steps: TVector<Real> = hwa::make_vector_real!(x = 400.0, e = 200.0);
+            let xe: TVector<Real> = hwa::make_vector_real!(x = 0.8, e = 0.6);
+            assert!(close(step_rate_cap(fast, xe, steps, 64000), 64000.0 / (0.8 * 400.0 + 0.6 * 200.0)));
+        }
     }
 }

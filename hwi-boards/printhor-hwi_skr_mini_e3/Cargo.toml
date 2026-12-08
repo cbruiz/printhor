@@ -59,6 +59,10 @@ with-motion-core-xy-kinematics = ["printhor-hwa-common/with-motion-core-xy-kinem
 with-motion-core = ["printhor-hwa-common/with-motion-core"]
 with-motion-broadcast = ["with-i2c", "printhor-hwa-common/with-motion-broadcast"]
 with-motion-stepper = []
+# The step engine (srk_timer_engine_opt.md): TIM1 and TIM2 run free, and each motor plays its steps
+# from a ring of times (three DMA streams, Z's compare interrupt; see src/board_stm32g0/step_engine.rs).
+# The probe's servo moves to TIM15 (PA1, TIM15_CH1N)
+step-engine-dma = ["with-motion", "printhor-hwa-common/step-engine-streams"]
 with-probe = ["printhor-hwa-common/with-probe"]
 with-sd-card = ["printhor-hwa-common/with-sd-card"]
 with-print-job = ["printhor-hwa-common/with-print-job"]
@@ -95,7 +99,9 @@ sd-card-uses-spi = ["printhor-hwa-common/with-spi", "printhor-hwa-common/with-sd
 without-ringbuffer = []
 
 float-point-f32-impl = ["printhor-hwa-common/float-point-f32-impl"]
+float-point-f32-qfplib-impl = ["printhor-hwa-common/float-point-f32-qfplib-impl"]
 float-point-f64-impl = ["printhor-hwa-common/float-point-f64-impl"]
+fixed-point-i64-impl = ["printhor-hwa-common/fixed-point-i64-impl"]
 fixed-point-128-impl = ["printhor-hwa-common/fixed-point-128-impl", "rust_decimal", "rust_decimal_macros"]
 
 [dependencies]

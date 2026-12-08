@@ -293,23 +293,30 @@ impl Kinematics {
 }
 
 /// The numeric precision of the motion math. printhor-hwa-common compiles the highest one enabled
-/// (fixed point 128 > f64 > f32), so a profile's f32 can be raised by adding a higher one, never
-/// lowered
+/// (128-bit fixed point > f64 > 64-bit fixed point > f32 with Qfplib-M0 > f32), so a profile's f32
+/// can be raised by adding a higher one, never lowered. Declared lowest first: the order is that
+/// precedence
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Precision {
     F32,
+    /// f32 with the float routines of Qfplib-M0 (a Cortex-M0/M0+ only)
+    F32Qfplib,
+    FixedI64,
     F64,
     Fixed128,
 }
 
 impl Precision {
     /// Lowest first
-    pub const ALL: [Precision; 3] = [Precision::F32, Precision::F64, Precision::Fixed128];
+    pub const ALL: [Precision; 5] =
+        [Precision::F32, Precision::F32Qfplib, Precision::FixedI64, Precision::F64, Precision::Fixed128];
 
     pub fn feature(&self) -> &'static str {
         match self {
             Precision::F32 => "float-point-f32-impl",
+            Precision::F32Qfplib => "float-point-f32-qfplib-impl",
+            Precision::FixedI64 => "fixed-point-i64-impl",
             Precision::F64 => "float-point-f64-impl",
             Precision::Fixed128 => "fixed-point-128-impl",
         }
@@ -318,6 +325,8 @@ impl Precision {
     pub fn label(&self) -> String {
         match self {
             Precision::F32 => crate::t!("32-bit float"),
+            Precision::F32Qfplib => crate::t!("32-bit float, Qfplib-M0"),
+            Precision::FixedI64 => crate::t!("64-bit fixed point"),
             Precision::F64 => crate::t!("64-bit float"),
             Precision::Fixed128 => crate::t!("128-bit fixed point"),
         }
@@ -326,9 +335,31 @@ impl Precision {
     pub fn description(&self) -> String {
         match self {
             Precision::F32 => crate::t!("Single precision: in hardware on a Cortex-M4F, emulated on a Cortex-M0+. The usual choice."),
+            Precision::F32Qfplib => crate::t!("Single precision on a Cortex-M0/M0+, with the hand-written routines of Qfplib-M0 instead of the compiler's: the same arithmetic results (but no NaN and no denormals), division, square root and functions several times faster by its author's figures. Qfplib is licensed under the GPL v2: so is a firmware built with it."),
+            Precision::FixedI64 => crate::t!("Q31.32 on 64-bit integers, no FPU involved: a resolution of 2.3·10⁻¹⁰ over ±2.1·10⁹, the same results on every board. Its products and quotients take 128-bit intermediates, in software on these MCUs."),
             Precision::F64 => crate::t!("Double precision: more headroom for long moves and small steps. Emulated in software on every board here (the M4F FPU is single precision): bigger and slower."),
             Precision::Fixed128 => crate::t!("Exact decimal arithmetic (rust_decimal), no FPU involved: the most robust numerically, the biggest and the slowest."),
         }
+    }
+
+    /// Whether it builds for the board's core: Qfplib-M0 is written for the ARMv6-M (Cortex-M0/M0+)
+    /// and the ARMv8-M Baseline (Cortex-M23)
+    pub fn runs_on(&self, board: &Board) -> bool {
+        match self {
+            Precision::F32Qfplib => board.target.starts_with("thumbv6m") || board.target.starts_with("thumbv8m.base"),
+            _ => true,
+        }
+    }
+
+    /// Under the GPL v2 (Qfplib-M0): a firmware built with it is GPL v2 as a whole
+    pub fn gpl(&self) -> bool {
+        matches!(self, Precision::F32Qfplib)
+    }
+
+    /// Emulated floating point or wide decimals: too slow and too big for a microcontroller without
+    /// double precision in hardware (the 64-bit fixed point is integer arithmetic)
+    pub fn demanding(&self) -> bool {
+        matches!(self, Precision::F64 | Precision::Fixed128)
     }
 
     /// The precision a feature set compiles (`None`: no precision feature, the build fails)
@@ -741,6 +772,7 @@ pub mod targets {
     pub const WORLD_CENTER: &str = "DEFAULT_WORLD_CENTER_FU";
     pub const HOMING_POINT: &str = "DEFAULT_WORLD_ORIGIN_WU";
     pub const PROBE_OFFSET: &str = "DEFAULT_PROBE_OFFSET_FU";
+    pub const LASER_SPINDLE_OFFSET: &str = "DEFAULT_LASER_SPINDLE_OFFSET_FU";
     pub const HOME_OFFSET: &str = "DEFAULT_HOME_OFFSET_FU";
     pub const X_HOME_TO_MAX: &str = "X_HOME_TO_MAX";
     pub const Y_HOME_TO_MAX: &str = "Y_HOME_TO_MAX";
@@ -776,10 +808,14 @@ pub struct MachineGeometry {
     pub endstop_max: [bool; 3],
     /// Whether the motor direction of each axis is inverted
     pub inverted: [bool; 3],
-    /// The tool to probe offset (the probe position relative to the tool tip), when the build has a probe
+    /// The tool to probe offset (the probe position relative to the nozzle tip), when the build has a probe
     pub probe_offset: Option<[f64; 3]>,
     /// Where the probe touches the bed to home Z (X, Y), when the build has the parameter
     pub z_probe_point: Option<[f64; 2]>,
+    /// The laser/spindle tool offset (its tip relative to the probe, or to the nozzle tip without a
+    /// probe), on an FDM machine with
+    /// a laser or a spindle (the build has the parameter)
+    pub laser_spindle_offset: Option<[f64; 3]>,
     /// The parameters set by the configuration (overridden), for highlighting
     pub overridden: Vec<String>,
     /// The parameters compiled in this build (the schematic links only to those)
@@ -863,6 +899,10 @@ impl MachineGeometry {
                 .iter()
                 .any(|p| p.name == crate::geometry::Z_PROBE_POINT)
                 .then(|| r.z_probe_point()),
+            laser_spindle_offset: r.params().iter().any(|p| p.name == targets::LASER_SPINDLE_OFFSET).then(|| {
+                let o = r.vector(targets::LASER_SPINDLE_OFFSET);
+                XYZ.map(|a| o.get(a).copied().unwrap_or(0.0))
+            }),
             overridden: r.spec.overrides.keys().cloned().collect(),
             params: r.params().iter().map(|p| p.name.clone()).collect(),
         }
@@ -1029,6 +1069,25 @@ mod tests {
         // Several precisions are not a conflict: no validation error
         spec.extra_features = vec!["float-point-f64-impl".into()];
         assert!(!crate::validate::has_errors(&crate::validate::validate(&catalog, &spec)));
+    }
+
+    /// Qfplib-M0's precision: on a Cortex-M0+ with a licence note, an error on another core
+    #[test]
+    fn the_qfplib_precision_only_on_a_cortex_m0() {
+        let catalog = real_catalog();
+        let issues = |spec: &BuildSpec| crate::validate::validate(&catalog, spec);
+        let mut spec = BuildSpec::new("skr_pico_v1", "skr_pico_v1_fdm");
+        spec.set_precision(&catalog, Precision::F32Qfplib);
+        assert_eq!(spec.resolve(&catalog).unwrap().precision(), Some(Precision::F32Qfplib));
+        assert!(!crate::validate::has_errors(&issues(&spec)));
+        assert!(issues(&spec).iter().any(|i| i.code == "precision-licence"));
+        let board = |id: &str| catalog.board(id).unwrap();
+        assert!(Precision::F32Qfplib.runs_on(board("skr_mini_e3_v3")));
+        assert!(!Precision::F32Qfplib.runs_on(board("mks_robin_nano_v3_1")));
+        assert!(Precision::ALL.iter().all(|p| *p == Precision::F32Qfplib || p.runs_on(board("mks_robin_nano_v3_1"))));
+        let mut spec = BuildSpec::new("mks_robin_nano_v3_1", "mks_robin_nano_fdm");
+        spec.extra_features = vec!["float-point-f32-qfplib-impl".into()];
+        assert!(issues(&spec).iter().any(|i| i.code == "precision-core"));
     }
 
     #[test]

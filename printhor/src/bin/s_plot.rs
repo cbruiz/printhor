@@ -734,11 +734,14 @@ fn report(
         let _ = data_points.write_csv(&format!("s_plot{}.csv", suffix));
 
         cfg_if::cfg_if! {
-            if #[cfg(feature="float-point-f64-impl")] {
+            if #[cfg(feature="fixed-point-128-impl")] {
+                const MATH_PRECISION: &str = "[fixed point 128bits]";
+            }
+            else if #[cfg(feature="float-point-f64-impl")] {
                 const MATH_PRECISION: &str = "[float point 64bits]";
             }
-            else if #[cfg(feature="fixed-point-128-impl")] {
-                const MATH_PRECISION: &str = "[fixed point 128bits]";
+            else if #[cfg(feature="fixed-point-i64-impl")] {
+                const MATH_PRECISION: &str = "[fixed point 64bits]";
             }
             else {
                 const MATH_PRECISION: &str = "[float point 32bits]";

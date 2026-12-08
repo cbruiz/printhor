@@ -106,6 +106,7 @@ debug-motion-broadcast = []
 
 float-point-f32-impl = ["printhor-hwa-common/float-point-f32-impl"]
 float-point-f64-impl = ["printhor-hwa-common/float-point-f64-impl"]
+fixed-point-i64-impl = ["printhor-hwa-common/fixed-point-i64-impl"]
 fixed-point-128-impl = ["printhor-hwa-common/fixed-point-128-impl", "rust_decimal", "rust_decimal_macros"]
 
 [dependencies]

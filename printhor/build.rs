@@ -26,8 +26,38 @@ fn multi_extruder_cfg() {
     }
 }
 
+/// `cfg(laser_spindle_tool)`: an FDM machine (`with-e-axis`) with a laser or a spindle
+/// (`with-laser-or-spindle`), a second kind of tool with an offset from the nozzle. It is the tool
+/// after the extruders (`T<NUM_EXTRUDERS>`): once selected, the G-code positions are those of its
+/// tip (see `MotionConfig::set_tool_offset`)
+fn laser_spindle_tool_cfg() {
+    println!("cargo::rustc-check-cfg=cfg(laser_spindle_tool)");
+    let has = |feature: &str| std::env::var_os(format!("CARGO_FEATURE_{feature}")).is_some();
+    if has("WITH_E_AXIS") && has("WITH_LASER_OR_SPINDLE") {
+        println!("cargo::rustc-cfg=laser_spindle_tool");
+    }
+}
+
+/// The step engine of the board (`step-engine-dma`): `cfg(step_streams)`, a stream of step times
+/// per motor on timers that run free (the SKR Mini E3 V3: its DMA can not write the GPIO ports);
+/// `cfg(step_train)`, a ring of periods played by a timer and DMA streams to the ports (the MKS
+/// Robin Nano V3.1)
+fn step_engine_cfg() {
+    println!("cargo::rustc-check-cfg=cfg(step_streams)");
+    println!("cargo::rustc-check-cfg=cfg(step_train)");
+    let has = |feature: &str| std::env::var_os(format!("CARGO_FEATURE_{feature}")).is_some();
+    if has("STEP_ENGINE_DMA") {
+        match has("SKR_MINI_E3") {
+            true => println!("cargo::rustc-cfg=step_streams"),
+            false => println!("cargo::rustc-cfg=step_train"),
+        }
+    }
+}
+
 fn main() {
     multi_extruder_cfg();
+    laser_spindle_tool_cfg();
+    step_engine_cfg();
     // The class diagram of the documentation (design/architecture.md), where the rustdoc output
     // expects it (`target/doc/img`). In the repository checkout only: built from the crates.io
     // registry, `..` is the registry itself (and docs.rs does not document binary crates)

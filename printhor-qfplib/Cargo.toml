@@ -1,0 +1,26 @@
+[package]
+name = "printhor-qfplib"
+version = "0.1.0"
+edition = "2024"
+authors = ["Carlos Barrales Ruiz <cbruiz@gmail.com>"]
+description = "Qfplib-M0-full (Mark Owen): fast IEEE 754 float and double arithmetic for the Cortex-M0/M0+, in assembly, with zero-cost Rust bindings"
+readme = "README.md"
+repository = "https://github.com/cbruiz/printhor"
+keywords = ["float", "cortex-m0", "soft-float", "no-std", "printhor"]
+categories = ["embedded", "no-std", "mathematics"]
+# Qfplib-M0-full is licensed under version 2 of the GNU GPL only (LICENCE), and so is this crate:
+# unlike the other crates of printhor (MIT), whose `float-point-f32-qfplib-impl` backend is the only
+# one that links it
+license = "GPL-2.0-only"
+documentation = "https://docs.rs/printhor-qfplib"
+include = ["src/**", "asm/**", "build.rs", "LICENCE", "README.md", "Cargo.toml"]
+
+[package.metadata.docs.rs]
+default-target = "thumbv6m-none-eabi"
+
+[lib]
+
+[dependencies]
+
+[lints]
+workspace = true

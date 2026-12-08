@@ -102,8 +102,9 @@ static COOLANT_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU
 #[cfg(multi_extruder)]
 static ACTIVE_EXTRUDER: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
-/// The extruder selected by `T<n>`: 0 with a single one
-#[cfg(feature = "with-e-axis")]
+/// The extruder selected by `T<n>`: 0 with a single one. Read for its hot-end (and the motor of
+/// several extruders)
+#[cfg(all(feature = "with-e-axis", any(feature = "with-hot-end", multi_extruder)))]
 #[inline(always)]
 pub fn active_extruder() -> u8 {
     #[cfg(multi_extruder)]
@@ -114,6 +115,23 @@ pub fn active_extruder() -> u8 {
     {
         0
     }
+}
+
+/// The index of the laser/spindle tool, on an FDM machine with one: the tool after the extruders
+/// (`T1` with a single extruder)
+#[cfg(laser_spindle_tool)]
+pub const LASER_SPINDLE_TOOL: u8 = hwa::NUM_EXTRUDERS as u8;
+
+/// The laser/spindle is the active tool (`T<NUM_EXTRUDERS>`): the G-code positions are those of
+/// its tip (see [GCodeProcessor::select_extruder])
+#[cfg(laser_spindle_tool)]
+static LASER_SPINDLE_SELECTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether the laser/spindle is the active tool
+#[cfg(laser_spindle_tool)]
+#[inline(always)]
+pub fn laser_spindle_selected() -> bool {
+    LASER_SPINDLE_SELECTED.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether cold extrusion is allowed (M302 P1)
@@ -388,20 +406,51 @@ impl GCodeProcessor {
     /// `M800`: the motion execution metrics (see [hwa::controllers::motion_control::motion_metrics])
     #[cfg(feature = "with-motion")]
     async fn report_motion_metrics(&self, channel: CommChannel) {
+        // The step engine: its trains, the entries written, the periods stretched (an event too
+        // close to a step), the steps nudged off their time (too close to another motor's), the
+        // underruns (the renderer late) and the outputs written early
+        #[cfg(feature = "step-engine-dma")]
+        {
+            let e = hwa::controllers::engine_stats();
+            self.write_line(channel, LineBuf::<160>::from_fmt(format_args!(
+                    "echo:M800 engine starts={} entries={} stretched={} stretched_clocks={} nudged={} underruns={} early_outputs={}\n",
+                    e.starts, e.entries, e.stretched, e.stretched_clocks, e.nudged, e.underruns, e.early_outputs
+                ))).await;
+            // The step streams: the motors parked (ran out of steps), the ticks their DDA ran (a
+            // motor-tick each), and the time their interrupt took (counts: 2⁻⁶ of a tick)
+            #[cfg(step_streams)]
+            self.write_line(channel, LineBuf::<96>::from_fmt(format_args!(
+                    "echo:M800 streams parks={} motor_ticks={} busy_counts={}\n",
+                    e.parks, e.ticks, e.produce_counts
+                ))).await;
+            // The time of its interrupt (at the highest priority: the CPU it takes from the rest)
+            #[cfg(feature = "motion-metrics")]
+            self.write_line(channel, LineBuf::<96>::from_fmt(format_args!(
+                    "echo:M800 engine irqs={} busy={}ms max={}us\n",
+                    e.irqs, e.irq_us / 1000, e.irq_max_us
+                ))).await;
+        }
         #[cfg(not(feature = "motion-metrics"))]
         self.write(channel, "echo:M800: build with the motion-metrics feature\n").await;
         #[cfg(feature = "motion-metrics")]
         {
             use hwa::controllers::motion_control::motion_metrics as mm;
             let m = mm::snapshot();
+            // Right after the snapshot: the ticks lost compare the ticks counted with this time,
+            // and the soft divisions below take tens of µs on the M0+
+            let now_us = mm::now_us();
             let avg = |sum: u64, n: u32| if n > 0 { sum / n as u64 } else { 0 };
             // Thousandths, written as a percentage with one decimal
             let thousandths = |part: u64, total: u64| if total > 0 { part * 1000 / total } else { 0 };
-            let window_us = mm::now_us().saturating_sub(m.since_us);
+            let window_us = now_us.saturating_sub(m.since_us);
             let stall_ms = m.stall_ticks as u64
                 * crate::tasks::task_stepper::STEPPER_PLANNER_CLOCK_PERIOD_US as u64
                 / 1000;
-            let isr_load = thousandths(m.isr_busy_us, window_us);
+            // The step interrupt is timed in processor cycles (the cycle clock of the ticker)
+            let clock_mhz = (Contract::PROCESSOR_SYS_CK_MHZ / 1_000_000).max(1) as u64;
+            let isr_load = thousandths(m.isr_cycles(), window_us * clock_mhz);
+            // Tenths of µs
+            let isr_max = m.isr_max_cycles() as u64 * 10 / clock_mhz;
             let efficiency = thousandths(m.planned_us, m.wall_us);
             let avg_speed = if m.wall_us > 0 { m.distance_um * 1000 / m.wall_us } else { 0 };
             // One line at a time: only one buffer is alive across each write. First the timing of
@@ -418,9 +467,41 @@ impl GCodeProcessor {
                     window_us / 1000
                 ))).await;
             self.write_line(channel, LineBuf::<128>::from_fmt(format_args!(
-                    "echo:M800 isr ticks={} load={}.{}% max={}us stalls={}ms episodes={}\n",
-                    m.isr_ticks, isr_load / 10, isr_load % 10, m.isr_max_us, stall_ms, m.stall_episodes
+                    "echo:M800 isr ticks={} load={}.{}% max={}.{}us stalls={}ms episodes={}\n",
+                    m.isr_ticks, isr_load / 10, isr_load % 10, isr_max / 10, isr_max % 10, stall_ms,
+                    m.stall_episodes
                 ))).await;
+            // The ticks in processor cycles: the clock and the period of the ticker, the entry
+            // (from the tick to the start of the interrupt: its shortest is the exception entry,
+            // the rest a delay), and the ticks lost (delayed past a whole period)
+            let entry_min = if m.isr_ticks > 0 { m.entry_min } else { 0 };
+            self.write_line(channel, LineBuf::<128>::from_fmt(format_args!(
+                    "echo:M800 tick clock={}Hz period={}cy entry_min={}cy entry_avg={}cy entry_max={}cy lost={}\n",
+                    Contract::PROCESSOR_SYS_CK_MHZ, <Contract as HwiContract>::ticker_period_cycles(),
+                    entry_min, avg(m.entry_sum, m.isr_ticks), m.entry_max,
+                    m.lost_ticks(now_us)
+                ))).await;
+            // Per kind of tick (idle, a window without a step, steps on 1 to 4+ motors): the
+            // average and the longest cycles inside the interrupt, and how many
+            for (label, values) in [
+                ("tick_cycles", core::array::from_fn::<u32, { mm::TICK_KINDS }, _>(|k| {
+                    avg(m.tick_cycles[k], m.tick_count[k]).min(u32::MAX as u64) as u32
+                })),
+                ("tick_max", m.tick_max),
+                ("tick_count", m.tick_count),
+            ] {
+                let mut line = LineBuf::<128>::new();
+                line.push_str("echo:M800 ");
+                line.push_str(label);
+                for (name, value) in mm::TICK_KIND_NAMES.iter().zip(values.iter()) {
+                    line.push_str(" ");
+                    line.push_str(name);
+                    line.push_str("=");
+                    line.push_u32(*value);
+                }
+                line.push_str("\n");
+                self.write(channel, line.as_str()).await;
+            }
             self.write_line(channel, LineBuf::<128>::from_fmt(format_args!(
                     "echo:M800 segments n={} dist={}mm planned={}ms wall={}ms eff={}.{}%\n",
                     m.segments, m.distance_um / 1000, m.planned_us / 1000, m.wall_us / 1000,
@@ -449,6 +530,86 @@ impl GCodeProcessor {
                     "echo:M800 slowdown n={} move_period avg={}us max={}us\n",
                     m.slowdowns, avg(m.move_period_us, m.move_periods), m.move_period_max_us
                 ))).await;
+        }
+    }
+
+    /// `M801`'s step interrupt section (see [crate::motion::mcu_bench::step_interrupt]): what the
+    /// interrupt takes per tick, idle and stepping, and the step rate of Klipper's benchmark. It
+    /// waits for the motors to park (a few seconds after the last move)
+    #[cfg(all(feature = "mcu-bench", feature = "with-motion"))]
+    async fn report_step_interrupt(&self, channel: CommChannel) {
+        use crate::motion::mcu_bench::{StepInterruptSkip, step_interrupt};
+        if hwa::controllers::motion_control::ticker_running() {
+            self.write(channel, "echo:M801 step interrupt: waiting for the motors to park\n").await;
+        }
+        let measured = self
+            .motion_planner
+            .run_parked(embassy_time::Duration::from_secs(15), async || step_interrupt().await)
+            .await;
+        let r = match measured {
+            Some(Ok(r)) => r,
+            None => {
+                self.write(channel, "echo:M801 step interrupt: skipped (the motion did not stop)\n").await;
+                return;
+            }
+            Some(Err(StepInterruptSkip::NoCycleClock)) => {
+                self.write(channel, "echo:M801 step interrupt: not measured (no cycle clock of the ticker)\n")
+                    .await;
+                return;
+            }
+            Some(Err(StepInterruptSkip::CutterOn)) => {
+                self.write(channel, "echo:M801 step interrupt: skipped (the laser or spindle is on)\n").await;
+                return;
+            }
+        };
+        self.write_line(
+            channel,
+            LineBuf::<64>::from_fmt(format_args!("echo:M801 tick period: {} cycles\n", r.period)),
+        )
+        .await;
+        for (motors, cycles) in r.cycles.iter().enumerate() {
+            if motors > 0 && *cycles == 0 {
+                continue;
+            }
+            // The share of the CPU, in thousandths
+            let load = *cycles as u64 * 1000 / r.period.max(1) as u64;
+            let line = match motors {
+                0 => LineBuf::<80>::from_fmt(format_args!(
+                    "echo:M801 isr idle: {} cycles ({}.{} %)\n",
+                    cycles,
+                    load / 10,
+                    load % 10
+                )),
+                _ => LineBuf::<80>::from_fmt(format_args!(
+                    "echo:M801 isr {} motor{}: {} cycles ({}.{} %)\n",
+                    motors,
+                    if motors > 1 { "s" } else { "" },
+                    cycles,
+                    load / 10,
+                    load % 10
+                )),
+            };
+            self.write_line(channel, line).await;
+        }
+        for (steppers, interval) in r.interval.iter() {
+            if *steppers == 0 {
+                continue;
+            }
+            let rate = match *interval {
+                0 => 0,
+                i => *steppers as u64 * r.clock_hz as u64 / i as u64,
+            };
+            self.write_line(
+                channel,
+                LineBuf::<96>::from_fmt(format_args!(
+                    "echo:M801 step rate {} stepper{}: {} steps/s (interval {} cycles)\n",
+                    steppers,
+                    if *steppers > 1 { "s" } else { "" },
+                    rate,
+                    interval
+                )),
+            )
+            .await;
         }
     }
 
@@ -699,6 +860,28 @@ impl GCodeProcessor {
         status.update_current_position(order_num, &shift(status.get_current_position()));
     }
 
+    /// Puts the offset of a tool from the nozzle into the logical frame: the laser/spindle one
+    /// (`laser_spindle`: `M218` from the probe, plus `M851` with a probe) or none (a nozzle). The
+    /// logical position follows (now that of the tip of the tool): the machine does not move.
+    /// After the queued motion, planned in the former frame
+    #[cfg(laser_spindle_tool)]
+    async fn set_tool_frame(&self, order_num: u32, laser_spindle: bool) {
+        let cfg = self.motion_planner.motion_config();
+        let offset = match laser_spindle {
+            true => cfg.get_laser_spindle_tool_offset(),
+            false => hwa::math::TVector::new_with_coord(hwa::CoordSel::motion_relevant_axis(), Some(math::ZERO)),
+        };
+        let delta = offset - cfg.get_tool_offset();
+        let mut any = false;
+        delta.foreach_values(|_, d| any |= !d.is_zero());
+        if !any {
+            return;
+        }
+        self.wait_for_motion_idle().await;
+        cfg.set_tool_offset(offset);
+        self.shift_logical_position(order_num, &delta).await;
+    }
+
     pub async fn wait_for_motion_idle(&self) {
         loop {
             let status = self.event_bus.get_status().await;
@@ -776,11 +959,37 @@ impl GCodeProcessor {
     /// pins, so the steps are not slower) and `M104`/`M109` without `T` heat its hot-end. The
     /// position, the flow (M221), the pressure advance (M900) and the firmware retraction are
     /// shared by every extruder: the nozzle offsets are the slicer's. With one extruder, `T0`
-    /// only (slicers send it)
+    /// only (slicers send it).
+    ///
+    /// On an FDM machine with a laser or a spindle, that tool is the next one
+    /// ([LASER_SPINDLE_TOOL], `T1` with one extruder): once the queued moves end, the G-code
+    /// positions are those of its tip, shifted by its offset (`M218`, from the probe: plus the
+    /// probe offset `M851`; from the nozzle without a probe), so that
+    /// `G0 X0 Y0 Z0` puts it at the origin. The machine does not move at the tool change (as
+    /// Marlin's `T<n> S1`); the soft end-stops follow the tip. A nozzle selected again switches
+    /// the laser/spindle off (`M5`) after the queued moves
     #[cfg(feature = "with-e-axis")]
-    async fn select_extruder(&self, channel: CommChannel, tool: u8) -> CodeExecutionResult {
+    async fn select_extruder(&self, channel: CommChannel, _order_num: u32, tool: u8) -> CodeExecutionResult {
+        #[cfg(laser_spindle_tool)]
+        if tool == LASER_SPINDLE_TOOL {
+            if !laser_spindle_selected() {
+                LASER_SPINDLE_SELECTED.store(true, core::sync::atomic::Ordering::Relaxed);
+                self.set_tool_frame(_order_num, true).await;
+            }
+            return Ok(CodeExecutionSuccess::OK);
+        }
         if tool as usize >= hwa::NUM_EXTRUDERS {
             return Err(self.invalid_extruder(channel, i32::from(tool)).await);
+        }
+        #[cfg(laser_spindle_tool)]
+        if laser_spindle_selected() {
+            self.queue_tool_actions(channel, _order_num, hwa::controllers::ToolActions {
+                cutter: Some(hwa::controllers::CutterState::Off),
+                ..hwa::controllers::ToolActions::NONE
+            })
+            .await?;
+            LASER_SPINDLE_SELECTED.store(false, core::sync::atomic::Ordering::Relaxed);
+            self.set_tool_frame(_order_num, false).await;
         }
         #[cfg(multi_extruder)]
         if tool != active_extruder() {
@@ -909,10 +1118,12 @@ impl GCodeProcessor {
     /// `G30`: single probe at the current position, or at `x`, `y` (absolute, where the probe
     /// goes), as the Z sample of the homing (see [hwa::drivers::MotionDriver::probe_action]):
     ///
-    /// 1. Z is raised `PROBE_DEPLOY_CLEARANCE_MM` (from where it is, as the homing does before
-    ///    deploying the probe), so that neither the travel nor the probe deploy hit the bed or the
-    ///    part. At the speed the homing raises Z (see [hwa::drivers::motion_driver::z_probe_speed]),
-    ///    not at the modal feed rate (capped by the max Z speed only).
+    /// 1. Z goes up to `PROBE_DEPLOY_CLEARANCE_MM` above the bed plane of the homing, never down
+    ///    (Marlin's `do_z_clearance`; up that much from where it is when Z was not homed), so that
+    ///    neither the travel nor the probe deploy hit the bed or the part. A probe after another
+    ///    one starts there without a raise. At the speed the homing raises Z (see
+    ///    [hwa::drivers::motion_driver::z_probe_speed]), not at the modal feed rate (capped by the
+    ///    max Z speed only).
     /// 2. The probe travels to `x`, `y` (when given).
     /// 3. The probe is deployed, Z descends until it triggers (fast, then the fine approach), the
     ///    probe is stowed and Z is raised `Z_AFTER_HOMING_MM` above where it triggered, where the
@@ -956,8 +1167,11 @@ impl GCodeProcessor {
     }
 
     /// The probing of [Self::probe_single]: the height of the bed at the probe (reported as
-    /// `Bed X: Y: Z:`). `above_bed`: Z is raised to the deploy clearance above the bed plane
-    /// (never lowered) instead of from where it is (`G29`: the bed is clear). `aborts`: the motion
+    /// `Bed X: Y: Z:`). Z goes up to the deploy clearance above the bed plane of the homing, never
+    /// down (Marlin's `do_z_clearance`): a probe after another one (the screws, the corners) starts
+    /// where the last one left the nozzle, the clearance above the bed, without a raise. Up the
+    /// clearance from where it is when Z was not homed (the bed plane unknown) unless `above_bed`
+    /// (`G29`: the bed is clear). `aborts`: the motion
     /// aborts when the command began (see [crate::tasks::task_stepper::aborts]): a stop (M410,
     /// M112) since then ends it, also when it came between two of its motions
     #[cfg(all(feature = "with-probe", feature = "with-z-axis"))]
@@ -1012,11 +1226,21 @@ impl GCodeProcessor {
             }
             let clearance = hwa::drivers::motion_driver::probe_deploy_clearance();
             let z = planned.z.unwrap_or(math::ZERO);
-            let target = match above_bed {
-                true => z.max(self.motion_planner.motion_config().get_logical_trigger_z() + clearance),
+            let target = match above_bed || status.homed_axes().contains(hwa::CoordSel::Z) {
+                // Below by less than the slack (the bed lower there than at the homing: the last
+                // probe left the nozzle the clearance above it), not worth a raise
+                true => {
+                    let target = self.motion_planner.motion_config().get_logical_trigger_z() + clearance;
+                    match z + PROBE_RAISE_SLACK_WU >= target {
+                        true => z,
+                        false => target,
+                    }
+                }
                 false => z + clearance,
             };
-            raise.z = Some(if absolute { target } else { target - z });
+            if target > z {
+                raise.z = Some(if absolute { target } else { target - z });
+            }
         }
         // Planned moves (the soft end-stops clip the raise at the top of the Z travel): the raise at
         // the probing speed, the travel at the default travel speed (as Marlin's
@@ -1025,9 +1249,11 @@ impl GCodeProcessor {
         let raise_speed = hwa::drivers::motion_driver::z_probe_speed(
             &self.motion_planner.motion_config().get_steps_per_space_unit_as_vector(),
         );
-        self.motion_planner
-            .plan_rapid_move(channel, raise, Some(raise_speed), &self.event_bus, order_num, line_tag)
-            .await?;
+        if !raise.not_nan_coords().is_empty() {
+            self.motion_planner
+                .plan_rapid_move(channel, raise, Some(raise_speed), &self.event_bus, order_num, line_tag)
+                .await?;
+        }
         if !travel.not_nan_coords().is_empty() {
             let travel_speed = self.motion_planner.motion_config().get_default_travel_speed();
             self.motion_planner
@@ -1775,6 +2001,15 @@ impl GCodeProcessor {
                     AxisWords(&cfg.get_probe_offset().selecting(hwa::CoordSel::motion_relevant_axis()))
                 ),
             ).as_str()).await;
+            #[cfg(laser_spindle_tool)]
+            self.write(channel, m503_section(detailed,
+                "Laser/spindle tool offset (mm):",
+                format_args!(
+                    "M218 T{} {}",
+                    LASER_SPINDLE_TOOL,
+                    AxisWords(&cfg.get_laser_spindle_offset().selecting(hwa::CoordSel::motion_relevant_axis()))
+                ),
+            ).as_str()).await;
             self.write(channel, m503_section(detailed,
                 "Home offset:",
                 format_args!("M206 {}", AxisWords(&cfg.get_home_offset())),
@@ -2012,8 +2247,17 @@ impl GCodeProcessor {
             GCodeValue::G21 => Ok(CodeExecutionSuccess::OK),
             #[cfg(all(feature = "with-motion", not(feature = "with-mesh-leveling")))]
             GCodeValue::G29 => Ok(CodeExecutionSuccess::OK),
+            // The probing runs in the frame of the nozzle, the origin of the probe offset (as
+            // Marlin probes with T0): a laser/spindle selected gets its frame back after it
             #[cfg(feature = "with-mesh-leveling")]
-            GCodeValue::G29 => self.probe_mesh(channel, gc.order_num, gc.line_tag).await,
+            GCodeValue::G29 => {
+                #[cfg(laser_spindle_tool)]
+                self.set_tool_frame(gc.order_num, false).await;
+                let result = self.probe_mesh(channel, gc.order_num, gc.line_tag).await;
+                #[cfg(laser_spindle_tool)]
+                self.set_tool_frame(gc.order_num, laser_spindle_selected()).await;
+                result
+            }
             #[cfg(feature = "with-motion")]
             GCodeValue::G29_1 => Ok(CodeExecutionSuccess::OK),
             #[cfg(feature = "with-motion")]
@@ -2185,7 +2429,7 @@ impl GCodeProcessor {
                 .plan(channel, &gc, _blocking, &self.event_bus)
                 .await?),
             #[cfg(feature = "with-e-axis")]
-            GCodeValue::T(tool) => self.select_extruder(channel, *tool).await,
+            GCodeValue::T(tool) => self.select_extruder(channel, gc.order_num, *tool).await,
             // The rest: out of this future (see `execute_heaters`)
             _ => self.execute_heaters(channel, gc, _blocking).await,
         };
@@ -2574,7 +2818,13 @@ impl GCodeProcessor {
                 let y = _xy.y;
                 #[cfg(not(feature = "with-y-axis"))]
                 let y = None;
-                self.probe_single(channel, gc.order_num, gc.line_tag, x, y).await
+                // In the frame of the nozzle, as G29
+                #[cfg(laser_spindle_tool)]
+                self.set_tool_frame(gc.order_num, false).await;
+                let result = self.probe_single(channel, gc.order_num, gc.line_tag, x, y).await;
+                #[cfg(laser_spindle_tool)]
+                self.set_tool_frame(gc.order_num, laser_spindle_selected()).await;
+                result
             }
             #[cfg(feature = "with-probe")]
             GCodeValue::G31 => {
@@ -2967,6 +3217,9 @@ impl GCodeProcessor {
                         crc
                     ));
                     self.write(channel, msg.as_str()).await;
+                    // A laser/spindle selected: the positions follow its offset retrieved
+                    #[cfg(laser_spindle_tool)]
+                    self.set_tool_frame(gc.order_num, laser_spindle_selected()).await;
                     Ok(CodeExecutionSuccess::OK)
                 }
                 Err(e) => {
@@ -2979,6 +3232,9 @@ impl GCodeProcessor {
                 // Restore the default settings
                 #[cfg(feature = "with-motion")]
                 self.motion_planner.motion_config().apply_defaults();
+                // A laser/spindle selected: the positions follow its default offset
+                #[cfg(laser_spindle_tool)]
+                self.set_tool_frame(gc.order_num, laser_spindle_selected()).await;
                 // No mesh (as Marlin's reset of the bed leveling): the motors stay, the logical Z
                 // follows
                 #[cfg(feature = "with-mesh-leveling")]
@@ -3415,6 +3671,38 @@ impl GCodeProcessor {
                 }
                 Ok(CodeExecutionSuccess::OK)
             }
+            // The micro-step counters of the Trinamic drivers once the motion is done (`?`: a
+            // driver not answering). Through the motion driver, bounded: a homing or a
+            // configuration of the drivers may hold it for seconds
+            #[cfg(all(feature = "with-motion", feature = "with-trinamic"))]
+            GCodeValue::M122 => {
+                if !hwa::controllers::TrinamicController::can_read() {
+                    self.write(channel, "echo:M122 the drivers cannot be read\n").await;
+                    return Ok(CodeExecutionSuccess::OK);
+                }
+                self.wait_for_motion_idle().await;
+                let motion_driver = self.motion_planner.motion_driver();
+                let timeout = embassy_time::Duration::from_secs(2);
+                let mut line = LineBuf::<{ 16 + 6 * hwa::CoordSel::num_axis() }>::new();
+                line.push_str("echo:M122 MSCNT");
+                match embassy_time::with_timeout(timeout, motion_driver.lock()).await {
+                    Ok(mut driver) => {
+                        for &axis in hwa::controllers::TrinamicController::axes() {
+                            let read = embassy_time::with_timeout(timeout, driver.trinamic_controller.read_mscnt(axis));
+                            line.push_str(" ");
+                            line.push_str(axis.name());
+                            match read.await {
+                                Ok(Ok(mscnt)) => line.push_u32(mscnt as u32),
+                                _ => line.push_str("?"),
+                            }
+                        }
+                    }
+                    Err(_) => line.push_str(" busy"),
+                }
+                line.push_str("\n");
+                self.write(channel, line.as_str()).await;
+                Ok(CodeExecutionSuccess::OK)
+            }
             #[cfg(feature = "with-motion")]
             GCodeValue::M851(offset) => {
                 let v: hwa::math::TVector<math::Real> = offset.into();
@@ -3435,6 +3723,48 @@ impl GCodeProcessor {
                 } else {
                     // The positioning uses it from now on (G30, the next homing)
                     cfg.update_probe_offset(&v);
+                    // The laser/spindle offset is from the probe: selected, its tip moves with it
+                    #[cfg(all(laser_spindle_tool, feature = "with-probe"))]
+                    if laser_spindle_selected() {
+                        self.set_tool_frame(gc.order_num, true).await;
+                    }
+                }
+                Ok(CodeExecutionSuccess::OK)
+            }
+            // The laser/spindle tool offset: its tip relative to the probe, or to the nozzle tip
+            // without a probe (`T` its index, optional: the nozzles have none, the slicer's as for
+            // several extruders)
+            #[cfg(laser_spindle_tool)]
+            GCodeValue::M218(p) => {
+                if p.t.is_some_and(|t| t.to_i32() != Some(i32::from(LASER_SPINDLE_TOOL))) {
+                    let msg = LineBuf::<80>::from_fmt(format_args!(
+                        "echo:M218: only T{} (the laser/spindle) has an offset\n",
+                        LASER_SPINDLE_TOOL
+                    ));
+                    self.write(channel, msg.as_str()).await;
+                    return Err(CodeExecutionFailure::ERR);
+                }
+                let mut v: hwa::math::TVector<math::Real> = hwa::math::TVector::new();
+                #[cfg(feature = "with-x-axis")]
+                v.set_coord(hwa::CoordSel::X, p.x);
+                #[cfg(feature = "with-y-axis")]
+                v.set_coord(hwa::CoordSel::Y, p.y);
+                #[cfg(feature = "with-z-axis")]
+                v.set_coord(hwa::CoordSel::Z, p.z);
+                let mut given = false;
+                v.foreach_values(|_, _| given = true);
+                let cfg = self.motion_planner.motion_config();
+                if !given {
+                    // As its line of M503
+                    let o = cfg.get_laser_spindle_offset().selecting(hwa::CoordSel::motion_relevant_axis());
+                    let msg = LineBuf::<96>::from_fmt(format_args!("echo:M218 T{} {}\n", LASER_SPINDLE_TOOL, AxisWords(&o)));
+                    self.write(channel, msg.as_str()).await;
+                } else {
+                    cfg.update_laser_spindle_offset(&v);
+                    // Selected: the G-code positions follow its tip right away
+                    if laser_spindle_selected() {
+                        self.set_tool_frame(gc.order_num, true).await;
+                    }
                 }
                 Ok(CodeExecutionSuccess::OK)
             }
@@ -3557,6 +3887,9 @@ impl GCodeProcessor {
                         .await;
                     }
                 }
+                // Then the step interrupt, which owns the ticker: with the motors parked
+                #[cfg(feature = "mcu-bench")]
+                self.report_step_interrupt(channel).await;
                 Ok(CodeExecutionSuccess::OK)
             }
             #[cfg(feature = "with-motion")]
@@ -3583,6 +3916,8 @@ impl GCodeProcessor {
                 if _param.s.is_some_and(|s| s.is_zero()) {
                     #[cfg(feature = "motion-metrics")]
                     hwa::controllers::motion_control::motion_metrics::reset();
+                    #[cfg(all(feature = "motion-metrics", feature = "step-engine-dma"))]
+                    hwa::controllers::reset_engine_stats();
                 } else if !set_jerk {
                     self.report_motion_metrics(channel).await;
                 }
@@ -3727,6 +4062,13 @@ const M119_CAPACITY: usize = 25 + 3 * 17;
 /// `G30`: probing overtravel below the plane where the homing found the bed (world units)
 #[cfg(all(feature = "with-probe", feature = "with-z-axis"))]
 const PROBE_OVERTRAVEL_WU: math::Real = hwa::make_real!(5.0);
+
+/// `G30`, `G29`: the nozzle below the deploy clearance above the bed plane by less than this
+/// (world units) is not raised first: the bed lower there than at the homing, where the last probe
+/// left the nozzle the clearance above it (a tilted bed, a few tenths), keeps the clearance, less
+/// so little. Saves a stop-and-go raise at every point
+#[cfg(all(feature = "with-probe", feature = "with-z-axis"))]
+const PROBE_RAISE_SLACK_WU: math::Real = hwa::make_real!(1.0);
 
 /// `G30`: "Bed X: " + n + " Y: " + n + " Z: " + n + "\n"
 #[cfg(all(feature = "with-probe", feature = "with-z-axis"))]

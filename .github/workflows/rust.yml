@@ -66,6 +66,20 @@ jobs:
           if [ $end -gt $bank2 ]; then
             echo "::notice::The image reaches flash bank 2 by $((end - bank2)) bytes (constants and the copy of the RAM code only, the prefetch stays on)"
           fi
+      # The `float-point-f32-qfplib-impl` backend: Qfplib-M0 (printhor-qfplib, assembly) checked on an
+      # emulated Cortex-M0 against the compiler's soft-float and libm, then the SKR firmware with it,
+      # its routines in RAM with `motion-in-ram`
+      - name: Qfplib-M0 backend (emulated Cortex-M0, SKR Mini E3 V3)
+        run: |
+          sudo apt-get update && sudo apt-get -y install qemu-system-arm
+          (cd printhor-qfplib/qemu-check && cargo run --release)
+          cargo build --profile release-opt --no-default-features --target thumbv6m-none-eabi --bin printhor --features skr_mini_e3_v3,motion-in-ram,with-serial-usb,with-serial-port-2,float-point-f32-qfplib-impl,with-motion,with-motion-stepper,with-x-axis,with-y-axis,with-z-axis,with-e-axis,with-hot-end,with-motion-chaining,with-ps-on,with-probe,with-homing,with-endstops,with-hot-bed,with-fan-layer,marlin-compat,with-print-job,with-sd-card,with-motion-cartessian-kinematics,with-arcs,with-pressure-advance,with-input-shaping,with-eeprom,with-spi,sd-card-uses-spi
+          nm=$(find "$(rustc --print sysroot)/lib/rustlib" -name llvm-nm -type f | head -1)
+          addr=$("$nm" target/thumbv6m-none-eabi/release-opt/printhor | awk '$3 == "qfp_fadd" { print $1 }')
+          if [ -z "$addr" ] || [ $((16#$addr)) -lt $((0x20000000)) ]; then
+            echo "::error::Qfplib (qfp_fadd) is not in RAM (${addr:-not found}): see hwi-boards/printhor-hwi_skr_mini_e3/skr_mini_e3_v3/ram_code.x"
+            exit 1
+          fi
       - name: Generate doc
         env:
           RUSTDOCFLAGS: --html-in-header doc/doc.header.html
@@ -109,9 +123,9 @@ jobs:
             echo "LASER_PLOT_NO_SHOW=1"
             echo "MILLING_PLOT_NO_SHOW=1"
           } >> "$GITHUB_ENV"
-      - name: Coverage of hwa-common (f32, f64, 128-bit fixed point)
+      - name: Coverage of hwa-common (f32, f64, 64-bit and 128-bit fixed point)
         run: |
-          for precision in float-point-f32-impl:f32 float-point-f64-impl:f64 fixed-point-128-impl:fp128; do
+          for precision in float-point-f32-impl:f32 float-point-f64-impl:f64 fixed-point-i64-impl:i64 fixed-point-128-impl:fp128; do
             cargo llvm-cov --profile release -p printhor-hwa-common --features ${precision%%:*},with-motion,with-all-axis --ignore-filename-regex libs --lcov --output-path lcov.hwa-${precision##*:}.info $TEST_ARGS
           done
       - name: Coverage of the native simulator backend (cartesian, core-xy, anthropomorphic)
@@ -187,7 +201,7 @@ jobs:
       # Quiet merge (no per-file chatter), which also drops its summary: printed explicitly
       - name: Merge the coverage reports
         run: |
-          lcov --quiet --add-tracefile lcov.hwa-f32.info -t hwa-f32 -a lcov.hwa-f64.info -t hwa-f64 -a lcov.hwa-fp128.info -t hwa-fp128 -a lcov.hwi-anthropomorphic.info -t t4 -a lcov.hwi-base.info -t t5 -a lcov.hwi-core-xy.info -t t6 -a lcov.fw-anthropomorphic-quad-robot.info -t t7 -a lcov.fw-cartessian-cnc.info -t t8 -a lcov.fw-cartessian-fdm.info -t t9 -a lcov.fw-core-xy-fdm.info -t t10 -a lcov.fw-core-xy-fdm-home-max.info -t t14 -a lcov.s-plot.info -t t11 -a lcov.laser-plot.info -t t12 -a lcov.milling-plot.info -t t13 -o lcov.info
+          lcov --quiet --add-tracefile lcov.hwa-f32.info -t hwa-f32 -a lcov.hwa-f64.info -t hwa-f64 -a lcov.hwa-i64.info -t hwa-i64 -a lcov.hwa-fp128.info -t hwa-fp128 -a lcov.hwi-anthropomorphic.info -t t4 -a lcov.hwi-base.info -t t5 -a lcov.hwi-core-xy.info -t t6 -a lcov.fw-anthropomorphic-quad-robot.info -t t7 -a lcov.fw-cartessian-cnc.info -t t8 -a lcov.fw-cartessian-fdm.info -t t9 -a lcov.fw-core-xy-fdm.info -t t10 -a lcov.fw-core-xy-fdm-home-max.info -t t14 -a lcov.s-plot.info -t t11 -a lcov.laser-plot.info -t t12 -a lcov.milling-plot.info -t t13 -o lcov.info
           lcov --summary lcov.info
       - name: Upload coverage to Coveralls
         uses: coverallsapp/github-action@v2

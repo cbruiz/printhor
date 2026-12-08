@@ -15,6 +15,48 @@ min = 1000
 max = 500000
 help = "Frequency of the step ticker. Each motor takes one step (pin toggle) per tick at most, so the top speed of a motor is this frequency divided by its steps per mm (SKR Mini E3: 40 kHz / 80 steps/mm = 500 mm/s). Every tick costs CPU time, linearly: ~5.4 µs on the SKR Mini E3 (40 kHz takes 22 % of the CPU), ~2.2 µs on the SKR Pico; the MKS Robin Nano runs 200 kHz. See the *_perf.md notes of each board."
 
+[params.STEP_PULSE_MODE]
+label = "Step pulse mode (step engine)"
+group = "motion_timing"
+advanced = true
+help = "How the step engine (step-engine-dma) tells a driver to step: edge (one edge per step, rising or falling: the TMC2209 with dedge, which with-trinamic sets; the default with it) or pulsed (a pulse per step: every driver; the default without with-trinamic). Edge needs drivers that step on both edges: without them it makes half the steps."
+
+[params.STEP_PULSE_WIDTH_NS]
+label = "Step pulse width (step engine)"
+unit = "ns"
+group = "motion_timing"
+advanced = true
+min = 100
+max = 10000
+help = "The high time of a step pulse in pulsed mode (STEP_PULSE_MODE), with as much low time after it: a tick of the step clock must hold both. 2 µs covers the common drivers (A4988 1 µs, DRV8825 1.9 µs, TMC2209 100 ns)."
+
+[params.STEP_DIR_HOLD_NS]
+label = "DIR setup and hold (step engine)"
+unit = "ns"
+group = "motion_timing"
+advanced = true
+min = 20
+max = 10000
+help = "Where the step engine writes the DIR pins with the steps (the MKS Robin Nano V3.1: BSRR), how long a DIR pin holds before and after a step edge. 1 µs covers the common drivers (TMC2209 20 ns, A4988 200 ns, DRV8825 650 ns)."
+
+[params.STEP_ENGINE_RING_ENTRIES]
+label = "Step engine ring"
+unit = "entries"
+group = "motion_timing"
+advanced = true
+min = 16
+max = 1024
+help = "The entries of the step engine's rings (a power of two). The SKR Mini E3: a ring of step times per motor (2 bytes each for X and Z, 4 for Y and E: 64 take 768 bytes), one per step (two in pulsed mode); they hold the steps of a motor at a step per tick between two interrupts of the engine: 32 at least, 64 pulsed (the default). The MKS Robin Nano V3.1: a single ring of 24-byte entries, one per tick with steps (two in pulsed mode), rendered from the queued moves every few entries; 256 hold 0.64 ms of pulses at 200 kHz (its default)."
+
+[params.MAX_STEP_RATE]
+label = "Max step rate"
+unit = "steps/s"
+group = "motion_timing"
+advanced = true
+min = 0
+max = 1000000
+help = "The most steps per second the board's stepping keeps up with, all the motors (and extruders) together: the planner slows down every move whose motors would step faster. A diagonal gets half of it on each axis. Above it the step engine falls behind: the motors stutter and the host goes unanswered until the move ends. 0: no cap, only the max speed per axis (M203), which the step clock bounds (a step per tick). Measured with the step engine: the MKS Robin Nano V3.1, 64000 (X alone at 160 mm/s at 400 steps/mm, 75 % of its CPU at most); the SKR Mini E3 V3, 28000 in edge mode (with-trinamic: X alone at 350 mm/s at 80 steps/mm) and 24000 pulsed (about 70 % of its CPU at most), measured before its step streams and kept until they are. The step ticker (no step engine) needs no cap."
+
 [params.MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY]
 label = "Sampling frequency (micro-segments)"
 unit = "Hz"
@@ -138,7 +180,13 @@ help = "Limits every move to the top speed the step clock can deliver to each mo
 
 [params.DEFAULT_PROBE_OFFSET_FU]
 label = "Tool to probe offset"
-help = "Where the probe is relative to the tool tip (the nozzle, laser or spindle), as Marlin's NOZZLE_TO_PROBE_OFFSET. A negative Z is a probe that triggers below the tool tip. Also settable at runtime with M851 and stored with M500."
+help = "Where the probe is relative to the nozzle tip (the tool tip on a machine without a nozzle: the laser or the spindle), as Marlin's NOZZLE_TO_PROBE_OFFSET. A negative Z is a probe that triggers below the nozzle tip. Also settable at runtime with M851 and stored with M500."
+
+[params.DEFAULT_LASER_SPINDLE_OFFSET_FU]
+label = "Laser/spindle tool offset"
+unit = "mm"
+group = "geometry"
+help = "On an FDM printer with a laser or a spindle (with-laser-or-spindle): where the tip of that tool is (the focus of the laser, the end of the bit) relative to the probe, where it triggers (relative to the nozzle tip without a probe). The laser or the spindle and the probe are fixed to the carriage and the nozzle tip is not: a new nozzle, its probe Z offset measured again, leaves this offset right. A negative Z is a tip below the probe. The laser/spindle is the tool after the extruders (T1 with one): once selected, G-code positions are those of its tip, so G0 X0 Y0 Z0 puts it at the origin; T0 selects the nozzle again. Also settable at runtime with M218 and stored with M500."
 
 [params.DEFAULT_Z_PROBE_POINT_FU]
 label = "Z probe point"
@@ -192,6 +240,14 @@ group = "dynamics"
 min = 1
 max = 200
 help = "The speed of the filament in the recover (G11), as Marlin's RETRACT_RECOVER_FEEDRATE. Also settable at runtime with M208 F (mm/min) and stored with M500."
+
+[params.DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT]
+label = "Volumetric flow limit"
+unit = "mm³/s"
+group = "dynamics"
+min = 0
+max = 1000
+help = "The highest volumetric flow of the extruding moves, as Marlin's DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT (0: unlimited, the default): the firmware slows down a move whose filament feed would melt more than this, whatever the slicer asks. The maximum flow of the hot-end (a standard one melts ~10-15 mm³/s of PLA, a Volcano ~30): the Maximum volumetric flow test (Calibration tests) measures it and sets it. Applied at boot and by M502, settable at runtime with M200 L and stored with M500; up to the highest volumetric flow limit."
 
 [params.VOLUMETRIC_EXTRUDER_LIMIT_MAX]
 label = "Highest volumetric flow limit"

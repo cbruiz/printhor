@@ -229,12 +229,13 @@ pub enum HermiteBasis {
     /// A sample itself (the last one: no delay; or before the oldest: the rest the motion started from)
     Sample(usize),
     /// Inside the interval between samples `a` (older) and `b`, at normalized time `tau`; `dt` its
-    /// width (s)
+    /// width (s), `h_us` the same in µs
     Interval {
         a: usize,
         b: usize,
         tau: Real,
         dt: Real,
+        h_us: u32,
         h01: Real,
         h10: Real,
         h11: Real,
@@ -362,6 +363,7 @@ impl ShaperHistory {
             b,
             tau,
             dt: h * Real::from_f32(1.0e-6),
+            h_us,
             h01: tau2 * (math::THREE - math::TWO * tau),
             h10: tau * one_tau * one_tau,
             h11: tau2 * (tau - math::ONE),
@@ -373,7 +375,7 @@ impl ShaperHistory {
 
     /// Position, velocity (and, `with_accel`, acceleration) of an axis at the instant of `basis`
     pub fn eval_hermite(&self, basis: &HermiteBasis, axis: usize, with_accel: bool) -> (Real, Real, Real) {
-        let (a, b, tau, dt, h01, h10, h11, c_slope, c_va, c_vb) = match *basis {
+        let (a, b, tau, dt, h_us, h01, h10, h11, c_slope, c_va, c_vb) = match *basis {
             HermiteBasis::Sample(s) => {
                 let s = &self.samples[s];
                 return (s.r[axis], s.v_in[axis], math::ZERO);
@@ -383,13 +385,14 @@ impl ShaperHistory {
                 b,
                 tau,
                 dt,
+                h_us,
                 h01,
                 h10,
                 h11,
                 c_slope,
                 c_va,
                 c_vb,
-            } => (a, b, tau, dt, h01, h10, h11, c_slope, c_va, c_vb),
+            } => (a, b, tau, dt, h_us, h01, h10, h11, c_slope, c_va, c_vb),
         };
         let (sa, sb) = (&self.samples[a], &self.samples[b]);
         let (va, vb) = (sa.v_out[axis], sb.v_in[axis]);
@@ -398,12 +401,17 @@ impl ShaperHistory {
         let p = sa.r[axis] + h01 * delta + dt * (h10 * va + h11 * vb);
         let slope = delta / dt;
         let v = c_slope * slope + c_va * va + c_vb * vb;
+        // The acceleration (the analysis only): its terms cancel along a straight line (their
+        // coefficients add up to 0), so the error of `dt` (the 10⁻⁶ of the backend: 7.6 ppm in
+        // Q31.32) would come out amplified by 6·v/dt (~1 mm/s² at 50 mm/s and 2.5 ms). With `1/dt`
+        // from the width in µs instead: a division, not in the hot path ([Self::eval] skips it)
         let acc = match with_accel {
             true => {
-                ((math::SIX - math::TWELVE * tau) * slope
+                let inv_dt = Real::from_lit(1_000_000, 0) / Real::from_lit(h_us as i64, 0);
+                ((math::SIX - math::TWELVE * tau) * (delta * inv_dt)
                     + (math::SIX * tau - math::FOUR) * va
                     + (math::SIX * tau - math::TWO) * vb)
-                    / dt
+                    * inv_dt
             }
             false => math::ZERO,
         };

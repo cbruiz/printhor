@@ -29,8 +29,8 @@ pub fn FootprintMeters(#[prop(optional)] compact: bool) -> impl IntoView {
             <div class="meters" class:compact=compact>
                 {meter(
                     t!("Flash"),
-                    estimate.as_ref().map(|e| e.flash),
-                    built.as_ref().map(|b| b.flash),
+                    estimate.as_ref().map(|e| (e.flash, e.code)),
+                    built.as_ref().map(|b| (b.flash, b.code)),
                     flash_capacity as u64,
                     footprint::FLASH_WARN,
                     exact,
@@ -38,8 +38,8 @@ pub fn FootprintMeters(#[prop(optional)] compact: bool) -> impl IntoView {
                 )}
                 {meter(
                     t!("Static RAM"),
-                    estimate.as_ref().map(|e| e.ram),
-                    built.as_ref().and_then(|b| b.ram),
+                    estimate.as_ref().map(|e| (e.ram, None)),
+                    built.as_ref().and_then(|b| b.ram).map(|ram| (ram, None)),
                     ram_capacity as u64,
                     footprint::RAM_WARN,
                     exact,
@@ -60,9 +60,34 @@ fn level(ratio: f64, warn_at: f64) -> &'static str {
     }
 }
 
-/// One indicator of a meter: its label, figure and bar
-fn indicator(label: String, used: u64, capacity: u64, warn_at: f64, about: &str, class: &'static str, title: String) -> impl IntoView + use<> {
+/// One indicator of a meter: its label, figure and bar. `code`: where the code ends in the flash
+/// (`.text`): the bar splits it from the constant data and the initial values of the variables
+/// after it (`.rodata`, `.data`), each with its size
+#[allow(clippy::too_many_arguments)]
+fn indicator(label: String, used: u64, code: Option<u64>, capacity: u64, warn_at: f64, about: &str, class: &'static str, title: String) -> impl IntoView + use<> {
     let ratio = used as f64 / capacity.max(1) as f64;
+    let percent = |bytes: u64| bytes as f64 / capacity.max(1) as f64 * 100.0;
+    let code = code.map(|code| code.min(used));
+    // The code as the fill, the data after it as its own segment (up to the end of the bar)
+    let fill = match code {
+        Some(code) => percent(code).min(100.0),
+        None => (ratio * 100.0).min(100.0),
+    };
+    let data = code.map(|code| {
+        let left = percent(code).min(100.0);
+        let width = (percent(used) - left).clamp(0.0, 100.0 - left);
+        view! { <div class="meter-fill-data" style=format!("left: {left:.1}%; width: {width:.1}%")></div> }
+    });
+    let split = code.map(|code| {
+        view! {
+            <div class="meter-split small muted" title=t!("The code (.text), then the constant data and the initial values of the variables (.rodata, .data), copied to RAM at boot")>
+                <span class="meter-swatch meter-swatch-text"></span>
+                {format!(".text {}", kb(code as i64))}
+                <span class="meter-swatch meter-swatch-data"></span>
+                {format!(".rodata + .data {}", kb(used.saturating_sub(code) as i64))}
+            </div>
+        }
+    });
     view! {
         <div class=format!("meter-indicator {class} {}", level(ratio, warn_at)) title=title>
             <div class="meter-text">
@@ -73,22 +98,25 @@ fn indicator(label: String, used: u64, capacity: u64, warn_at: f64, about: &str,
                 </span>
             </div>
             <div class="meter-bar" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow=format!("{:.0}", ratio * 100.0)>
-                <div class="meter-fill" style=format!("width: {:.1}%", (ratio * 100.0).min(100.0))></div>
+                <div class="meter-fill" class:split=code.is_some() style=format!("width: {fill:.1}%")></div>
+                {data}
                 <div class="meter-mark" style=format!("left: {:.1}%", warn_at * 100.0)></div>
             </div>
+            {split}
         </div>
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn meter(label: String, estimated: Option<u64>, built: Option<u64>, capacity: u64, warn_at: f64, exact: bool, name: String) -> impl IntoView + use<> {
+fn meter(label: String, estimated: Option<(u64, Option<u64>)>, built: Option<(u64, Option<u64>)>, capacity: u64, warn_at: f64, exact: bool, name: String) -> impl IntoView + use<> {
     // The level of the meter: the real build's when there is one
-    let shown = built.or(estimated).unwrap_or(0);
+    let shown = built.or(estimated).map_or(0, |(used, _)| used);
     let class = format!("meter {}", level(shown as f64 / capacity.max(1) as f64, warn_at));
-    let estimate = estimated.map(|used| {
+    let estimate = estimated.map(|(used, code)| {
         indicator(
             t!("Estimated"),
             used,
+            code,
             capacity,
             warn_at,
             if exact { "" } else { "\u{2248} " },
@@ -96,8 +124,8 @@ fn meter(label: String, estimated: Option<u64>, built: Option<u64>, capacity: u6
             t!("From the measured builds (footprint.json): the closest one plus the measured cost of the rest"),
         )
     });
-    let real = built.map(|used| {
-        indicator(t!("Real"), used, capacity, warn_at, "", "real", t!("The firmware built for this configuration: {name}", name = name.clone()))
+    let real = built.map(|(used, code)| {
+        indicator(t!("Real"), used, code, capacity, warn_at, "", "real", t!("The firmware built for this configuration: {name}", name = name.clone()))
     });
     let pending = built.is_none().then(|| view! { <div class="meter-pending muted small">{t!("Real: once built or loaded")}</div> });
     view! {

@@ -1,15 +1,18 @@
 //! Motion Step plan execution
 use crate::hwa;
 use crate::hwa::controllers::{MultiTimer, StepPlan};
-use core::cell::RefCell;
+use core::cell::UnsafeCell;
 use core::future::{Future, poll_fn};
 use core::task::{Context, Poll};
-use critical_section::Mutex as CsMutex;
 use embassy_sync::waitqueue::WakerRegistration;
 
 /// The size of the timer queue: the windows the board queues ahead of the step ticker
 /// ([hwa::HwiContract::U_SEGMENT_QUEUE_SIZE])
 const TIMER_QUEUE_SIZE: usize = <hwa::Contract as hwa::HwiContract>::U_SEGMENT_QUEUE_SIZE as usize;
+
+/// The slots of the queue: the windows queued, and the one being executed, which runs in its slot
+/// (it is not copied out of the queue when it starts)
+const TIMER_SLOTS: usize = TIMER_QUEUE_SIZE + 1;
 
 /// Tool changes the delay line holds at most (see [ToolDelayLine]). More than the windows of the
 /// longest lag (a shaper of 20 Hz: ~29 ms, three 10 ms windows plus the markers): when it is full,
@@ -126,27 +129,114 @@ impl ToolOutputsSlot {
     }
 }
 
+/// What the executor writes to the hardware, besides the steps: the drivers (enable, direction)
+/// and the tool outputs. Written at once by the tick, or, while the step engine renders
+/// ([StepPlanExecutor::render_tick]), deferred to the entry of the step train where it happens
+#[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(crate) enum Output {
+    /// The stepper drivers enabled
+    Enable(hwa::CoordSel),
+    /// The forward direction of the motors of the mask
+    Direction(hwa::CoordSel, hwa::CoordSel),
+    /// Tool actions
+    Tools(hwa::controllers::ToolActions),
+    /// The laser power (thousandths)
+    Laser(u16),
+    /// The layer fan power in dynamic mode (thousandths)
+    #[cfg(feature = "with-fan-layer")]
+    FanLayer(u16),
+}
+
+/// The filler of the arrays of outputs: the first variant, all zeros (the statics that hold them
+/// stay in `.bss`)
+#[cfg(any(feature = "step-engine-dma", test))]
+pub(crate) const NO_OUTPUT: Output = Output::Enable(hwa::CoordSel::empty());
+
+/// The outputs a tick deferred while rendering, in order (see [StepPlanExecutor::render_tick])
+#[cfg(any(feature = "step-engine-dma", test))]
+pub(crate) struct RenderOutputs {
+    pub outputs: [Output; RENDER_OUTPUTS],
+    /// How many there are
+    pub len: u8,
+    /// How many of them came before the steps of the tick
+    pub pre: u8,
+}
+
+/// The outputs a tick can defer: more are written at once (counted)
+#[cfg(any(feature = "step-engine-dma", test))]
+pub(crate) const RENDER_OUTPUTS: usize = 12;
+
+#[cfg(any(feature = "step-engine-dma", test))]
+impl RenderOutputs {
+    const fn new() -> Self {
+        Self {
+            outputs: [NO_OUTPUT; RENDER_OUTPUTS],
+            len: 0,
+            pre: 0,
+        }
+    }
+}
+
+/// What the step streams find at the head of the queue ([StepPlanExecutor::begin_window])
+#[cfg(any(step_streams, test))]
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum WindowBegin {
+    /// No window: no plan queued (the motion stopped: its outputs deferred), or no actuator yet
+    Idle,
+    /// A watched plan (homing, probing): the step ticker runs it
+    Watched,
+    /// A window started: its lanes (how many), its carry ticks
+    /// ([super::motion_step_plan::StepPlan::carry_ticks]), and the motors whose driver it changes
+    /// (enabled, or the other way round: bit `m` for motor `m`, E 0, X 1, Y 2, Z 3)
+    Window(usize, u32, u8),
+}
+
+/// How the steps of [STEP_DRIVER] are emitted (`step-engine-dma`)
+#[cfg(any(feature = "step-engine-dma", test))]
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[repr(u8)]
+pub enum StepMode {
+    /// Neither: nothing to step
+    Idle = 0,
+    /// The step engine (a timer fed by DMA) plays the plans
+    Engine = 1,
+    /// The tick runs the plans: the watched ones (homing, probing), whose end-stops are read at
+    /// every tick
+    Tick = 2,
+}
+
 #[derive(PartialEq)]
 pub enum StepPlannerExecutorState {
     Idle,
     Duty,
 }
 
+/// The step ticker, as the executor sees it
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[repr(u8)]
+pub enum TickerState {
+    /// Paused ([pause_ticker]): the plans queued wait for [resume_ticker]. The first variant: the
+    /// executor static is all zeros
+    Off = 0,
+    /// Ticking
+    Running = 1,
+    /// Resumed, but stopped by the executor because there was nothing to step (see
+    /// `HwiContract::TICKER_STOPS_WHEN_IDLE`): the next plan queued starts it again
+    Idle = 2,
+}
+
 /// The driver for the soft timer, managing timed operations for stepper motors.
 pub struct StepPlanExecutor {
-    /// The current step planner in use.
-    current: StepPlan,
-
-    /// The current state of the driver.
+    /// The current state of the driver: `Duty` while the plan at `head` is being executed
     pub state: StepPlannerExecutorState,
 
-    /// The tick count for the current timer.
-    tick_count: u32,
-
-    /// The queue of step planners to be executed: `num_queued` plans from `head` (the other slots
-    /// are vacant, never read). Not `Option`s: `None` would be a niche value (not zero), and the
-    /// executor static an image in flash as large as the queue (see [StepPlan::VACANT])
-    queue: [StepPlan; TIMER_QUEUE_SIZE],
+    /// The plans: at `head`, the window being executed (state `Duty`), then the `num_queued` plans
+    /// waiting (the other slots are vacant, never read). A window runs in its slot, from its first
+    /// tick to its last: no copy when it starts. Not `Option`s: `None` would be a niche value (not
+    /// zero), and the executor static an image in flash as large as the queue (see
+    /// [StepPlan::VACANT])
+    queue: [StepPlan; TIMER_SLOTS],
 
     /// The head index of the queue.
     head: u8,
@@ -154,8 +244,11 @@ pub struct StepPlanExecutor {
     /// The tail index of the queue.
     tail: u8,
 
-    /// The number of step planners currently queued.
+    /// The number of step planners waiting (the window being executed is not counted).
     num_queued: u8,
+
+    /// The step ticker: off, running, or stopped while there is nothing to step
+    pub(crate) ticker: TickerState,
 
     /// Reference to the motion driver.
     actuator: Option<hwa::controllers::StepActuatorController>,
@@ -202,6 +295,33 @@ pub struct StepPlanExecutor {
     /// [SoftTimer::set_tool_delay_us])
     #[cfg(feature = "with-input-shaping")]
     tool_delay_stamp_us: u16,
+
+    /// While the step engine renders a tick ([Self::render_tick]): the outputs are deferred
+    #[cfg(any(feature = "step-engine-dma", test))]
+    rendering: bool,
+
+    /// The outputs deferred by the tick being rendered
+    #[cfg(any(feature = "step-engine-dma", test))]
+    pub(crate) render_outputs: RenderOutputs,
+
+    /// Where in the tick rendered its motors stepped (see [StepPlan::next_timed]): those of its
+    /// steps only
+    #[cfg(any(feature = "step-engine-dma", test))]
+    pub(crate) render_at: [u8; 4],
+
+    /// The outputs written at once while rendering: more than a tick can defer
+    #[cfg(any(feature = "step-engine-dma", test))]
+    pub(crate) early_outputs: u32,
+
+    /// Who emits the steps (`step-engine-dma`): nobody, the step engine or the step ticker. Not
+    /// idle while the step engine plays entries not yet played: a flush waits for them
+    #[cfg(any(feature = "step-engine-dma", test))]
+    pub(crate) mode: StepMode,
+
+    /// The tests of the step engine: the plans run without a step actuator, and the outputs are
+    /// recorded here instead of written (the step and tool traces of the simulator are global)
+    #[cfg(test)]
+    pub(crate) headless: Option<std::vec::Vec<Output>>,
 }
 
 impl StepPlanExecutor {
@@ -233,6 +353,11 @@ impl StepPlanExecutor {
     /// ```
     #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
     fn try_consume(&mut self) -> bool {
+        // The window executed so far is over: its slot is free
+        if self.state == StepPlannerExecutorState::Duty {
+            self.state = StepPlannerExecutorState::Idle;
+            self.advance_head();
+        }
         // Markers (tool actions only) and dropped plans take no time: the loop goes on with the
         // next plan in the same tick
         loop {
@@ -255,56 +380,74 @@ impl StepPlanExecutor {
                 // Quickly return as there is no work to do
                 return false;
             }
-            let next = &self.queue[self.head as usize];
+            // Never: `head` is always a slot of the queue
+            let Some(next) = self.queue.get(self.head as usize) else {
+                return false;
+            };
             // Plans without steps (tool actions, the rest of a move stopped by its end-stop) need
             // no actuator
-            let steps_nothing = next.is_marker() || (next.watch.is_some() && self.watch_triggered);
+            let dropped = next.watch.is_some() && self.watch_triggered;
+            let marker = next.is_marker();
             // Checked before dequeuing: the plan stays queued (and accounted) until the actuator
             // is set up, instead of being dropped while still counted in `num_queued`.
-            if !steps_nothing && self.actuator.is_none() {
+            #[cfg(test)]
+            let headless = self.headless.is_some();
+            #[cfg(not(test))]
+            let headless = false;
+            if !(marker || dropped || headless) && self.actuator.is_none() {
                 hwa::error!("try_consume: actuator not initialized");
                 return false;
             }
-            let plan = self.queue[self.head as usize];
-            self.head += 1;
-            if self.head as usize == self.queue.len() {
-                self.head = 0;
+            // The step engine does not render the watched plans: it stops before them, and the
+            // tick runs them (their end-stops are read at every tick)
+            #[cfg(any(feature = "step-engine-dma", test))]
+            if self.rendering && next.watch.is_some() && !dropped {
+                return false;
+            }
+            // Nor does the step ticker run the others: it stops before them, and hands them back
+            // to the step engine (see `do_tick`)
+            #[cfg(feature = "step-engine-dma")]
+            if !self.rendering && self.mode == StepMode::Tick && next.watch.is_none() && !marker {
+                return false;
             }
             self.num_queued -= 1;
 
             // The rest of a homing (or probing) move whose end-stop already triggered
-            if plan.watch.is_some() && self.watch_triggered {
+            if dropped {
                 hwa::trace!("u-segment dropped (end-stop triggered)");
+                self.advance_head();
                 continue;
             }
             // Tool actions: applied right after the windows queued before them. Not while the
             // motion is being aborted (M410/M112): the queued ones are discarded with the motion
-            if !plan.tools.is_empty() && !crate::tasks::task_stepper::motion_aborted() {
+            if !next.tools.is_empty() && !crate::tasks::task_stepper::motion_aborted() {
+                let tools = next.tools;
                 #[cfg(feature = "with-input-shaping")]
-                self.schedule(ToolChange::Tools(plan.tools), plan.tool_delay_us);
+                self.schedule(ToolChange::Tools(tools), next.tool_delay_us);
                 #[cfg(not(feature = "with-input-shaping"))]
-                self.apply_tools(&plan.tools);
+                self.apply_tools(&tools);
             }
-            if plan.is_marker() {
+            if marker {
+                self.advance_head();
                 continue;
             }
 
-            self.current = plan;
-            self.tick_count = 0;
-            let Some(pins) = self.actuator.as_ref() else {
+            // The window starts, in its slot (the actuator is set up: checked above)
+            let Some(plan) = self.queue.get_mut(self.head as usize) else {
                 return false;
             };
+            plan.reset();
 
             cfg_if::cfg_if! {
                 if #[cfg(feature = "with-motion-broadcast")] {
                     // The motion driver moves (homing) are not broadcast, as before
-                    if self.current.watch.is_none() {
-                        if pins.broadcast_channel.try_send(
-                            hwa::MotionBroadcastEvent::Delta(self.current.delta)
-                        ).is_err() {
+                    if plan.watch.is_none() {
+                        if let Some(pins) = self.actuator.as_ref()
+                            && pins.broadcast_channel.try_send(hwa::MotionBroadcastEvent::Delta(plan.delta)).is_err()
+                        {
                             hwa::warn!("Unable to broadcast: Overflow");
                         }
-                        self.current.ref_time_us += self.current.interval_width
+                        plan.step_at_once();
                     }
                 }
             }
@@ -315,20 +458,28 @@ impl StepPlanExecutor {
                     let dir_mask = hwa::CoordSel::all_axis().bitand(
                         (hwa::CoordSel::Y | hwa::CoordSel::X).complement()
                     );
-                    pins.set_forward_direction(hwa::CoordSel::Y, hwa::CoordSel::Y);
+                    if let Some(pins) = self.actuator.as_ref() {
+                        pins.set_forward_direction(hwa::CoordSel::Y, hwa::CoordSel::Y);
+                    }
                 }
                 else {
                     let dir_mask = hwa::CoordSel::all_axis();
                 }
             }
 
-            if self.current_stepper_enable_flags != self.current.stepper_enable_flags {
-                pins.enable_steppers(self.current.stepper_enable_flags);
-                self.current_stepper_enable_flags = self.current.stepper_enable_flags;
+            let (enable, dir_fwd) = (plan.stepper_enable_flags, plan.stepper_dir_fwd_flags);
+            let speed_ratio = plan.speed_ratio;
+            #[cfg(feature = "with-input-shaping")]
+            let tool_delay_us = plan.tool_delay_us;
+            #[cfg(feature = "with-fan-layer")]
+            let fan_speed_ratio = plan.fan_speed_ratio;
+            if self.current_stepper_enable_flags != enable {
+                self.output(Output::Enable(enable));
+                self.current_stepper_enable_flags = enable;
             }
-            if self.current_stepper_dir_fwd_flags != self.current.stepper_dir_fwd_flags {
-                pins.set_forward_direction(self.current.stepper_dir_fwd_flags, dir_mask);
-                self.current_stepper_dir_fwd_flags = self.current.stepper_dir_fwd_flags;
+            if self.current_stepper_dir_fwd_flags != dir_fwd {
+                self.output(Output::Direction(dir_fwd, dir_mask));
+                self.current_stepper_dir_fwd_flags = dir_fwd;
             }
             // The laser power of the window (rapids off, M4 dynamic), with its first step (where
             // the head is, with input shaping). Only when it can change something (the laser on,
@@ -336,19 +487,28 @@ impl StepPlanExecutor {
             // window would keep the delay line busy for nothing
             #[cfg(feature = "with-input-shaping")]
             if self.cutter_on() || !self.tool_delay.is_empty() {
-                self.schedule(ToolChange::Window(self.current.speed_ratio), self.current.tool_delay_us);
+                self.schedule(ToolChange::Window(speed_ratio), tool_delay_us);
             }
             #[cfg(not(feature = "with-input-shaping"))]
-            self.apply_laser_power(self.current.speed_ratio, false);
+            self.apply_laser_power(speed_ratio, false);
             // The layer fan power in dynamic mode (M106 D1), at once: its inertia (tenths of a
             // second) dwarfs the lag of the shaped motion
             #[cfg(feature = "with-fan-layer")]
             if self.fan_dynamic() {
-                self.apply_fan_power(self.current.fan_speed_ratio);
+                self.apply_fan_power(fan_speed_ratio);
             }
             hwa::trace!("u-segment dequeued");
             self.state = StepPlannerExecutorState::Duty;
             return true;
+        }
+    }
+
+    /// The slot after `head` (the slots wrap around)
+    #[inline(always)]
+    fn advance_head(&mut self) {
+        self.head += 1;
+        if self.head as usize == TIMER_SLOTS {
+            self.head = 0;
         }
     }
 
@@ -418,9 +578,7 @@ impl StepPlanExecutor {
     #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
     fn apply_tools(&mut self, actions: &hwa::controllers::ToolActions) {
         self.applied_tools.merge(actions);
-        if let Some(outputs) = self.tool_outputs.as_mut() {
-            outputs.apply(actions);
-        }
+        self.output(Output::Tools(*actions));
         if let Some(cutter) = actions.cutter {
             // As set by `ToolOutputs::apply`: off in dynamic mode (M4) until a window sets it
             self.laser_thousandths = match cutter {
@@ -438,13 +596,9 @@ impl StepPlanExecutor {
                 self.apply_fan_power(0);
             } else if actions.fan_layer_dynamic == Some(hwa::controllers::Switch::Off) {
                 let thousandths = u16::from(self.applied_tools.fan_layer.unwrap_or(0)) * 10;
-                if let Some(outputs) = self.tool_outputs.as_mut() {
-                    outputs.set_fan_layer_thousandths(thousandths);
-                }
+                self.output(Output::FanLayer(thousandths));
             }
         }
-        #[cfg(all(test, feature = "native"))]
-        hwa::controllers::tool_trace::record(actions);
     }
 
     /// The layer fan power along the motion in dynamic mode (`M106 D1`, see
@@ -462,9 +616,7 @@ impl StepPlanExecutor {
         };
         if thousandths != self.fan_thousandths {
             self.fan_thousandths = thousandths;
-            if let Some(outputs) = self.tool_outputs.as_mut() {
-                outputs.set_fan_layer_thousandths(thousandths);
-            }
+            self.output(Output::FanLayer(thousandths));
         }
     }
 
@@ -494,11 +646,69 @@ impl StepPlanExecutor {
         };
         if thousandths != self.laser_thousandths {
             self.laser_thousandths = thousandths;
-            if let Some(outputs) = self.tool_outputs.as_mut() {
-                outputs.set_laser_thousandths(thousandths);
+            self.output(Output::Laser(thousandths));
+        }
+    }
+
+    /// Writes an output, at once or, while the step engine renders, deferred to its entry (see
+    /// [Self::render_tick])
+    #[inline]
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
+    fn output(&mut self, output: Output) {
+        #[cfg(any(feature = "step-engine-dma", test))]
+        if self.rendering {
+            let buffer = &mut self.render_outputs;
+            if let Some(slot) = buffer.outputs.get_mut(buffer.len as usize) {
+                *slot = output;
+                buffer.len += 1;
+                return;
             }
-            #[cfg(all(test, feature = "native"))]
-            hwa::controllers::tool_trace::record_laser(thousandths);
+            // More outputs in a tick than it can defer (never seen): written now, early
+            self.early_outputs += 1;
+        }
+        self.apply_output(output);
+    }
+
+    /// Writes an output to the hardware: the drivers through the step actuator, the tools to
+    /// their outputs (when set up)
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
+    pub(crate) fn apply_output(&mut self, output: Output) {
+        #[cfg(test)]
+        if let Some(log) = self.headless.as_mut() {
+            log.push(output);
+            return;
+        }
+        match output {
+            Output::Enable(flags) => {
+                if let Some(pins) = self.actuator.as_ref() {
+                    pins.enable_steppers(flags);
+                }
+            }
+            Output::Direction(forward, mask) => {
+                if let Some(pins) = self.actuator.as_ref() {
+                    pins.set_forward_direction(forward, mask);
+                }
+            }
+            Output::Tools(actions) => {
+                if let Some(outputs) = self.tool_outputs.as_mut() {
+                    outputs.apply(&actions);
+                }
+                #[cfg(all(test, feature = "native"))]
+                hwa::controllers::tool_trace::record(&actions);
+            }
+            Output::Laser(thousandths) => {
+                if let Some(outputs) = self.tool_outputs.as_mut() {
+                    outputs.set_laser_thousandths(thousandths);
+                }
+                #[cfg(all(test, feature = "native"))]
+                hwa::controllers::tool_trace::record_laser(thousandths);
+            }
+            #[cfg(feature = "with-fan-layer")]
+            Output::FanLayer(thousandths) => {
+                if let Some(outputs) = self.tool_outputs.as_mut() {
+                    outputs.set_fan_layer_thousandths(thousandths);
+                }
+            }
         }
     }
 
@@ -518,7 +728,9 @@ impl StepPlanExecutor {
         {
             hwa::debug!("ENDSTOP TRIGGERED");
             self.watch_triggered = true;
-            self.current.cancel();
+            if let Some(plan) = self.queue.get_mut(self.head as usize) {
+                plan.cancel();
+            }
             return hwa::CoordSel::empty();
         }
         #[cfg(not(feature = "with-endstops"))]
@@ -542,9 +754,11 @@ impl StepPlanExecutor {
     /// // Assuming you have a `SoftTimerDriver` instance named `driver`
     /// driver.notify();
     /// ```
+    #[inline]
     #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
     pub fn notify(&mut self) {
-        if (self.num_queued as usize) < TIMER_QUEUE_SIZE {
+        // The check inline: the wake (embassy's) is only called when a task waits
+        if (self.num_queued as usize) < TIMER_QUEUE_SIZE && self.waker.occupied() {
             self.waker.wake();
         }
     }
@@ -574,46 +788,263 @@ impl StepPlanExecutor {
     /// // Assuming you have a `SoftTimerDriver` instance named `driver`
     /// driver.on_interrupt();
     /// ```
-    /// Returns `true` when the tick found nothing to execute (idle)
+    /// Returns the channels stepped in this tick (maybe none), or `None` when the tick found
+    /// nothing to execute (idle)
     #[inline]
     #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
-    pub fn on_interrupt(&mut self) -> bool {
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    pub fn on_interrupt(&mut self) -> Option<hwa::CoordSel> {
+        self.tick::<false>()
+    }
 
-        if self.state == StepPlannerExecutorState::Idle {
-            if !self.try_consume() {
-                self.notify();
-                return true;
+    /// One tick of the step engine's renderer, ahead of time: as [Self::on_interrupt], but the
+    /// steps are returned instead of emitted, and the outputs (drivers, tools) are deferred in
+    /// [Self::render_outputs], before or after the steps of the tick, for the renderer to place
+    /// them where the tick plays. `None`: nothing to render (no plan; or a watched one, which the
+    /// tick runs)
+    #[cfg(any(step_train, test))]
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
+    pub(crate) fn render_tick(&mut self) -> Option<hwa::CoordSel> {
+        self.rendering = true;
+        self.render_outputs.len = 0;
+        self.render_outputs.pre = 0;
+        let stepped = self.tick::<true>();
+        if stepped.is_none() {
+            // An idle tick: whatever it wrote comes after the last steps
+            self.render_outputs.pre = 0;
+        }
+        self.rendering = false;
+        stepped
+    }
+
+    /// Up to `max` ticks of the renderer ([Self::render_tick]) in one go: while they step nothing
+    /// and defer no output. Returns how many did so, and the result of the tick that ended the run
+    /// (its steps, or `None` when idle; its outputs in [Self::render_outputs]), unless `max` such
+    /// ticks were rendered (`None`)
+    #[cfg(any(step_train, test))]
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
+    pub(crate) fn render_ticks(&mut self, max: u32) -> (u32, Option<Option<hwa::CoordSel>>) {
+        let mut quiet = 0;
+        while quiet < max {
+            match self.render_tick() {
+                Some(channels) if channels.is_empty() && self.render_outputs.len == 0 => quiet += 1,
+                other => return (quiet, Some(other)),
             }
         }
-        self.tick_count += crate::tasks::task_stepper::STEPPER_PLANNER_CLOCK_PERIOD_US;
+        (quiet, None)
+    }
+
+    /// The next window for the step streams (`motion_step_streams`), started as a tick would
+    /// start it: its tool actions, its drivers and its laser power are deferred in
+    /// [Self::render_outputs] (before its steps). Its lanes into `lanes`. A window started stays at
+    /// the head of the queue until [Self::end_window]. Nothing queued: the motion stops (the laser
+    /// off in M4, the delayed tool changes, deferred too) only when `stop` says it does (the
+    /// windows played: the step streams run ahead of the motion, and the next plan may come yet)
+    #[cfg(any(step_streams, test))]
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
+    pub(crate) fn begin_window(&mut self, lanes: &mut [super::motion_step_plan::DdaLane; 4], stop: bool) -> WindowBegin {
+        self.render_outputs.len = 0;
+        self.render_outputs.pre = 0;
+        if !stop && self.state == StepPlannerExecutorState::Idle && self.num_queued == 0 {
+            return WindowBegin::Idle;
+        }
+        self.rendering = true;
+        let (enable, forward) = (self.current_stepper_enable_flags, self.current_stepper_dir_fwd_flags);
+        let begun = self.state == StepPlannerExecutorState::Duty || self.try_consume();
+        self.rendering = false;
+        if !begun {
+            return match self.next_is_watched() {
+                true => WindowBegin::Watched,
+                false => WindowBegin::Idle,
+            };
+        }
+        let changed = (enable ^ self.current_stepper_enable_flags) | (forward ^ self.current_stepper_dir_fwd_flags);
+        let changed = changed.bits() as u16 & hwa::step_engine::MOTOR_BITS;
+        let width = crate::tasks::task_stepper::STEPPER_PLANNER_CLOCK_PERIOD_US;
+        match self.queue.get(self.head as usize) {
+            Some(plan) => WindowBegin::Window(plan.dda_lanes(lanes), plan.carry_ticks(width), (changed >> 2) as u8),
+            None => WindowBegin::Idle,
+        }
+    }
+
+    /// The next delayed tool change (input shaping, see [ToolDelayLine]) due within the first
+    /// `ticks` ticks of the window started: applied (its outputs deferred in
+    /// [Self::render_outputs]), and the tick it is due at (from 1: before the steps of that tick),
+    /// as [Self::tick] would apply it. Discarded while the motion is aborted, as there
+    #[cfg(any(step_streams, test))]
+    pub(crate) fn pop_delayed(&mut self, ticks: u32) -> Option<u32> {
+        #[cfg(feature = "with-input-shaping")]
+        {
+            let line = &self.tool_delay;
+            let deadline = line.slots.get(line.head as usize).map(|slot| slot.0).filter(|_| line.len > 0)?;
+            let width = crate::tasks::task_stepper::STEPPER_PLANNER_CLOCK_PERIOD_US;
+            // The tick advances the clock and applies what is due then (a division: rare)
+            let tick = match deadline.wrapping_sub(line.clock_us) as i32 {
+                ahead if ahead <= 0 => 1,
+                ahead => (ahead as u32).div_ceil(width.max(1)).max(1),
+            };
+            if tick > ticks {
+                return None;
+            }
+            let change = self.tool_delay.pop()?;
+            self.rendering = true;
+            self.render_outputs.len = 0;
+            self.render_outputs.pre = 0;
+            if !crate::tasks::task_stepper::motion_aborted() {
+                self.apply_change(change);
+            }
+            self.rendering = false;
+            Some(tick)
+        }
+        #[cfg(not(feature = "with-input-shaping"))]
+        {
+            let _ = ticks;
+            None
+        }
+    }
+
+    /// The window started by [Self::begin_window] is over: its `ticks` ticks produced (its last
+    /// step in the last one), `steps` steps per motor (E, X, Y, Z). Its slot is free, as the tick
+    /// frees it
+    #[cfg(any(step_streams, test))]
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
+    pub(crate) fn end_window(&mut self, ticks: u32, steps: [u32; 4]) {
+        // Not every build reads both
+        let _ = (ticks, steps);
+        // The clock of the delayed tool changes runs while something waits on it (see
+        // `tick_tool_delay`): what is left waited the whole window
+        #[cfg(feature = "with-input-shaping")]
+        if !self.tool_delay.is_empty() {
+            let width = crate::tasks::task_stepper::STEPPER_PLANNER_CLOCK_PERIOD_US;
+            self.tool_delay.clock_us = self.tool_delay.clock_us.wrapping_add(ticks.wrapping_mul(width));
+        }
+        #[cfg(feature = "assert-motion")]
+        for (m, n) in steps.iter().enumerate() {
+            if *n > 0 {
+                let motor = hwa::CoordSel::from_bits_retain(1 << (m + 2));
+                self.pulses.apply(|c, val| {
+                    let v = val.unwrap_or(0);
+                    if motor.contains(c.into()) { Some(v + n) } else { Some(v) }
+                });
+            }
+        }
+        if self.state == StepPlannerExecutorState::Duty {
+            self.state = StepPlannerExecutorState::Idle;
+            self.advance_head();
+        }
+        self.notify();
+    }
+
+    /// Whether steps are still queued, being executed or, with the step engine, played (what a
+    /// flush waits for)
+    #[inline]
+    fn is_busy(&self) -> bool {
+        #[cfg(feature = "step-engine-dma")]
+        let playing = self.mode != StepMode::Idle;
+        #[cfg(not(feature = "step-engine-dma"))]
+        let playing = false;
+        self.num_queued > 0 || self.state != StepPlannerExecutorState::Idle || playing
+    }
+
+    /// Whether plans are queued and the first one is watched (homing, probing: the tick runs it)
+    #[cfg(any(feature = "step-engine-dma", test))]
+    pub(crate) fn next_is_watched(&self) -> bool {
+        self.state == StepPlannerExecutorState::Idle
+            && self.num_queued > 0
+            && self
+                .queue
+                .get(self.head as usize)
+                .is_some_and(|plan| plan.watch.is_some() && !(plan.is_marker() || self.watch_triggered))
+    }
+
+    /// Whether there is something to step: a window being executed or plans queued
+    #[cfg(any(feature = "step-engine-dma", test))]
+    #[inline]
+    pub(crate) fn has_work(&self) -> bool {
+        self.num_queued > 0 || self.state == StepPlannerExecutorState::Duty
+    }
+
+    /// Plans queued, or the stepping resumed (`step-engine-dma`): the step engine's interrupt is
+    /// pended, which renders them, or hands them to the step ticker (the watched ones). Nothing
+    /// while the step ticker runs them: it hands them back when they are over (see `do_tick`)
+    #[cfg(feature = "step-engine-dma")]
+    #[inline]
+    fn kick(&mut self) {
+        if self.ticker == TickerState::Off {
+            return;
+        }
+        match self.mode {
+            StepMode::Idle if self.has_work() => {
+                self.mode = StepMode::Engine;
+                super::engine_pend();
+            }
+            StepMode::Engine => super::engine_pend(),
+            _ => {}
+        }
+    }
+
+    /// A tick of the plans: emitted by the step interrupt, or rendered for the step engine
+    #[inline(always)]
+    fn tick<const RENDER: bool>(&mut self) -> Option<hwa::CoordSel> {
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+
+        if self.state == StepPlannerExecutorState::Idle && !self.try_consume() {
+            if !RENDER {
+                // The step rate benchmark of M801 ends its run at its first idle tick
+                #[cfg(feature = "mcu-bench")]
+                crate::motion::mcu_bench::on_idle_tick();
+                // Nothing more to step: the ticker stops until a plan is queued (where the board
+                // can, see `HwiContract::TICKER_STOPS_WHEN_IDLE`). This idle tick was its last one:
+                // what the motion stopping does (the laser off in M4, the delayed tool changes) is
+                // done. Not with plans still queued (no actuator yet): the next ticks start them
+                if <hwa::Contract as hwa::HwiContract>::TICKER_STOPS_WHEN_IDLE
+                    && self.ticker == TickerState::Running
+                    && self.num_queued == 0
+                {
+                    self.ticker = TickerState::Idle;
+                }
+            }
+            self.notify();
+            return None;
+        }
         // The delayed tool changes now due
         #[cfg(feature = "with-input-shaping")]
         self.tick_tool_delay();
 
-        // In this point, state is either Duty or something were dequeued
-        match self
-            .current
-            .next(crate::tasks::task_stepper::STEPPER_PLANNER_CLOCK_PERIOD_US)
-        {
-            // Not expected (the state is Duty or a plan was just dequeued). Never panics in the
-            // interrupt: the tick is just skipped
-            None => {}
-            Some(_ch) => {
-                let _ch = match self.current.watch {
-                    None => _ch,
-                    Some(endstops) => self.watch_tick(endstops, _ch),
-                };
-                self.apply(_ch);
+        // In this point, state is Duty: the window at `head` (never missing: the tick is then
+        // just skipped, the interrupt never panics)
+        let Some(plan) = self.queue.get_mut(self.head as usize) else {
+            return Some(hwa::CoordSel::empty());
+        };
+        let width = crate::tasks::task_stepper::STEPPER_PLANNER_CLOCK_PERIOD_US;
+        // Rendered: where in the tick the steps are due too (the engine plays them there)
+        #[cfg(any(feature = "step-engine-dma", test))]
+        let channels = match RENDER {
+            true => plan.next_timed(width, &mut self.render_at),
+            false => plan.next(width),
+        };
+        #[cfg(not(any(feature = "step-engine-dma", test)))]
+        let channels = plan.next(width);
+        let channels = channels.unwrap_or(hwa::CoordSel::empty());
+        let stepped = match plan.watch {
+            None => channels,
+            Some(endstops) => self.watch_tick(endstops, channels),
+        };
+        if RENDER {
+            #[cfg(any(feature = "step-engine-dma", test))]
+            {
+                self.render_outputs.pre = self.render_outputs.len;
             }
+            #[cfg(feature = "assert-motion")]
+            self.count_pulses(stepped);
+        } else {
+            self.apply(stepped);
         }
 
         // A window is only closed once all its steps were emitted. When a window carries more
         // steps than ticks (feed rate above one step per tick, or rounding at the max feed rate)
         // it is stretched by the few ticks required instead of silently dropping the remaining
         // steps (which used to be lost without being accounted in the position).
-        if self.tick_count >= self.current.interval_width && !self.current.has_pending_steps() {
-            //hwa::info!("u-segment completed in {} us", self.tick_count);
+        if self.queue.get(self.head as usize).is_some_and(StepPlan::is_done) {
             if self.try_consume() {}
             cfg_if::cfg_if! {
                 if #[cfg(feature = "debug-signals")] {
@@ -627,7 +1058,7 @@ impl StepPlanExecutor {
             }
             self.notify();
         }
-        false
+        Some(stepped)
     }
 
     /// Applies the current stepper channel.
@@ -659,6 +1090,7 @@ impl StepPlanExecutor {
     /// // Assuming a `StepperChannel` instance named `channel` and a mutable reference of `SoftTimerDriver` named `driver`
     /// let is_applied = driver.apply(channel);
     /// ```
+    #[inline]
     #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
     fn apply(&mut self, channels: hwa::CoordSel) -> bool {
         if channels.is_empty() {
@@ -675,29 +1107,30 @@ impl StepPlanExecutor {
                             //actuator.step_pin_high(channels);
                         }
                         else {
-                            actuator.step_toggle(channels);
+                            // Straight to the port where the board can: one write for every pin,
+                            // without the actuator's mutex (see `HwiContract::STEP_TOGGLE_DIRECT`)
+                            if <hwa::Contract as hwa::HwiContract>::STEP_TOGGLE_DIRECT {
+                                <hwa::Contract as hwa::HwiContract>::step_toggle_direct(channels);
+                            } else {
+                                actuator.step_toggle(channels);
+                            }
                         }
                     }
-                    cfg_if::cfg_if! {
-                        if #[cfg(feature = "assert-motion")] {
-                            self.pulses.apply(|c, val| {
-                                let v = val.unwrap_or(0);
-                                if channels.contains(c.into()) {
-                                    Some(v + 1)
-                                }
-                                else {
-                                    Some(v)
-                                }
-                            });
-                            true
-                        }
-                        else {
-                            true
-                        }
-                    }
+                    #[cfg(feature = "assert-motion")]
+                    self.count_pulses(channels);
+                    true
                 }
             }
         }
+    }
+
+    /// Counts the steps of `channels` (`assert-motion`: what [SoftTimer::flush] returns)
+    #[cfg(feature = "assert-motion")]
+    fn count_pulses(&mut self, channels: hwa::CoordSel) {
+        self.pulses.apply(|c, val| {
+            let v = val.unwrap_or(0);
+            if channels.contains(c.into()) { Some(v + 1) } else { Some(v) }
+        });
     }
 }
 
@@ -732,7 +1165,38 @@ impl StepPlanExecutor {
 /// let stepper_dir_fwd_flags = StepperChannel::X; // Forward direction for X channel
 /// let push_future = timer.push(multi_timer, stepper_enable_flags, stepper_dir_fwd_flags);
 /// ```
-pub struct SoftTimer(pub CsMutex<RefCell<StepPlanExecutor>>);
+pub struct SoftTimer(pub ExecutorCell);
+
+/// The state of the step executor, shared by the step ticker (its interrupt) and the tasks: every
+/// access is in a critical section, as with a `critical_section::Mutex<RefCell<_>>`, without the
+/// `RefCell`. Its borrow flag was an out-of-line call and a panic path on every tick of the step
+/// interrupt; here the exclusion of the critical section is the only guard (see [Self::with])
+pub struct ExecutorCell(UnsafeCell<StepPlanExecutor>);
+
+// SAFETY: as `critical_section::Mutex<RefCell<StepPlanExecutor>>`, which is `Sync` because the
+// executor is `Send` (asserted below): the executor is only reached in a critical section
+unsafe impl Sync for ExecutorCell {}
+
+const _: () = {
+    const fn shared_across_contexts<T: Send>() {}
+    shared_across_contexts::<StepPlanExecutor>();
+};
+
+impl ExecutorCell {
+    const fn new(executor: StepPlanExecutor) -> Self {
+        Self(UnsafeCell::new(executor))
+    }
+
+    /// Runs `f` on the executor within the critical section `_cs`. `f` never reaches this executor
+    /// again (none of the executor's methods does): the critical section excludes the other
+    /// contexts (the step interrupt or the tasks, and the other core of dual-core boards), so its
+    /// reference is the only one
+    #[inline(always)]
+    pub fn with<R>(&self, _cs: critical_section::CriticalSection<'_>, f: impl FnOnce(&mut StepPlanExecutor) -> R) -> R {
+        // SAFETY: see above: in a critical section, and never nested
+        f(unsafe { &mut *self.0.get() })
+    }
+}
 
 cfg_if::cfg_if! {
     if #[cfg(any(feature = "assert-motion", test))] {
@@ -767,14 +1231,13 @@ impl SoftTimer {
     /// let timer = SoftTimer::new();
     /// ```
     pub const fn new() -> Self {
-        Self(CsMutex::new(RefCell::new(StepPlanExecutor {
-            current: StepPlan::VACANT,
+        Self(ExecutorCell::new(StepPlanExecutor {
             state: StepPlannerExecutorState::Idle,
-            queue: [StepPlan::VACANT; TIMER_QUEUE_SIZE],
+            queue: [StepPlan::VACANT; TIMER_SLOTS],
             head: 0,
-            tick_count: 0,
             waker: WakerRegistration::new(),
             num_queued: 0,
+            ticker: TickerState::Off,
             tail: 0,
             actuator: None,
             current_stepper_enable_flags: hwa::CoordSel::empty(),
@@ -792,7 +1255,25 @@ impl SoftTimer {
             tool_delay: ToolDelayLine::new(),
             #[cfg(feature = "with-input-shaping")]
             tool_delay_stamp_us: 0,
-        })))
+            #[cfg(any(feature = "step-engine-dma", test))]
+            rendering: false,
+            #[cfg(any(feature = "step-engine-dma", test))]
+            render_outputs: RenderOutputs::new(),
+            #[cfg(any(feature = "step-engine-dma", test))]
+            render_at: [0; 4],
+            #[cfg(any(feature = "step-engine-dma", test))]
+            early_outputs: 0,
+            #[cfg(any(feature = "step-engine-dma", test))]
+            mode: StepMode::Idle,
+            #[cfg(test)]
+            headless: None,
+        }))
+    }
+
+    /// Runs `f` on the executor, in a critical section (see [ExecutorCell::with])
+    #[inline]
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&mut StepPlanExecutor) -> R) -> R {
+        critical_section::with(|cs| self.0.with(cs, f))
     }
 
     /// Sets up the `SoftTimer` instance with a motion driver reference.
@@ -817,17 +1298,14 @@ impl SoftTimer {
     /// timer.setup(motion_driver_ref);
     /// ```
     pub fn setup(&self, _pins: hwa::controllers::StepActuatorController) {
-        critical_section::with(|cs| {
-            let mut r = self.0.borrow_ref_mut(cs);
+        self.with(|r| {
             r.actuator.replace(_pins);
         })
     }
 
     /// Sets up the tool outputs the executor switches (see [hwa::controllers::ToolActions])
     pub fn setup_tools(&self, outputs: hwa::controllers::ToolOutputs) {
-        critical_section::with(|cs| {
-            self.0.borrow_ref_mut(cs).tool_outputs = ToolOutputsSlot::Set(outputs);
-        })
+        self.with(|r| r.tool_outputs = ToolOutputsSlot::Set(outputs))
     }
 
     /// Applies tool actions right away, out of the step queue: when nothing is moving (the
@@ -836,14 +1314,12 @@ impl SoftTimer {
         if actions.is_empty() {
             return;
         }
-        critical_section::with(|cs| {
-            self.0.borrow_ref_mut(cs).apply_tools(actions);
-        })
+        self.with(|r| r.apply_tools(actions))
     }
 
     /// The state of the tool outputs: every tool action applied so far
     pub fn applied_tools(&self) -> hwa::controllers::ToolActions {
-        critical_section::with(|cs| self.0.borrow_ref(cs).applied_tools)
+        self.with(|r| r.applied_tools)
     }
 
     /// With input shaping, how long the head lags behind the commanded motion (µs, see
@@ -852,9 +1328,7 @@ impl SoftTimer {
     /// shaped motion is at rest
     #[cfg(feature = "with-input-shaping")]
     pub fn set_tool_delay_us(&self, delay_us: u32) {
-        critical_section::with(|cs| {
-            self.0.borrow_ref_mut(cs).tool_delay_stamp_us = delay_us.min(u16::MAX as u32) as u16;
-        })
+        self.with(|r| r.tool_delay_stamp_us = delay_us.min(u16::MAX as u32) as u16)
     }
 
     /// Queues tool actions behind the plans already queued (see [StepPlan::marker])
@@ -869,8 +1343,7 @@ impl SoftTimer {
     /// Starts a move of the motion driver (homing, probing): clears the end-stop trigger and the
     /// step counters of the watched plans (see [StepPlan::watched]). The queue must be empty
     pub fn begin_watch(&self) {
-        critical_section::with(|cs| {
-            let mut r = self.0.borrow_ref_mut(cs);
+        self.with(|r| {
             r.watch_triggered = false;
             r.watch_steps = hwa::math::TVector::zero();
         })
@@ -878,24 +1351,20 @@ impl SoftTimer {
 
     /// Whether an end-stop of the watched plans triggered
     pub fn watch_triggered(&self) -> bool {
-        critical_section::with(|cs| self.0.borrow_ref(cs).watch_triggered)
+        self.with(|r| r.watch_triggered)
     }
 
     /// Whether steps are still queued or being executed (what [Self::flush] waits for): the
     /// motors may be moving
     #[cfg(test)]
     pub fn is_busy(&self) -> bool {
-        critical_section::with(|cs| {
-            let r = self.0.borrow_ref(cs);
-            r.num_queued > 0 || r.state != StepPlannerExecutorState::Idle
-        })
+        self.with(|r| r.is_busy())
     }
 
     /// Ends a move of the motion driver, once flushed: whether an end-stop triggered, and the
     /// steps emitted per motor
     pub fn end_watch(&self) -> (bool, hwa::math::TVector<u32>) {
-        critical_section::with(|cs| {
-            let r = self.0.borrow_ref(cs);
+        self.with(|r| {
             (r.watch_triggered, r.watch_steps)
         })
     }
@@ -908,29 +1377,42 @@ impl SoftTimer {
     /// Polls a [`push_plan`](Self::push_plan): queues the plan when there is a free slot, or
     /// registers the waker and returns `Poll::Pending` while the queue is full.
     fn poll_push_plan(&self, cx: &mut Context<'_>, plan: &StepPlan) -> Poll<()> {
-        critical_section::with(|cs| {
-            let mut r = self.0.borrow_ref_mut(cs);
-            if r.num_queued as usize >= r.queue.len() {
+        self.with(|r| {
+            // The slot at `tail` is free: the slots hold the window being executed and the ones
+            // waiting, one more than the queue size
+            let free = match r.num_queued as usize >= TIMER_QUEUE_SIZE {
+                true => None,
+                false => r.queue.get_mut(r.tail as usize),
+            };
+            let Some(slot) = free else {
                 r.waker.register(cx.waker());
-                Poll::Pending
-            } else {
-                r.num_queued += 1;
-                let current_tail = r.tail;
-                hwa::trace!("u-segment queued at {}", current_tail);
-                #[allow(unused_mut)]
-                let mut plan = *plan;
-                #[cfg(feature = "with-input-shaping")]
-                {
-                    plan.tool_delay_us = r.tool_delay_stamp_us;
-                }
-                r.queue[current_tail as usize] = plan;
-                r.tail = if (r.tail + 1) as usize == r.queue.len() {
-                    0
-                } else {
-                    r.tail + 1
-                };
-                Poll::Ready(())
+                return Poll::Pending;
+            };
+            hwa::trace!("u-segment queued at {}", r.tail);
+            *slot = *plan;
+            #[cfg(feature = "with-input-shaping")]
+            {
+                slot.tool_delay_us = r.tool_delay_stamp_us;
             }
+            r.num_queued += 1;
+            r.tail = if r.tail as usize + 1 == TIMER_SLOTS { 0 } else { r.tail + 1 };
+            // The step engine renders it (the executor of the step ticker only)
+            #[cfg(feature = "step-engine-dma")]
+            if core::ptr::eq(self, &STEP_DRIVER) {
+                r.kick();
+            }
+            // The ticker stopped for want of work: it starts again (the board's, for the executor
+            // of the step ticker only), in this critical section, so that its stop and this start
+            // never cross
+            #[cfg(not(feature = "step-engine-dma"))]
+            if r.ticker == TickerState::Idle {
+                r.ticker = TickerState::Running;
+                if core::ptr::eq(self, &STEP_DRIVER) {
+                    super::motion_metrics::ticker_resumed();
+                    <hwa::Contract as hwa::HwiContract>::resume_ticker();
+                }
+            }
+            Poll::Ready(())
         })
     }
 
@@ -1063,8 +1545,7 @@ impl SoftTimer {
     /// timer.reset();
     /// ```
     pub fn reset(&self) {
-        critical_section::with(|cs| {
-            let mut r = self.0.borrow_ref_mut(cs);
+        self.with(|r| {
             r.current_stepper_enable_flags = hwa::CoordSel::UNSET;
             r.current_stepper_dir_fwd_flags = hwa::CoordSel::UNSET;
         });
@@ -1092,9 +1573,8 @@ impl SoftTimer {
     /// - `Poll::Pending`: Indicates that there are still queued operations.
     /// - `Poll::Ready(FlushResult)`: Indicates the result of the flush operation.
     fn poll_flush(&self, cx: &mut Context<'_>) -> Poll<FlushResult> {
-        critical_section::with(|cs| {
-            let mut r = self.0.borrow_ref_mut(cs);
-            if r.num_queued > 0 || r.state != StepPlannerExecutorState::Idle {
+        self.with(|r| {
+            if r.is_busy() {
                 r.waker.register(cx.waker());
                 Poll::Pending
             } else {
@@ -1145,16 +1625,59 @@ pub static STEP_DRIVER: SoftTimer = SoftTimer::new();
 /// Whether the step ticker runs (see [resume_ticker] and [pause_ticker])
 static TICKER_RUNNING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Resumes the step ticker (the ISR feeding [STEP_DRIVER])
+/// Resumes the step ticker (the ISR feeding [STEP_DRIVER]). Where the board stops it when there is
+/// nothing to step (`HwiContract::TICKER_STOPS_WHEN_IDLE`), its first tick finds the queue empty and
+/// stops it until a plan is queued
 pub fn resume_ticker() {
     TICKER_RUNNING.store(true, core::sync::atomic::Ordering::Release);
-    <hwa::Contract as hwa::HwiContract>::resume_ticker();
+    // With the step engine the board's ticker only runs the watched plans: the plans queued go to
+    // the engine, which hands those to it
+    #[cfg(feature = "step-engine-dma")]
+    STEP_DRIVER.with(|r| {
+        r.ticker = TickerState::Running;
+        r.kick();
+    });
+    #[cfg(not(feature = "step-engine-dma"))]
+    if <hwa::Contract as hwa::HwiContract>::TICKER_STOPS_WHEN_IDLE {
+        hwa::debug!("Ticker Resumed");
+        // In the executor's critical section: the stop from the tick and this start never cross
+        STEP_DRIVER.with(|r| {
+            r.ticker = TickerState::Running;
+            super::motion_metrics::ticker_resumed();
+            <hwa::Contract as hwa::HwiContract>::resume_ticker();
+        });
+    } else {
+        super::motion_metrics::ticker_resumed();
+        <hwa::Contract as hwa::HwiContract>::resume_ticker();
+    }
 }
 
 /// Pauses the step ticker. Only once [STEP_DRIVER] is flushed: the queued plans would wait
 pub fn pause_ticker() {
     TICKER_RUNNING.store(false, core::sync::atomic::Ordering::Release);
-    <hwa::Contract as hwa::HwiContract>::pause_ticker();
+    // With the step engine: the board's ticker, if it ran the watched plans (flushed: nothing left)
+    #[cfg(feature = "step-engine-dma")]
+    STEP_DRIVER.with(|r| {
+        r.ticker = TickerState::Off;
+        if r.mode == StepMode::Tick {
+            r.mode = StepMode::Idle;
+            super::motion_metrics::ticker_paused(false);
+            <hwa::Contract as hwa::HwiContract>::pause_ticker();
+        }
+    });
+    #[cfg(not(feature = "step-engine-dma"))]
+    if <hwa::Contract as hwa::HwiContract>::TICKER_STOPS_WHEN_IDLE {
+        hwa::debug!("Ticker Paused");
+        STEP_DRIVER.with(|r| {
+            r.ticker = TickerState::Off;
+            super::motion_metrics::ticker_paused(false);
+            <hwa::Contract as hwa::HwiContract>::pause_ticker();
+        });
+    } else {
+        // Before the board's pause, which may log: that time is not the ticker's
+        super::motion_metrics::ticker_paused(false);
+        <hwa::Contract as hwa::HwiContract>::pause_ticker();
+    }
 }
 
 /// Whether the step ticker runs, as left by [resume_ticker] and [pause_ticker]
@@ -1210,9 +1733,16 @@ pub fn ticker_running() -> bool {
 #[unsafe(no_mangle)]
 #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
 pub extern "Rust" fn do_tick() {
-    let _t0 = super::motion_metrics::now_us();
-    critical_section::with(|cs| {
-        let mut step_driver = STEP_DRIVER.0.borrow_ref_mut(cs);
+    // The cycles since the tick fired (`motion-metrics`): the first thing, before the critical
+    // section. Without the feature, a constant
+    let _entry = super::motion_metrics::isr_entry_cycles();
+    critical_section::with(|cs| STEP_DRIVER.0.with(cs, |step_driver| {
+        // With the step engine the ticker only runs the watched plans: nothing for a late tick
+        // after it handed them back
+        #[cfg(feature = "step-engine-dma")]
+        if step_driver.mode != StepMode::Tick {
+            return;
+        }
         cfg_if::cfg_if! {
             if #[cfg(feature = "debug-signals")] {
                 match &step_driver.actuator {
@@ -1223,8 +1753,30 @@ pub extern "Rust" fn do_tick() {
                 }
             }
         }
-        let _idle = step_driver.on_interrupt();
-        super::motion_metrics::isr_tick(cs, _t0, _idle);
+        let ticker = step_driver.ticker;
+        let _stepped = step_driver.on_interrupt();
+        super::motion_metrics::isr_tick(cs, _entry, _stepped);
+        // Nothing more to step: the executor stopped the ticker (see `on_interrupt`)
+        if step_driver.ticker != ticker {
+            super::motion_metrics::ticker_paused(true);
+            <hwa::Contract as hwa::HwiContract>::pause_ticker();
+            #[cfg(feature = "step-engine-dma")]
+            {
+                step_driver.mode = StepMode::Idle;
+            }
+        }
+        // The watched plans are over, not the plans: back to the step engine, at this boundary
+        #[cfg(feature = "step-engine-dma")]
+        if step_driver.mode == StepMode::Tick
+            && step_driver.state == StepPlannerExecutorState::Idle
+            && step_driver.num_queued > 0
+            && !step_driver.next_is_watched()
+        {
+            super::motion_metrics::ticker_paused(false);
+            <hwa::Contract as hwa::HwiContract>::pause_ticker();
+            step_driver.mode = StepMode::Engine;
+            super::engine_pend();
+        }
         cfg_if::cfg_if! {
             if #[cfg(feature = "debug-signals")] {
                 match &step_driver.actuator {
@@ -1235,7 +1787,7 @@ pub extern "Rust" fn do_tick() {
                 }
             }
         }
-    });
+    }));
 }
 
 #[cfg(test)]

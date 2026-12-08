@@ -25,6 +25,8 @@ use crate::processing::{HotEndPID, HotEndS, HotEndSR};
 use crate::processing::SFZ;
 #[cfg(feature = "with-mesh-leveling")]
 use crate::processing::SVZ;
+#[cfg(laser_spindle_tool)]
+use crate::processing::TXYZ;
 #[cfg(all(feature = "with-arcs", feature = "with-motion"))]
 use crate::processing::ARC;
 // The I and J words of G2/G3 are the arc center (offsets from the start point), while with an I or
@@ -516,6 +518,8 @@ fn init_current(ch: char, frx: Option<(i32, u8)>) -> Option<GCodeValue> {
         ('m', Some((117, 0))) => Some(GCodeValue::M117(None)),
         ('m', Some((118, 0))) => Some(GCodeValue::M118(None)),
         ('m', Some((119, 0))) => Some(GCodeValue::M119),
+        #[cfg(all(feature = "with-motion", feature = "with-trinamic"))]
+        ('m', Some((122, 0))) => Some(GCodeValue::M122),
         #[cfg(feature = "with-probe")]
         ('m', Some((280, 0))) => Some(GCodeValue::M280(SP::new())),
         #[cfg(feature = "with-probe")]
@@ -545,6 +549,8 @@ fn init_current(ch: char, frx: Option<(i32, u8)>) -> Option<GCodeValue> {
         ('m', Some((206, 0))) => Some(GCodeValue::M206(EXYZ::new())),
         #[cfg(feature = "with-motion")]
         ('m', Some((851, 0))) => Some(GCodeValue::M851(EXYZ::new())),
+        #[cfg(laser_spindle_tool)]
+        ('m', Some((218, 0))) => Some(GCodeValue::M218(TXYZ::new())),
         #[cfg(feature = "with-mesh-leveling")]
         ('m', Some((420, 0))) => Some(GCodeValue::M420(SVZ::new())),
         #[cfg(feature = "with-firmware-retraction")]
@@ -737,6 +743,13 @@ fn update_current(
             set_word(&mut p.p, 'p', ch, frx);
             set_word(&mut p.r, 'r', ch, frx);
             set_word(&mut p.t, 't', ch, frx);
+        }
+        #[cfg(laser_spindle_tool)]
+        GCodeValue::M218(p) => {
+            set_word(&mut p.t, 't', ch, frx);
+            set_word(&mut p.x, 'x', ch, frx);
+            set_word(&mut p.y, 'y', ch, frx);
+            set_word(&mut p.z, 'z', ch, frx);
         }
         #[cfg(all(feature = "with-motion", feature = "with-volumetric-extrusion"))]
         GCodeValue::M200(p) => {

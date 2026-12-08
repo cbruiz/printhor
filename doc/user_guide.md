@@ -122,7 +122,9 @@ A typical order for a printer:
    resistance.
 4. **PID**. `M303 E0 S210 C8 U1` (hot-end) or `M303 E-1 S60 C8 U1` (bed), then `M500`. See
    [PID_AUTOTUNE.md](PID_AUTOTUNE.md).
-5. **Probe** (`with-probe`). Set its offset with `M851` and test it with `G30`. With
+5. **Probe** (`with-probe`). Set its offset with `M851` and test it with `G30` (it raises Z only up
+   to `PROBE_DEPLOY_CLEARANCE_MM` above the bed, never from there: a series of `G30` goes from one
+   point to the next at that height). With
    `with-mesh-leveling`, `G28` + `G29` probes the bed mesh and `M500` keeps it; start the prints
    with `G28` + `M420 S1` (or a new `G29`). See [MESH_LEVELING.md](MESH_LEVELING.md).
 6. **Input shaping** (`with-input-shaping`). `M593 F<Hz> D<damping>` with the resonance of the frame.
@@ -133,7 +135,16 @@ A typical order for a printer:
    so every millimeter receives the same energy through the corners); `M3` keeps the power constant
    and burns the slow parts darker. Check a job before engraving it with `laser_plot` (see the
    [developers guide](developers_guide.md#tools)): it simulates it and plots the energy per mm along
-   the path.
+   the path. On an FDM printer the laser (or the spindle) is one more tool, `T1` with one extruder:
+   selected, the G-code positions are those of its tip, offset from the probe by `M218 T1 X Y Z`
+   (from the nozzle without a probe; stored with `M500`; `T0` switches it off and selects the
+   nozzle again). See
+   [COORDINATE_SYSTEM.md](COORDINATE_SYSTEM.md#4b-the-laserspindle-tool-of-an-fdm-machine).
+   The focus height: the **Laser focus height** test of Printhor Studio (Calibration tests) burns a
+   row of short cuts at the origin or at the center of the bed, each with the focus at a Z offset
+   from the surface of the material (its thickness). The thinnest, sharpest cut corrects the height
+   of the tool, so that the G-code Z is the height of the focus: `M218 Z` of the laser of an FDM
+   printer, `M851 Z` of a laser engraver with a probe, `M206 Z` without one (then `M500`).
 9. **CNC: planes and coolant**. The arcs (`G2`/`G3`) follow the plane selected with `G17` (XY, the
    default), `G18` (ZX: center offsets `K`/`I`) or `G19` (YZ: `J`/`K`), as LinuxCNC and GRBL. With
    `with-coolant` (off by default), `M7` (mist) and `M8` (flood) switch on a power output, `M9` off,

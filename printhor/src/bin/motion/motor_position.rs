@@ -169,11 +169,12 @@ mod tests {
         let zero = TVector::new().with_coord(CoordSel::X, Some(math::ZERO));
         p.sync(&zero, &spu);
         let pos = p.advance(&TVector::new().with_coord(CoordSel::X, Some(8)));
-        assert_eq!(pos.get_coord(CoordSel::X), Some(Real::from_f32(0.1)));
+        // The decimal 0.1 (8/80), as every backend rounds it (not the f32 literal 0.1000000015)
+        assert_eq!(pos.get_coord(CoordSel::X), Some(Real::from_lit(1, 1)));
         // M92 X100: anchored at the current position with the new steps per unit
         let spu100 = TVector::new().with_coord(CoordSel::X, Some(math::ONE_HUNDRED));
         p.sync(&pos, &spu100);
         let pos = p.advance(&TVector::new().with_coord(CoordSel::X, Some(10)));
-        assert_eq!(pos.get_coord(CoordSel::X), Some(Real::from_f32(0.1) + Real::from_f32(0.1)));
+        assert_eq!(pos.get_coord(CoordSel::X), Some(Real::from_lit(1, 1) + Real::from_lit(1, 1)));
     }
 }

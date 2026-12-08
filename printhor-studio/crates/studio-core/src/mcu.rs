@@ -507,6 +507,9 @@ echo:M800 stepper profile avg=180us max=950us interp avg=1200us max=9000us push_
 echo:M800 planner n=420 lock avg=640us max=2100us chain avg=310us max=1500us
 echo:M800 queue full_waits=12 no_lookahead=1 min_lookahead=0
 echo:M800 slowdown n=0 move_period avg=2100us max=5200us
+echo:M800 tick clock=64000000Hz period=1600cy entry_min=31cy entry_avg=34cy entry_max=870cy lost=0
+echo:M800 tick_cycles idle=170 s0=240 s1=270 s2=300 s3=330 s4=360
+echo:M800 tick_max idle=410 s0=520 s1=560 s2=600 s3=640 s4=700
 ok";
 
     #[test]
@@ -525,6 +528,11 @@ ok";
         assert_eq!(m.get("chain.max"), Some(1500.0));
         assert_eq!(m.get("queue.min_lookahead"), Some(0.0));
         assert_eq!(m.get("move_period.avg"), Some(2100.0));
+        // The step interrupt in processor cycles
+        assert_eq!(m.get("tick.period"), Some(1600.0));
+        assert_eq!(m.get("tick.entry_max"), Some(870.0));
+        assert_eq!(m.get("tick_cycles.s1"), Some(270.0));
+        assert_eq!(m.get("tick_max.idle"), Some(410.0));
         assert_eq!(parse_m800(&["echo:M800: build with the motion-metrics feature", "ok"]), None);
     }
 
@@ -536,10 +544,15 @@ ok";
             "echo:M801 int lcg (~5 instr): 95 ns/op",
             "echo:M801 chaining (pen, batched): 210000 ns/move",
             "echo:M801 windows measured: 160 ",
+            "echo:M801 step interrupt: waiting for the motors to park",
+            "echo:M801 isr 1 motor: 380 cycles (23.7 %)",
+            "echo:M801 step rate 3 steppers: 480000 steps/s (interval 400 cycles)",
             "ok",
         ];
         let b = parse_m801(&lines);
-        assert_eq!(b.len(), 5);
+        assert_eq!(b.len(), 7);
+        assert_eq!(b[5], Bench { name: "isr 1 motor".into(), value: 380.0, unit: "cycles (23.7 %)".into() });
+        assert_eq!(b[6].value, 480000.0);
         assert_eq!(b[2], Bench { name: "int lcg (~5 instr)".into(), value: 95.0, unit: "ns/op".into() });
         assert_eq!(b[4].unit, "");
         assert_eq!(bench_timing(&b), Some(Timing { clock: 40000.0, sampling: 125.0, queue: None, windows: None }));

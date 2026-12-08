@@ -34,6 +34,7 @@ pub mod helper;
 pub mod i18n;
 pub mod image;
 pub mod import;
+pub mod laser_tests;
 pub mod layout;
 pub mod machine;
 pub mod mcu;

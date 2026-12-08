@@ -3365,28 +3365,13 @@ impl RealOps for f32 {
         self.powi(p)
     }
 
+    /// The same root whatever the backend of [Real] (see [super::sqrt_f32])
+    #[inline]
     fn sqrt(&self) -> Option<Self>
     where
         Self: Sized,
     {
-        if *self == 0.0 {
-            // Also -0.0, which compares equal to zero but has the sign bit set
-            Some(0.0)
-        } else if !self.is_sign_negative() {
-            cfg_if::cfg_if! {
-                if #[cfg(feature = "fixed-point-128-impl")] {
-                    Real::from_f32(*self).sqrt().map(|v| v.0.to_f32())?
-                }
-                else if #[cfg(feature = "float-point-f64-impl")] {
-                    Real((*self).into()).sqrt().map(|v| v.0 as f32)
-                }
-                else {
-                    Real(*self).sqrt().map(|v| v.0)
-                }
-            }
-        } else {
-            None
-        }
+        super::sqrt_f32(*self)
     }
 
     fn rdp(&self, digits: u32) -> Self {

@@ -33,7 +33,8 @@ const MAGIC: [u8; 4] = *b"PTHR";
 /// 3: retract acceleration (M204 R) added; the motor currents (M907) are an optional section
 /// (see [LAYOUT_TRINAMIC])
 /// 4: corner speed change (M205 X/Y, Marlin's classic jerk) added. The bed mesh (M420, G29) is an
-/// optional section, flagged in the extended layout byte (see [LAYOUT_EXT_MESH])
+/// optional section, flagged in the extended layout byte (see [LAYOUT_EXT_MESH]), as the
+/// laser/spindle tool offset (M218) later (see [LAYOUT_EXT_LASER_SPINDLE])
 /// 5: the steps per unit stored as the full steps of the motors (`M92` divided by the
 /// micro-steps), unlike Marlin, which stores the micro-steps: a firmware built with other
 /// micro-steps keeps the distances. A version 4 image (its micro-steps of the build that stored
@@ -82,6 +83,11 @@ const PAYLOAD_LEN: usize = {
         #[cfg(feature = "with-mesh-leveling")]
         {
             len += hwa::controllers::motion_control::bed_mesh::BedMesh::WORDS * 4;
+        }
+        // the laser/spindle tool offset (M218)
+        #[cfg(laser_spindle_tool)]
+        {
+            len += CoordSel::num_axis() * 4;
         }
     }
     #[cfg(feature = "with-hot-end")]
@@ -136,6 +142,10 @@ const LAYOUT_EXT_CHAMBER: u8 = 1 << 1;
 /// hot-ends follow the chamber's. An image of another number of extruders is not restored
 #[allow(unused)]
 const LAYOUT_EXT_EXTRA_HOT_ENDS_SHIFT: u8 = 2;
+/// The laser/spindle tool offset (M218) of an FDM machine with a laser or a spindle, after the bed
+/// mesh: the layout of the machines without it is unchanged
+#[allow(unused)]
+const LAYOUT_EXT_LASER_SPINDLE: u8 = 1 << 5;
 
 const fn layout_ext_flags() -> u8 {
     #[allow(unused_mut)]
@@ -147,6 +157,10 @@ const fn layout_ext_flags() -> u8 {
     #[cfg(feature = "with-chamber")]
     {
         flags |= LAYOUT_EXT_CHAMBER;
+    }
+    #[cfg(laser_spindle_tool)]
+    {
+        flags |= LAYOUT_EXT_LASER_SPINDLE;
     }
     #[cfg(all(feature = "with-hot-end", multi_extruder))]
     {
@@ -347,6 +361,9 @@ struct MotionSettings {
     /// The bed mesh and its state (M420)
     #[cfg(feature = "with-mesh-leveling")]
     mesh: hwa::controllers::motion_control::bed_mesh::BedMesh,
+    /// The laser/spindle tool offset (M218)
+    #[cfg(laser_spindle_tool)]
+    laser_spindle_offset: TVector<Real>,
 }
 
 /// Encodes the current settings. Returns the payload and the length written (`PAYLOAD_LEN`)
@@ -410,6 +427,8 @@ async fn encode(processor: &processing::GCodeProcessor) -> ([u8; PAYLOAD_LEN], u
         w.vector(&cfg.get_motor_current_ma().map_values(|_, ma| Some(Real::from_f32(ma as f32))));
         #[cfg(feature = "with-mesh-leveling")]
         hwa::controllers::motion_control::bed_mesh::with(|m| m.store(|v| w.real(v)));
+        #[cfg(laser_spindle_tool)]
+        w.vector(&cfg.get_laser_spindle_offset());
     }
     #[cfg(feature = "with-hot-end")]
     {
@@ -479,6 +498,8 @@ fn decode(payload: &[u8]) -> Settings {
             motor_current: r.vector(),
             #[cfg(feature = "with-mesh-leveling")]
             mesh: hwa::controllers::motion_control::bed_mesh::BedMesh::restore(|| r.real()),
+            #[cfg(laser_spindle_tool)]
+            laser_spindle_offset: r.vector(),
         });
     }
     #[cfg(feature = "with-hot-end")]
@@ -579,6 +600,10 @@ async fn apply(processor: &processing::GCodeProcessor, s: Settings) {
         // The bed mesh: the motors stay where they are, the logical Z follows it
         #[cfg(feature = "with-mesh-leveling")]
         processor.rebase_mesh(0, |mesh| *mesh = m.mesh);
+        // Not in the frame yet with the laser/spindle selected (M501 then puts it, see
+        // GCodeProcessor::set_tool_frame)
+        #[cfg(laser_spindle_tool)]
+        cfg.update_laser_spindle_offset(&m.laser_spindle_offset);
         // The run currents: written to the drivers as M907 does, at the end (not awaited here:
         // the settings would stay alive across the wait, in the state of every task that runs it)
         #[cfg(feature = "with-trinamic")]

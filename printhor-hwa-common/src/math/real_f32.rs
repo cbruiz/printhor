@@ -1,9 +1,9 @@
 use crate::math;
+// The operations on the `f32` values: the compiler's (`f32_ops.rs`), or Qfplib-M0's on the MCU
+// (`f32_ops_qfplib.rs`, with `float-point-f32-qfplib-impl`)
+use crate::math::f32_ops;
 
 use crate as hwa;
-use micromath::F32Ext;
-use num_traits::ToPrimitive;
-use num_traits::Zero;
 use num_traits::float::FloatCore;
 
 
@@ -78,13 +78,17 @@ impl Real {
     pub fn from_lit(num: i64, scale: u32) -> Self {
         hit!(CONV);
         if scale == 0 {
-            return Self(num as f32);
+            return Self(f32_ops::from_i64(num));
         }
-        let s = match Self::POW10.get(scale as usize) {
+        Self(f32_ops::div(f32_ops::from_i64(num), Self::pow10(scale)))
+    }
+
+    /// `10^n`: exact from the table, `powi` beyond it
+    fn pow10(n: u32) -> f32 {
+        match Self::POW10.get(n as usize) {
             Some(p) => *p,
-            None => FloatCore::powi(10.0f32, scale as i32),
-        };
-        Self((num as f32) / s)
+            None => Self(10.0).powi(n as i32).0,
+        }
     }
 
     pub const fn from_f32(num: f32) -> Self {
@@ -99,13 +103,35 @@ impl Real {
         Self(FloatCore::abs(self.0))
     }
 
+    /// `self^x`: exponentiation by squaring, that of `FloatCore::powi` (the same products, so the
+    /// same result)
     pub fn powi(self, x: i32) -> Self {
-        Self(FloatCore::powi(self.0, x))
+        let mut base = match x < 0 {
+            true => f32_ops::div(1.0, self.0),
+            false => self.0,
+        };
+        let mut exp = x.unsigned_abs();
+        if exp == 0 {
+            return Self::one();
+        }
+        while exp & 1 == 0 {
+            base = f32_ops::mul(base, base);
+            exp >>= 1;
+        }
+        let mut acc = base;
+        while exp > 1 {
+            exp >>= 1;
+            base = f32_ops::mul(base, base);
+            if exp & 1 == 1 {
+                acc = f32_ops::mul(acc, base);
+            }
+        }
+        Self(acc)
     }
 
     pub fn recip(self) -> Self {
         hit!(DIV);
-        Self(FloatCore::recip(self.0))
+        Self(f32_ops::div(1.0, self.0))
     }
 
     pub const fn zero() -> Self {
@@ -114,7 +140,7 @@ impl Real {
 
     pub fn is_zero(&self) -> bool {
         hit!(CMP);
-        f32::is_zero(&self.0)
+        f32_ops::is_zero(self.0)
     }
 
     pub const fn epsilon() -> Self {
@@ -123,12 +149,12 @@ impl Real {
 
     pub fn is_negligible(&self) -> bool {
         hit!(CMP);
-        FloatCore::abs(self.0) < <f32 as FloatCore>::epsilon()
+        f32_ops::lt(FloatCore::abs(self.0), <f32 as FloatCore>::epsilon())
     }
 
     pub fn is_defined_positive(&self) -> bool {
         hit!(CMP);
-        self.0 > f32::zero()
+        f32_ops::is_defined_positive(self.0)
     }
 
     pub fn is_positive(&self) -> bool {
@@ -141,12 +167,12 @@ impl Real {
 
     pub fn round(&self) -> Self {
         hit!(MISC);
-        Real(FloatCore::round(self.0))
+        Real(f32_ops::round(self.0))
     }
 
     pub fn round_dp(&self, decimals: u32) -> Self {
-        let s = FloatCore::powi(10.0f32, decimals as i32);
-        Self(FloatCore::round(self.0 * s) / s)
+        let s = Self::pow10(decimals);
+        Self(f32_ops::div(f32_ops::round(f32_ops::mul(self.0, s)), s))
     }
     /// Round to decimal digits
     pub fn rdp(&self, digits: u32) -> Self {
@@ -155,33 +181,46 @@ impl Real {
 
     pub fn ceil(&self) -> Self {
         hit!(MISC);
-        Real(FloatCore::ceil(self.0))
+        Real(f32_ops::ceil(self.0))
     }
 
     pub fn floor(&self) -> Self {
         hit!(MISC);
-        Real(FloatCore::floor(self.0))
+        Real(f32_ops::floor(self.0))
     }
 
     pub fn to_f64(&self) -> f64 {
         hit!(CONV);
-        self.0 as f64
+        f32_ops::widen(self.0)
     }
 
     pub fn to_i32(&self) -> Option<i32> {
         hit!(CONV);
-        self.0.to_i32()
+        f32_ops::to_i32(self.0)
     }
 
     pub fn to_i64(&self) -> Option<i64> {
         hit!(CONV);
-        self.0.to_i64()
+        f32_ops::to_i64(self.0)
+    }
+
+    /// The value as a Q32 fixed point number (the step executor's DDA): `self·2^32`, rounded to
+    /// the nearest integer (ties away from zero), saturated (NaN is 0). The scaling is exact
+    pub fn to_q32(&self) -> i64 {
+        hit!(CONV);
+        f32_ops::to_q32(self.0)
+    }
+
+    /// The value of a Q32 fixed point number (`q·2^-32`, see [Self::to_q32])
+    pub fn from_q32(q: i64) -> Self {
+        hit!(CONV);
+        Self(f32_ops::from_q32(q))
     }
 
     /// Truncated integer part. Never panics: saturates out of range and NaN is 0 (as `as` does)
     pub fn int(&self) -> i64 {
         hit!(CONV);
-        self.0 as i64
+        f32_ops::as_i64(self.0)
     }
 
     /// Radians to degrees
@@ -198,113 +237,11 @@ impl Real {
 
     pub fn sqrt(self) -> Option<Self> {
         hit!(SQRT);
-        if self < math::ZERO {
-            None
-        } else if self == math::ZERO {
-            Some(math::ZERO)
-        } else {
-            // y ≈ 1/sqrt(x) (fast inverse square root + 3 Newton iterations).
-            // sqrt(x) = x·y avoids the costly division of the former `1/y`, and a final
-            // division-free Markstein/Heron correction `r += ½·y·(x - r²)` brings the
-            // result to ≤ 1 ulp (the uncorrected estimate drifts a few ulps).
-            // Subnormals defeat the exponent-based seed: scale them by an even power of two
-            // (exact) and undo it on the result (sqrt(x·4^k) = sqrt(x)·2^k)
-            let (x, unscale) = if self.0 < f32::MIN_POSITIVE {
-                (self.0 * 16777216.0f32, 1.0 / 4096.0f32)
-            } else {
-                (self.0, 1.0)
-            };
-            // Without FPU (ARM soft-float ABI: Cortex-M0+), each float operation is a library
-            // call (~4 µs on a 64 MHz M0+): the ~20 of the approximation below cost ~85 µs. The
-            // integer bit-by-bit square root costs ~5 µs there and is correctly rounded.
-            #[cfg(all(target_arch = "arm", target_abi = "eabi"))]
-            let r = {
-                let _ = Self::quake_isqrt;
-                Real::from_inner(Self::sqrt_bitwise(x) * unscale)
-            };
-            // With FPU (ARM hard-float ABI: Cortex-M4F), the IEEE (correctly rounded) instruction
-            #[cfg(all(target_arch = "arm", target_abi = "eabihf"))]
-            let r = {
-                let _ = Self::quake_isqrt;
-                let root: f32;
-                // SAFETY: a register-only floating point instruction
-                unsafe {
-                    core::arch::asm!(
-                        "vsqrt.f32 {0}, {1}",
-                        out(sreg) root,
-                        in(sreg) x,
-                        options(pure, nomem, nostack)
-                    );
-                }
-                Real::from_inner(root * unscale)
-            };
-            #[cfg(not(target_arch = "arm"))]
-            let r = {
-                let y = Self::quake_isqrt(x);
-                let r0 = x * y;
-                Real::from_inner((r0 + 0.5f32 * y * (x - r0 * r0)) * unscale)
-            };
-            if self < math::EPSILON {
-                hwa::trace!("Very small sqrt calculation: sqrt({:?}) = {:?} ", self.0, r);
-            }
-            Some(r)
+        let r = f32_ops::sqrt(self.0).map(Real::from_inner);
+        if self > math::ZERO && self < math::EPSILON {
+            hwa::trace!("Very small sqrt calculation: sqrt({:?}) = {:?} ", self.0, r);
         }
-    }
-
-    /// Correctly rounded square root of a positive normal `x` with integer operations only
-    /// (fdlibm `e_sqrtf.c`, round to nearest): the fast path on targets without FPU.
-    pub fn sqrt_bitwise(x: f32) -> f32 {
-        if x <= 0.0 || !x.is_finite() {
-            return x;
-        }
-        let mut ix = x.to_bits() as i32;
-        let mut m = ix >> 23;
-        if m == 0 {
-            // Subnormal: normalize
-            let mut i = 0;
-            while (ix & 0x0080_0000) == 0 {
-                ix <<= 1;
-                i += 1;
-            }
-            m -= i - 1;
-        }
-        m -= 127;
-        ix = (ix & 0x007f_ffff) | 0x0080_0000;
-        if (m & 1) != 0 {
-            ix += ix;
-        }
-        m >>= 1;
-        ix += ix;
-        let mut q: i32 = 0;
-        let mut s: i32 = 0;
-        let mut r: i32 = 0x0100_0000;
-        while r != 0 {
-            let t = s + r;
-            if t <= ix {
-                s = t + r;
-                ix -= t;
-                q += r;
-            }
-            ix += ix;
-            r >>= 1;
-        }
-        if ix != 0 {
-            q += q & 1;
-        }
-        let bits = (q >> 1) + 0x3f00_0000 + (m << 23);
-        f32::from_bits(bits as u32)
-    }
-
-    /// The famous inverse square root approximation of 'ID Software'
-    /// Hard-coded with 3 iterations
-    fn quake_isqrt(number: f32) -> f32 {
-        let xhalf = number * 0.5f32;
-        let mut y =
-            f32::from_bits(0x5F375A86_i32.wrapping_sub(number.to_bits() as i32 >> 1) as u32);
-        y = y * (1.5f32 - xhalf * y * y);
-        y = y * (1.5f32 - xhalf * y * y);
-        y = y * (1.5f32 - xhalf * y * y);
-        y
+        r
     }
 
     // cbrt implementation from rust libm
@@ -320,7 +257,7 @@ impl Real {
 
         if hx >= 0x7f800000 {
             /* cbrt(NaN,INF) is itself */
-            return x + x;
+            return f32_ops::add(x, x);
         }
 
         /* rough cbrt to 5 bits */
@@ -329,7 +266,7 @@ impl Real {
             if hx == 0 {
                 return x; /* cbrt(+-0) is itself */
             }
-            ui = (x * x1p24).to_bits();
+            ui = f32_ops::mul(x, x1p24).to_bits();
             hx = ui & 0x7fffffff;
             hx = hx / 3 + B2;
         } else {
@@ -343,8 +280,8 @@ impl Real {
          */
         // The Newton steps are performed in f64 (as libm's cbrtf does): in f32, `t³` and `2x + t³`
         // under/overflow for very small/large magnitudes
-        let xd = x as f64;
-        let mut t = f32::from_bits(ui) as f64;
+        let xd = Wide(f32_ops::widen(x));
+        let mut t = Wide(f32_ops::widen(f32::from_bits(ui)));
         let mut r = t * t * t;
         t = t * (xd + xd + r) / (xd + r + r);
 
@@ -354,7 +291,7 @@ impl Real {
         r = t * t * t;
         t = t * (xd + xd + r) / (xd + r + r);
 
-        t as f32
+        f32_ops::narrow(t.0)
     }
 
     /// Computes the cube root of the argument.
@@ -368,38 +305,38 @@ impl Real {
     }
 
     pub fn sin(self) -> Self {
-        Real(self.0.sin())
+        Real(f32_ops::sin(self.0))
     }
 
     pub fn cos(self) -> Self {
-        Real(self.0.cos())
+        Real(f32_ops::cos(self.0))
     }
 
     pub fn tan(self) -> Self {
-        Real(self.0.tan())
+        Real(f32_ops::tan(self.0))
     }
 
     /// Computes the four quadrant arctangent of self (y) and other (x) in radians.
     pub fn atan2(self, other: Real) -> Self {
-        Real(self.0.atan2(other.0))
+        Real(f32_ops::atan2(self.0, other.0))
     }
 
     /// Computes the arccosine of a number. Return value is in radians in the range [0, pi] or NaN if the number is outside the range [-1, 1].
     pub fn acos(self) -> Self {
-        Real(self.0.acos())
+        Real(f32_ops::acos(self.0))
     }
 
     pub fn ln(self) -> Self {
-        Real(self.0.ln())
+        Real(f32_ops::ln(self.0))
     }
 
     pub fn exp(self) -> Self {
-        Real(self.0.exp())
+        Real(f32_ops::exp(self.0))
     }
 
     pub fn sign(self) -> Self {
-        let s = F32Ext::signum(self.0);
-        if s.is_zero() { Real::one() } else { Real(s) }
+        let s = f32_ops::signum(self.0);
+        if f32_ops::is_zero(s) { Real::one() } else { Real(s) }
     }
 
     pub fn vmin(r1: Option<Real>, r2: Option<Real>) -> Option<Self> {
@@ -431,19 +368,50 @@ impl Real {
     }
 }
 
+/// An `f64` with the backend's operations ([f32_ops]): the Newton steps of [Real::libm_cbrt]
+#[derive(Copy, Clone)]
+struct Wide(f64);
+
+impl core::ops::Add for Wide {
+    type Output = Self;
+
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        Wide(f32_ops::dadd(self.0, rhs.0))
+    }
+}
+
+impl core::ops::Mul for Wide {
+    type Output = Self;
+
+    #[inline(always)]
+    fn mul(self, rhs: Self) -> Self {
+        Wide(f32_ops::dmul(self.0, rhs.0))
+    }
+}
+
+impl core::ops::Div for Wide {
+    type Output = Self;
+
+    #[inline(always)]
+    fn div(self, rhs: Self) -> Self {
+        Wide(f32_ops::ddiv(self.0, rhs.0))
+    }
+}
+
 impl core::ops::Add for Real {
     type Output = Self;
 
     fn add(self, rhs: Self) -> Self::Output {
         hit!(ADD);
-        Real(self.0.add(rhs.0))
+        Real(f32_ops::add(self.0, rhs.0))
     }
 }
 
 impl core::ops::AddAssign for Real {
     fn add_assign(&mut self, rhs: Self) {
         hit!(ADD);
-        self.0.add_assign(rhs.0)
+        self.0 = f32_ops::add(self.0, rhs.0)
     }
 }
 
@@ -452,14 +420,14 @@ impl core::ops::Sub for Real {
 
     fn sub(self, rhs: Self) -> Self::Output {
         hit!(ADD);
-        Real(self.0.sub(rhs.0))
+        Real(f32_ops::sub(self.0, rhs.0))
     }
 }
 
 impl core::ops::SubAssign for Real {
     fn sub_assign(&mut self, rhs: Self) {
         hit!(ADD);
-        self.0.sub_assign(rhs.0)
+        self.0 = f32_ops::sub(self.0, rhs.0)
     }
 }
 
@@ -468,14 +436,14 @@ impl core::ops::Mul for Real {
 
     fn mul(self, rhs: Self) -> Self::Output {
         hit!(MUL);
-        Real(self.0.mul(rhs.0))
+        Real(f32_ops::mul(self.0, rhs.0))
     }
 }
 
 impl core::ops::MulAssign for Real {
     fn mul_assign(&mut self, rhs: Self) {
         hit!(MUL);
-        self.0.mul_assign(rhs.0)
+        self.0 = f32_ops::mul(self.0, rhs.0)
     }
 }
 
@@ -484,14 +452,14 @@ impl core::ops::Div for Real {
 
     fn div(self, rhs: Self) -> Self::Output {
         hit!(DIV);
-        Real(self.0.div(rhs.0))
+        Real(f32_ops::div(self.0, rhs.0))
     }
 }
 
 impl core::ops::DivAssign for Real {
     fn div_assign(&mut self, rhs: Self) {
         hit!(DIV);
-        self.0.div_assign(rhs.0)
+        self.0 = f32_ops::div(self.0, rhs.0)
     }
 }
 
@@ -501,34 +469,34 @@ impl core::ops::DivAssign for Real {
 impl PartialOrd<Self> for Real {
     fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         hit!(CMP);
-        self.0.partial_cmp(&other.0)
+        f32_ops::partial_cmp(self.0, other.0)
     }
 
     fn lt(&self, other: &Self) -> bool {
         hit!(CMP);
-        self.0.lt(&other.0)
+        f32_ops::lt(self.0, other.0)
     }
 
     fn le(&self, other: &Self) -> bool {
         hit!(CMP);
-        self.0.le(&other.0)
+        f32_ops::le(self.0, other.0)
     }
 
     fn gt(&self, other: &Self) -> bool {
         hit!(CMP);
-        self.0.gt(&other.0)
+        f32_ops::gt(self.0, other.0)
     }
 
     fn ge(&self, other: &Self) -> bool {
         hit!(CMP);
-        self.0.ge(&other.0)
+        f32_ops::ge(self.0, other.0)
     }
 }
 
 impl PartialEq<Self> for Real {
     fn eq(&self, other: &Self) -> bool {
         hit!(CMP);
-        self.0.eq(&other.0)
+        f32_ops::eq(self.0, other.0)
     }
 }
 
@@ -545,7 +513,7 @@ impl Ord for Real {
         Self: Sized,
     {
         hit!(MINMAX);
-        Real(self.0.max(other.0))
+        Real(f32_ops::max(self.0, other.0))
     }
 
     fn min(self, other: Self) -> Self
@@ -553,7 +521,7 @@ impl Ord for Real {
         Self: Sized,
     {
         hit!(MINMAX);
-        Real(self.0.min(other.0))
+        Real(f32_ops::min(self.0, other.0))
     }
 
     fn clamp(self, min: Self, max: Self) -> Self
@@ -564,7 +532,7 @@ impl Ord for Real {
         hit!(MINMAX);
         hit!(MINMAX);
         // Not f32::clamp: its (formatted) assert links core's float formatting
-        Real(self.0.max(min.0).min(max.0))
+        Real(f32_ops::min(f32_ops::max(self.0, min.0), max.0))
     }
 }
 

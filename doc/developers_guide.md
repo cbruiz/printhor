@@ -63,8 +63,12 @@ the board crate (`printhor-hwi_xxx?/with-...`).
   `with-chamber` (heated chamber, Incubation: native and MKS Robin Nano V3.1), `with-fan-layer`, `with-fan-extra-1`, `with-probe`, `with-laser-or-spindle`, `with-coolant`, `with-sd-card`, `with-print-job`,
   `with-trinamic`, `with-eeprom`, `with-ps-on` (with `with-ps-on-default-on`, a default of every board, the power
   supply is switched on at boot: `ATX_ON` without an `M80`; `M81`/`M80` as usual)...
-- **Precision**: `float-point-f32-impl` (default), `float-point-f64-impl`, `fixed-point-128-impl`.
-  The motion code uses `hwa::math::Real`, never a primitive float, so it builds with any of them.
+- **Precision**: `float-point-f32-impl` (the MCU boards), `fixed-point-i64-impl` (Q31.32, the native
+  board), `float-point-f64-impl`, `fixed-point-128-impl`, and `float-point-f32-qfplib-impl` (f32 on
+  the routines of Qfplib-M0, a Cortex-M0/M0+ only, under the GPL v2: see
+  [printhor-qfplib](../printhor-qfplib/README.md)). The highest one enabled wins (128-bit fixed point >
+  f64 > i64 > f32 with Qfplib > f32). The motion code uses `hwa::math::Real`, never a primitive float,
+  so it builds with any of them.
 - **Protocol**: `marlin-compat` (Marlin replies and `M115` capabilities, needed by the BTT TFTs),
   `grbl-compat` (the GRBL `?` status and `$` commands).
 - **Diagnostics**: `motion-metrics` (`M800`), `mcu-bench` (`M801`), `trace-commands`, `debug-*`,
@@ -206,11 +210,23 @@ Conventions of the tests:
   doc of `printhor/src/bin/milling_plot.rs`. Its unit tests: `cargo test --bin milling_plot
   --features milling-plot-bin -- tests::`.
 - **`M800`** (`motion-metrics`): step ticker load, stalls, planner and queue statistics measured on
-  the target. `M800 S0` resets them. It costs a couple of µs per tick: production profiles leave it
-  off. `M800` also sets the S-curve jerk (units/s³, always built): `J` on every motion axis, the
+  the target. `M800 S0` resets them. The step ticks are timed in processor cycles with the cycle
+  clock of the ticker (SysTick, `HwiContract::ticker_elapsed_cycles`): per kind of tick (`idle`,
+  `s0` a window without a step, `s1` to `s4` steps on 1 to 4+ motors) the average and longest cycles
+  inside `do_tick`; the entry (cycles from the tick to `do_tick`: its minimum is the exception entry,
+  the rest a delay by a critical section in thread mode or another interrupt); and the ticks lost
+  (delayed past a whole period, from the time the ticker ran: one tick of resolution). Its load
+  leaves out the exception return and its own bookkeeping, which costs ~185 cycles per tick on the
+  M0+ (`M801` with and without the feature): production profiles leave it off. `M800` also sets the S-curve jerk (units/s³, always built): `J` on every motion axis, the
   axis words (`M800 E200000 X40000 Y40000 Z2000`) on each one, after `J`. `M503` reports it as an
   `M800` line. It is not Marlin's jerk: that one (`M205 X Y`, units/s) is the corner speed change.
-- **`M801`** (`mcu-bench`): cost of the arithmetic and of the motion hot paths on the target.
+- **`M801`** (`mcu-bench`): cost of the arithmetic and of the motion hot paths on the target. Then
+  the step interrupt, once the motors are parked (it waits up to 15 s, with the move queue locked):
+  its exact cost per tick, idle and with 1 to 4 motors stepping on every tick (from the slowdown of
+  an integer loop: exception entry and exit included), and Klipper's step rate benchmark (the
+  shortest ticker period at which 1 and 3 steppers step on every tick without losing ticks;
+  `steppers × clock / interval`). Its windows step with the drivers disabled, a whole number of
+  electrical cycles per motor. Not on the native simulator nor with `with-motion-core`.
 - **`M100`**: heap and stack usage.
 - The `*_perf.md` files of the boards (`SKR_perf.md`, `MKS_perf.md`, `SKR_PICO_perf.md`) are examples
   of benchmarks done with these tools.

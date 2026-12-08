@@ -1,5 +1,5 @@
 /* SKR MINI E3 V3 - STM32G0B1RE: the hot paths of the motion run from RAM (firmware feature
- * `motion-in-ram`, a default of the board). The firmware build script links it after memory.x.
+ * `motion-in-ram`, off by default). The firmware build script links it after memory.x.
  *
  * Why: the Cortex-M0+ (64 MHz, no FPU) reads the flash with two wait states. The flash prefetch
  * hides part of them, but it stays off when the code reaches the second flash bank (errata ES0548
@@ -25,6 +25,9 @@ SECTIONS
          * divide instruction), memcpy and memset. By archive: some of its sections are named
          * after the function (`.text.__clzsi2`), others after its mangled path */
         *libcompiler_builtins-*.rlib:*(.text .text.*)
+        /* Qfplib-M0, whole (its routines fall through into each other), the float routines of the
+         * firmware feature `float-point-f32-qfplib-impl` in place of compiler-builtins' */
+        *(.text.qfplib)
         /* printhor: the motion kernels (chaining, motion profiles, sampling, interpolation, pressure
          * advance, input shaping), the ring buffer accessors of the chaining and the step windows */
         *(.text.*8printhor6motion*)
@@ -38,6 +41,22 @@ SECTIONS
         *(.text.*7RefCell*10borrow_mut*)
         *(.text.*13board_stm32g06device*12StepActuator*)
         *(.text.*13embassy_stm324gpio*)
+        /* The step streams (`step-engine-dma`): their engine (the DDA of each motor, the rings, the
+         * outputs at their time) and the board's timers, run by its interrupt writing the steps
+         * ahead; Z's stream (its compare interrupt) */
+        *(.text.*14motion_control19motion_step_streams*)
+        *(.text.*13board_stm32g011step_engine*)
+        /* What runs in the critical sections of embassy-time, which hold the step ticker off (up
+         * to ~850 cycles in flash, Phase 0 of isr_plan.md): its alarm interrupt and the scheduling
+         * of a timer (the timer queue, the time driver), and the wake of the tasks they and the
+         * step ticker do (the waker registration, the executor's waker, its pender) */
+        *(.text.TIM3_TIM4)
+        *(.text._embassy_time_schedule_wake)
+        *(.text.*24embassy_time_queue_utils*)
+        *(.text.*13embassy_stm3211time_driver*)
+        *(.text.*12embassy_sync9waitqueue18waker_registration*)
+        *(.text.*16embassy_executor3raw5waker*)
+        *(.text.__pender)
         . = ALIGN(4);
     } > RAM AT>FLASH
 } INSERT AFTER .data;

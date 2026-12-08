@@ -66,6 +66,10 @@ with-coolant = ["printhor-hwa-common/with-coolant"]
 with-laser-or-spindle = ["printhor-hwa-common/with-laser-or-spindle"]
 with-defmt = ["defmt", "printhor-hwa-common/with-defmt", "printhor-hwa-utils/with-defmt", "embassy-stm32/defmt", "embassy-executor/defmt", "sdio?/defmt"]
 with-trinamic = ["printhor-hwa-common/with-trinamic"]
+# The step engine (isr_plan.md, Phase 3: src/board_stm32f4/step_engine.rs), MKS Robin Nano V3.1
+# only: TIM8 and DMA2 write the STEP and DIR pins (BSRR). SPI1 moves to DMA2 streams 5 and 0;
+# serial port 1 is not available with it
+step-engine-dma = ["with-motion", "printhor-hwa-common/step-engine-train"]
 with-ps-on = ["printhor-hwa-common/with-ps-on"]
 with-endstops = ["printhor-hwa-common/with-endstops"]
 with-eeprom = ["printhor-hwa-common/with-eeprom"]
@@ -100,6 +104,7 @@ without-bootloader = ["embassy-stm32/memory-x"]
 
 float-point-f32-impl = ["printhor-hwa-common/float-point-f32-impl"]
 float-point-f64-impl = ["printhor-hwa-common/float-point-f64-impl"]
+fixed-point-i64-impl = ["printhor-hwa-common/fixed-point-i64-impl"]
 fixed-point-128-impl = ["printhor-hwa-common/fixed-point-128-impl", "rust_decimal", "rust_decimal_macros"]
 
 [dependencies]

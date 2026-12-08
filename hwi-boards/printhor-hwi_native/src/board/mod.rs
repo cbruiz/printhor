@@ -904,6 +904,8 @@ impl hwa::HwiContract for Contract {
 
                 let _ = thread_priority::ThreadBuilder::default().name("Ticker")
                     .spawn(move |_result| {
+                        // Woken by resume_ticker while paused
+                        let _ = TICKER_THREAD.set(std::thread::current());
                         let max_freq = Contract::STEP_PLANNER_CLOCK_FREQUENCY as f32;
                         let pulse_period = std::time::Duration::from_secs_f32(1.0/max_freq);
                         let mut next_frame = std::time::Instant::now();
@@ -924,22 +926,30 @@ impl hwa::HwiContract for Contract {
                                 next_frame += pulse_period;
                             }
                             else {
-                                std::thread::sleep(std::time::Duration::from_millis(500));
+                                // Until resumed (a plan queued after the executor stopped it, see
+                                // TICKER_STOPS_WHEN_IDLE), or the termination is checked again
+                                std::thread::park_timeout(std::time::Duration::from_millis(500));
                                 next_frame = std::time::Instant::now();
                             }
                         }
                     }).map_err(|_e| hwa::error!("[task_stepper_ticker] Unable to start the ticker thread: {:?}", _e));
             }
 
+            /// Also from the step ticker itself (see [Self::TICKER_STOPS_WHEN_IDLE]): no logging
             fn pause_ticker() {
-                hwa::debug!("Ticker Paused");
                 TICKER_SIGNAL.reset();
             }
 
+            /// Also from a critical section (see [Self::TICKER_STOPS_WHEN_IDLE]): no logging
             fn resume_ticker() {
-                hwa::debug!("Ticker Resumed");
                 TICKER_SIGNAL.signal(true);
+                if let Some(ticker) = TICKER_THREAD.get() {
+                    ticker.unpark();
+                }
             }
+
+            /// As the boards that do it: the stop and the start are exercised by the tests
+            const TICKER_STOPS_WHEN_IDLE: bool = true;
         }
     }
 
@@ -987,6 +997,8 @@ pub(crate) static TERMINATION: hwa::PersistentState<hwa::AsyncCsMutexType, bool>
 cfg_if::cfg_if! {
     if #[cfg(feature = "with-motion")] {
         pub(crate) static TICKER_SIGNAL: hwa::PersistentState<hwa::AsyncCsMutexType, bool> = hwa::PersistentState::new();
+        /// The thread of the step ticker (see `setup_ticker`)
+        pub(crate) static TICKER_THREAD: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
 
         unsafe extern "Rust" {fn do_tick();}
     }

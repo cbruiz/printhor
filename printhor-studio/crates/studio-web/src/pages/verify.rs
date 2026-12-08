@@ -38,6 +38,10 @@ use crate::route::{Route, Step};
 use crate::storage;
 
 const XYZ: [char; 3] = ['X', 'Y', 'Z'];
+/// The steps of the jog buttons (mm), on every axis
+const JOG_STEPS: [f64; 6] = [-10.0, -1.0, -0.1, 0.1, 1.0, 10.0];
+/// The finer Z steps of the paper tests (mm), besides [JOG_STEPS]
+const JOG_PAPER_STEPS: [f64; 2] = [-0.02, 0.02];
 /// Long commands (a homing, a 100 mm extrusion): every line of the board restarts the wait
 const LONG_MS: u32 = 180_000;
 const SHORT_MS: u32 = 10_000;
@@ -253,6 +257,14 @@ fn limits(studio: Studio) -> Limits {
 /// The commands that turn every heater of the build off
 fn heaters_off(studio: Studio) -> Vec<String> {
     verify::heaters_off(has(studio, "with-hot-end"), extruders(studio), has(studio, "with-hot-bed"), has(studio, "with-chamber"))
+}
+
+/// Whether the build has the laser/spindle tool of an FDM machine (its offset from the probe, or
+/// from the nozzle without one)
+fn has_laser_spindle_tool(studio: Studio) -> bool {
+    studio
+        .with_resolved(|r| r.params().iter().any(|p| p.name == studio_core::machine::targets::LASER_SPINDLE_OFFSET))
+        .unwrap_or(false)
 }
 
 /// Whether the build has a heater
@@ -472,6 +484,9 @@ pub fn VerifyPage() -> impl IntoView {
                 false => t!("Leveling"),
             }));
         }
+        if has_laser_spindle_tool(studio) {
+            out.push(("laser-spindle", t!("Laser/spindle tool")));
+        }
         if has_heaters(studio) {
             out.push(("heaters", t!("Heaters")));
         }
@@ -586,6 +601,9 @@ pub fn VerifyPage() -> impl IntoView {
                 <PositioningSection ctx=ctx />
                 <Show when=move || has(studio, "with-z-axis")>
                     <LevelingSection ctx=ctx />
+                </Show>
+                <Show when=move || has_laser_spindle_tool(studio)>
+                    <LaserSpindleSection ctx=ctx />
                 </Show>
                 <Show when=move || has_heaters(studio)>
                     <HeatersSection ctx=ctx />
@@ -1120,9 +1138,30 @@ fn home_all(ctx: Ctx, note: Note, pos: Position, unlevel: bool) {
     })
 }
 
+/// The label of a jog button: `X −10`, `Z +0.1`
+fn jog_label(axis: char, mm: f64) -> String {
+    let sign = if mm < 0.0 { '\u{2212}' } else { '+' };
+    format!("{axis} {sign}{}", gcode_number(mm.abs()))
+}
+
+/// The jog buttons of the axes of `axes` (X, Y, Z), a row per axis, from the most negative step to
+/// the most positive: [JOG_STEPS] and the `fine` ones. `button(axis, mm, label)` makes each
+fn jog_rows<V: IntoView>(axes: [bool; 3], fine: &[f64], button: impl Fn(char, f64, String) -> V) -> impl IntoView {
+    let mut steps: Vec<f64> = JOG_STEPS.iter().chain(fine).copied().collect();
+    steps.sort_by(f64::total_cmp);
+    (0..3)
+        .filter(|i| axes[*i])
+        .map(|i| {
+            let axis = XYZ[i];
+            let buttons = steps.iter().map(|mm| button(axis, *mm, jog_label(axis, *mm))).collect_view();
+            view! { <div class="row-actions jog-row">{buttons}</div> }
+        })
+        .collect_view()
+}
+
 /// A jog button (before the leveling: the bed mesh off): moves `axis` by `mm`, then reads the
 /// position into `pos`
-fn jog_button(ctx: Ctx, note: Note, pos: Position, axis: char, mm: f64, label: &'static str) -> impl IntoView {
+fn jog_button(ctx: Ctx, note: Note, pos: Position, axis: char, mm: f64, label: String) -> impl IntoView {
     let studio = ctx.studio;
     let feed = if axis == 'Z' { JOG_FEED_Z } else { JOG_FEED * 3.0 };
     view! {
@@ -1187,7 +1226,8 @@ fn PositioningSection(ctx: Ctx) -> impl IntoView {
             Ok(t!("The origin is at X {x} Y {y}: the offset to origin of the geometry moved by it in the configuration (build and flash to use it).", x = fmt(x), y = fmt(y)))
         })
     };
-    let jog_btn = move |axis: char, mm: f64, label: &'static str| jog_button(ctx, corner_note, pos, axis, mm, label);
+    let jog_btn = move |axis: char, mm: f64, label: String| jog_button(ctx, corner_note, pos, axis, mm, label);
+    let axes = move || studio.with_resolved(|r| r.xyz()).unwrap_or([true; 3]);
     let homed = move || ctx.homed.get();
     let body = view! {
         {step("1", t!("Home every axis. Only after the end-stops and the directions are right: each axis must head towards its end-stop. One that heads away has its motor inverted (Directions), not its end-stop on the other side."), view! {
@@ -1205,14 +1245,10 @@ fn PositioningSection(ctx: Ctx) -> impl IntoView {
         {step(if probe { "3" } else { "2" }, t!("The origin: the nozzle at X0 Y0 must be right over the G-code origin (the front left corner of the bed, as the slicers expect). Move it there with the buttons; the offset to origin follows."), view! {
             <div class="row-actions">
                 <button class="btn" prop:disabled=move || !ctx.idle() || !homed() on:click=to_corner>{t!("Go to X0 Y0")}</button>
-                {jog_btn('X', -1.0, "X \u{2212}1")}
-                {jog_btn('X', -0.1, "X \u{2212}0.1")}
-                {jog_btn('X', 0.1, "X +0.1")}
-                {jog_btn('X', 1.0, "X +1")}
-                {jog_btn('Y', -1.0, "Y \u{2212}1")}
-                {jog_btn('Y', -0.1, "Y \u{2212}0.1")}
-                {jog_btn('Y', 0.1, "Y +0.1")}
-                {jog_btn('Y', 1.0, "Y +1")}
+                <span class="small mono">{move || position_text(pos)}</span>
+            </div>
+            {move || jog_rows(axes(), &[], jog_btn)}
+            <div class="row-actions">
                 <button class="btn btn-primary" prop:disabled=move || !ctx.idle() || !homed() on:click=corner_here>{t!("It is over the corner")}</button>
             </div>
             {note_view(corner_note)}
@@ -1310,7 +1346,7 @@ fn LevelingSection(ctx: Ctx) -> impl IntoView {
             <p class="small" id="verify-paper-offset">{offset}</p>
         })
     };
-    let jog_btn = move |axis: char, mm: f64, label: &'static str| jog_button(ctx, paper_note, paper_pos, axis, mm, label);
+    let jog_btn = move |axis: char, mm: f64, label: String| jog_button(ctx, paper_note, paper_pos, axis, mm, label);
     let (corners_n, tram_n) = match (with_mesh, probe) {
         (true, _) => ("6", "7"),
         (false, true) => ("3", "4"),
@@ -1331,6 +1367,27 @@ fn LevelingSection(ctx: Ctx) -> impl IntoView {
     // The tramming with the bed mesh applied (what is left after its correction) or not (the bed
     // itself)
     let tram_mesh = RwSignal::new(true);
+    // The corners measured by the probe (G30): the bed there and the mesh, what it leaves
+    let tram_probed = RwSignal::new(Vec::<CornerReading>::new());
+    let tram_probed_mesh = RwSignal::new(false);
+    let probe_corners_run = move |_| {
+        act(ctx, t!("Probing the corners"), tram_note, move || async move {
+            let layout = layout(studio).ok_or_else(|| t!("No geometry"))?;
+            let offset = probe_xy_offset(studio).await?;
+            let points = verify::probe_corners(&layout, TRAMMING_INSET, offset);
+            at_corner.set(None);
+            tram_probed.set(Vec::new());
+            let (out, report) = probe_bed_at(studio, &points, with_mesh, |r| tram_probed.set(r.to_vec())).await?;
+            tram_probed_mesh.set(report.as_ref().is_some_and(|m| !m.grid.is_empty()));
+            tram_probed.set(out.clone());
+            tram_pos.set(position(studio).await?);
+            let off_corner = out.iter().zip(tramming_corners(&layout, TRAMMING_INSET)).any(|(r, c)| (r.at[0] - c[0]).abs() > 0.05 || (r.at[1] - c[1]).abs() > 0.05);
+            Ok(match off_corner {
+                true => t!("The probe measured the four corners (G30); where it does not reach a corner it measured the nearest point it reaches (\u{2020})."),
+                false => t!("The probe measured the four corners (G30)."),
+            })
+        })
+    };
     let corner_go = move |n: usize| {
         view! {
             <button class="btn btn-small" prop:disabled=move || !ctx.can_move() || !ctx.homed.get() on:click=move |_| act(ctx, t!("Going to a corner"), tram_note, move || async move {
@@ -1359,10 +1416,10 @@ fn LevelingSection(ctx: Ctx) -> impl IntoView {
         }
     };
     // Z jogs at the corner, the mesh kept as it is (applied or not)
-    let tram_jog = move |mm: f64, label: &'static str| {
+    let tram_jog = move |axis: char, mm: f64, label: String| {
         view! {
             <button class="btn btn-small" prop:disabled=move || !ctx.can_move() || at_corner.get().is_none() on:click=move |_| act(ctx, t!("Moving"), tram_note, move || async move {
-                let mut commands = jog('Z', mm, JOG_FEED_Z);
+                let mut commands = jog(axis, mm, JOG_FEED_Z);
                 commands.push("M400".into());
                 send_all(studio, &powered(studio, commands), LONG_MS).await?;
                 tram_pos.set(position(studio).await?);
@@ -1385,10 +1442,17 @@ fn LevelingSection(ctx: Ctx) -> impl IntoView {
     // The corners measured with the paper: where it drags at each one and what it tells
     let tram_table = move || {
         let measured = tram_z.get();
-        if measured.iter().all(Option::is_none) {
+        let probed = tram_probed.get();
+        if measured.iter().all(Option::is_none) && probed.is_empty() {
             return None;
         }
         let corners = layout(studio).map(|l| tramming_corners(&l, TRAMMING_INSET)).unwrap_or_default();
+        let by_probe = !probed.is_empty();
+        let probe_mesh = by_probe && tram_probed_mesh.get();
+        let signed = |v: f64| format!("{v:+.3}");
+        let high = |v: f64| if v.abs() > TRAMMING_TOLERANCE { "verify-mesh-high" } else { "" };
+        // Probed elsewhere than the corner: the nearest point the probe reaches
+        let elsewhere = |r: &CornerReading, c: [f64; 2]| (r.at[0] - c[0]).abs() > 0.05 || (r.at[1] - c[1]).abs() > 0.05;
         let rows = measured
             .iter()
             .enumerate()
@@ -1399,9 +1463,42 @@ fn LevelingSection(ctx: Ctx) -> impl IntoView {
                     None => (String::new(), String::new()),
                 };
                 let class = if m.is_some_and(|(z, _)| z.abs() > TRAMMING_TOLERANCE) { "verify-mesh-high" } else { "" };
-                view! { <tr><th>{screw_label(studio, i, corners[i])}</th><td class=class>{z}</td>{with_mesh.then(|| view! { <td>{mode}</td> })}</tr> }
+                let reading = probed.get(i).copied();
+                let off = reading.is_some_and(|r| elsewhere(&r, corners[i]));
+                let at = reading.map(|r| format!("X{} Y{}", fmt(r.at[0]), fmt(r.at[1]))).unwrap_or_default();
+                view! {
+                    <tr>
+                        <th>{screw_label(studio, i, corners[i])}</th>
+                        <td class=class>{z}</td>
+                        {with_mesh.then(|| view! { <td>{mode}</td> })}
+                        {by_probe.then(|| view! {
+                            <td title=at>{reading.map(|r| signed(r.bed)).unwrap_or_default()}{off.then_some(" \u{2020}")}</td>
+                        })}
+                        {probe_mesh.then(|| view! {
+                            <td>{reading.and_then(|r| r.mesh).map(signed).unwrap_or_default()}</td>
+                            <td class=reading.map(|r| high(r.left(true))).unwrap_or("")>{reading.map(|r| signed(r.left(true))).unwrap_or_default()}</td>
+                        })}
+                    </tr>
+                }
             })
             .collect_view();
+        // The probe: the real height of the bed at the corners, what the mesh compensates there
+        // and what it leaves
+        let probe_summary = (probed.len() == 4).then(|| {
+            let beds: Vec<f64> = probed.iter().map(|r| r.bed).collect();
+            let lefts: Vec<f64> = probed.iter().map(|r| r.left(true)).collect();
+            let worst = |v: &[f64]| v.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            let off = probed.iter().zip(corners).any(|(r, c)| elsewhere(r, c));
+            view! {
+                <p class="small" id="verify-tram-probe-summary">
+                    {match probe_mesh {
+                        true => t!("The probe: the bed {spread} mm between the corners, at most {worst} mm off Z0; the mesh compensates it there and leaves {left} mm between them, at most {left_worst} mm off Z0.", spread = fmt(spread(&beds).unwrap_or(0.0)), worst = fmt(worst(&beds)), left = fmt(spread(&lefts).unwrap_or(0.0)), left_worst = fmt(worst(&lefts))),
+                        false => t!("The probe: the bed {spread} mm between the corners, at most {worst} mm off Z0 (no mesh compensates it).", spread = fmt(spread(&beds).unwrap_or(0.0)), worst = fmt(worst(&beds))),
+                    }}
+                </p>
+                {off.then(|| view! { <p class="small muted">{t!("\u{2020} Out of the reach of the probe: measured at the nearest point it reaches (in the tooltip).")}</p> })}
+            }
+        });
         // Every corner measured the same way: its verdict
         let all: Option<Vec<(f64, bool)>> = measured.iter().copied().collect();
         let meshed = all.as_ref().filter(|a| a.iter().all(|(_, m)| *m)).map(|a| a.iter().map(|(z, _)| *z).collect::<Vec<f64>>());
@@ -1422,10 +1519,17 @@ fn LevelingSection(ctx: Ctx) -> impl IntoView {
         Some(view! {
             <div class="verify-dyn-wrap">
                 <table class="verify-table verify-dyn-table verify-mesh" id="verify-tram-corners">
-                    <thead><tr><th>{t!("Corner")}</th><th>{t!("The paper drags at Z")}</th>{with_mesh.then(|| view! { <th>{t!("Mesh")}</th> })}</tr></thead>
+                    <thead><tr>
+                        <th>{t!("Corner")}</th>
+                        <th>{t!("The paper drags at Z")}</th>
+                        {with_mesh.then(|| view! { <th>{t!("Mesh")}</th> })}
+                        {by_probe.then(|| view! { <th>{t!("Bed (G30)")}</th> })}
+                        {probe_mesh.then(|| view! { <th>{t!("Mesh there")}</th><th>{t!("With the mesh")}</th> })}
+                    </tr></thead>
                     <tbody>{rows}</tbody>
                 </table>
             </div>
+            {probe_summary}
             {verdict.map(|(class, text)| view! { <p class=class id="verify-tram-verdict">{text}</p> })}
             {plan.map(|(p, pitch)| view! {
                 <p class="small">{match p.level() {
@@ -1451,10 +1555,9 @@ fn LevelingSection(ctx: Ctx) -> impl IntoView {
         }, view! {
             <div class="row-actions">
                 <button class="btn" id="verify-paper-go" prop:disabled=move || !ctx.idle() || !homed() on:click=to_probe_point>{t!("Go there (Z 1)")}</button>
-                {jog_btn('Z', -0.1, "Z \u{2212}0.1")}
-                {jog_btn('Z', -0.02, "Z \u{2212}0.02")}
-                {jog_btn('Z', 0.02, "Z +0.02")}
-                {jog_btn('Z', 0.1, "Z +0.1")}
+            </div>
+            {jog_rows([false, false, true], &JOG_PAPER_STEPS, jog_btn)}
+            <div class="row-actions">
                 <button class="btn btn-primary" id="verify-paper-drags" prop:disabled=move || !ctx.idle() || !homed() on:click=touched>{t!("The paper drags now")}</button>
             </div>
             {paper_live}
@@ -1476,6 +1579,9 @@ fn LevelingSection(ctx: Ctx) -> impl IntoView {
             <div class="row-actions">
                 <span class="small">{t!("Corner")}</span>
                 {corner_go(0)}{corner_go(1)}{corner_go(2)}{corner_go(3)}
+                {probe.then(|| view! {
+                    <button class="btn btn-small" id="verify-tram-probe" title=t!("The probe measures the bed at the four corners: its real height there and, with a bed mesh, what the mesh compensates and what it leaves") prop:disabled=move || !ctx.idle() || !ctx.homed.get() on:click=probe_corners_run>{t!("Probe the corners (G30)")}</button>
+                })}
                 <button class="btn btn-small" id="verify-tram-lift" title=t!("The tool presses the bed too hard: move it 10 mm up before turning the knob") prop:disabled=move || !ctx.can_move() on:click=move |_| act(ctx, t!("Raising Z"), tram_note, move || async move {
                     let mut commands = jog('Z', 10.0, JOG_FEED_Z);
                     commands.push("M400".into());
@@ -1484,11 +1590,8 @@ fn LevelingSection(ctx: Ctx) -> impl IntoView {
                     Ok(t!("Z raised 10 mm."))
                 })>{t!("Raise Z 10 mm")}</button>
             </div>
+            {jog_rows([false, false, true], &JOG_PAPER_STEPS, tram_jog)}
             <div class="row-actions">
-                {tram_jog(-0.1, "Z \u{2212}0.1")}
-                {tram_jog(-0.02, "Z \u{2212}0.02")}
-                {tram_jog(0.02, "Z +0.02")}
-                {tram_jog(0.1, "Z +0.1")}
                 <button class="btn btn-primary" id="verify-tram-drags" prop:disabled=move || !ctx.idle() || at_corner.get().is_none() on:click=paper_drags>{t!("The paper drags here")}</button>
                 <span class="small mono">{move || position_text(tram_pos)}</span>
             </div>
@@ -1637,6 +1740,42 @@ fn screw_settings(ctx: Ctx, screws: RwSignal<BedScrews>, probe: bool) -> impl In
         }
 }
 
+/// The tool to probe offset X and Y the board uses (`M851`), else the one of the configuration:
+/// where `G30 X Y` puts the nozzle for the probe to be there
+async fn probe_xy_offset(studio: Studio) -> Result<[f64; 2], String> {
+    let offset = board_probe_offset(studio).await?.unwrap_or_default();
+    let config = |axis: &str| axis_value(studio, "DEFAULT_PROBE_OFFSET_FU", axis).unwrap_or(0.0);
+    Ok([offset[0].unwrap_or_else(|| config("x")), offset[1].unwrap_or_else(|| config("y"))])
+}
+
+/// Probes the bed at each point (`G30 X Y`, the probe there, the soft end-stops on) and reads the
+/// bed mesh there (`M420 V`, `with_mesh`): the readings, as each one comes (`progress`), and the
+/// mesh report
+async fn probe_bed_at(
+    studio: Studio,
+    points: &[[f64; 2]],
+    with_mesh: bool,
+    progress: impl Fn(&[CornerReading]),
+) -> Result<(Vec<CornerReading>, Option<MeshReport>), String> {
+    send_all(studio, &powered(studio, vec!["M211 S1".into(), "G90".into()]), SHORT_MS).await?;
+    let mut out = Vec::new();
+    for p in points {
+        let lines = send_all(studio, &[format!("G30 X{} Y{}", gcode_number(p[0]), gcode_number(p[1]))], LONG_MS).await?;
+        let [x, y, z] = parse_probe(&lines).ok_or_else(|| t!("G30 reported no Z"))?;
+        out.push(CornerReading { at: [x, y], bed: z, mesh: None });
+        progress(&out);
+    }
+    let mut report = None;
+    if with_mesh {
+        let mesh = parse_mesh(&send_all(studio, &["M420 V".into()], SHORT_MS).await?);
+        for r in out.iter_mut() {
+            r.mesh = mesh.height(r.at[0], r.at[1]);
+        }
+        report = Some(mesh);
+    }
+    Ok((out, report))
+}
+
 /// The leveling screws of the bed, the bed measured by the probe by each one (`G30`), before the
 /// tramming: the height of the bed at each screw above the bed plane of the homing (where the paper
 /// test set Z0) and which way to turn its knob and how much, to bring it as high as the reference
@@ -1663,9 +1802,7 @@ fn CornerProbeStep(ctx: Ctx, n: &'static str, screws: RwSignal<BedScrews>) -> im
     let run = move |_| {
         act(ctx, t!("Probing by the screws"), note, move || async move {
             let layout = layout(studio).ok_or_else(|| t!("No geometry"))?;
-            let offset = board_probe_offset(studio).await?.unwrap_or_default();
-            let config = |axis: &str| axis_value(studio, "DEFAULT_PROBE_OFFSET_FU", axis).unwrap_or(0.0);
-            let probe = [offset[0].unwrap_or_else(|| config("x")), offset[1].unwrap_or_else(|| config("y"))];
+            let probe = probe_xy_offset(studio).await?;
             // The plan just followed, to compare the next one with (the same screws)
             let at = positions();
             let before = plan.get_untracked().filter(|p| p.screws.iter().map(|s| s.at).eq(at.iter().copied()));
@@ -1679,21 +1816,9 @@ fn CornerProbeStep(ctx: Ctx, n: &'static str, screws: RwSignal<BedScrews>) -> im
             let at_center = format!("G30 X{} Y{}", gcode_number(center[0]), gcode_number(center[1]));
             let first = parse_probe(&send_all(studio, std::slice::from_ref(&at_center), LONG_MS).await?).ok_or_else(|| t!("G30 reported no Z"))?[2];
             zero.set(Some((first, None)));
-            let mut out = Vec::new();
-            for p in probe_points(&layout, &at, probe) {
-                let lines = send_all(studio, &[format!("G30 X{} Y{}", gcode_number(p[0]), gcode_number(p[1]))], LONG_MS).await?;
-                let [x, y, z] = parse_probe(&lines).ok_or_else(|| t!("G30 reported no Z"))?;
-                out.push(CornerReading { at: [x, y], bed: z, mesh: None });
-                readings.set(out.clone());
-            }
-            if with_mesh {
-                let report = parse_mesh(&send_all(studio, &["M420 V".into()], SHORT_MS).await?);
-                for r in out.iter_mut() {
-                    r.mesh = report.height(r.at[0], r.at[1]);
-                }
-                readings.set(out.clone());
-                mesh.set(Some(report));
-            }
+            let (out, report) = probe_bed_at(studio, &probe_points(&layout, &at, probe), with_mesh, |r| readings.set(r.to_vec())).await?;
+            readings.set(out.clone());
+            mesh.set(report);
             let last = parse_probe(&send_all(studio, &[at_center], LONG_MS).await?).ok_or_else(|| t!("G30 reported no Z"))?[2];
             zero.set(Some((first, Some(last))));
             let now = tramming_plan(&out, &screws.get_untracked(), &at);
@@ -1926,6 +2051,274 @@ fn MeshSteps(ctx: Ctx, note: Note) -> impl IntoView {
     }
 }
 
+/// A jog of the laser/spindle section: as [jog_button], the bed mesh left as it is (the tool
+/// works on the leveled bed)
+fn tool_jog_button(ctx: Ctx, note: Note, pos: Position, axis: char, mm: f64, label: String) -> impl IntoView {
+    let studio = ctx.studio;
+    let feed = if axis == 'Z' { JOG_FEED_Z } else { JOG_FEED * 3.0 };
+    view! {
+        <button class="btn btn-small" prop:disabled=move || !ctx.idle() || !ctx.homed.get() on:click=move |_| act(ctx, t!("Moving"), note, move || async move {
+            let mut commands = jog(axis, mm, feed);
+            commands.push("M400".into());
+            send_all(studio, &powered(studio, commands), LONG_MS).await?;
+            pos.set(position(studio).await?);
+            Ok(String::new())
+        })>{label}</button>
+    }
+}
+
+/// The laser/spindle of an FDM machine: its offset from the probe (the nozzle without one, `M218`),
+/// measured on a mark the
+/// nozzle leaves on a sheet of paper. The laser aims with a test fire at 1 % of its power (at most
+/// [verify::LASER_TEST_FIRE_S] s, the tip up and back down with it on; off at once with Off (`M410`
+/// while it fires), Cancel or STOP); the spindle is never turned on
+#[component]
+fn LaserSpindleSection(ctx: Ctx) -> impl IntoView {
+    let studio = ctx.studio;
+    let tool = verify::laser_spindle_tool(extruders(studio));
+    let note = RwSignal::new(None);
+    let pos: Position = RwSignal::new([None; 4]);
+    let laser = RwSignal::new(true);
+    let with_z = RwSignal::new(true);
+    // The test fire is on; its number (a later fire, or Off, cancels the end of an earlier one)
+    let firing = RwSignal::new(false);
+    let fires = StoredValue::new(0u32);
+    // The offset of the board when the tool went to the mark (M218), and the tool is selected
+    let board_offset = RwSignal::new(None::<[f64; 3]>);
+    let selected = RwSignal::new(false);
+    let mark = move || layout(studio).map(|l| {
+        let c = middle_of_travel(&l);
+        [c[0], c[1]]
+    });
+    let fire_off = move || {
+        fires.update_value(|n| *n += 1);
+        firing.set(false);
+        ctx.quietly(vec![verify::LASER_OFF.into()]);
+    };
+    // Off at once: M5 is queued with the motion, it would wait for the rise of the test fire. During
+    // a test fire, a quick stop (M410) instead: the laser off at once, the rise (or a jog) stopped
+    // where it is, the position kept
+    let off_now = move || {
+        if firing.get_untracked() {
+            fires.update_value(|n| *n += 1);
+            firing.set(false);
+            if ctx.busy.get_untracked().is_some() {
+                ctx.cancel();
+            } else if !ctx.stopped.get_untracked() {
+                spawn_local(async move {
+                    let _ = console::quick_stop(studio, &[]).await;
+                    if let Ok(p) = position(studio).await {
+                        pos.try_set(p);
+                    }
+                });
+            }
+        } else {
+            fire_off();
+        }
+    };
+    // Leaving the page: the laser off (at once), and the nozzle selected again (a print after it
+    // would run in the frame of the laser/spindle)
+    on_cleanup(move || {
+        let (on, tool_selected) = (firing.try_get_untracked() == Some(true), selected.try_get_untracked() == Some(true));
+        if (on || tool_selected) && studio.console.is_open() {
+            spawn_local(async move {
+                if on {
+                    let _ = console::quick_stop(studio, &[]).await;
+                }
+                if tool_selected {
+                    let _ = send(studio, "T0", SHORT_MS).await;
+                }
+            });
+        }
+    });
+    let fire = move |_| {
+        fires.update_value(|n| *n += 1);
+        let this = fires.get_value();
+        // On from here (the button disabled, Off stops it at once), while the commands go out
+        firing.set(true);
+        spawn_local(async move {
+            // The tip goes up and back down to where it is now (M114)
+            let fired = async {
+                let z = position(studio).await?[2].ok_or_else(|| t!("M114 reported no position"))?;
+                send_all(studio, &powered(studio, verify::laser_test_fire(z)), SHORT_MS).await
+            }
+            .await;
+            if let Err(e) = fired {
+                // M3 may have gone out before the failure: off
+                if fires.try_get_value() == Some(this) {
+                    firing.try_set(false);
+                    let _ = send(studio, verify::LASER_OFF, SHORT_MS).await;
+                }
+                note.try_set(Some((false, explain(&e))));
+                return;
+            }
+            glue::sleep(verify::LASER_TEST_FIRE_S as i32 * 1000).await;
+            // Still the same fire, and the page shown: off by itself
+            if ctx.alive() && fires.try_get_value() == Some(this) && firing.try_get_untracked() == Some(true) {
+                let _ = send(studio, verify::LASER_OFF, SHORT_MS).await;
+                firing.try_set(false);
+            }
+        });
+    };
+    let to_mark = move |_| {
+        act(ctx, t!("Nozzle to the mark"), note, move || async move {
+            let at = mark().ok_or_else(|| t!("No geometry"))?;
+            fire_off();
+            send_all(studio, &powered(studio, verify::nozzle_to_mark(at)), LONG_MS).await?;
+            selected.set(false);
+            pos.set(position(studio).await?);
+            Ok(t!("Mark the paper right under the nozzle tip (a fine pen dot), then take the tool there."))
+        })
+    };
+    let tool_to_mark = move |_| {
+        act(ctx, t!("Laser/spindle to the mark"), note, move || async move {
+            let at = mark().ok_or_else(|| t!("No geometry"))?;
+            let lines = send(studio, verify::LASER_SPINDLE_OFFSET_QUERY, SHORT_MS).await?;
+            let o = verify::parse_laser_spindle_offset(&lines).ok_or_else(|| t!("The board did not report its laser/spindle tool offset (M218): flash a build with it"))?;
+            let current = [o[0].unwrap_or(0.0), o[1].unwrap_or(0.0), o[2].unwrap_or(0.0)];
+            board_offset.set(Some(current));
+            send_all(studio, &powered(studio, verify::laser_spindle_to_mark(tool, at)), LONG_MS).await?;
+            selected.set(true);
+            pos.set(position(studio).await?);
+            Ok(t!(
+                "T{tool} selected (offset X {x} Y {y} Z {z} on the board): its tip should be over the mark. Lower it with Z to the focus (the laser: the smallest dot) or until the bit just touches the paper (the spindle, stopped).",
+                tool = tool,
+                x = fmt(current[0]),
+                y = fmt(current[1]),
+                z = fmt(current[2])
+            ))
+        })
+    };
+    let over_mark = move |_| {
+        act(ctx, t!("Measuring the offset"), note, move || async move {
+            let at = mark().ok_or_else(|| t!("No geometry"))?;
+            let current = board_offset.get_untracked().ok_or_else(|| t!("Take the laser/spindle to the mark first"))?;
+            let p = position(studio).await?;
+            let (Some(x), Some(y), Some(z)) = (p[0], p[1], p[2]) else { return Err(t!("M114 reported no position")) };
+            let offset = verify::laser_spindle_offset_from_mark(current, [x, y, z], [at[0], at[1], 0.0], with_z.get_untracked());
+            let mut commands = vec![format!(
+                "M218 T{tool} X{} Y{} Z{}",
+                gcode_number(offset[0]),
+                gcode_number(offset[1]),
+                gcode_number(offset[2])
+            )];
+            if has(studio, "with-eeprom") {
+                commands.push("M500".into());
+            }
+            send_all(studio, &commands, SHORT_MS).await?;
+            for (i, axis) in ["x", "y", "z"].into_iter().enumerate() {
+                set_axis(ctx, studio_core::machine::targets::LASER_SPINDLE_OFFSET, axis, offset[i]);
+            }
+            board_offset.set(Some(offset));
+            pos.set(position(studio).await?);
+            Ok(t!(
+                "Laser/spindle tool offset X {x} Y {y} Z {z} (it was X {ox} Y {oy} Z {oz}): on the board (M218, saved with M500) and in the configuration. Check it: away and back, the tip must end over the mark.",
+                x = fmt(offset[0]),
+                y = fmt(offset[1]),
+                z = fmt(offset[2]),
+                ox = fmt(current[0]),
+                oy = fmt(current[1]),
+                oz = fmt(current[2])
+            ))
+        })
+    };
+    let check = move |_| {
+        act(ctx, t!("Away and back"), note, move || async move {
+            let at = mark().ok_or_else(|| t!("No geometry"))?;
+            send_all(studio, &powered(studio, verify::away_and_back(at, 10.0)), LONG_MS).await?;
+            pos.set(position(studio).await?);
+            Ok(t!("Back over the mark: the tip must be right over it."))
+        })
+    };
+    let to_nozzle = move |_| {
+        act(ctx, t!("Back to the nozzle"), note, move || async move {
+            fire_off();
+            send_all(studio, &["T0".to_string(), "M400".to_string()], LONG_MS).await?;
+            selected.set(false);
+            pos.set(position(studio).await?);
+            Ok(t!("T0: the nozzle selected again (the laser/spindle off)."))
+        })
+    };
+    let jog_btn = move |axis: char, mm: f64, label: String| tool_jog_button(ctx, note, pos, axis, mm, label);
+    let axes = move || studio.with_resolved(|r| r.xyz()).unwrap_or([true; 3]);
+    let homed = move || ctx.homed.get();
+    let body = view! {
+        <div class="row-actions">
+            <label class="verify-check">
+                <input type="radio" name="verify-tool-kind" prop:checked=move || laser.get() on:change=move |_| laser.set(true) />
+                {t!("A laser")}
+            </label>
+            <label class="verify-check">
+                <input type="radio" name="verify-tool-kind" prop:checked=move || !laser.get() on:change=move |_| { fire_off(); laser.set(false) } />
+                {t!("A spindle")}
+            </label>
+        </div>
+        <p class="note small" role="note">
+            {move || if laser.get() {
+                t!("A laser burns and blinds, also at 1 %: everyone in the room wears the goggles for its wavelength, nothing flammable on the bed but the test sheet, and never look at the dot without them. The test fire lasts {s} s at most; Off, Cancel and STOP (Esc) turn it off at once.", s = verify::LASER_TEST_FIRE_S)
+            } else {
+                t!("The spindle is never turned on here: keep the hands away from the bit while it moves.")
+            }}
+        </p>
+        {step("1", t!("Home every axis (the bed leveled: the mesh as it is)."), view! {
+            <div class="row-actions">
+                <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| home_all(ctx, note, pos, false)>{t!("Home (G28)")}</button>
+                <span class="small mono">{move || position_text(pos)}</span>
+            </div>
+        })}
+        {step("2", t!("Lay a sheet of paper on the middle of the bed (taped). The nozzle goes {z} mm above its middle: mark the paper right under the nozzle tip with a fine pen.", z = fmt(verify::MARK_Z)), view! {
+            <div class="row-actions">
+                <button class="btn" prop:disabled=move || !ctx.idle() || !homed() on:click=to_mark>{t!("Nozzle to the mark (T0)")}</button>
+            </div>
+        })}
+        {step("3", t!("The laser/spindle goes to the same point with the offset of the board (T{tool}): 5 mm up first, the head does not move at the tool change.", tool = tool), view! {
+            <div class="row-actions">
+                <button class="btn" prop:disabled=move || !ctx.idle() || !homed() on:click=tool_to_mark>{move || t!("Laser/spindle to the mark (T{tool})", tool = tool)}</button>
+            </div>
+        })}
+        {step("4", t!("Bring its tip right over the mark: X and Y, and Z to the focus (the laser) or to touch the paper (the spindle). The laser shows where it hits with a test fire at 1 %: the tip goes {mm} mm up and back down with it on.", mm = fmt(verify::LASER_TEST_FIRE_RISE)), view! {
+            <div class="row-actions">
+                <Show when=move || laser.get()>
+                    <button class="btn btn-danger" id="verify-laser-fire" prop:disabled=move || !ctx.idle() || !selected.get() || firing.get() on:click=fire>{t!("Test fire 1 %")}</button>
+                </Show>
+                <button class="btn" id="verify-laser-off" prop:disabled=move || !studio.console.is_open() on:click=move |_| off_now()>{t!("Off")}</button>
+                {move || firing.get().then(|| view! { <span class="field-error small">{t!("Laser on (1 %)")}</span> })}
+            </div>
+            {move || jog_rows(axes(), &[], jog_btn)}
+            <div class="row-actions">
+                <span class="small mono">{move || position_text(pos)}</span>
+            </div>
+        })}
+        {step("5", t!("Over the mark: the new offset goes to the board (M218, M500) and to the configuration. Z too when the tip is at the focus (or touching); else Z is kept."), view! {
+            <div class="row-actions">
+                <label class="switch-label small">
+                    <input type="checkbox" id="verify-laser-z" prop:checked=move || with_z.get() on:change=move |ev| with_z.set(event_target_checked(&ev)) />
+                    {t!("Z too")}
+                </label>
+                <button class="btn btn-primary" prop:disabled=move || !ctx.idle() || !selected.get() on:click=over_mark>{t!("It is over the mark")}</button>
+                <button class="btn" prop:disabled=move || !ctx.idle() || !selected.get() on:click=check>{t!("Check: away and back")}</button>
+                <button class="btn" prop:disabled=move || !ctx.idle() || !homed() on:click=to_nozzle>{t!("Back to the nozzle (T0)")}</button>
+            </div>
+        })}
+        {note_view(note)}
+    };
+    section(
+        ctx,
+        "laser-spindle",
+        6,
+        t!("Laser/spindle tool"),
+        match has(studio, "with-probe") {
+            true => t!("The laser or spindle of the printer is the tool T{tool}: selected, the G-code positions are those of its tip. Its offset from the probe is measured here on a mark the nozzle leaves, once the probe offset is right (Positioning, and the paper test): the probe offset counts in the measure.", tool = tool),
+            false => t!("The laser or spindle of the printer is the tool T{tool}: selected, the G-code positions are those of its tip. Its offset from the nozzle tip is measured here on a mark the nozzle leaves.", tool = tool),
+        },
+        body,
+        move || {
+            fire_off();
+            ctx.quietly(vec!["T0".into()]);
+        },
+    )
+}
+
 #[component]
 fn HeatersSection(ctx: Ctx) -> impl IntoView {
     let studio = ctx.studio;
@@ -2103,7 +2496,7 @@ fn HeatersSection(ctx: Ctx) -> impl IntoView {
         }
         ctx.quietly(commands);
     };
-    section(ctx, "heaters", 6, t!("Heaters"), t!("The thermistors read right, and the heaters hold their temperature (PID)."), body, on_done)
+    section(ctx, "heaters", 7, t!("Heaters"), t!("The thermistors read right, and the heaters hold their temperature (PID)."), body, on_done)
 }
 
 /// The voltage of the ADC pin of a thermistor and the reference of its ADC (`M802`, printhor 0.1.0
@@ -2806,7 +3199,7 @@ fn SpeedSection(ctx: Ctx) -> impl IntoView {
         })}
         {note_view(note)}
     };
-    section(ctx, "speed", 7, t!("Speed and acceleration"), t!("The machine moves smoothly at its top speed and acceleration, without losing steps."), body, || {})
+    section(ctx, "speed", 8, t!("Speed and acceleration"), t!("The machine moves smoothly at its top speed and acceleration, without losing steps."), body, || {})
 }
 
 /// Copies a text to the clipboard, saying how it went
@@ -3009,7 +3402,7 @@ fn McuSection(ctx: Ctx) -> impl IntoView {
         })}
         {note_view(note)}
     };
-    section(ctx, "mcu", 8, t!("MCU performance"), t!("What the microcontroller can do at the speed, acceleration and jerk selected, and the timing of the build: the step rate, the step interrupt, the windows and the planner, measured on the board."), body, || {})
+    section(ctx, "mcu", 9, t!("MCU performance"), t!("What the microcontroller can do at the speed, acceleration and jerk selected, and the timing of the build: the step rate, the step interrupt, the windows and the planner, measured on the board."), body, || {})
 }
 
 #[component]
@@ -3077,5 +3470,5 @@ fn FinishSection(ctx: Ctx) -> impl IntoView {
         })}
         {note_view(note)}
     };
-    section(ctx, "finish", 9, t!("Save"), t!("The settings found at runtime are saved on the board (M500); the build settings are in the configuration."), body, || {})
+    section(ctx, "finish", 10, t!("Save"), t!("The settings found at runtime are saved on the board (M500); the build settings are in the configuration."), body, || {})
 }

@@ -2218,9 +2218,13 @@ mod marlin {
         if let Some(v) = d.num("DEFAULT_NOMINAL_FILAMENT_DIA") {
             m.set_num("DEFAULT_FILAMENT_DIAMETER_MM", None, v, defv(&d, "DEFAULT_NOMINAL_FILAMENT_DIA"));
         }
-        // The highest M200 L (Marlin's has no M200 L without VOLUMETRIC_EXTRUDER_LIMIT)
+        // The highest M200 L and the limit at boot (Marlin's has no M200 L without
+        // VOLUMETRIC_EXTRUDER_LIMIT)
         if let Some(v) = d.num("VOLUMETRIC_EXTRUDER_LIMIT_MAX").filter(|_| d.enabled("VOLUMETRIC_EXTRUDER_LIMIT")) {
             m.set_num("VOLUMETRIC_EXTRUDER_LIMIT_MAX", None, v, defv(&d, "VOLUMETRIC_EXTRUDER_LIMIT_MAX"));
+        }
+        if let Some(v) = d.num("DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT").filter(|_| d.enabled("VOLUMETRIC_EXTRUDER_LIMIT")) {
+            m.set_num("DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT", None, v, defv(&d, "DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT"));
         }
         // Volumetric extrusion from the boot: Marlin's is off unless VOLUMETRIC_DEFAULT_ON (and
         // NO_VOLUMETRICS leaves M200 out). Without it the G-code in filament lengths prints as there
@@ -3543,6 +3547,11 @@ gcode:
         assert_eq!(value(&marlin(&format!("{MARLIN}\n{limit}\n")), "VOLUMETRIC_EXTRUDER_LIMIT_MAX", None), None);
         let on = marlin(&format!("{MARLIN}\n#define VOLUMETRIC_EXTRUDER_LIMIT\n{limit}\n"));
         assert_eq!(value(&on, "VOLUMETRIC_EXTRUDER_LIMIT_MAX", None), Some("35"));
+        // The limit at boot (Configuration_adv.h), with VOLUMETRIC_EXTRUDER_LIMIT too
+        let default = "#define DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT 12.50 // (mm^3/sec)";
+        assert_eq!(value(&marlin(&format!("{MARLIN}\n{default}\n")), "DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT", None), None);
+        let on = marlin(&format!("{MARLIN}\n#define VOLUMETRIC_EXTRUDER_LIMIT\n{default}\n"));
+        assert_eq!(value(&on, "DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT", None), Some("12.5"));
     }
 
     /// The extruders: Marlin's `EXTRUDERS`, Klipper's `[extruder1]`...: `NUM_EXTRUDERS`

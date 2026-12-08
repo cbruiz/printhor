@@ -21,19 +21,25 @@ pub struct RuntimeSetting {
     pub param: &'static str,
     /// Feature of the firmware the command needs (besides `with-motion`)
     pub feature: Option<&'static str>,
+    /// The words that take the value of a scalar parameter (a vector one: its axes)
+    pub words: &'static [&'static str],
     pub comment: &'static str,
 }
 
 /// The runtime commands of printhor for the board defaults. `M92` is special: it takes the total
 /// steps per unit (`DEFAULT_UNITS_PER_WU` × `DEFAULT_MICRO_STEPS_PER_AXIS`), see [settings_gcode]
 pub const RUNTIME_SETTINGS: &[RuntimeSetting] = &[
-    RuntimeSetting { code: "M92", param: "DEFAULT_UNITS_PER_WU", feature: None, comment: "steps per unit (full steps × micro-steps)" },
-    RuntimeSetting { code: "M203", param: "DEFAULT_MAX_SPEED_PS", feature: None, comment: "max speed (units/s)" },
-    RuntimeSetting { code: "M201", param: "DEFAULT_MAX_ACCEL_PS", feature: None, comment: "max acceleration (units/s²)" },
-    RuntimeSetting { code: "M205", param: "DEFAULT_CORNER_SPEED_CHANGE_PS", feature: None, comment: "corner speed change (units/s), Marlin's classic jerk" },
-    RuntimeSetting { code: "M800", param: "DEFAULT_MAX_JERK_PS", feature: None, comment: "S-curve jerk (units/s³)" },
-    RuntimeSetting { code: "M851", param: "DEFAULT_PROBE_OFFSET_FU", feature: Some("with-probe"), comment: "probe offset (units)" },
-    RuntimeSetting { code: "M907", param: "TRINAMIC_RUN_CURRENT_MA", feature: Some("with-trinamic"), comment: "motor run current (mA)" },
+    RuntimeSetting { code: "M92", param: "DEFAULT_UNITS_PER_WU", feature: None, words: &[], comment: "steps per unit (full steps × micro-steps)" },
+    RuntimeSetting { code: "M203", param: "DEFAULT_MAX_SPEED_PS", feature: None, words: &[], comment: "max speed (units/s)" },
+    RuntimeSetting { code: "M201", param: "DEFAULT_MAX_ACCEL_PS", feature: None, words: &[], comment: "max acceleration (units/s²)" },
+    // M205 X Y: the corner speed change, as Marlin's classic jerk of X and Y
+    RuntimeSetting { code: "M205", param: "DEFAULT_CORNER_SPEED_CHANGE_PS", feature: None, words: &["x", "y"], comment: "corner speed change (units/s), Marlin's classic jerk" },
+    RuntimeSetting { code: "M800", param: "DEFAULT_MAX_JERK_PS", feature: None, words: &[], comment: "S-curve jerk (units/s³)" },
+    RuntimeSetting { code: "M851", param: "DEFAULT_PROBE_OFFSET_FU", feature: Some("with-probe"), words: &[], comment: "probe offset (units)" },
+    RuntimeSetting { code: "M218", param: "DEFAULT_LASER_SPINDLE_OFFSET_FU", feature: Some("with-laser-or-spindle"), words: &[], comment: "laser/spindle tool offset from the probe, or the nozzle without one (units)" },
+    RuntimeSetting { code: "M907", param: "TRINAMIC_RUN_CURRENT_MA", feature: Some("with-trinamic"), words: &[], comment: "motor run current (mA)" },
+    // M200 L alone: the volumetric extrusion (S) and the filament diameter (D) are kept
+    RuntimeSetting { code: "M200", param: "DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT", feature: Some("with-volumetric-extrusion"), words: &["l"], comment: "volumetric flow limit (units³/s, 0: unlimited)" },
 ];
 
 /// The PID of each heater on a running board: its command and its parameters (Kp, Ki, Kd)
@@ -110,9 +116,8 @@ pub fn settings_gcode(r: &ResolvedSpec, scope: SettingsScope) -> String {
                 if param.is_vector() {
                     r.vector(setting.param).into_iter().collect()
                 } else {
-                    // M205 X Y: the corner speed change, as Marlin's classic jerk of X and Y
                     r.scalar(setting.param)
-                        .map(|v| vec![("x".to_string(), v), ("y".to_string(), v)])
+                        .map(|v| setting.words.iter().map(|w| (w.to_string(), v)).collect())
                         .unwrap_or_default()
                 }
             };
@@ -238,6 +243,37 @@ mod tests {
         assert_eq!(r.env().unwrap().get("HOT_END_1_PID_KP").map(String::as_str), Some("30.0"));
         assert_eq!(runtime_code("HOT_END_1_PID_KI"), Some("M301 E1"));
         assert_eq!(runtime_code("CHAMBER_PID_KD"), Some("M309"));
+    }
+
+    /// The volumetric flow limit: `M200 L` (the mode and the diameter kept), with a volumetric build
+    #[test]
+    fn the_flow_limit() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../catalog/catalog.json");
+        let catalog = crate::Catalog::from_json(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let mut spec = BuildSpec::new("skr_mini_e3_v3", "skr_mini_e3_v3");
+        spec.set_purpose(&catalog, crate::machine::Purpose::Fdm);
+        let r = spec.resolve(&catalog).unwrap();
+        assert!(r.has_feature("with-volumetric-extrusion"));
+        assert!(r.has_feature("with-eeprom"));
+        assert!(settings_gcode(&r, SettingsScope::All).contains("M200 L0 ; volumetric flow limit"));
+        assert!(!settings_gcode(&r, SettingsScope::Changed).contains("M200"));
+        spec.overrides.insert("DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT".into(), ParamValue::Scalar("14.5".into()));
+        let r = spec.resolve(&catalog).unwrap();
+        let script = settings_gcode(&r, SettingsScope::Changed);
+        assert!(script.contains("M200 L14.5 ;") && script.contains("M500"), "{script}");
+        assert_eq!(r.env().unwrap().get("DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT").map(String::as_str), Some("14.5"));
+        // Above what M200 L takes: the firmware does not build
+        spec.overrides.insert("DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT".into(), ParamValue::Scalar("25".into()));
+        assert!(crate::validate::validate(&catalog, &spec).iter().any(|i| i.code == "flow-limit"));
+        spec.overrides.insert("VOLUMETRIC_EXTRUDER_LIMIT_MAX".into(), ParamValue::Scalar("30".into()));
+        assert!(!crate::validate::validate(&catalog, &spec).iter().any(|i| i.code == "flow-limit"));
+        // Without volumetric extrusion: no M200
+        spec.extra_features.retain(|f| f != "with-volumetric-extrusion");
+        spec.removed_features.push("with-volumetric-extrusion".into());
+        let r = spec.resolve(&catalog).unwrap();
+        assert!(!r.has_feature("with-volumetric-extrusion"));
+        assert!(!settings_gcode(&r, SettingsScope::All).contains("M200"));
+        assert_eq!(runtime_code("DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT"), Some("M200"));
     }
 
     #[test]

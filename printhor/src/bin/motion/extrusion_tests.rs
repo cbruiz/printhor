@@ -560,6 +560,9 @@ async fn run(gcode: &str) -> Execution {
                     let mut v = cfg.get_volumetric();
                     v.diameter = p.d.unwrap_or(math::ZERO);
                     v.enabled = v.diameter.is_defined_positive();
+                    if let Some(limit) = p.l {
+                        v.limit = limit;
+                    }
                     cfg.set_volumetric(v);
                 }
                 #[cfg(feature = "with-pressure-advance")]
@@ -847,6 +850,71 @@ async fn bridging_without_pressure_advance_extrudes_the_assumed_plastic_and_fans
     check_per_time(&x, 0.0, 0.5 + 1.0e-3);
     check_flow(&x);
     check_fan(&x, 5);
+}
+
+//#endregion
+
+//#region Volumetric flow limit
+
+/// Lines of 40 mm (and steps of 1 mm between them) extruding 0.08 mm³ per mm, volumetric `E`
+/// (`M200 D1.75`), at 100 mm/s: 8 mm³/s, with the flow limit `M200 L<limit>` (`None`: unlimited)
+#[cfg(feature = "with-volumetric-extrusion")]
+fn fast_lines(limit: Option<f64>) -> std::string::String {
+    let mut g = std::string::String::from("M83\nM200 D1.75");
+    if let Some(limit) = limit {
+        g.push_str(&format!(" L{limit}"));
+    }
+    g.push_str("\nG0 X10 Y10 Z0.2 F9000\n");
+    for i in 0..4 {
+        let (x, y) = (if i % 2 == 0 { 50 } else { 10 }, 10 + i);
+        g.push_str(&format!("G1 X{x} Y{y} E3.2 F6000\nG1 X{x} Y{} E0.08\n", y + 1));
+    }
+    g
+}
+
+/// The windows of the moves that extrude in [fast_lines] (after `M83`, `M200` and the travel)
+#[cfg(feature = "with-volumetric-extrusion")]
+fn extruding(x: &Execution) -> impl Iterator<Item = &Window> {
+    x.windows.iter().filter(|w| w.line > 2)
+}
+
+/// The highest path speed of the moves that extrude (mm/s)
+#[cfg(feature = "with-volumetric-extrusion")]
+fn top_speed(x: &Execution) -> f64 {
+    extruding(x).map(|w| w.v_mean).fold(0.0, f64::max)
+}
+
+/// The flow limit (`M200 L4`, 4 mm³/s) caps the moves that extrude 0.08 mm³/mm at 50 mm/s (their
+/// filament at 4 mm³/s over the cross-section of the filament), and they reach it; unlimited, they
+/// run at their 100 mm/s. The plastic is the one of the sequence either way
+#[cfg(feature = "with-volumetric-extrusion")]
+#[futures_test::test]
+async fn the_volumetric_flow_limit_caps_the_speed_of_the_extruding_moves() {
+    let x = run(&fast_lines(None)).await;
+    check_total(&x);
+    assert!(top_speed(&x) > 95.0, "unlimited: {:.2} mm/s", top_speed(&x));
+    let x = run(&fast_lines(Some(4.0))).await;
+    check_total(&x);
+    let cap = 4.0 / 0.08;
+    assert!(top_speed(&x) <= cap * 1.002, "above the flow limit: {:.3} mm/s > {cap} mm/s", top_speed(&x));
+    assert!(top_speed(&x) > cap * 0.98, "far below the flow limit: {:.3} mm/s < {cap} mm/s", top_speed(&x));
+    // The flow over every 0.1 s of the moves that extrude: 4 mm³/s at most, within a motor step
+    // (a window holds less than one at this filament speed)
+    const INTERVAL_S: f64 = 0.1;
+    let windows: Vec<&Window> = extruding(&x).collect();
+    let mut worst: f64 = 0.0;
+    for (i, start) in windows.iter().enumerate() {
+        let mut dt = 0.0;
+        for end in &windows[i + 1..] {
+            dt += end.dt_s;
+            if dt >= INTERVAL_S {
+                worst = worst.max((end.e_motor - start.e_motor) / E_STEPS_PER_MM / dt * filament_area());
+                break;
+            }
+        }
+    }
+    let step = filament_area() / E_STEPS_PER_MM / INTERVAL_S;
+    assert!(worst > 3.5 && worst <= 4.0 + step, "flow off the limit: {worst:.3} mm³/s (a step: {step:.3})");
 }
 
 //#endregion

@@ -14,7 +14,8 @@ documentation = "https://docs.rs/printhor-hwi_native"
 
 [features]
 default = [
-    "float-point-f32-impl",
+    #"float-point-f32-impl",
+    "fixed-point-i64-impl",
     "with-serial-usb",
     "with-serial-port-1",
     "with-serial-port-2",
@@ -76,6 +77,7 @@ verbose-timings = []
 sd-card-uses-spi = []
 
 float-point-f32-impl = ["printhor-hwa-common/float-point-f32-impl"]
+fixed-point-i64-impl = ["printhor-hwa-common/fixed-point-i64-impl"]
 float-point-f64-impl = ["printhor-hwa-common/float-point-f64-impl"]
 fixed-point-128-impl = ["printhor-hwa-common/fixed-point-128-impl", "rust_decimal", "rust_decimal_macros"]
 

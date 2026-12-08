@@ -93,6 +93,22 @@ impl Real {
     pub fn to_i64(&self) -> Option<i64> {
         self.0.trunc().to_i64()
     }
+    /// The value as a Q32 fixed point number (the step executor's DDA): `self·2^32`, rounded to
+    /// the nearest integer (ties away from zero), saturated
+    pub fn to_q32(&self) -> i64 {
+        let scaled = self.0.checked_mul(Decimal::from(1u64 << 32));
+        match scaled.and_then(|v| v.round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero).to_i64()) {
+            Some(q) => q,
+            None if self.0.is_sign_negative() => i64::MIN,
+            None => i64::MAX,
+        }
+    }
+
+    /// The value of a Q32 fixed point number (`q·2^-32`, see [Self::to_q32]) (rounded to the 28 digits of a `Decimal`)
+    pub fn from_q32(q: i64) -> Self {
+        Real(Decimal::from(q) / Decimal::from(1u64 << 32))
+    }
+
     /// Truncated integer part. Never panics: saturates out of range
     pub fn int(&self) -> i64 {
         match self.0.trunc().to_i64() {

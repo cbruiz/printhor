@@ -120,6 +120,17 @@ impl Real {
         self.0.to_i64()
     }
 
+    /// The value as a Q32 fixed point number (the step executor's DDA): `self·2^32`, rounded to
+    /// the nearest integer (ties away from zero), saturated (NaN is 0). The scaling is exact
+    pub fn to_q32(&self) -> i64 {
+        (self.0 * 4_294_967_296.0).round() as i64
+    }
+
+    /// The value of a Q32 fixed point number (`q·2^-32`, see [Self::to_q32])
+    pub fn from_q32(q: i64) -> Self {
+        Self(q as f64 * (1.0 / 4_294_967_296.0))
+    }
+
     /// Truncated integer part. Never panics: saturates out of range and NaN is 0 (as `as` does)
     pub fn int(&self) -> i64 {
         self.0 as i64

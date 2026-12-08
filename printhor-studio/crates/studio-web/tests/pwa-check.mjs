@@ -729,6 +729,22 @@ try {
     const homed = await waitFor("document.querySelector('.verify-status')?.textContent.includes('Homed')", 60000);
     expect("homed (G28)", homed ? "homed" : `${await evaluate("document.querySelector('#section-positioning .verify-note')?.textContent")} / ${(await consoleText()).split("\n").slice(-8).join(" / ")}`, homed);
     await waitFor(idle, 10000);
+    // The jog buttons: X, Y and Z by ±10, ±1 and ±0.1 (the paper tests Z only, with ±0.02 too); X +10
+    // then X −10 back
+    const jogSteps = (axis, fine) => ["−10", "−1", "−0.1", ...fine.map(s => `−${s}`), ...fine.map(s => `+${s}`), "+0.1", "+1", "+10"].map(s => `${axis} ${s}`).join(" ");
+    const jogRows = section => evaluate(`[...document.querySelectorAll('${section} .jog-row')].map(r => [...r.querySelectorAll('button')].map(b => b.textContent).join(' ')).join(' | ')`);
+    const posJogs = await jogRows("#section-positioning");
+    const paperJogs = await jogRows("#section-leveling");
+    expect("jog X, Y, Z by ±10, ±1, ±0.1 (the paper tests: Z, ±0.02 too)", `${posJogs} // ${paperJogs}`,
+      posJogs === ["X", "Y", "Z"].map(a => jogSteps(a, [])).join(" | ") && paperJogs === [jogSteps("Z", ["0.02"]), jogSteps("Z", ["0.02"])].join(" | "));
+    const jogX = async label => {
+      await click(`[...document.querySelectorAll('#section-positioning .jog-row button')].find(b => b.textContent === '${label}')`);
+      await waitFor(idle, 20000);
+      return Number((/X(-?[\d.]+)/.exec(await evaluate("document.querySelector('#section-positioning .mono')?.textContent || ''")) || [])[1]);
+    };
+    const x0 = Number((/X(-?[\d.]+)/.exec(await evaluate("document.querySelector('#section-positioning .mono')?.textContent || ''")) || [])[1]);
+    const [x10, xBack] = [await jogX("X +10"), await jogX("X −10")];
+    expect("X +10 and X −10 jog 10 mm each way", `X${x0} -> X${x10} -> X${xBack}`, Math.abs(x10 - x0 - 10) < 0.01 && Math.abs(xBack - x0) < 0.01);
     await click("document.getElementById('verify-thermistors')");
     await waitFor("document.querySelector('.verify-table tbody tr')", 10000);
     expect("thermistors read (M802)", await evaluate("document.querySelector('.verify-table tbody')?.textContent"),
@@ -889,6 +905,20 @@ try {
     expect("the tramming with the paper: the Z at each corner, which knob and how much", `${tram} // ${knobs}`,
       /^1 front left \(X\S+ Y\S+\)\+0\.10/.test(tram) && /counter-clockwise 0\.20 turn \(70°\): the bed down 0\.1 mm/.test(knobs)
         && (knobs.match(/reference/g) || []).length === 1 && (knobs.match(/✓/g) || []).length === 2);
+    // With a probe: the corners probed too (G30), the bed the probe measures at each one beside the
+    // paper (a flat bed in the simulator: about 0), each probe without a raise first after the
+    // first one (the nozzle is left the deploy clearance above the bed)
+    if (hasProbe) {
+      await click("document.getElementById('verify-tram-probe')");
+      await waitFor(idle, 120000);
+      const head = await evaluate("[...document.querySelectorAll('#verify-tram-corners thead th')].map(h => h.textContent).join('|')");
+      const probed = await evaluate("[...document.querySelectorAll('#verify-tram-corners tbody tr')].map(r => r.children[2]?.textContent || '').join('|')");
+      const summary = await evaluate("document.getElementById('verify-tram-probe-summary')?.textContent || ''");
+      const g30s = ((await consoleText()).match(/G30 X/g) || []).length;
+      expect("the tramming corners probed (G30): the bed at each one beside the paper", `${head} // ${probed} // ${summary} // ${g30s} G30`,
+        /Bed \(G30\)/.test(head) && probed.split("|").length === 4 && probed.split("|").every(v => /^[+-]0\.0[0-9]{2}/.test(v))
+          && /The probe: the bed/.test(summary) && g30s >= 4);
+    }
     // The MCU bench: only in the advanced view with motion-metrics or mcu-bench
     expect("no MCU bench without its features", await evaluate("!!document.getElementById('section-mcu')"), !(await evaluate("!!document.getElementById('section-mcu')")));
     if (!(await evaluate("document.getElementById('advanced-toggle').checked"))) await click("document.getElementById('advanced-toggle')");
@@ -907,7 +937,7 @@ try {
     await setBenchFeatures(true);
     await waitFor("document.getElementById('section-mcu')", 10000);
     const mcuTitle = await evaluate("document.querySelector('#section-mcu h2')?.textContent");
-    expect("the MCU bench with its features, in the advanced view", mcuTitle, mcuTitle === "8. MCU performance");
+    expect("the MCU bench with its features, in the advanced view", mcuTitle, mcuTitle === "9. MCU performance");
     await click("document.getElementById('verify-mcu-home')");
     await waitFor(idle, 60000);
     await click("document.getElementById('verify-mcu-run')");

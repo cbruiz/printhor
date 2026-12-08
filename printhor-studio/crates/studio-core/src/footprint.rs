@@ -1163,15 +1163,16 @@ mod tests {
     }
 
     /// A feature only some board crates implement is not measured on the others (`motion-in-ram`:
-    /// the SKR Mini E3 only, where its base profile has it; on the others printhor refuses it, and
-    /// the build failed)
+    /// the SKR Mini E3 only, off by default there, so measured as a feature it can add; on the
+    /// others printhor refuses it, and the build failed)
     #[test]
     fn a_board_feature_is_measured_where_the_board_implements_it() {
         let catalog = real_catalog();
         let measures = |profile: &str| plan(&catalog, profile).iter().any(|j| j.measurement.features.iter().any(|f| f == "motion-in-ram"));
         let skr = catalog.board("skr_mini_e3_v3").unwrap();
         let base = features::resolve(&catalog.crates, FIRMWARE_CRATE, &skr.profiles[0].features).unwrap();
-        assert!(base.has(FIRMWARE_CRATE, "motion-in-ram"), "in the base of the SKR: measured with it");
+        assert!(!base.has(FIRMWARE_CRATE, "motion-in-ram"), "off in the base of the SKR");
+        assert!(measures(&skr.profiles[0].id), "measured on the SKR, as a feature it can add");
         for board in catalog.boards.iter().filter(|b| b.id != "skr_mini_e3_v3") {
             assert!(!measures(&board.profiles[0].id), "{}", board.id);
         }

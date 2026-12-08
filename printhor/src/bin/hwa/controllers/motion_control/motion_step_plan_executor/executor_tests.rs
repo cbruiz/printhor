@@ -60,12 +60,25 @@ fn push_once(timer: &SoftTimer, order_num: u32, cx: &mut Context<'_>) -> Poll<()
 }
 
 fn with_executor<R>(timer: &SoftTimer, f: impl FnOnce(&mut StepPlanExecutor) -> R) -> R {
-    critical_section::with(|cs| f(&mut timer.0.borrow_ref_mut(cs)))
+    timer.with(f)
 }
 
-/// The order numbers of the queued plans, from the head
+/// The slot of the first plan waiting: after the window being executed, which runs in its slot
+fn first_queued(ex: &StepPlanExecutor) -> usize {
+    (ex.head as usize + (ex.state == StepPlannerExecutorState::Duty) as usize) % TIMER_SLOTS
+}
+
+/// The order numbers of the queued plans (waiting), from the head
 fn queued_orders(ex: &StepPlanExecutor) -> Vec<u32> {
-    (0..ex.num_queued as usize).map(|i| ex.queue[(ex.head as usize + i) % TIMER_QUEUE_SIZE]._order_num).collect()
+    (0..ex.num_queued as usize).map(|i| ex.queue[(first_queued(ex) + i) % TIMER_SLOTS]._order_num).collect()
+}
+
+/// The motion time (µs) of the window being executed: zero when none is
+fn window_time_us(ex: &StepPlanExecutor) -> u32 {
+    match ex.state {
+        StepPlannerExecutorState::Duty => ex.queue[ex.head as usize].ref_time_us,
+        StepPlannerExecutorState::Idle => 0,
+    }
 }
 
 fn x_pulses(pulses: &FlushResult) -> u32 {
@@ -79,7 +92,7 @@ fn a_new_timer_is_idle_empty_and_flushes_at_once() {
     with_executor(&timer, |ex| {
         assert!(ex.state == StepPlannerExecutorState::Idle);
         assert_eq!((ex.head, ex.tail, ex.num_queued), (0, 0, 0));
-        assert_eq!(ex.tick_count, 0);
+        assert_eq!(window_time_us(ex), 0);
         assert!(queued_orders(ex).is_empty());
         assert!(ex.actuator.is_none());
         assert!(ex.current_stepper_enable_flags.is_empty());
@@ -102,7 +115,7 @@ fn an_interrupt_with_an_empty_queue_only_wakes_the_producer() {
         ex.waker.register(&waker);
         ex.on_interrupt();
         assert!(ex.state == StepPlannerExecutorState::Idle);
-        assert_eq!(ex.tick_count, 0, "no window may be advanced without a plan");
+        assert_eq!(window_time_us(ex), 0, "no window may be advanced without a plan");
     });
     assert_eq!(wakes(&counter), 1, "the producer must be told that there is room");
 }
@@ -119,7 +132,7 @@ fn the_ring_fills_up_wraps_and_then_blocks_the_producer() {
     with_executor(&timer, |ex| {
         assert_eq!(ex.num_queued as usize, TIMER_QUEUE_SIZE);
         assert_eq!(queued_orders(ex), (0..TIMER_QUEUE_SIZE as u32).collect::<Vec<_>>());
-        assert_eq!(ex.tail, 0, "the tail must wrap around after the last slot");
+        assert_eq!(ex.tail as usize, TIMER_QUEUE_SIZE, "the last slot is free: for the window being executed");
         assert_eq!(ex.head, 0);
     });
 
@@ -137,10 +150,10 @@ fn the_ring_fills_up_wraps_and_then_blocks_the_producer() {
     with_executor(&timer, |ex| ex.notify());
     assert_eq!(wakes(&counter), 0);
 
-    // ...but it must as soon as one slot is released.
+    // ...but it must as soon as one slot is released: the first plan starts (it runs in its
+    // slot, no longer queued).
     with_executor(&timer, |ex| {
-        ex.queue[ex.head as usize] = StepPlan::VACANT;
-        ex.head += 1;
+        ex.state = StepPlannerExecutorState::Duty;
         ex.num_queued -= 1;
         ex.notify();
     });
@@ -148,8 +161,20 @@ fn the_ring_fills_up_wraps_and_then_blocks_the_producer() {
     assert!(push_once(&timer, 99, &mut cx).is_ready());
     with_executor(&timer, |ex| {
         assert_eq!(ex.num_queued as usize, TIMER_QUEUE_SIZE);
-        assert_eq!(ex.queue[0]._order_num, 99);
-        assert_eq!(ex.tail, 1);
+        assert_eq!(ex.queue[TIMER_QUEUE_SIZE]._order_num, 99, "in the last slot");
+        assert_eq!(ex.tail, 0, "the tail must wrap around after the last slot");
+        assert_eq!(ex.queue[0]._order_num, 0, "the window being executed is not overwritten");
+    });
+    // The window ends: its slot is free, and the queue wraps around
+    with_executor(&timer, |ex| {
+        assert!(!ex.try_consume(), "no actuator: the next window can not start");
+        assert_eq!(ex.head, 1);
+        assert!(ex.state == StepPlannerExecutorState::Idle);
+    });
+    assert!(push_once(&timer, 100, &mut cx).is_pending(), "the queue is still full");
+    with_executor(&timer, |ex| {
+        assert_eq!(queued_orders(ex).last(), Some(&99));
+        assert_eq!(queued_orders(ex).first(), Some(&1));
     });
 }
 
@@ -164,7 +189,7 @@ fn no_window_starts_without_an_actuator() {
         for _ in 0..3 {
             ex.on_interrupt();
             assert!(ex.state == StepPlannerExecutorState::Idle);
-            assert_eq!(ex.tick_count, 0, "no step can be emitted without an actuator");
+            assert_eq!(window_time_us(ex), 0, "no step can be emitted without an actuator");
             assert_eq!(ex.head, 0, "the ring must not advance");
         }
     });
@@ -204,7 +229,7 @@ fn a_vacant_slot_counted_as_queued_is_consumed_without_effect() {
         // The interrupt survives it too (no panic, no tick).
         ex.on_interrupt();
         assert!(ex.state == StepPlannerExecutorState::Idle);
-        assert_eq!(ex.tick_count, 0);
+        assert_eq!(window_time_us(ex), 0);
     });
 }
 
@@ -279,8 +304,8 @@ fn a_marker_applies_its_tools_at_once_without_taking_a_tick() {
     queue_plan(&timer, StepPlan::marker(1, fan));
     assert_eq!(timer.applied_tools(), ToolActions::NONE, "not before the executor reaches it");
     with_executor(&timer, |ex| {
-        assert!(ex.on_interrupt(), "nothing to step: the tick stays idle");
-        assert_eq!(ex.tick_count, 0, "a marker takes no time");
+        assert!(ex.on_interrupt().is_none(), "nothing to step: the tick stays idle");
+        assert_eq!(window_time_us(ex), 0, "a marker takes no time");
         assert_eq!(ex.num_queued, 0);
         assert!(ex.state == StepPlannerExecutorState::Idle);
     });
@@ -401,11 +426,11 @@ fn the_constant_laser_power_is_off_only_during_the_rapids() {
         assert_eq!(ex.laser_thousandths, 800, "not scaled by the speed");
         ex.apply_laser_power(None, false);
         assert_eq!(ex.laser_thousandths, 0, "a rapid (or homing) window: off");
-        assert!(ex.on_interrupt(), "nothing queued: an idle tick");
+        assert!(ex.on_interrupt().is_none(), "nothing queued: an idle tick");
         assert_eq!(ex.laser_thousandths, 0, "still off after the rapid");
         ex.apply_laser_power(Some(1000), false);
         assert_eq!(ex.laser_thousandths, 800, "back on with the next cutting move");
-        assert!(ex.on_interrupt(), "nothing queued: an idle tick");
+        assert!(ex.on_interrupt().is_none(), "nothing queued: an idle tick");
         assert_eq!(ex.laser_thousandths, 800, "kept while stopped (a dwell burns)");
     });
 }
@@ -429,7 +454,7 @@ fn the_dynamic_laser_power_follows_the_windows_and_stops_with_the_motion() {
         ex.apply_laser_power(None, false);
         assert_eq!(ex.laser_thousandths, 0, "rapids and homing: off");
         ex.apply_laser_power(Some(1000), false);
-        assert!(ex.on_interrupt(), "nothing queued: an idle tick");
+        assert!(ex.on_interrupt().is_none(), "nothing queued: an idle tick");
         assert_eq!(ex.laser_thousandths, 0, "the motion stopped: off");
     });
     timer.apply_tools_now(&ToolActions { cutter: Some(CutterState::Off), ..ToolActions::NONE });
@@ -468,7 +493,7 @@ fn the_dynamic_fan_rises_with_the_windows_from_its_minimum() {
         assert_eq!(ex.fan_thousandths, 525, "half the speed of full power: halfway up");
         ex.apply_fan_power(2000);
         assert_eq!(ex.fan_thousandths, 1000, "faster than the speed of full power: full power");
-        assert!(ex.on_interrupt(), "nothing queued: an idle tick");
+        assert!(ex.on_interrupt().is_none(), "nothing queued: an idle tick");
         assert_eq!(ex.fan_thousandths, 50, "the motion stopped: back at the minimum");
     });
     // A new power (M106 S, as the slicers send) keeps the mode
@@ -491,7 +516,7 @@ fn the_dynamic_fan_rises_with_the_windows_from_its_minimum() {
     with_executor(&timer, |ex| {
         assert!(!ex.fan_dynamic());
         assert_eq!(ex.applied_tools.fan_layer, Some(50));
-        assert!(ex.on_interrupt(), "nothing queued: an idle tick");
+        assert!(ex.on_interrupt().is_none(), "nothing queued: an idle tick");
         assert_eq!(ex.fan_thousandths, 0, "not changed by the motion stopping");
     });
 }
@@ -540,7 +565,7 @@ fn delayed_tool_changes_are_applied_when_the_motion_stops() {
     with_executor(&timer, |ex| {
         ex.schedule(ToolChange::Tools(ToolActions { fan_layer: Some(30), ..ToolActions::NONE }), 20_000);
         assert_eq!(ex.applied_tools.fan_layer, None);
-        assert!(ex.on_interrupt(), "nothing queued: an idle tick");
+        assert!(ex.on_interrupt().is_none(), "nothing queued: an idle tick");
         assert_eq!(ex.applied_tools.fan_layer, Some(30), "applied when the motion stopped");
         assert!(ex.tool_delay.is_empty());
     });
@@ -577,6 +602,77 @@ fn the_lag_of_the_head_is_stamped_on_the_queued_plans() {
     with_executor(&timer, |ex| {
         assert_eq!(ex.queue[0].tool_delay_us, 12_500);
         assert_eq!(ex.queue[1].tool_delay_us, 0);
+    });
+}
+
+//#endregion
+
+//#region The ticker stops when there is nothing to step
+
+/// Where the board can (`HwiContract::TICKER_STOPS_WHEN_IDLE`, the simulator's too), the first tick
+/// that finds nothing to step stops the ticker, and the next plan queued starts it again
+#[test]
+fn the_ticker_stops_when_the_queue_runs_dry_and_starts_with_the_next_plan() {
+    assert!(<hwa::Contract as hwa::HwiContract>::TICKER_STOPS_WHEN_IDLE, "the simulator stops it");
+    let timer = SoftTimer::new();
+    with_executor(&timer, |ex| {
+        assert_eq!(ex.ticker, TickerState::Off, "a new executor: paused");
+        ex.ticker = TickerState::Running;
+        assert!(ex.on_interrupt().is_none(), "nothing queued: an idle tick");
+        assert_eq!(ex.ticker, TickerState::Idle, "the idle tick stops it");
+        assert!(ex.on_interrupt().is_none(), "a tick pended meanwhile");
+        assert_eq!(ex.ticker, TickerState::Idle, "still stopped");
+    });
+    queue_plan(&timer, StepPlan::marker(1, ToolActions::NONE));
+    with_executor(&timer, |ex| assert_eq!(ex.ticker, TickerState::Running, "a plan queued starts it"));
+    queue_plan(&timer, StepPlan::marker(2, ToolActions::NONE));
+    with_executor(&timer, |ex| {
+        assert_eq!(ex.ticker, TickerState::Running, "it runs until the queue is dry again");
+        assert!(ex.on_interrupt().is_none(), "two markers: no step, the queue runs dry");
+        assert_eq!(ex.num_queued, 0);
+        assert_eq!(ex.ticker, TickerState::Idle);
+    });
+}
+
+/// A paused ticker (motors parked) is not started by the plans queued: they wait for the resume
+#[test]
+fn a_paused_ticker_is_not_started_by_a_plan() {
+    let timer = SoftTimer::new();
+    queue_plan(&timer, StepPlan::marker(1, ToolActions::NONE));
+    with_executor(&timer, |ex| {
+        assert_eq!(ex.ticker, TickerState::Off);
+        assert_eq!(ex.num_queued, 1, "it waits for the resume");
+    });
+}
+
+/// The window being executed keeps the ticker running, even with nothing queued behind it: it
+/// only stops at the tick after its end
+#[cfg(feature = "with-x-axis")]
+#[test]
+fn the_ticker_runs_until_the_last_window_ends() {
+    let timer = SoftTimer::new();
+    with_executor(&timer, |ex| {
+        ex.ticker = TickerState::Running;
+        // Ticks whose window can not start (no actuator in these tests) are idle too
+        ex.state = StepPlannerExecutorState::Duty;
+        ex.queue[ex.head as usize] = StepPlan::from(
+            1,
+            #[cfg(feature = "with-motion-broadcast")]
+            hwa::MotionDelta::new(),
+            plan_x(2),
+            CoordSel::empty(),
+            CoordSel::empty(),
+        );
+        // The ticks that cover its 1000 µs (the period does not always divide them: 166 µs on
+        // the anthropomorphic robot)
+        let ticks = 1000_u32.div_ceil(STEPPER_PLANNER_CLOCK_PERIOD_US);
+        for _ in 0..ticks {
+            assert!(ex.on_interrupt().is_some(), "the window runs");
+            assert_eq!(ex.ticker, TickerState::Running);
+        }
+        assert!(ex.state == StepPlannerExecutorState::Idle, "the window ended");
+        assert!(ex.on_interrupt().is_none(), "the tick after it: idle");
+        assert_eq!(ex.ticker, TickerState::Idle);
     });
 }
 

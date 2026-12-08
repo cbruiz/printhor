@@ -61,6 +61,9 @@ const RETRACT_MIN_TRAVEL: f64 = 2.0;
 /// The highest flow limit `M200 L` takes without `VOLUMETRIC_EXTRUDER_LIMIT_MAX` in the catalog
 /// (the firmware's default, Marlin's)
 const FLOW_LIMIT_MAX: f64 = 20.0;
+/// The default flow limit of a build (mm³/s, at boot and `M502`; Marlin's
+/// `DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT`)
+pub const FLOW_LIMIT_DEFAULT: &str = "DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT";
 /// The heating rates assumed for the time estimate (°C/s): the bed, the hot-end, and the hot-end
 /// between the segments of the temperature tower (cooling, with the fan)
 const BED_RATE: f64 = 0.4;
@@ -712,6 +715,8 @@ pub struct Machine {
     pub volumetric: bool,
     /// The highest flow limit `M200 L` takes (mm³/s, `VOLUMETRIC_EXTRUDER_LIMIT_MAX`)
     pub flow_limit_max: f64,
+    /// The build has a default flow limit (`DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT`, at boot and `M502`)
+    pub flow_limit_default: bool,
     /// `with-firmware-retraction`: `G10`/`G11`, `M207`
     pub firmware_retraction: bool,
     /// `with-pressure-advance`: `M900`
@@ -741,6 +746,7 @@ impl Machine {
             extruders: r.extruders(),
             volumetric: r.has_feature("with-volumetric-extrusion"),
             flow_limit_max: r.scalar("VOLUMETRIC_EXTRUDER_LIMIT_MAX").unwrap_or(FLOW_LIMIT_MAX),
+            flow_limit_default: r.params().iter().any(|p| p.name == FLOW_LIMIT_DEFAULT),
             firmware_retraction: r.has_feature("with-firmware-retraction"),
             pressure_advance: r.has_feature("with-pressure-advance"),
             input_shaping: r.has_feature("with-input-shaping"),
@@ -2081,6 +2087,8 @@ pub enum ConfigChange {
     Scalar(&'static str, f64),
     /// One axis of a vector parameter
     Axis(&'static str, &'static str, f64),
+    /// Several scalar parameters
+    Scalars(Vec<(&'static str, f64)>),
 }
 
 /// What the best result says: the commands that apply it to the machine, the change of the
@@ -2156,16 +2164,25 @@ pub fn outcome(m: &Machine, c: &Common, setup: &TestSetup, value: f64, restore: 
             config: Some(ConfigChange::Scalar("DEFAULT_RETRACT_LENGTH_MM", value)),
             slicer: crate::t!("In the slicer: use firmware retraction (G10/G11), the retraction is printhor's."),
         },
+        // The limit on the board (M200 L, stored) and in the configuration: the default of the
+        // next builds (at boot and M502), which the settings script stores too
         (TestKind::MaxFlow, _) => {
             let slicer = crate::t!("Maximum volumetric speed {value} mm\u{b3}/s in the filament settings of the slicer.", value = gcode_number((value * 0.9 * 10.0).round() / 10.0));
+            let default = m.flow_limit_default.then_some((FLOW_LIMIT_DEFAULT, value));
             match (m.volumetric, value <= m.flow_limit_max) {
                 (false, _) => Outcome { commands: Vec::new(), config: None, slicer },
-                (true, true) => Outcome { commands: save(vec![format!("M200 L{v}")]), config: None, slicer },
+                (true, true) => Outcome {
+                    commands: save(vec![format!("M200 L{v}")]),
+                    config: default.map(|(name, value)| ConfigChange::Scalar(name, value)),
+                    slicer,
+                },
                 // The firmware refuses an L above its maximum: the maximum raised in the
-                // configuration, the limit applied once the board runs that build
+                // configuration (with the limit), the limit applied once the board runs that build
                 (true, false) => Outcome {
                     commands: Vec::new(),
-                    config: Some(ConfigChange::Scalar("VOLUMETRIC_EXTRUDER_LIMIT_MAX", value.ceil())),
+                    config: Some(ConfigChange::Scalars(
+                        [("VOLUMETRIC_EXTRUDER_LIMIT_MAX", value.ceil())].into_iter().chain(default).collect(),
+                    )),
                     slicer: format!(
                         "{slicer} {}",
                         crate::t!(
@@ -2209,6 +2226,7 @@ mod tests {
             extruders: 1,
             volumetric: true,
             flow_limit_max: 20.0,
+            flow_limit_default: true,
             firmware_retraction: true,
             pressure_advance: true,
             input_shaping: true,
@@ -2492,13 +2510,23 @@ mod tests {
         let setup = TestKind::MaxFlow.default_setup(&c);
         // Up to the maximum (20 mm³/s by default): applied and stored
         assert_eq!(outcome(&m, &c, &setup, 20.0, &restore()).commands, ["M200 L20", "M500"]);
+        // ... and the default of the configuration (the next builds, the settings script)
         let o = outcome(&m, &c, &setup, 14.0, &restore());
-        assert_eq!((o.commands, o.config), (vec!["M200 L14".to_string(), "M500".to_string()], None));
+        assert_eq!(
+            (o.commands, o.config),
+            (vec!["M200 L14".to_string(), "M500".to_string()], Some(ConfigChange::Scalar(FLOW_LIMIT_DEFAULT, 14.0)))
+        );
+        // A build without that default: the board only
+        let o = outcome(&Machine { flow_limit_default: false, ..m.clone() }, &c, &setup, 14.0, &restore());
+        assert_eq!(o.config, None);
         // Above it the firmware refuses the L (`?L value out of range`): nothing sent, the maximum
-        // raised in the configuration instead
+        // raised in the configuration instead, with the limit
         let o = outcome(&m, &c, &setup, 22.5, &restore());
         assert!(o.commands.is_empty(), "{:?}", o.commands);
-        assert_eq!(o.config, Some(ConfigChange::Scalar("VOLUMETRIC_EXTRUDER_LIMIT_MAX", 23.0)));
+        assert_eq!(
+            o.config,
+            Some(ConfigChange::Scalars(vec![("VOLUMETRIC_EXTRUDER_LIMIT_MAX", 23.0), (FLOW_LIMIT_DEFAULT, 22.5)]))
+        );
         assert!(o.slicer.contains("20 mm\u{b3}/s"), "{}", o.slicer);
         // A build with that maximum takes it
         let raised = Machine { flow_limit_max: 23.0, ..m.clone() };

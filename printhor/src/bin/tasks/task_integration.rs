@@ -4032,9 +4032,34 @@ pub async fn task_integration(
             finish_task(Err(test_name));
             return;
         }
+        // A G30 after another one: the nozzle is already the clearance above the bed, no raise
+        // (Marlin's do_z_clearance: up to it, never up from it). The descent starts at once
+        {
+            use printhor_hwi_native::{simulation, test_hooks};
+            let z0 = simulation::head_position()[2];
+            let deadline = embassy_time::Instant::now() + wait;
+            test_hooks::serial_port_1_capture_start();
+            test_hooks::serial_port_1_input(b"G30\n").await;
+            let mut top = z0;
+            while embassy_time::Instant::now() < deadline
+                && !test_hooks::serial_port_1_captured().lines().any(|l| l.starts_with("ok"))
+            {
+                top = top.max(simulation::head_position()[2]);
+                embassy_time::Timer::after(Duration::from_millis(1)).await;
+            }
+            let out = test_hooks::serial_port_1_capture_stop();
+            if !out.contains("Bed X: ") || top > z0 + 2 {
+                hwa::error!("{}: a G30 after another one raised Z first: {} -> {} steps: {:?}", test_name, z0, top, out);
+                finish_task(Err(test_name));
+                return;
+            }
+        }
         // The raise before deploying the probe goes at the speed the homing raises Z (Marlin's
         // Z_PROBE_FEEDRATE_FAST), not at the max Z speed: a fast raise may lose steps, which
         // corrupts the probed height. Timed on the Z steps: from the first one up to the clearance
+        // above the bed plane, from Z2 (2 mm above the bed: it is at Z0 here)
+        expect!("G1 Z2 F600\n", "ok", ["ok"]);
+        expect!("M400\n", "ok", ["ok"]);
         {
             use embassy_time::{Instant, Timer};
             use hwa::controllers::step_trace;
@@ -4043,7 +4068,7 @@ pub async fn task_integration(
             let spm = cfg.get_steps_per_space_unit_as_vector();
             let spm_z = spm.z.map_or(0.0, |v| v.to_f64());
             let speed = hwa::drivers::motion_driver::z_probe_speed(&spm).to_f64();
-            let raise = hwa::drivers::motion_driver::probe_deploy_clearance().to_f64();
+            let raise = cfg.get_logical_trigger_z().to_f64() + hwa::drivers::motion_driver::probe_deploy_clearance().to_f64() - 2.0;
             let raise_steps = (raise * spm_z).round() as i64;
             let z0 = step_trace::current()[2];
             test_hooks::serial_port_1_capture_start();
@@ -4198,7 +4223,31 @@ pub async fn task_integration(
         expect!("M400\n", ["ok"]);
         #[cfg(feature = "motion-metrics")]
         {
-            let out = expect!("M800\n", ["echo:M800 timing clock=", "echo:M800 window=", "echo:M800 isr ticks=", "echo:M800 planner n=", "ok"]);
+            let out = expect!(
+                "M800\n",
+                [
+                    "echo:M800 timing clock=",
+                    "echo:M800 window=",
+                    "echo:M800 isr ticks=",
+                    "echo:M800 tick clock=",
+                    "echo:M800 tick_cycles idle=",
+                    "echo:M800 tick_max idle=",
+                    "echo:M800 tick_count idle=",
+                    "echo:M800 planner n=",
+                    "ok"
+                ]
+            );
+            // The kinds of tick: the moves stepped one motor (X) on some ticks
+            let stepping_ticks = out
+                .lines()
+                .find_map(|l| l.strip_prefix("echo:M800 tick_count "))
+                .and_then(|rest| rest.split_whitespace().find_map(|w| w.strip_prefix("s1=")))
+                .and_then(|n| n.parse::<u32>().ok());
+            if !stepping_ticks.is_some_and(|n| n > 0) {
+                hwa::error!("{}: no tick stepping one motor: {:?}", test_name, out);
+                finish_task(Err(test_name));
+                return;
+            }
             // The two moves since the reset are accounted
             let segments = out
                 .lines()
@@ -6343,12 +6392,12 @@ pub async fn task_integration(
             let z0 = simulation::head_position()[2];
             test_hooks::serial_port_1_capture_start();
             test_hooks::serial_port_1_input(b"G30\n").await;
-            // Up the deploy clearance, then down
+            // Down (the nozzle is already the deploy clearance above the bed: no raise first)
             let mut top = z0;
             while Instant::now() < deadline {
                 let z = simulation::head_position()[2];
                 top = top.max(z);
-                if top > z0 + 40 && z < top - 40 {
+                if z < top - 40 {
                     break;
                 }
                 Timer::after(Duration::from_millis(1)).await;
@@ -6362,7 +6411,7 @@ pub async fn task_integration(
             }
             Timer::after(RESPONSE_GRACE).await;
             let out = test_hooks::serial_port_1_capture_stop();
-            ensure!(top > z0 + 40, "G30 raised and descended", (z0, top));
+            ensure!(stopped_at < top - 40, "G30 descended", (z0, top, stopped_at));
             ensure!(out.contains("probing aborted. Homing (G28) is required"), "M410 ends the descent of G30", out);
             ensure!(!out.contains("Bed X: "), "not probed after the stop", out);
             let h = simulation::head_position();
@@ -6762,6 +6811,171 @@ pub async fn task_integration(
             ensure!(trinamic_extruder_run_current(1).is_none(), "M502 on the driver of T1", trinamic_extruder_run_current(1));
         }
         restore();
+        end_test(test_name);
+    }
+
+    // Separator
+    hwa::info!("##");
+
+    // T48: the laser/spindle tool of an FDM machine (`T<NUM_EXTRUDERS>`). Selected, the G-code
+    // positions are those of its tip, shifted by its offset (M218: from the probe, from the nozzle
+    // without one): the machine does not move at the tool change, `G1` to a point takes the tip
+    // there, the homing keeps the frame of the tool, a nozzle selected again switches the laser
+    // off. M218 reports and sets the offset (only of that tool), M503 lists it, M502 restores it.
+    // With a probe, M851 moves the tip too
+    #[cfg(all(
+        test,
+        feature = "native",
+        feature = "with-serial-port-1",
+        laser_spindle_tool,
+        feature = "with-x-axis",
+        feature = "with-y-axis",
+        feature = "with-z-axis",
+        not(feature = "with-motion-anthropomorphic-kinematics"),
+        not(feature = "with-motion-core-xy-kinematics")
+    ))]
+    {
+        let test_name = "T48 [Laser/spindle tool offset (T<n>, M218)]";
+        begin_test(test_name);
+        use crate::processing::LASER_SPINDLE_TOOL;
+        use embassy_time::Duration;
+        use printhor_hwi_native::simulation;
+        let wait = Duration::from_secs(60);
+        macro_rules! fail {
+            ($($arg:tt)*) => {{
+                hwa::error!("{}: {}", test_name, alloc::format!($($arg)*).as_str());
+                finish_task(Err(test_name));
+                return;
+            }};
+        }
+        macro_rules! expect {
+            ($line:expr, $needle:expr, $must:expr) => {{
+                let line: &str = $line;
+                expect_err_if(line, &$must);
+                let out = serial_until(line, $needle, wait).await;
+                if !$must.iter().all(|m: &&str| out.contains(m)) {
+                    fail!("{:?} answered: {:?}", line, out);
+                }
+                out
+            }};
+        }
+        // The logical X, Y, Z of M114
+        fn logical(out: &str) -> Option<[f64; 3]> {
+            let value = |axis: &str| out.split_whitespace().find_map(|w| w.strip_prefix(axis)).and_then(|v| v.parse::<f64>().ok());
+            Some([value("X:")?, value("Y:")?, value("Z:")?])
+        }
+        let spm = processor.motion_planner.motion_config().get_steps_per_space_unit_as_vector();
+        let spm = [spm.x, spm.y, spm.z].map(|v| v.map(|v| v.to_f64()).unwrap_or(0.0));
+        let laser = alloc::format!("T{}\n", LASER_SPINDLE_TOOL);
+        let offset = [20.0, -10.0, -2.0];
+        // The probe offset (M851), from the nozzle: the laser/spindle offset is from the probe
+        let probe_offset = || {
+            #[cfg(feature = "with-probe")]
+            {
+                let p = processor.motion_planner.motion_config().get_probe_offset();
+                [p.x, p.y, p.z].map(|v| v.map(|v| v.to_f64()).unwrap_or(0.0))
+            }
+            #[cfg(not(feature = "with-probe"))]
+            {
+                [0.0f64; 3]
+            }
+        };
+        let probe = probe_offset();
+        // The tip from the nozzle
+        let tip_offset: [f64; 3] = core::array::from_fn(|i| offset[i] + probe[i]);
+
+        #[cfg(feature = "with-ps-on")]
+        expect!("M80\n", "ok", ["ok"]);
+        expect!("G28\n", "ok", ["ok"]);
+        expect!("M400\n", "ok", ["ok"]);
+        expect!("G90\n", "ok", ["ok"]);
+        let set = alloc::format!("M218 T{} X20 Y-10 Z-2\n", LASER_SPINDLE_TOOL);
+        expect!(set.as_str(), "ok", ["ok"]);
+        let tool = alloc::format!("M218 T{} X20", LASER_SPINDLE_TOOL);
+        expect!("M218\n", "ok", [tool.as_str(), "Y-10", "Z-2"]);
+        expect!("M503\n", "ok", [tool.as_str(), "Y-10", "Z-2"]);
+        // Only the laser/spindle has an offset: the nozzles are the slicer's
+        expect!("M218 T0 X1\n", "\n", [ERR, "only T"]);
+
+        expect!("G1 X50 Y50 Z10 F6000\n", "ok", ["ok"]);
+        expect!("M400\n", "ok", ["ok"]);
+        let reference = simulation::head_position();
+        let nozzle = match logical(expect!("M114\n", "ok", ["X:"]).as_str()) {
+            Some(p) => p,
+            None => fail!("M114 without X/Y/Z"),
+        };
+
+        // The tool change shifts the coordinates, the machine stays: the tip is where it is
+        expect!(laser.as_str(), "ok", ["ok"]);
+        if simulation::head_position() != reference {
+            fail!("the tool change moved the machine: {:?} vs {:?}", simulation::head_position(), reference);
+        }
+        let tip = logical(expect!("M114\n", "ok", ["X:"]).as_str());
+        if !tip.is_some_and(|t| (0..3).all(|i| (t[i] - (nozzle[i] + tip_offset[i])).abs() < 0.01)) {
+            fail!("M114 with the laser/spindle: {:?}, expected {:?} + {:?} (M218 {:?} + M851 {:?})", tip, nozzle, tip_offset, offset, probe);
+        }
+        // The same point for the tip: the nozzle goes the offset the other way
+        expect!("G1 X50 Y50 Z10 F6000\n", "ok", ["ok"]);
+        expect!("M400\n", "ok", ["ok"]);
+        let at = simulation::head_position();
+        for i in 0..3 {
+            let expected = reference[i] as f64 - tip_offset[i] * spm[i];
+            if (at[i] as f64 - expected).abs() > 1.0 {
+                fail!("axis {} at {} steps with the laser/spindle at the point, expected {}", i, at[i], expected);
+            }
+        }
+        // The homing keeps the frame of the tool: the same point of the machine as with the nozzle
+        expect!("G28\n", "ok", ["ok"]);
+        expect!("M400\n", "ok", ["ok"]);
+        let homed_laser = logical(expect!("M114\n", "ok", ["X:"]).as_str());
+        let homed_head = simulation::head_position();
+        // Back to the nozzle: the laser off (after the queued moves), the coordinates back
+        expect!("M3 S255\n", "ok", ["ok"]);
+        expect!("M400\n", "ok", ["ok"]);
+        if processor._laser.lock().await.get_power() == 0.0 {
+            fail!("M3 S255 left the laser off");
+        }
+        expect!("T0\n", "ok", ["ok"]);
+        if processor._laser.lock().await.get_power() != 0.0 {
+            fail!("the laser stayed on with the nozzle selected");
+        }
+        if simulation::head_position() != homed_head {
+            fail!("T0 moved the machine");
+        }
+        let homed_nozzle = logical(expect!("M114\n", "ok", ["X:"]).as_str());
+        match (homed_laser, homed_nozzle) {
+            (Some(l), Some(n)) if (0..3).all(|i| (l[i] - (n[i] + tip_offset[i])).abs() < 0.01) => {}
+            _ => fail!("after G28: {:?} with the laser/spindle, {:?} with the nozzle", homed_laser, homed_nozzle),
+        }
+        // M218 with the laser/spindle selected: its positions follow at once
+        expect!(laser.as_str(), "ok", ["ok"]);
+        expect!("M218 X25\n", "ok", ["ok"]);
+        let moved = logical(expect!("M114\n", "ok", ["X:"]).as_str());
+        if !moved.is_some_and(|m| (m[0] - (homed_nozzle.map(|n| n[0]).unwrap_or(0.0) + 25.0 + probe[0])).abs() < 0.01) {
+            fail!("M218 X25 with the laser/spindle selected: M114 {:?}", moved);
+        }
+        // With a probe, M851 moves the tip as well (its offset is from the probe), at once
+        #[cfg(feature = "with-probe")]
+        {
+            let probe_x = alloc::format!("M851 X{}\n", probe[0] + 3.0);
+            expect!(probe_x.as_str(), "ok", ["ok"]);
+            let shifted = logical(expect!("M114\n", "ok", ["X:"]).as_str());
+            if !matches!((shifted, moved), (Some(s), Some(m)) if (s[0] - (m[0] + 3.0)).abs() < 0.01) {
+                fail!("M851 X+3 with the laser/spindle selected: M114 {:?}, expected X {:?} + 3", shifted, moved);
+            }
+            let restore = alloc::format!("M851 X{}\n", probe[0]);
+            expect!(restore.as_str(), "ok", ["ok"]);
+        }
+        // M502: the default offsets (M218 0, the default M851), also in the frame of the tool
+        // still selected
+        expect!("M502\n", "ok", ["ok"]);
+        let probe = probe_offset();
+        let reset = logical(expect!("M114\n", "ok", ["X:"]).as_str());
+        if !matches!((reset, homed_nozzle), (Some(r), Some(n)) if (0..3).all(|i| (r[i] - (n[i] + probe[i])).abs() < 0.01)) {
+            fail!("M502 with the laser/spindle selected: M114 {:?}, expected {:?} + M851 {:?}", reset, homed_nozzle, probe);
+        }
+        expect!("M218\n", "ok", ["X0", "Y0", "Z0"]);
+        expect!("T0\n", "ok", ["ok"]);
         end_test(test_name);
     }
 

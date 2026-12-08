@@ -340,34 +340,16 @@ pub fn split_start_deviation(offset_steps: Real) -> (Real, Real) {
     }
 }
 
-/// `2^32` (`1.0` in Q0.32)
-#[inline]
-fn q32() -> Real {
-    Real::from_f32(4294967296.0)
-}
-
-/// `2^-32`
-#[inline]
-fn q32_inv() -> Real {
-    Real::from_f32(1.0 / 4294967296.0)
-}
-
+/// `x` in Q0.32 (an unsigned rate or phase of the DDA), saturated
 #[inline]
 fn to_q32_u(x: Real) -> u32 {
-    (x * q32())
-        .round()
-        .to_i64()
-        .map(|v| v.clamp(0, u32::MAX as i64) as u32)
-        .unwrap_or(0)
+    x.to_q32().clamp(0, u32::MAX as i64) as u32
 }
 
+/// `x` in Q0.32 (a signed increment of the DDA), saturated
 #[inline]
 fn to_q32_i(x: Real) -> i32 {
-    (x * q32())
-        .round()
-        .to_i64()
-        .map(|v| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
-        .unwrap_or(0)
+    x.to_q32().clamp(i32::MIN as i64, i32::MAX as i64) as i32
 }
 
 /// `n` steps uniformly spread over `width_us` (first one at half a step period).
@@ -382,6 +364,8 @@ fn uniform_dda(n: u32, width_us: u32, tick_us: u32) -> (u32, u32, i32) {
 
 /// Per-window constants of the second-order DDA (computed once per window, shared by all axes).
 pub(crate) struct RampWindow {
+    /// Number of ticks `N`, as an integer: the range of the rate over the window
+    ticks: u32,
     /// Number of ticks `N`
     n: Real,
     /// `1/N`
@@ -397,6 +381,7 @@ impl RampWindow {
         let n = Real::from_lit(n_ticks.max(1) as i64, 0);
         let n_1 = n - math::ONE;
         Self {
+            ticks: n_ticks.max(1),
             n,
             inv_n: n.recip(),
             half_nn1: n * n_1 * math::HALF,
@@ -416,6 +401,9 @@ impl RampWindow {
     /// the number of half-step crossings, i.e. the step count of the window, and the steps happen
     /// when the (quadratically interpolated) position crosses them. If the ramp would need a
     /// negative rate (not physical) a uniform rate is used instead.
+    ///
+    /// The rate stays within `[0, 2³²)` over the `N` ticks (see [Self::rate_in_range]): the step
+    /// ticker adds the increment without saturating.
     pub(crate) fn dda(&self, p0: Real, p1: Real, advanced_before: Real, r0: Real, r1: Real) -> (u32, u32, i32) {
         let d = (p1 - p0).max(math::ZERO);
         let mut inc = (r1 - r0) * self.inv_n;
@@ -425,13 +413,31 @@ impl RampWindow {
         }
         let inc_q = to_q32_i(inc);
         // Start rate re-derived from the quantised increment so that Σ rate = d
-        let inc_r = Real::from_lit(inc_q as i64, 0) * q32_inv();
+        let inc_r = Real::from_q32(inc_q as i64);
         let rate_q = to_q32_u(((d - inc_r * self.half_nn1) * self.inv_n).max(math::ZERO));
 
         let frac0 = (p0 + math::HALF - advanced_before).max(math::ZERO);
         let phase_q = if frac0 >= math::ONE { u32::MAX } else { to_q32_u(frac0) };
         let _ = self.n;
-        (phase_q, rate_q, inc_q)
+        (phase_q, rate_q, self.rate_in_range(rate_q, inc_q))
+    }
+
+    /// The increment of a rate starting at `rate`, bounded so that the rate of every tick of the
+    /// window, `rate + inc·k` for `k` up to `N − 1`, stays within `[0, 2³²)`. Out of range only by
+    /// the rounding of the quantization (the rate ramps to zero, or past one step per tick): it was
+    /// saturated by the ticker before, it is now bounded here, once per window, in integers
+    fn rate_in_range(&self, rate: u32, inc: i32) -> i32 {
+        let k = self.ticks as i64 - 1;
+        let last = rate as i64 + inc as i64 * k;
+        if k <= 0 || (0..=u32::MAX as i64).contains(&last) {
+            inc
+        } else if last < 0 {
+            // The steepest descent that ends at zero or above
+            -((rate as i64 / k).min(i32::MAX as i64) as i32)
+        } else {
+            // The steepest rise that ends at 2³² − 1 or below
+            ((u32::MAX - rate) as i64 / k).min(i32::MAX as i64) as i32
+        }
     }
 }
 

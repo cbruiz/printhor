@@ -30,6 +30,9 @@ pub(crate) mod io;
 compile_error!("MKS Robin Nano V1.2: `with-motion-core` needs a dual-core MCU and the STM32F103 has a single core (only the SKR Pico implements it)");
 pub(crate) mod types;
 
+#[cfg(feature = "step-engine-dma")]
+compile_error!("MKS Robin Nano V1.2: no step engine yet (`step-engine-dma`): only the V3.1 has one");
+
 // The USB port of the board is a CH340 on USART3, the serial port 1 too: one port with two names
 #[cfg(all(feature = "with-serial-usb", feature = "with-serial-port-1"))]
 compile_error!("MKS Robin Nano V1.2: its USB port is a CH340 on USART3 (PB10, PB11), which is the serial port 1 too: enable one of `with-serial-usb` or `with-serial-port-1`");

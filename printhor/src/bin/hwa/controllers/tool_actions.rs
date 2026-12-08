@@ -226,7 +226,8 @@ impl ToolActions {
         coolant_flood: Some(Switch::Off),
     };
 
-    /// Whether nothing changes
+    /// Whether nothing changes. Always inlined: the step ticker checks it at every window change
+    #[inline(always)]
     pub const fn is_empty(&self) -> bool {
         #[cfg(feature = "with-fan-layer")]
         if self.fan_layer_dynamic.is_some() {

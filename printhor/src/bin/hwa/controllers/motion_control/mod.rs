@@ -22,6 +22,27 @@ mod motion_step_plan_executor;
 /// The module to drive the step pins.
 mod motion_step_actuator;
 
+/// The renderer of the step engine: the plans played by a hardware DDA (`step-engine-dma` on a
+/// board with a ring of periods: the MKS Robin Nano V3.1)
+#[cfg(any(step_train, test))]
+mod motion_step_engine;
+
+/// The step streams: the plans played as a stream of step times per motor (`step-engine-dma` on a
+/// board with timers that run free: the SKR Mini E3 V3)
+#[cfg(any(step_streams, test))]
+mod motion_step_streams;
+
+/// Pends the interrupt of the board's step engine: plans queued, or the step ticker handing them
+/// back (`step-engine-dma`)
+#[cfg(feature = "step-engine-dma")]
+#[inline(always)]
+pub(crate) fn engine_pend() {
+    #[cfg(step_train)]
+    motion_step_engine::pend();
+    #[cfg(step_streams)]
+    motion_step_streams::pend();
+}
+
 /// Motion execution metrics (feature `motion-metrics`, reported by `M800`)
 pub mod motion_metrics;
 
@@ -42,6 +63,14 @@ pub use motion_status::*;
 pub use motion_step_actuator::*;
 pub use motion_step_plan::*;
 pub use motion_step_plan_executor::*;
+#[cfg(step_train)]
+pub use motion_step_engine::{EngineStats, engine_stats};
+#[cfg(all(step_train, feature = "motion-metrics"))]
+pub use motion_step_engine::reset_engine_stats;
+#[cfg(step_streams)]
+pub use motion_step_streams::{EngineStats, engine_stats};
+#[cfg(all(step_streams, feature = "motion-metrics"))]
+pub use motion_step_streams::reset_engine_stats;
 pub use super::tool_actions::*;
 pub use arc::*;
 

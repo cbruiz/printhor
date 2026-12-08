@@ -398,12 +398,31 @@ pub trait HwiContract: Sized {
             const ENDSTOP_INVERTED: hwa::CoordSel = ENDSTOP_INVERTED_FROM_ENV;
 
             /// Default tool to probe offset (`M851`) in Frame Units: the probe position relative to
-            /// the tool tip (the nozzle, laser or spindle), as Marlin's `NOZZLE_TO_PROBE_OFFSET` (a
-            /// negative Z is a probe that triggers below the tool tip). Applied at boot and by
-            /// `M502`; `M500` persists a changed one. By default, 0 on every motion axis (all but E),
-            /// overridable at build time with `DEFAULT_PROBE_OFFSET_FU_<AXIS>` on every board.
+            /// the nozzle tip, as Marlin's `NOZZLE_TO_PROBE_OFFSET` (a negative Z is a probe that
+            /// triggers below the nozzle tip); on a machine without a nozzle, relative to its tool
+            /// tip (the laser or the spindle). Applied at boot and by `M502`; `M500` persists a
+            /// changed one. By default, 0 on every motion axis (all but E), overridable at build
+            /// time with `DEFAULT_PROBE_OFFSET_FU_<AXIS>` on every board.
             const DEFAULT_PROBE_OFFSET_FU: hwa::math::TVector<hwa::math::Real> = const {
                 hwa::make_vector_real!(env = "DEFAULT_PROBE_OFFSET_FU", all=0.0)
+            };
+
+            /// Default laser/spindle tool offset (`M218`) in Frame Units, on an FDM machine with a
+            /// laser or a spindle: the tip of that tool (the focus of the laser, the end of the
+            /// bit) relative to the probe, where it triggers (`with-probe`: from the nozzle tip, the
+            /// probe offset [Self::DEFAULT_PROBE_OFFSET_FU] plus this one), or relative to the
+            /// nozzle tip without a probe, as Marlin's `HOTEND_OFFSET` of a second tool (a negative
+            /// Z is a tip below the probe, or the nozzle tip). Both the laser or the spindle and the
+            /// probe are fixed to the carriage, the nozzle tip is not: a new nozzle, its probe Z
+            /// offset measured again, leaves this offset right. The laser/spindle is the tool after
+            /// the extruders (`T<NUM_EXTRUDERS>`, `T1` with one): once selected, the G-code
+            /// positions are those of its tip (`G0 X0 Y0 Z0` puts it at the origin); `T0` selects
+            /// the nozzle again. Applied at boot and by `M502`; `M500` persists a changed one. By
+            /// default, 0 on every motion axis, overridable at build time with
+            /// `DEFAULT_LASER_SPINDLE_OFFSET_FU_<AXIS>` on every board.
+            #[cfg(all(feature = "with-e-axis", feature = "with-laser-or-spindle"))]
+            const DEFAULT_LASER_SPINDLE_OFFSET_FU: hwa::math::TVector<hwa::math::Real> = const {
+                hwa::make_vector_real!(env = "DEFAULT_LASER_SPINDLE_OFFSET_FU", all=0.0)
             };
 
             /// The Z probe point in Frame Units: the X, Y where the probe touches the bed to home Z, as
@@ -499,6 +518,18 @@ pub trait HwiContract: Sized {
             /// Apply calculated max feed rate boundaries (overridable at build time)
             #[const_env::env_item("CLAMP_MAX_FEED_RATE")]
             const CLAMP_MAX_FEED_RATE: bool = true;
+
+            /// The most steps per second the board's stepping keeps up with, all the motors (and
+            /// the extruders) together (overridable at build time). The planner caps the speed of
+            /// every move so that the steps of its motors add up to this rate at most: a diagonal
+            /// gets half of it on each axis, as two motors whose steps fall apart cost the stepping
+            /// as much as one motor at twice the rate. Faster, the step engine falls behind its
+            /// train: the train stops and starts again (the motors stutter) and its interrupt, at
+            /// the highest priority, leaves the rest of the firmware without CPU (the host goes
+            /// unanswered) until the move ends. `0`: no cap, the per axis limits (`M203`) alone,
+            /// which the tick of the step ticker bounds (a step per tick)
+            #[const_env::env_item("MAX_STEP_RATE")]
+            const MAX_STEP_RATE: u32 = 0;
 
             /// Max distance between a curve (G2/G3/G5) and the linear segments approximating it, in
             /// steps of the finest XY axis (overridable at build time). The step lattice itself adds
@@ -1095,6 +1126,75 @@ pub trait HwiContract: Sized {
     #[cfg(feature = "with-motion")]
     fn resume_ticker();
 
+    /// The step engine of the board (`step-engine-train`, see [crate::step_engine]): a timer fed by
+    /// a circular DMA plays the step pulses the firmware renders ahead of time. A handle (a ZST on
+    /// the boards) to the hardware the board set up at its init: its interrupt (the compare of
+    /// [crate::step_engine::Ccr::Event], at the highest priority) calls the firmware's
+    /// `step_engine_irq(event)` (`event`: the compare fired, not a pend). The step ticker ([Self::setup_ticker]) still runs the plans the engine
+    /// does not: the watched ones (homing, probing), whose end-stops are read at every tick
+    #[cfg(feature = "step-engine-train")]
+    type StepEngine: crate::step_engine::StepEngineHw;
+
+    /// The step streams of the board (`step-engine-streams`, see [crate::step_streams]): a stream
+    /// of step times per motor on timers that run free (DMA, or a compare interrupt per step). A
+    /// handle (a ZST on the boards) to the hardware the board set up at its init: its event
+    /// interrupt ([crate::step_streams::StreamHw::set_event]) calls the firmware's
+    /// `step_streams_irq()`. The step ticker ([Self::setup_ticker]) still runs the watched plans
+    /// (homing, probing), whose end-stops are read at every tick
+    #[cfg(feature = "step-engine-streams")]
+    type StepStreams: crate::step_streams::StreamHw;
+
+    /// Whether the step executor stops the step ticker when it has nothing to step (its queue ran
+    /// dry), from the tick itself, and starts it again when a plan is queued: no tick, no CPU,
+    /// while the machine waits. Then [Self::pause_ticker] and [Self::resume_ticker] are also called
+    /// from the step interrupt and from critical sections: they must not log nor block. `false` by
+    /// default: the ticker runs from [Self::resume_ticker] to [Self::pause_ticker]
+    #[cfg(feature = "with-motion")]
+    const TICKER_STOPS_WHEN_IDLE: bool = false;
+
+    /// Whether the step ticker toggles the step pins with [Self::step_toggle_direct] instead of the
+    /// step actuator ([hwa::traits::StepActuatorTrait::step_toggle]). `false` by default
+    #[cfg(feature = "with-motion")]
+    const STEP_TOGGLE_DIRECT: bool = false;
+
+    /// Toggles the step pins of the motors of `channels` at once, from the step ticker (its
+    /// interrupt, in a critical section), without the step actuator and its mutex: one write to
+    /// the port where every step pin is (its set/reset register, so that the other pins of the
+    /// port are not touched), instead of a toggle per pin. Only called when
+    /// [Self::STEP_TOGGLE_DIRECT]; the step pins still belong to the step actuator (claimed, set
+    /// up as outputs), which no longer writes them
+    #[cfg(feature = "with-motion")]
+    #[inline(always)]
+    fn step_toggle_direct(_channels: hwa::CoordSel) {}
+
+    /// The processor cycles elapsed in the current period of the step ticker: from 0 (the tick
+    /// fired) to its period minus one. A cycle-exact clock for the instrumentation of the step
+    /// interrupt (`motion-metrics`, `mcu-bench`), at two register reads. Every Cortex-M board ticks
+    /// with SysTick at the core clock: its reload value minus its current value (see
+    /// [cortex_m_systick]). Zero where the ticker is not such a counter (native)
+    #[cfg(feature = "with-motion")]
+    #[inline(always)]
+    fn ticker_elapsed_cycles() -> u32 {
+        cortex_m_systick::elapsed_cycles()
+    }
+
+    /// The period of the step ticker in processor cycles (SysTick: its reload value plus one).
+    /// Zero where the ticker is not such a counter (native)
+    #[cfg(feature = "with-motion")]
+    #[inline(always)]
+    fn ticker_period_cycles() -> u32 {
+        cortex_m_systick::period_cycles()
+    }
+
+    /// Sets the period of the step ticker in processor cycles, from now on: the step rate
+    /// benchmark of `M801` sweeps it, and sets back the one read with
+    /// [Self::ticker_period_cycles] before. No effect where the ticker is not such a counter
+    #[cfg(feature = "with-motion")]
+    #[inline(always)]
+    fn set_ticker_period_cycles(cycles: u32) {
+        cortex_m_systick::set_period_cycles(cycles)
+    }
+
     #[cfg(feature = "with-motion-broadcast")]
     type HighPriorityCore;
 
@@ -1119,6 +1219,59 @@ pub trait HwiContract: Sized {
     fn launch_motion_core<F>(core: Self::MotionCore, init: F)
     where
         F: FnOnce(embassy_executor::Spawner) + Send + 'static;
+}
+
+/// The SysTick timer of the Cortex-M cores: every board with one ticks the step ticker with it, at
+/// the core clock (see [HwiContract::setup_ticker]). It is the default cycle clock of the ticker
+/// ([HwiContract::ticker_elapsed_cycles]). Its registers are architectural (the System Control
+/// Space of ARMv6-M and ARMv7-M): the same address on every such MCU, and each core of a dual core
+/// MCU (RP2040) reads its own. Elsewhere (native) the clock reads zero and can not be set
+#[cfg(feature = "with-motion")]
+pub mod cortex_m_systick {
+    #[cfg(all(target_arch = "arm", target_os = "none"))]
+    mod regs {
+        /// SYST_RVR: the reload value, the period minus one (24 bits)
+        pub const RVR: *mut u32 = 0xE000_E014 as *mut u32;
+        /// SYST_CVR: the current value, counting down to zero (24 bits). Any write clears it
+        pub const CVR: *mut u32 = 0xE000_E018 as *mut u32;
+    }
+
+    /// The cycles elapsed since the counter last reloaded: from 0 to the period minus one
+    #[inline(always)]
+    pub fn elapsed_cycles() -> u32 {
+        #[cfg(all(target_arch = "arm", target_os = "none"))]
+        // SAFETY: reads of SysTick registers, always mapped (System Control Space)
+        unsafe {
+            core::ptr::read_volatile(regs::RVR).wrapping_sub(core::ptr::read_volatile(regs::CVR))
+        }
+        #[cfg(not(all(target_arch = "arm", target_os = "none")))]
+        0
+    }
+
+    /// The period in cycles: the reload value plus one
+    #[inline(always)]
+    pub fn period_cycles() -> u32 {
+        #[cfg(all(target_arch = "arm", target_os = "none"))]
+        // SAFETY: a read of a SysTick register, always mapped (System Control Space)
+        unsafe {
+            core::ptr::read_volatile(regs::RVR) + 1
+        }
+        #[cfg(not(all(target_arch = "arm", target_os = "none")))]
+        0
+    }
+
+    /// Sets the period (cycles, 2 to 2²⁴) and restarts the count: the next tick comes a whole
+    /// new period later
+    #[inline(always)]
+    pub fn set_period_cycles(_cycles: u32) {
+        #[cfg(all(target_arch = "arm", target_os = "none"))]
+        // SAFETY: writes of SysTick registers, always mapped (System Control Space). The board
+        // owns the timer for the step ticker: only its period changes
+        unsafe {
+            core::ptr::write_volatile(regs::RVR, _cycles.clamp(2, 1 << 24) - 1);
+            core::ptr::write_volatile(regs::CVR, 0);
+        }
+    }
 }
 
 pub struct HwiContext<C>

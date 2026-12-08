@@ -395,12 +395,13 @@ impl Ramp {
 }
 
 /// The ramps of one profile computation: `a_max`, the (effective) jerk and the constants every
-/// ramp needs, computed once (each division is a soft-float call on a Cortex-M0+).
+/// ramp needs, computed once (each division is a soft-float call on a Cortex-M0+). Not `1/j`: the
+/// jerk reaches 10⁶, and its reciprocal would keep a few significant bits in the fixed point
+/// backends (14 at 240000 mm/s³ in Q31.32): the quotients by `j` are divisions
 struct RampK {
     a: Real,
     j: Real,
     inv_a: Real,
-    inv_j: Real,
     /// Duration of a jerk phase reaching `a_max`: `a/j`
     tj: Real,
     /// Smallest velocity change that reaches `a_max`: `a²/j`
@@ -409,9 +410,8 @@ struct RampK {
 
 impl RampK {
     fn new(a: Real, j: Real) -> Self {
-        let inv_j = j.recip();
-        let tj = a * inv_j;
-        Self { a, j, inv_a: a.recip(), inv_j, tj, dv_b: a * tj }
+        let tj = a / j;
+        Self { a, j, inv_a: a.recip(), tj, dv_b: a * tj }
     }
 
     /// As [Ramp::new]
@@ -423,7 +423,7 @@ impl RampK {
         if dv >= self.dv_b {
             self.ramp_capped(v0, v1, dv)
         } else {
-            self.ramp_jerk(v0, v1, (dv * self.inv_j).sqrt().unwrap_or(math::ZERO))
+            self.ramp_jerk(v0, v1, (dv / self.j).sqrt().unwrap_or(math::ZERO))
         }
     }
 
@@ -454,47 +454,59 @@ impl RampK {
     fn solve_peak(&self, s: Real, v_i: Real, v_o: Real, v_cap: Real) -> (Real, Ramp, Ramp) {
         let (v_lo, v_mn) = if v_i > v_o { (v_i, v_o) } else { (v_o, v_i) };
         let (j, tj) = (self.j, self.tj);
-        // y² = x² + c
-        let c = (v_lo - v_mn) * self.inv_j;
+        // j·y² = j·x² + c: speeds (their quotients by j, x² and y², are tiny: a few significant
+        // bits in the fixed point backends). The products by j come first, (j·x)·x
+        let c = v_lo - v_mn;
         let symmetric = !(c > math::ZERO);
+        // y = √(j·y²)·(1/√j) (1/√j keeps 22 bits in Q31.32 even at 10⁶ mm/s³)
+        let inv_sqrt_j = match symmetric {
+            true => math::ZERO,
+            false => j.sqrt().map(Real::recip).unwrap_or(math::ZERO),
+        };
         let p = math::THREE * v_lo + v_mn;
-        let q = s * self.inv_j * math::HALF;
-        // Root of x³ + p'·x = q (p' = p/2j): below q/p' = s/p and below ∛q (the smallest of both),
-        // and above q/(p' + x_up²). Started at the middle (a few % from that root at worst)
-        let mut x_up = if p > math::ZERO { s / p } else { Real::from_f32(f32::MAX) };
-        if !(x_up * x_up * x_up <= q) {
-            x_up = x_up.min(cbrt_approx(q) * Real::from_f32(1.001));
-        }
-        let x_lo = q / (p * self.inv_j * math::HALF + x_up * x_up);
+        let two_j = j + j;
+        // Root of 2j·x³ + p·x = s: below s/p and below ∛(s/2j) (the smallest of both), and above
+        // s/(p + 2j·x_up²). Started at the middle (a few % from that root at worst)
+        let x_up = match p > math::ZERO {
+            true => {
+                let b = s / p;
+                match two_j * b * b * b <= s {
+                    true => b,
+                    false => b.min(cbrt_approx(s / two_j) * Real::from_f32(1.001)),
+                }
+            }
+            false => cbrt_approx(s / two_j) * Real::from_f32(1.001),
+        };
+        let x_lo = s / (p + two_j * x_up * x_up);
         let mut x = (x_up + x_lo) * math::HALF;
         let tol_s = s * peak_velocity_rel_tol();
         for _ in 0..PEAK_VELOCITY_MAX_ITER {
             #[cfg(test)]
             PEAK_SOLVER_ITERATIONS.with(|c| c.set(c.get() + 1));
-            let x2 = x * x;
-            let jx2 = j * x2;
+            let jx = j * x;
+            let jx2 = jx * x;
             let v = v_lo + jx2;
             // Ramp from v_lo: distance and d/dx
             let (d1, d1p) = if x < tj {
                 ((v_lo + v) * x, math::TWO * v_lo + math::THREE * jx2)
             } else {
                 let t = tj + jx2 * self.inv_a;
-                ((v_lo + v) * math::HALF * t, j * x * (tj + math::TWO * v * self.inv_a))
+                ((v_lo + v) * math::HALF * t, jx * (tj + math::TWO * v * self.inv_a))
             };
             // Ramp from v_mn. d/dx = d/dy · x/y: the step f/f' is scaled by y (one division)
             let (f, num, den) = if symmetric {
                 let f = d1 + d1 - s;
                 (f, f, d1p + d1p)
             } else {
-                let y2 = x2 + c;
-                let y = y2.sqrt().unwrap_or(math::ZERO);
+                let jy2 = jx2 + c;
+                let y = jy2.sqrt().unwrap_or(math::ZERO) * inv_sqrt_j;
                 if y < tj {
                     let f = d1 + (v_mn + v) * y - s;
-                    (f, f * y, d1p * y + (math::TWO * v_mn + math::THREE * j * y2) * x)
+                    (f, f * y, d1p * y + (math::TWO * v_mn + math::THREE * jy2) * x)
                 } else {
-                    let t = tj + j * y2 * self.inv_a;
+                    let t = tj + jy2 * self.inv_a;
                     let f = d1 + (v_mn + v) * math::HALF * t - s;
-                    (f, f, d1p + j * x * (tj + math::TWO * v * self.inv_a))
+                    (f, f, d1p + jx * (tj + math::TWO * v * self.inv_a))
                 }
             };
             // Within the tolerance, or a negligible step (its error is quadratically small). From

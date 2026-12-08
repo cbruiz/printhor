@@ -2,7 +2,7 @@
   "schema": 2,
   "source": {
     "version": "0.1.0",
-    "git_rev": "7a2a44fda69282af32e2a1668181b98e1635fa77",
+    "git_rev": "0a762823cb3fbbdeb08289975fb6ff6d9778ba42",
     "dirty": true
   },
   "boards": [
@@ -26,6 +26,15 @@
         "PC9": "Hot bed heater, BED (TIM3 CH4)",
         "TIM3": "PWM of the fans and heaters (FAN0, FAN1, HE0, BED)"
       },
+      "conflicts": [
+        {
+          "features": [
+            "step-engine-dma",
+            "with-serial-port-1"
+          ],
+          "reason": "The step engine takes DMA2_CH1, DMA2_CH2 and DMA2_CH3 (the step streams of X, Y and E): serial port 1 needs DMA2_CH2 and DMA2_CH3"
+        }
+      ],
       "broken_features": {
         "with-chamber": "The SKR Mini E3 V3 has no spare heater output and thermistor for a chamber heater",
         "with-i2c": "I2C is not implemented on the SKR Mini E3 yet",
@@ -107,6 +116,7 @@
         }
       ],
       "broken_features": {
+        "step-engine-dma": "The hardware step engine (a timer fed by circular DMA, isr_plan.md Phase 3) is not implemented on the RP2040",
         "with-chamber": "The SKR Pico has no spare heater output and thermistor for a chamber heater",
         "with-i2c": "The SKR Pico has no I2C header",
         "with-motion-anthropomorphic-kinematics": "The SKR Pico supports the cartesian and Core-XY kinematics only",
@@ -203,6 +213,13 @@
             "with-coolant"
           ],
           "reason": "The chamber heater and the coolant share the HE1 output (PB0, TIM3_CH3)"
+        },
+        {
+          "features": [
+            "step-engine-dma",
+            "with-serial-port-1"
+          ],
+          "reason": "The step engine takes DMA2 streams 1, 3, 4 and 7 (TIM8 and the ports of the STEP and DIR pins) and moves SPI1 to streams 0 and 5: serial port 1 (USART1) needs streams 5 and 7"
         }
       ],
       "broken_features": {
@@ -350,6 +367,7 @@
       ],
       "sd_card_bus": "sdio",
       "broken_features": {
+        "step-engine-dma": "The hardware step engine (a timer fed by circular DMA, isr_plan.md Phase 3) is not implemented on the MKS Robin Nano yet",
         "with-chamber": "The chamber is not implemented on the MKS Robin Nano V1.2 yet (the V3.1 has it, on HE1 + TH2)",
         "with-i2c": "I2C is not implemented on the MKS Robin Nano V1.2 yet",
         "with-motion-anthropomorphic-kinematics": "The anthropomorphic kinematics (robot) is not implemented on the MKS Robin Nano",
@@ -437,6 +455,7 @@
         "TIM15": "PWM of the heaters (hot end CH1, hot bed CH2)"
       },
       "broken_features": {
+        "step-engine-dma": "The hardware step engine (a timer fed by circular DMA, isr_plan.md Phase 3) is not implemented on the Nucleo-64 boards yet",
         "with-chamber": "The CNC shield of the Nucleo-64 boards has no heater outputs for a chamber",
         "with-eeprom": "The EEPROM (settings in the flash, M500) is not implemented on the Nucleo-64 boards yet",
         "with-fan-extra-1": "The extra fan is not implemented on the Nucleo-64 boards",
@@ -513,6 +532,7 @@
         }
       ],
       "broken_features": {
+        "step-engine-dma": "The hardware step engine (a timer fed by circular DMA, isr_plan.md Phase 3) is not implemented on the Nucleo-64 boards yet",
         "with-chamber": "The CNC shield of the Nucleo-64 boards has no heater outputs for a chamber",
         "with-eeprom": "The EEPROM (settings in the flash, M500) is not implemented on the Nucleo-64 boards yet",
         "with-fan-extra-1": "The extra fan is not implemented on the Nucleo-64 boards",
@@ -576,6 +596,7 @@
       ],
       "board_source": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
       "broken_features": {
+        "step-engine-dma": "The hardware step engine (a timer fed by circular DMA, isr_plan.md Phase 3) is not implemented on the RP2040",
         "with-chamber": "The heaters are not mapped on the Raspberry Pi Pico yet (see the SKR Pico)",
         "with-coolant": "The coolant is not mapped on the Raspberry Pi Pico (see the SKR Pico)",
         "with-e-axis": "The extruder is not mapped on the Raspberry Pi Pico yet (see the SKR Pico)",
@@ -1001,6 +1022,18 @@
       "conflicts": []
     },
     {
+      "name": "float-point-f32-qfplib-impl",
+      "description": "The f32 backend with the float routines of Qfplib-M0 instead of the compiler's: the boards with a Cortex-M0+ (SKR Mini E3 V3, RP2040). Qfplib is licensed under the GNU GPL v2 only, unlike printhor (MIT): a firmware built with it is GPL v2 as a whole (printhor-hwa-common, printhor-qfplib)",
+      "group": "precision",
+      "conflicts": []
+    },
+    {
+      "name": "fixed-point-i64-impl",
+      "description": "",
+      "group": "precision",
+      "conflicts": []
+    },
+    {
       "name": "float-point-f64-impl",
       "description": "",
       "group": "precision",
@@ -1086,7 +1119,7 @@
     },
     {
       "name": "motion-in-ram",
-      "description": "The hot paths of the motion run from RAM: the step interrupt (`step-isr-in-ram`), the planner chaining, the motion profiles, the step windows (sampling, interpolation, pressure advance, input shaping), and the soft-float, integer division and memcpy routines they call. Only the SKR Mini E3 (STM32G0B1, no FPU), whose flash stalls the core (two wait states, and no prefetch once the code reaches the second flash bank): its linker script `ram_code.x` places them (~40 KB of RAM). See hwi-boards/printhor-hwi_skr_mini_e3/SKR_perf.md",
+      "description": "The hot paths of the motion run from RAM: the step interrupt (`step-isr-in-ram`), the planner chaining, the motion profiles, the step windows (sampling, interpolation, pressure advance, input shaping), and the soft-float, integer division and memcpy routines they call. Only the SKR Mini E3 (STM32G0B1, no FPU), whose flash stalls the core (two wait states, and no prefetch once the code reaches the second flash bank): its linker script `ram_code.x` places them (~40 KB of RAM). Off by default: add it to the features. See hwi-boards/printhor-hwi_skr_mini_e3/SKR_perf.md",
       "group": "motion",
       "conflicts": []
     },
@@ -1124,6 +1157,12 @@
       "name": "assert-motion",
       "description": "A specific hack to verify motion distances match the expectations",
       "group": "diagnostics",
+      "conflicts": []
+    },
+    {
+      "name": "step-engine-dma",
+      "description": "The step engine (isr_plan.md, Phase 3): a timer fed by circular DMA plays the step pulses, rendered ahead of time by the step plan executor (the board provides its `StepEngineHw`: the SKR Mini E3 V3, its STEP pins on timer outputs, and the MKS Robin Nano V3.1, its pins written through BSRR)",
+      "group": "peripherals",
       "conflicts": []
     },
     {
@@ -1553,6 +1592,14 @@
           "rust_decimal",
           "rust_decimal_macros"
         ],
+        "fixed-point-i64-impl": [
+          "printhor-hwa-common/fixed-point-i64-impl",
+          "printhor-hwi_native?/fixed-point-i64-impl",
+          "printhor-hwi_nucleo_64_arduino_cnc_hat?/fixed-point-i64-impl",
+          "printhor-hwi_skr_mini_e3?/fixed-point-i64-impl",
+          "printhor-hwi_mks_robin_nano?/fixed-point-i64-impl",
+          "printhor-hwi_rp_2040?/fixed-point-i64-impl"
+        ],
         "float-point-f32-impl": [
           "printhor-hwa-common/float-point-f32-impl",
           "printhor-hwi_native?/float-point-f32-impl",
@@ -1560,6 +1607,11 @@
           "printhor-hwi_skr_mini_e3?/float-point-f32-impl",
           "printhor-hwi_mks_robin_nano?/float-point-f32-impl",
           "printhor-hwi_rp_2040?/float-point-f32-impl"
+        ],
+        "float-point-f32-qfplib-impl": [
+          "printhor-hwa-common/float-point-f32-qfplib-impl",
+          "printhor-hwi_skr_mini_e3?/float-point-f32-qfplib-impl",
+          "printhor-hwi_rp_2040?/float-point-f32-qfplib-impl"
         ],
         "float-point-f64-impl": [
           "printhor-hwa-common/float-point-f64-impl",
@@ -1679,7 +1731,7 @@
           "assert-motion",
           "with-motion-chaining",
           "with-homing",
-          "float-point-f32-impl",
+          "fixed-point-i64-impl",
           "with-serial-usb",
           "with-serial-port-1",
           "with-serial-port-2",
@@ -1774,8 +1826,7 @@
           "with-ps-on-default-on",
           "with-serial-usb",
           "with-serial-port-2",
-          "float-point-f32-impl",
-          "motion-in-ram"
+          "float-point-f32-impl"
         ],
         "skr_pico_v1": [
           "printhor-hwi_rp_2040",
@@ -1810,6 +1861,10 @@
           "with-fan-extra-1"
         ],
         "std": [],
+        "step-engine-dma": [
+          "printhor-hwi_skr_mini_e3?/step-engine-dma",
+          "printhor-hwi_mks_robin_nano?/step-engine-dma"
+        ],
         "step-isr-in-ram": [],
         "trace-commands": [],
         "verbose-timings": [
@@ -2244,7 +2299,7 @@
           "assert-motion",
           "with-motion-chaining",
           "with-homing",
-          "float-point-f32-impl",
+          "fixed-point-i64-impl",
           "with-serial-usb",
           "with-serial-port-1",
           "with-serial-port-2",
@@ -2279,8 +2334,7 @@
           "with-ps-on-default-on",
           "with-serial-usb",
           "with-serial-port-2",
-          "float-point-f32-impl",
-          "motion-in-ram"
+          "float-point-f32-impl"
         ],
         "skr_pico_v1_base": [
           "with-ps-on-default-on",
@@ -2320,8 +2374,16 @@
           "rust_decimal",
           "rust_decimal_macros"
         ],
+        "fixed-point-i64-impl": [
+          "printhor-hwa-common-macros/fixed-point-i64-impl",
+          "dep:fixed"
+        ],
         "float-point-f32-impl": [
           "printhor-hwa-common-macros/float-point-f32-impl",
+          "dep:micromath"
+        ],
+        "float-point-f32-qfplib-impl": [
+          "dep:printhor-qfplib",
           "dep:micromath"
         ],
         "float-point-f64-impl": [
@@ -2340,6 +2402,12 @@
           "printhor-hwa-common-macros/std",
           "printhor-hwa-utils/std",
           "embassy-time/std"
+        ],
+        "step-engine-streams": [
+          "with-motion"
+        ],
+        "step-engine-train": [
+          "with-motion"
         ],
         "with-a-axis": [],
         "with-all-axis": [
@@ -2453,9 +2521,11 @@
         "embedded-hal-async",
         "embedded-io-async",
         "embedded-sdmmc",
+        "fixed",
         "heapless",
         "log",
         "micromath",
+        "printhor-qfplib",
         "rust_decimal",
         "rust_decimal_macros",
         "ryu"
@@ -2488,6 +2558,9 @@
           "rust_decimal",
           "rust_decimal_macros"
         ],
+        "fixed-point-i64-impl": [
+          "printhor-hwa-common/fixed-point-i64-impl"
+        ],
         "float-point-f32-impl": [
           "printhor-hwa-common/float-point-f32-impl"
         ],
@@ -2513,6 +2586,10 @@
         ],
         "sd-card-uses-spi": [
           "printhor-hwa-common/sd-card-spi"
+        ],
+        "step-engine-dma": [
+          "with-motion",
+          "printhor-hwa-common/step-engine-train"
         ],
         "verbose-timings": [],
         "with-a-axis": [
@@ -2673,7 +2750,7 @@
       "features": {
         "debug-motion-broadcast": [],
         "default": [
-          "float-point-f32-impl",
+          "fixed-point-i64-impl",
           "with-serial-usb",
           "with-serial-port-1",
           "with-serial-port-2",
@@ -2691,6 +2768,9 @@
           "printhor-hwa-common/fixed-point-128-impl",
           "rust_decimal",
           "rust_decimal_macros"
+        ],
+        "fixed-point-i64-impl": [
+          "printhor-hwa-common/fixed-point-i64-impl"
         ],
         "float-point-f32-impl": [
           "printhor-hwa-common/float-point-f32-impl"
@@ -2888,6 +2968,9 @@
           "rust_decimal",
           "rust_decimal_macros"
         ],
+        "fixed-point-i64-impl": [
+          "printhor-hwa-common/fixed-point-i64-impl"
+        ],
         "float-point-f32-impl": [
           "printhor-hwa-common/float-point-f32-impl"
         ],
@@ -3071,8 +3154,14 @@
           "rust_decimal",
           "rust_decimal_macros"
         ],
+        "fixed-point-i64-impl": [
+          "printhor-hwa-common/fixed-point-i64-impl"
+        ],
         "float-point-f32-impl": [
           "printhor-hwa-common/float-point-f32-impl"
+        ],
+        "float-point-f32-qfplib-impl": [
+          "printhor-hwa-common/float-point-f32-qfplib-impl"
         ],
         "float-point-f64-impl": [
           "printhor-hwa-common/float-point-f64-impl"
@@ -3263,8 +3352,14 @@
           "rust_decimal",
           "rust_decimal_macros"
         ],
+        "fixed-point-i64-impl": [
+          "printhor-hwa-common/fixed-point-i64-impl"
+        ],
         "float-point-f32-impl": [
           "printhor-hwa-common/float-point-f32-impl"
+        ],
+        "float-point-f32-qfplib-impl": [
+          "printhor-hwa-common/float-point-f32-qfplib-impl"
         ],
         "float-point-f64-impl": [
           "printhor-hwa-common/float-point-f64-impl"
@@ -3283,6 +3378,10 @@
           "embassy-time/generic-queue-32",
           "embassy-stm32/stm32g0b1re",
           "embassy-stm32/time-driver-tim4"
+        ],
+        "step-engine-dma": [
+          "with-motion",
+          "printhor-hwa-common/step-engine-streams"
         ],
         "use-hsi": [],
         "verbose-timings": [],
@@ -3453,7 +3552,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 514,
+          "line": 545,
           "cfg": "all(feature = \"with-motion\", any(feature = \"with-arcs\", feature = \"with-beziers\"))",
           "default": "0.2",
           "docs": "Max distance between a curve (G2/G3/G5) and the linear segments approximating it, in\nsteps of the finest XY axis (overridable at build time). The step lattice itself adds\nup to ~0.71 steps (half a step per axis), so 0.2 keeps the path within one step of the\ncurve. The number of segments of the arcs below `1 / (8 · tolerance)` of radius (50 mm\nat 0.2 step of 12.5 µm; above it, the 1 mm segments already fit) goes as\n`1 / √tolerance`: the boards without FPU, whose planner cannot keep up with arc-fitted\nG-code, take 1 step (~2.2 times fewer moves; 12.5 µm at 80 steps/mm, as PrusaSlicer's\n`gcode_resolution`, still finer than Marlin's and Klipper's fixed 1 mm segments). The\npath stays within `tolerance + 0.8` steps of the curve (integration test T29)"
@@ -3461,7 +3560,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 354,
+          "line": 357,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-motion\", any(feature = \"with-arcs\", feature = \"with-beziers\"))",
           "default": "1.0",
           "docs": "The arcs and Bézier curves within 1 step instead of 0.2, as the SKR Mini E3: its\nsoft-float planner cannot keep up with the many short moves of the small radii of\narc-fitted G-code at 0.2"
@@ -3469,7 +3568,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 177,
+          "line": 268,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\", any(feature = \"with-arcs\", feature = \"with-beziers\"))",
           "default": "1.0",
           "docs": "The arcs and Bézier curves within 1 step (12.5 µm at 80 steps/mm, PrusaSlicer's\n`gcode_resolution`) instead of 0.2: the planner (soft-float, ~5.5 ms per move)\ncannot keep up with the arc-fitted gyroid infill at 0.2 (2.2 times more moves on\nits small radii); its path stays within 1.8 steps of the curve (T29)"
@@ -3477,7 +3576,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 324,
+          "line": 415,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"), any(feature = \"with-arcs\", feature = \"with-beziers\"))",
           "default": "1.0",
           "docs": "The arcs and Bézier curves within 1 step (12.5 µm at 80 steps/mm, PrusaSlicer's\n`gcode_resolution`) instead of 0.2: the planner (soft-float, ~5.5 ms per move)\ncannot keep up with the arc-fitted gyroid infill at 0.2 (2.2 times more moves on\nits small radii); its path stays within 1.8 steps of the curve (T29)"
@@ -3502,7 +3601,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 295,
+          "line": 306,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-chamber\")",
           "default": "3300",
           "docs": ""
@@ -3535,7 +3634,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 298,
+          "line": 309,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-chamber\")",
           "default": "4095",
           "docs": ""
@@ -3568,7 +3667,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 814,
+          "line": 845,
           "cfg": "feature = \"with-chamber\"",
           "default": "80.0",
           "docs": "Max temperature (ºC) of the **Chamber** (MAXTEMP, overridable at build time): its air,\nnot a heater block. See [HwiContract::HOT_END_MAX_TEMP]"
@@ -3593,7 +3692,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 846,
+          "line": 877,
           "cfg": "feature = \"with-chamber\"",
           "default": "655.17",
           "docs": "See [HwiContract::HOT_END_PID_KD]. Marlin's `DEFAULT_chamberKd`"
@@ -3618,7 +3717,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 842,
+          "line": 873,
           "cfg": "feature = \"with-chamber\"",
           "default": "1.40",
           "docs": "See [HwiContract::HOT_END_PID_KI]. Marlin's `DEFAULT_chamberKi`"
@@ -3643,7 +3742,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 838,
+          "line": 869,
           "cfg": "feature = \"with-chamber\"",
           "default": "37.04",
           "docs": "See [HwiContract::HOT_END_PID_KP] (`M309`, overridable at build time). Marlin's\n`DEFAULT_chamberKp`"
@@ -3668,7 +3767,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 302,
+          "line": 313,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-chamber\")",
           "default": "3950.0",
           "docs": "NTC 100K B3950"
@@ -3701,7 +3800,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 305,
+          "line": 316,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-chamber\")",
           "default": "100000.0",
           "docs": ""
@@ -3734,7 +3833,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 308,
+          "line": 319,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-chamber\")",
           "default": "4700.0",
           "docs": ""
@@ -3767,7 +3866,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 501,
+          "line": 520,
           "cfg": "feature = \"with-motion\"",
           "default": "true",
           "docs": "Apply calculated max feed rate boundaries (overridable at build time)"
@@ -3808,7 +3907,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 540,
+          "line": 571,
           "cfg": "feature = \"with-motion\"",
           "default": "5.0",
           "docs": "Largest instantaneous change of the velocity vector at the junction of two moves\n(Physical Units / second, as Marlin's `M205 X`/Klipper's square corner velocity):\na corner of angle θ is crossed at no more than `Δv / (2·sin(θ/2))`. The direction\nchanges at once at a junction, so the motors take that jump without any ramp: a\njolt that excites the frame. Collinear junctions are not limited. `0`: only the\nprojection limit (`v·cos θ`). Settable with `M205 X`."
@@ -3816,7 +3915,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 317,
+          "line": 320,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-motion\")",
           "default": "8.0",
           "docs": "Klipper's `square_corner_velocity`"
@@ -3824,7 +3923,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 289,
+          "line": 380,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": "7.0",
           "docs": "A 90° corner at ~5 mm/s (as Klipper's default `square_corner_velocity`), and\nthe vertices of the curves (polylines) faster: ~50 mm/s with 8° per vertex (a\n10 mm radius at slicer resolution) instead of ~35 mm/s. On an FDM-like job\n(s_plot): -8% of time, +18% of acceleration in the 25-100 Hz band. Settable\nwith `M205 X`"
@@ -3849,7 +3948,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/controllers/motion_control/motion_config.rs",
-          "line": 874,
+          "line": 951,
           "cfg": "all(feature = \"with-motion\", feature = \"with-volumetric-extrusion\")",
           "default": "1.75",
           "docs": "Nominal filament diameter (world units) of the volumetric extrusion until `M200 D` sets it\n(Marlin's `DEFAULT_NOMINAL_FILAMENT_DIA`). Overridable at build time"
@@ -3901,7 +4000,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/controllers/motion_control/motion_config.rs",
-          "line": 939,
+          "line": 1033,
           "cfg": "all(feature = \"with-motion\", feature = \"with-input-shaping\")",
           "default": "0.15",
           "docs": ""
@@ -3926,7 +4025,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/controllers/motion_control/motion_config.rs",
-          "line": 942,
+          "line": 1036,
           "cfg": "all(feature = \"with-motion\", feature = \"with-input-shaping\")",
           "default": "0.15",
           "docs": ""
@@ -3951,7 +4050,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/controllers/motion_control/motion_config.rs",
-          "line": 933,
+          "line": 1027,
           "cfg": "all(feature = \"with-motion\", feature = \"with-input-shaping\")",
           "default": "40.01",
           "docs": ""
@@ -3976,7 +4075,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/controllers/motion_control/motion_config.rs",
-          "line": 936,
+          "line": 1030,
           "cfg": "all(feature = \"with-motion\", feature = \"with-input-shaping\")",
           "default": "40.01",
           "docs": ""
@@ -4001,10 +4100,37 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/controllers/motion_control/motion_config.rs",
-          "line": 930,
+          "line": 1024,
           "cfg": "all(feature = \"with-motion\", feature = \"with-input-shaping\")",
           "default": "3",
           "docs": "The default input shapers (`M593`, restored by `M502`): the one `s_plot` tunes on `pen-test.gcode`\nwith the motion of the SKR Mini E3 V3 (`skr_mini_e3_v3_fdm`), on its frame model (Ender-3 like:\n40 Hz, damping 0.15, Marlin's defaults): resonance identified at 40.01 Hz and damping 0.150, ZVD\nchosen by Klipper's score (0.7% of vibration left over ±10% of the frequency, ZV 7.4%). Marlin's\nare ZV, 40 Hz, 0.15. A frequency of 0 disables the shaper of that axis; the type is `M593 T`\n(0 ZV, 1 EI, 2 MZV, 3 ZVD)"
+        }
+      ]
+    },
+    {
+      "name": "DEFAULT_LASER_SPINDLE_OFFSET_FU",
+      "kind": {
+        "kind": "vector",
+        "ty": "Real"
+      },
+      "group": "geometry",
+      "label": "Laser/spindle tool offset",
+      "unit": "mm",
+      "advanced": false,
+      "help": "On an FDM printer with a laser or a spindle (with-laser-or-spindle): where the tip of that tool is (the focus of the laser, the end of the bit) relative to the probe, where it triggers (relative to the nozzle tip without a probe). The laser or the spindle and the probe are fixed to the carriage and the nozzle tip is not: a new nozzle, its probe Z offset measured again, leaves this offset right. A negative Z is a tip below the probe. The laser/spindle is the tool after the extruders (T1 with one): once selected, G-code positions are those of its tip, so G0 X0 Y0 Z0 puts it at the origin; T0 selects the nozzle again. Also settable at runtime with M218 and stored with M500.",
+      "min": null,
+      "max": null,
+      "config_default": null,
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 424,
+          "cfg": "all(feature = \"with-motion\", feature = \"with-e-axis\", feature = \"with-laser-or-spindle\")",
+          "default": {
+            "all": "0.0"
+          },
+          "docs": "Default laser/spindle tool offset (`M218`) in Frame Units, on an FDM machine with a\nlaser or a spindle: the tip of that tool (the focus of the laser, the end of the\nbit) relative to the probe, where it triggers (`with-probe`: from the nozzle tip, the\nprobe offset [Self::DEFAULT_PROBE_OFFSET_FU] plus this one), or relative to the\nnozzle tip without a probe, as Marlin's `HOTEND_OFFSET` of a second tool (a negative\nZ is a tip below the probe, or the nozzle tip). Both the laser or the spindle and the\nprobe are fixed to the carriage, the nozzle tip is not: a new nozzle, its probe Z\noffset measured again, leaves this offset right. The laser/spindle is the tool after\nthe extruders (`T<NUM_EXTRUDERS>`, `T1` with one): once selected, the G-code\npositions are those of its tip (`G0 X0 Y0 Z0` puts it at the origin); `T0` selects\nthe nozzle again. Applied at boot and by `M502`; `M500` persists a changed one. By\ndefault, 0 on every motion axis, overridable at build time with\n`DEFAULT_LASER_SPINDLE_OFFSET_FU_<AXIS>` on every board."
         }
       ]
     },
@@ -4026,7 +4152,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 303,
+          "line": 306,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-motion\")",
           "default": {
             "e": "665.0",
@@ -4039,7 +4165,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 120,
+          "line": 131,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\")",
           "default": {
             "e": "9800.0",
@@ -4052,7 +4178,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 184,
+          "line": 195,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": {
             "e": "9800.0",
@@ -4166,7 +4292,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 138,
+          "line": 229,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\")",
           "default": {
             "e": "9800.0",
@@ -4179,7 +4305,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 271,
+          "line": 362,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": {
             "e": "3000.0",
@@ -4209,7 +4335,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 307,
+          "line": 310,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-motion\")",
           "default": {
             "e": "200000.0",
@@ -4222,7 +4348,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 124,
+          "line": 135,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\")",
           "default": {
             "e": "19600.0",
@@ -4235,7 +4361,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 188,
+          "line": 199,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": {
             "e": "19600.0",
@@ -4349,7 +4475,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 142,
+          "line": 233,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\")",
           "default": {
             "e": "19600.0",
@@ -4362,7 +4488,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 275,
+          "line": 366,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": {
             "e": "200000.0",
@@ -4392,7 +4518,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 298,
+          "line": 301,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-motion\")",
           "default": {
             "e": "35.0",
@@ -4405,7 +4531,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 116,
+          "line": 127,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\")",
           "default": {
             "e": "300.0",
@@ -4418,7 +4544,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 180,
+          "line": 191,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": {
             "e": "300.0",
@@ -4532,7 +4658,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 132,
+          "line": 223,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\")",
           "default": {
             "e": "300.0",
@@ -4545,7 +4671,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 254,
+          "line": 345,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": {
             "e": "300.0",
@@ -4575,7 +4701,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 332,
+          "line": 335,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-motion\", feature = \"with-trinamic\")",
           "default": {
             "e": "16",
@@ -4588,7 +4714,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 339,
+          "line": 342,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-motion\", not(feature = \"with-trinamic\"))",
           "default": {
             "e": "8",
@@ -4601,7 +4727,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 137,
+          "line": 148,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\")",
           "default": {
             "e": "4",
@@ -4614,7 +4740,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 201,
+          "line": 212,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": {
             "e": "4",
@@ -4725,7 +4851,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 154,
+          "line": 245,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\")",
           "default": {
             "e": "2",
@@ -4738,7 +4864,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 301,
+          "line": 392,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": {
             "e": "2",
@@ -4768,7 +4894,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/controllers/motion_control/motion_config.rs",
-          "line": 920,
+          "line": 1014,
           "cfg": "all(feature = \"with-motion\", feature = \"with-pressure-advance\")",
           "default": "0.5",
           "docs": "The default pressure advance factor `K` (seconds, `M900 K`, restored by `M502`): 0.5 s, the\nmiddle of the usual Bowden range (0.3-1 s; direct drives need 0.02-0.1 s: build with\n`DEFAULT_PRESSURE_ADVANCE_K`, or set it with `M900`/`M572` and store it with `M500`). Higher\nvalues make the extruder retract at every braking (see `motion::pressure_advance`)"
@@ -4785,7 +4911,7 @@
       "label": "Tool to probe offset",
       "unit": "mm",
       "advanced": false,
-      "help": "Where the probe is relative to the tool tip (the nozzle, laser or spindle), as Marlin's NOZZLE_TO_PROBE_OFFSET. A negative Z is a probe that triggers below the tool tip. Also settable at runtime with M851 and stored with M500.",
+      "help": "Where the probe is relative to the nozzle tip (the tool tip on a machine without a nozzle: the laser or the spindle), as Marlin's NOZZLE_TO_PROBE_OFFSET. A negative Z is a probe that triggers below the nozzle tip. Also settable at runtime with M851 and stored with M500.",
       "min": null,
       "max": null,
       "config_default": null,
@@ -4793,17 +4919,17 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 405,
+          "line": 406,
           "cfg": "feature = \"with-motion\"",
           "default": {
             "all": "0.0"
           },
-          "docs": "Default tool to probe offset (`M851`) in Frame Units: the probe position relative to\nthe tool tip (the nozzle, laser or spindle), as Marlin's `NOZZLE_TO_PROBE_OFFSET` (a\nnegative Z is a probe that triggers below the tool tip). Applied at boot and by\n`M502`; `M500` persists a changed one. By default, 0 on every motion axis (all but E),\noverridable at build time with `DEFAULT_PROBE_OFFSET_FU_<AXIS>` on every board."
+          "docs": "Default tool to probe offset (`M851`) in Frame Units: the probe position relative to\nthe nozzle tip, as Marlin's `NOZZLE_TO_PROBE_OFFSET` (a negative Z is a probe that\ntriggers below the nozzle tip); on a machine without a nozzle, relative to its tool\ntip (the laser or the spindle). Applied at boot and by `M502`; `M500` persists a\nchanged one. By default, 0 on every motion axis (all but E), overridable at build\ntime with `DEFAULT_PROBE_OFFSET_FU_<AXIS>` on every board."
         },
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 276,
+          "line": 279,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-motion\")",
           "default": {
             "x": "-30.0",
@@ -4815,7 +4941,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 110,
+          "line": 201,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\", feature = \"with-probe\")",
           "default": {
             "x": "33.0",
@@ -4827,7 +4953,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 229,
+          "line": 320,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"), feature = \"with-probe\")",
           "default": {
             "x": "33.0",
@@ -4856,7 +4982,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/controllers/motion_control/motion_config.rs",
-          "line": 817,
+          "line": 894,
           "cfg": "all(feature = \"with-motion\", feature = \"with-firmware-retraction\")",
           "default": "0.0",
           "docs": "The extra length (mm of filament) of the recover (`G11`, `M208 S`), as Marlin's\n`RETRACT_RECOVER_LENGTH`: it makes up for the oozing during the travel (negative: less)"
@@ -4881,7 +5007,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/controllers/motion_control/motion_config.rs",
-          "line": 823,
+          "line": 900,
           "cfg": "all(feature = \"with-motion\", feature = \"with-firmware-retraction\")",
           "default": "25.0",
           "docs": "The speed (mm/s of filament, `M208 F` in mm/min) of the recover (`G11`), as Marlin's\n`RETRACT_RECOVER_FEEDRATE`"
@@ -4906,7 +5032,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/controllers/motion_control/motion_config.rs",
-          "line": 800,
+          "line": 877,
           "cfg": "all(feature = \"with-motion\", feature = \"with-firmware-retraction\")",
           "default": "3.0",
           "docs": "The firmware retraction (`G10`) length (mm of filament, `M207 S`) restored by `M502`, as\nMarlin's `RETRACT_LENGTH`. A Bowden needs 3-6 mm, a direct drive 0.5-1.5 mm: calibrate it with\nthe retraction test of Printhor Studio"
@@ -4931,7 +5057,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/controllers/motion_control/motion_config.rs",
-          "line": 806,
+          "line": 883,
           "cfg": "all(feature = \"with-motion\", feature = \"with-firmware-retraction\")",
           "default": "45.0",
           "docs": "The speed (mm/s of filament, `M207 F` in mm/min) of the firmware retraction, as Marlin's\n`RETRACT_FEEDRATE`"
@@ -4956,7 +5082,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/controllers/motion_control/motion_config.rs",
-          "line": 811,
+          "line": 888,
           "cfg": "all(feature = \"with-motion\", feature = \"with-firmware-retraction\")",
           "default": "0.0",
           "docs": "The Z lift (mm) of the firmware retraction (`M207 Z`), as Marlin's `RETRACT_ZRAISE`: 0, none"
@@ -4981,7 +5107,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 312,
+          "line": 315,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-motion\")",
           "default": "130.0",
           "docs": "The moves without a feed rate: the top speed of X and Y"
@@ -4989,7 +5115,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 128,
+          "line": 139,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\")",
           "default": "600.0",
           "docs": ""
@@ -4997,7 +5123,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 192,
+          "line": 203,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": "600.0",
           "docs": ""
@@ -5069,7 +5195,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 146,
+          "line": 237,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\")",
           "default": "600.0",
           "docs": ""
@@ -5077,7 +5203,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 280,
+          "line": 371,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": "300.0",
           "docs": "The feed rate of the moves before the first `F` (then it is modal)"
@@ -5102,7 +5228,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 322,
+          "line": 325,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-motion\")",
           "default": {
             "e": "25.01",
@@ -5115,7 +5241,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 132,
+          "line": 143,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\")",
           "default": {
             "e": "50.0",
@@ -5128,7 +5254,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 196,
+          "line": 207,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": {
             "e": "50.0",
@@ -5242,7 +5368,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 150,
+          "line": 241,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\")",
           "default": {
             "e": "50.0",
@@ -5255,7 +5381,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 297,
+          "line": 388,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": {
             "e": "50.0",
@@ -5264,6 +5390,31 @@
             "z": "50.0"
           },
           "docs": "Full steps per mm (independent of the micro-stepping): X/Y 10 and Z 50.\nNot the usual 1.8° motors (5, 25 and ~5.8): 0.9° motors (or other\npulleys and lead screw). E 50: 800 steps/mm at 16 micro-steps, 100 steps/mm\nat the 2 micro-steps here"
+        }
+      ]
+    },
+    {
+      "name": "DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "dynamics",
+      "label": "Volumetric flow limit",
+      "unit": "mm³/s",
+      "advanced": false,
+      "help": "The highest volumetric flow of the extruding moves, as Marlin's DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT (0: unlimited, the default): the firmware slows down a move whose filament feed would melt more than this, whatever the slicer asks. The maximum flow of the hot-end (a standard one melts ~10-15 mm³/s of PLA, a Volcano ~30): the Maximum volumetric flow test (Calibration tests) measures it and sets it. Applied at boot and by M502, settable at runtime with M200 L and stored with M500; up to the highest volumetric flow limit.",
+      "min": 0.0,
+      "max": 1000.0,
+      "config_default": null,
+      "definitions": [
+        {
+          "crate": "printhor",
+          "file": "printhor/src/bin/hwa/controllers/motion_control/motion_config.rs",
+          "line": 969,
+          "cfg": "all(feature = \"with-motion\", feature = \"with-volumetric-extrusion\")",
+          "default": "0.0",
+          "docs": "The volumetric flow limit (world units³/s) at boot and after `M502` (Marlin's\n`DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT`): the filament feed rate of the extruding moves is capped to\n`limit / A`, the cross-section `A` of the filament (see [VolumetricConfig::limit]). `0`, the\ndefault: unlimited. The maximum flow of the hot-end (Studio's \"Maximum volumetric flow\" test\nfinds it): a standard one melts ~10-15 mm³/s of PLA, a Volcano ~30. Up to\n[VOLUMETRIC_EXTRUDER_LIMIT_MAX]. Overridable at build time; `M200 L` changes it and `M500`\nstores it"
         }
       ]
     },
@@ -5285,7 +5436,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 268,
+          "line": 271,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-motion\")",
           "default": {
             "x": "117.5",
@@ -5297,7 +5448,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 105,
+          "line": 116,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\")",
           "default": {
             "x": "110.0",
@@ -5309,7 +5460,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 169,
+          "line": 180,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": {
             "x": "110.0",
@@ -5333,7 +5484,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 1059,
+          "line": 1071,
           "cfg": "feature = \"with-motion-anthropomorphic-kinematics\"",
           "default": {
             "a": "55.8614311",
@@ -5438,7 +5589,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 103,
+          "line": 194,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\")",
           "default": {
             "x": "110.0",
@@ -5450,7 +5601,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 213,
+          "line": 304,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": {
             "x": "110.0",
@@ -5509,7 +5660,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 222,
+          "line": 313,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": {
             "x": "-17.3",
@@ -5538,7 +5689,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 263,
+          "line": 266,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-motion\")",
           "default": {
             "x": "235.0",
@@ -5550,7 +5701,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 101,
+          "line": 112,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\")",
           "default": {
             "x": "220.0",
@@ -5562,7 +5713,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 165,
+          "line": 176,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": {
             "x": "220.0",
@@ -5586,7 +5737,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 1067,
+          "line": 1079,
           "cfg": "feature = \"with-motion-anthropomorphic-kinematics\"",
           "default": {
             "a": "250.0",
@@ -5691,7 +5842,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 97,
+          "line": 188,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\")",
           "default": {
             "x": "220.0",
@@ -5703,7 +5854,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 207,
+          "line": 298,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": {
             "x": "220.0",
@@ -5732,7 +5883,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 416,
+          "line": 435,
           "cfg": "all(feature = \"with-motion\", feature = \"with-probe\")",
           "default": {},
           "docs": "The Z probe point in Frame Units: the X, Y where the probe touches the bed to home Z, as\nMarlin's `Z_SAFE_HOMING_X_POINT` / `Z_SAFE_HOMING_Y_POINT`: the head goes to this point\nminus the probe offset ([hwa::HwiContract::DEFAULT_PROBE_OFFSET_FU]), within the travel\n(`G28` then parks it at the start of the X/Y travel). An axis without a\nvalue: the center of its travel (none by default). Overridable at build time with\n`DEFAULT_Z_PROBE_POINT_FU_X` / `_Y` on every board."
@@ -5740,7 +5891,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 283,
+          "line": 286,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-motion\", feature = \"with-probe\")",
           "default": {
             "x": "82.0",
@@ -5751,7 +5902,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 121,
+          "line": 212,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\", feature = \"with-probe\")",
           "default": {
             "x": "110.0",
@@ -5762,7 +5913,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 240,
+          "line": 331,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"), feature = \"with-probe\")",
           "default": {
             "x": "110.0",
@@ -5816,7 +5967,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 186,
+          "line": 189,
           "cfg": "feature = \"mks_robin_nano_v1_2\"",
           "default": "internal",
           "docs": "The channel of the M117 messages (the display): `serial-usb`, `serial-port-1`, `serial-port-2` or\n`internal` (no port). Overridable at build time with the `DISPLAY_CHANNEL` environment variable.\nThe touch screen of the board is a parallel (FSMC) display: printhor does not drive it"
@@ -5824,7 +5975,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 25,
+          "line": 36,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-serial-port-1\")",
           "default": "serial-port-1",
           "docs": "The channel of the M117 messages (the display): `serial-usb`, `serial-port-1`, `serial-port-2` or\n`internal` (no port). Overridable at build time with the `DISPLAY_CHANNEL` environment variable"
@@ -5832,7 +5983,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 30,
+          "line": 41,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", not(feature = \"with-serial-port-1\"))",
           "default": "internal",
           "docs": "The channel of the M117 messages (the display): `serial-usb`, `serial-port-1`, `serial-port-2` or\n`internal` (no port). Overridable at build time with the `DISPLAY_CHANNEL` environment variable"
@@ -5872,7 +6023,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 26,
+          "line": 28,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-serial-port-2\")",
           "default": "serial-port-2",
           "docs": "The channel of the M117 messages (the display): `serial-usb`, `serial-port-1`, `serial-port-2` or\n`internal` (no port). Overridable at build time with the `DISPLAY_CHANNEL` environment variable"
@@ -5880,7 +6031,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 31,
+          "line": 33,
           "cfg": "all(feature = \"skr_mini_e3_v3\", not(feature = \"with-serial-port-2\"))",
           "default": "internal",
           "docs": "The channel of the M117 messages (the display): `serial-usb`, `serial-port-1`, `serial-port-2` or\n`internal` (no port). Overridable at build time with the `DISPLAY_CHANNEL` environment variable"
@@ -5931,7 +6082,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 523,
+          "line": 554,
           "cfg": "all(feature = \"with-motion\", feature = \"with-fan-layer\")",
           "default": "200.0",
           "docs": "The speed of the head (mm/s) at which the layer fan in dynamic mode (`M106 D1`)\nreaches full power (overridable at build time). Its `M106` power is the minimum, and\nalong the moves that extrude it rises linearly with the speed of the head, up to full\npower at this speed and above. 200 mm/s: the top print speed of PrusaSlicer's\nprofiles for the MK3 (its infill)"
@@ -5956,7 +6107,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 432,
+          "line": 451,
           "cfg": "feature = \"with-motion\"",
           "default": {},
           "docs": "Homing feed rate of each axis (World Units / second), as Marlin's\n`HOMING_FEEDRATE_MM_M` (divided by 60): the fast approach to the end-stop and the\nother homing moves of the axis. The slow (fine) approach is this rate divided by\nthe bump divisor (2 for X and Y, 4 for Z, as Marlin's `HOMING_BUMP_DIVISOR`).\n\nA move with an axis without a rate (none by default) homes at fixed step rates\ninstead (whatever the steps per unit): 2000 steps/s, and 1000 steps/s the slow\napproach of X and Y; 1000 steps/s the descent of Z and 250 steps/s its slow one.\n\nThe homing moves have no acceleration ramp: the motors start (and stop) at once\nat this rate, so it must be within their start-stop range. Settable at build time\nper axis with `HOMING_FEED_RATE_PS_<AXIS>` on every board."
@@ -5964,7 +6115,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 289,
+          "line": 292,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-motion\")",
           "default": {
             "x": "75.0",
@@ -5976,7 +6127,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 112,
+          "line": 123,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\")",
           "default": {
             "x": "20.0",
@@ -5988,7 +6139,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 176,
+          "line": 187,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": {
             "x": "20.0",
@@ -6060,7 +6211,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 128,
+          "line": 219,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\")",
           "default": {
             "x": "25.0",
@@ -6072,7 +6223,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 248,
+          "line": 339,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": {
             "x": "51.0",
@@ -6226,7 +6377,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 192,
+          "line": 195,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-serial-usb\")",
           "default": "serial-usb",
           "docs": "The channel of the M118 messages (the host): `serial-usb`, `serial-port-1`, `serial-port-2` or\n`internal` (no port). Overridable at build time with the `HOST_CHANNEL` environment variable"
@@ -6234,7 +6385,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 197,
+          "line": 200,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", not(feature = \"with-serial-usb\"), feature = \"with-serial-port-1\")",
           "default": "serial-port-1",
           "docs": "The channel of the M118 messages (the host): `serial-usb`, `serial-port-1`, `serial-port-2` or\n`internal` (no port). Overridable at build time with the `HOST_CHANNEL` environment variable"
@@ -6242,7 +6393,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 202,
+          "line": 205,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", not(any(feature = \"with-serial-usb\", feature = \"with-serial-port-1\")))",
           "default": "internal",
           "docs": "The channel of the M118 messages (the host): `serial-usb`, `serial-port-1`, `serial-port-2` or\n`internal` (no port). Overridable at build time with the `HOST_CHANNEL` environment variable"
@@ -6250,7 +6401,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 36,
+          "line": 47,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-serial-usb\")",
           "default": "serial-usb",
           "docs": "The channel of the M118 messages (the host): `serial-usb`, `serial-port-1`, `serial-port-2` or\n`internal` (no port). Overridable at build time with the `HOST_CHANNEL` environment variable"
@@ -6258,7 +6409,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 41,
+          "line": 52,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", not(feature = \"with-serial-usb\"), feature = \"with-serial-port-1\")",
           "default": "serial-port-1",
           "docs": "The channel of the M118 messages (the host): `serial-usb`, `serial-port-1`, `serial-port-2` or\n`internal` (no port). Overridable at build time with the `HOST_CHANNEL` environment variable"
@@ -6266,7 +6417,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 46,
+          "line": 57,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", not(any(feature = \"with-serial-usb\", feature = \"with-serial-port-1\")))",
           "default": "internal",
           "docs": "The channel of the M118 messages (the host): `serial-usb`, `serial-port-1`, `serial-port-2` or\n`internal` (no port). Overridable at build time with the `HOST_CHANNEL` environment variable"
@@ -6338,7 +6489,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 37,
+          "line": 39,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-serial-usb\")",
           "default": "serial-usb",
           "docs": "The channel of the M118 messages (the host): `serial-usb`, `serial-port-1`, `serial-port-2` or\n`internal` (no port). Overridable at build time with the `HOST_CHANNEL` environment variable"
@@ -6346,7 +6497,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 42,
+          "line": 44,
           "cfg": "all(feature = \"skr_mini_e3_v3\", not(feature = \"with-serial-usb\"), feature = \"with-serial-port-1\")",
           "default": "serial-port-1",
           "docs": "The channel of the M118 messages (the host): `serial-usb`, `serial-port-1`, `serial-port-2` or\n`internal` (no port). Overridable at build time with the `HOST_CHANNEL` environment variable"
@@ -6354,7 +6505,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 47,
+          "line": 49,
           "cfg": "all(feature = \"skr_mini_e3_v3\", not(any(feature = \"with-serial-usb\", feature = \"with-serial-port-1\")))",
           "default": "internal",
           "docs": "The channel of the M118 messages (the host): `serial-usb`, `serial-port-1`, `serial-port-2` or\n`internal` (no port). Overridable at build time with the `HOST_CHANNEL` environment variable"
@@ -6379,7 +6530,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 438,
+          "line": 441,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-bed\")",
           "default": "3300",
           "docs": ""
@@ -6387,7 +6538,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 273,
+          "line": 284,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-hot-bed\")",
           "default": "3300",
           "docs": ""
@@ -6435,7 +6586,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 381,
+          "line": 472,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-hot-bed\")",
           "default": "3300",
           "docs": ""
@@ -6460,7 +6611,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 441,
+          "line": 444,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-bed\")",
           "default": "4095",
           "docs": ""
@@ -6468,7 +6619,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 276,
+          "line": 287,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-hot-bed\")",
           "default": "4095",
           "docs": ""
@@ -6516,7 +6667,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 384,
+          "line": 475,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-hot-bed\")",
           "default": "4095",
           "docs": ""
@@ -6541,7 +6692,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 750,
+          "line": 781,
           "cfg": "feature = \"with-hot-bed\"",
           "default": "150.0",
           "docs": "Max temperature (ºC) of the **HotBed** (MAXTEMP, overridable at build time). See\n[HwiContract::HOT_END_MAX_TEMP]"
@@ -6549,7 +6700,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 457,
+          "line": 460,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-bed\")",
           "default": "130.0",
           "docs": "Klipper's `max_temp` of the bed of the Sapphire Pro"
@@ -6574,7 +6725,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 780,
+          "line": 811,
           "cfg": "feature = \"with-hot-bed\"",
           "default": "624.59",
           "docs": "See [HwiContract::HOT_END_PID_KD]"
@@ -6582,7 +6733,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 466,
+          "line": 469,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-bed\")",
           "default": "959.913",
           "docs": ""
@@ -6607,7 +6758,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 776,
+          "line": 807,
           "cfg": "feature = \"with-hot-bed\"",
           "default": "85.47",
           "docs": "See [HwiContract::HOT_END_PID_KI]"
@@ -6615,7 +6766,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 464,
+          "line": 467,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-bed\")",
           "default": "1.253",
           "docs": ""
@@ -6640,7 +6791,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 772,
+          "line": 803,
           "cfg": "feature = \"with-hot-bed\"",
           "default": "462.1",
           "docs": "See [HwiContract::HOT_END_PID_KP] (`M304`, overridable at build time)"
@@ -6648,7 +6799,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 462,
+          "line": 465,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-bed\")",
           "default": "69.370",
           "docs": "The PID of the Sapphire Pro bed, as tuned by Klipper (`M304` units). Tune it again\nwith `M303 E-1 S60 C8`"
@@ -6673,7 +6824,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 445,
+          "line": 448,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-bed\")",
           "default": "3950.0",
           "docs": "NTC 100K B3950"
@@ -6681,7 +6832,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 280,
+          "line": 291,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-hot-bed\")",
           "default": "3950.0",
           "docs": "NTC 100K B3950"
@@ -6729,7 +6880,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 388,
+          "line": 479,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-hot-bed\")",
           "default": "3950.0",
           "docs": "Bed thermistor: NTC 100K B3950"
@@ -6754,7 +6905,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 448,
+          "line": 451,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-bed\")",
           "default": "100000.0",
           "docs": ""
@@ -6762,7 +6913,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 283,
+          "line": 294,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-hot-bed\")",
           "default": "100000.0",
           "docs": ""
@@ -6810,7 +6961,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 391,
+          "line": 482,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-hot-bed\")",
           "default": "100000.0",
           "docs": ""
@@ -6835,7 +6986,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 453,
+          "line": 456,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-bed\")",
           "default": "4700.0",
           "docs": "The pull-up of TB on the board: R55, 4.7 kΩ to +3V3 (schematic and BOM of the MKS\nRobin Nano V1.2_004; R52, 100 Ω, in series to PC0 and C39, 10 µF, to ground)"
@@ -6843,7 +6994,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 288,
+          "line": 299,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-hot-bed\")",
           "default": "4685.0",
           "docs": "4685 Ω: what the builds of the repository took from its `.cargo/config.toml` until it\nleft the value to each board (a slight correction of the nominal 4.7 kΩ, 2024)"
@@ -6891,7 +7042,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 396,
+          "line": 487,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-hot-bed\")",
           "default": "4700.0",
           "docs": "The pull-up of THB on the board: R18, 4.7 kΩ to 3.3V (schematic of the BTT SKR Mini E3\nV3.0, as the V2.0; R16 and R77, 2.37 kΩ, in series to PC4, C61, 0.1 µF, to ground)"
@@ -7384,7 +7535,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 405,
+          "line": 408,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-end\")",
           "default": "3300",
           "docs": ""
@@ -7392,7 +7543,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 250,
+          "line": 261,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-hot-end\")",
           "default": "3300",
           "docs": ""
@@ -7440,7 +7591,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 357,
+          "line": 448,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-hot-end\")",
           "default": "3300",
           "docs": ""
@@ -7465,7 +7616,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 408,
+          "line": 411,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-end\")",
           "default": "4095",
           "docs": ""
@@ -7473,7 +7624,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 253,
+          "line": 264,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-hot-end\")",
           "default": "4095",
           "docs": ""
@@ -7521,7 +7672,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 360,
+          "line": 451,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-hot-end\")",
           "default": "4095",
           "docs": ""
@@ -7596,7 +7747,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 633,
+          "line": 664,
           "cfg": "feature = \"with-hot-end\"",
           "default": "310.0",
           "docs": "Max temperature (ºC) of the **HotEnd** (overridable at build time). Reaching it shuts\ndown every heater and raises `SYS_ALARM` (MAXTEMP). Targets above\n`HOT_END_MAX_TEMP - 15` are rejected."
@@ -7621,7 +7772,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 668,
+          "line": 699,
           "cfg": "feature = \"with-hot-end\"",
           "default": "76.55",
           "docs": "Default PID derivative constant (Marlin units: seconds), overridable at build time"
@@ -7629,7 +7780,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 430,
+          "line": 433,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-end\")",
           "default": "98.636",
           "docs": ""
@@ -7654,7 +7805,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 664,
+          "line": 695,
           "cfg": "feature = \"with-hot-end\"",
           "default": "1.54",
           "docs": "Default PID integral constant (Marlin units: per second), overridable at build time"
@@ -7662,7 +7813,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 428,
+          "line": 431,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-end\")",
           "default": "0.447",
           "docs": ""
@@ -7687,7 +7838,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 660,
+          "line": 691,
           "cfg": "feature = \"with-hot-end\"",
           "default": "21.73",
           "docs": "Default PID proportional constant (Marlin units: output in [0, 255] per ºC),\noverridable at build time. `M301` changes it and `M500` stores it.\n\nDefaults: usual values for a 24 V hot-end. Tune them with `M303`."
@@ -7695,7 +7846,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 426,
+          "line": 429,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-end\")",
           "default": "13.284",
           "docs": "The PID of the Sapphire Pro hot-end, as tuned by Klipper (its `SAVE_CONFIG`: the\nsame units as Marlin's `M301`). Tune it again with `M303 E0 S210 C8`"
@@ -7720,7 +7871,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 412,
+          "line": 415,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-end\")",
           "default": "3950.0",
           "docs": "NTC 100K B3950"
@@ -7728,7 +7879,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 257,
+          "line": 268,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-hot-end\")",
           "default": "3950.0",
           "docs": "NTC 100K B3950"
@@ -7776,7 +7927,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 364,
+          "line": 455,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-hot-end\")",
           "default": "3950.0",
           "docs": "Hot-end thermistor: NTC 100K B3950"
@@ -7801,7 +7952,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 415,
+          "line": 418,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-end\")",
           "default": "100000.0",
           "docs": ""
@@ -7809,7 +7960,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 260,
+          "line": 271,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-hot-end\")",
           "default": "100000.0",
           "docs": ""
@@ -7857,7 +8008,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 367,
+          "line": 458,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-hot-end\")",
           "default": "100000.0",
           "docs": ""
@@ -7882,7 +8033,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 421,
+          "line": 424,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-end\")",
           "default": "4700.0",
           "docs": "The pull-up of TH1 on the board: R56, 4.7 kΩ to +3V3 (schematic and BOM of the MKS\nRobin Nano V1.2_004; R53, 100 Ω, in series to PC1 and C40, 10 µF, to ground). Not the\ninternal pull-up of the MCU: an analog input has none"
@@ -7890,7 +8041,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 265,
+          "line": 276,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-hot-end\")",
           "default": "4685.0",
           "docs": "4685 Ω: what the builds of the repository took from its `.cargo/config.toml` until it\nleft the value to each board (a slight correction of the nominal 4.7 kΩ, 2024)"
@@ -7938,7 +8089,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 373,
+          "line": 464,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-hot-end\")",
           "default": "4700.0",
           "docs": "The pull-up of TH0 on the board: R17, 4.7 kΩ to 3.3V (schematic of the BTT SKR Mini E3\nV3.0, as the V2.0; R14 and R15, 2.37 kΩ, in series to PA0, C16, 0.1 µF, to ground and a\nBAV99 clamp). Not the internal pull-up of the MCU: an analog input has none"
@@ -7963,7 +8114,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 387,
+          "line": 398,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-i2c\")",
           "default": "100000",
           "docs": ""
@@ -8003,7 +8154,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 479,
+          "line": 570,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-i2c\")",
           "default": "100000",
           "docs": ""
@@ -8036,7 +8187,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 92,
+          "line": 95,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-e-axis\")",
           "default": "false",
           "docs": "The extruder (Klipper's `dir_pin: PD3`)"
@@ -8077,7 +8228,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 80,
+          "line": 83,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-x-axis\")",
           "default": "true",
           "docs": "The X motor (motor A of Core-XY: X + Y) turns the other way round: DIR inverted (Klipper's\n`dir_pin: !PE2`)"
@@ -8118,7 +8269,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 84,
+          "line": 87,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-y-axis\")",
           "default": "true",
           "docs": "The Y motor (motor B of Core-XY: X - Y): DIR inverted (Klipper's `dir_pin: !PB9`)"
@@ -8159,7 +8310,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 88,
+          "line": 91,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-z-axis\")",
           "default": "true",
           "docs": "The Z motor: DIR inverted (Klipper's `dir_pin: !PB4`)"
@@ -8192,7 +8343,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 216,
+          "line": 219,
           "cfg": "feature = \"mks_robin_nano_v1_2\"",
           "default": "MKS",
           "docs": "Machine name reported to hosts and displays (M115 `MACHINE_TYPE`). Overridable at build\ntime with the `MACHINE_TYPE` environment variable (see `.cargo/config.toml`)"
@@ -8200,7 +8351,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 60,
+          "line": 71,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\")",
           "default": "MKS",
           "docs": "Machine name reported to hosts and displays (M115 `MACHINE_TYPE`). Overridable at build\ntime with the `MACHINE_TYPE` environment variable (see `.cargo/config.toml`)"
@@ -8248,7 +8399,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 61,
+          "line": 152,
           "cfg": "feature = \"skr_mini_e3_v3\"",
           "default": "SKR",
           "docs": "Machine name reported to hosts and displays (M115 `MACHINE_TYPE`). Overridable at build\ntime with the `MACHINE_TYPE` environment variable (see `.cargo/config.toml`)"
@@ -8273,7 +8424,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 238,
+          "line": 241,
           "cfg": "feature = \"mks_robin_nano_v1_2\"",
           "default": "16384",
           "docs": ""
@@ -8281,7 +8432,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 87,
+          "line": 98,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\")",
           "default": "16384",
           "docs": ""
@@ -8329,7 +8480,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 83,
+          "line": 174,
           "cfg": "feature = \"skr_mini_e3_v3\"",
           "default": "16384",
           "docs": ""
@@ -8355,7 +8506,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 235,
+          "line": 238,
           "cfg": "feature = \"mks_robin_nano_v1_2\"",
           "default": "1024",
           "docs": ""
@@ -8363,7 +8514,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 84,
+          "line": 95,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\")",
           "default": "1024",
           "docs": ""
@@ -8411,10 +8562,59 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 80,
+          "line": 171,
           "cfg": "feature = \"skr_mini_e3_v3\"",
           "default": "1024",
           "docs": ""
+        }
+      ]
+    },
+    {
+      "name": "MAX_STEP_RATE",
+      "kind": {
+        "kind": "scalar",
+        "ty": "u32"
+      },
+      "group": "motion_timing",
+      "label": "Max step rate",
+      "unit": "steps/s",
+      "advanced": true,
+      "help": "The most steps per second the board's stepping keeps up with, all the motors (and extruders) together: the planner slows down every move whose motors would step faster. A diagonal gets half of it on each axis. Above it the step engine falls behind: the motors stutter and the host goes unanswered until the move ends. 0: no cap, only the max speed per axis (M203), which the step clock bounds (a step per tick). Measured with the step engine: the MKS Robin Nano V3.1, 64000 (X alone at 160 mm/s at 400 steps/mm, 75 % of its CPU at most); the SKR Mini E3 V3, 28000 in edge mode (with-trinamic: X alone at 350 mm/s at 80 steps/mm) and 24000 pulsed (about 70 % of its CPU at most), measured before its step streams and kept until they are. The step ticker (no step engine) needs no cap.",
+      "min": 0.0,
+      "max": 1000000.0,
+      "config_default": null,
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 532,
+          "cfg": "feature = \"with-motion\"",
+          "default": "0",
+          "docs": "The most steps per second the board's stepping keeps up with, all the motors (and\nthe extruders) together (overridable at build time). The planner caps the speed of\nevery move so that the steps of its motors add up to this rate at most: a diagonal\ngets half of it on each axis, as two motors whose steps fall apart cost the stepping\nas much as one motor at twice the rate. Faster, the step engine falls behind its\ntrain: the train stops and starts again (the motors stutter) and its interrupt, at\nthe highest priority, leaves the rest of the firmware without CPU (the host goes\nunanswered) until the move ends. `0`: no cap, the per axis limits (`M203`) alone,\nwhich the tick of the step ticker bounds (a step per tick)"
+        },
+        {
+          "crate": "printhor-hwi_mks_robin_nano",
+          "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
+          "line": 421,
+          "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-motion\", feature = \"step-engine-dma\")",
+          "default": "64000",
+          "docs": "What the step engine keeps up with, all the motors together: X alone at 160 mm/s at 400\nsteps/mm. Measured on the bench (pulsed, 2026-12-09): the engine runs clean up to 80K\nsteps/s with the steps of two motors apart (86 % of the CPU), to 88K with one motor and to\n96K and more with two together (a diagonal at 45º); at 64K it takes 75 % at most, and the\nhost is answered within 3 ms"
+        },
+        {
+          "crate": "printhor-hwi_skr_mini_e3",
+          "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/step_engine.rs",
+          "line": 65,
+          "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"step-engine-dma\", feature = \"with-trinamic\")",
+          "default": "28000",
+          "docs": "What the engine keeps up with, all the motors together (`MAX_STEP_RATE`, steps/s; `0`: no cap),\nedge mode. The cap measured for the step engine before the streams (the P3Steel, 2026-12-09:\n80 % of its ceiling, 71 % of the CPU at it). The streams cost a fraction of it per step and\nnothing per tick, but are not measured yet: the cap stays until they are\n(`srk_timer_engine_opt.md`, Phase 4)"
+        },
+        {
+          "crate": "printhor-hwi_skr_mini_e3",
+          "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/step_engine.rs",
+          "line": 71,
+          "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"step-engine-dma\", not(feature = \"with-trinamic\"))",
+          "default": "24000",
+          "docs": "What the engine keeps up with, all the motors together (`MAX_STEP_RATE`, steps/s; `0`: no cap),\npulsed. The cap measured for the step engine before the streams (the P3Steel, 2026-12-09), kept\nuntil the streams are measured (`srk_timer_engine_opt.md`, Phase 4)"
         }
       ]
     },
@@ -8562,7 +8762,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 347,
+          "line": 350,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-motion\")",
           "default": "125",
           "docs": ""
@@ -8570,7 +8770,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 146,
+          "line": 157,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\")",
           "default": "500",
           "docs": ""
@@ -8578,7 +8778,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 210,
+          "line": 221,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": "500",
           "docs": ""
@@ -8642,7 +8842,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 169,
+          "line": 260,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\")",
           "default": "125",
           "docs": "125 Hz (8 ms windows, benchmark 2026-11-27, see SKR_perf.md). The step rate ramps\nlinearly inside each window, so the motor acceleration is a staircase that jumps\nat the window rate by ~j·T/2: at 50 Hz those steps fall in the frame resonances\nof an Ender-3 (25-100 Hz) and doubled their excitation on pen-test (s_plot). At\n100 Hz the linear rate could not follow the start of an S-curve (v ∝ t²): with\n1250 mm/s² and 40000 mm/s³ the first steps were off by up to 21% of a step\nperiod; at 125 Hz, by 0.75% at most. Faster sampling costs too much CPU here: a\nwindow takes ~0.6 ms (more with pressure advance and input shaping), and at\n250 Hz the ticker stalled on curves of short segments. The rest (minimum) speed\nis 2·f / steps per mm: 3.1 mm/s at 80 steps/mm"
@@ -8650,7 +8850,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 316,
+          "line": 407,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": "125",
           "docs": "125 Hz (8 ms windows, benchmark 2026-11-27, see SKR_perf.md). The step rate ramps\nlinearly inside each window, so the motor acceleration is a staircase that jumps\nat the window rate by ~j·T/2: at 50 Hz those steps fall in the frame resonances\nof an Ender-3 (25-100 Hz) and doubled their excitation on pen-test (s_plot). At\n100 Hz the linear rate could not follow the start of an S-curve (v ∝ t²): with\n1250 mm/s² and 40000 mm/s³ the first steps were off by up to 21% of a step\nperiod; at 125 Hz, by 0.75% at most. Faster sampling costs too much CPU here: a\nwindow takes ~0.6 ms (more with pressure advance and input shaping), and at\n250 Hz the ticker stalled on curves of short segments. The rest (minimum) speed\nis 2·f / steps per mm: 3.1 mm/s at 80 steps/mm"
@@ -8700,7 +8900,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/lib.rs",
-          "line": 98,
+          "line": 121,
           "cfg": "feature = \"with-e-axis\"",
           "default": "1",
           "docs": "The extruders of the machine (Incubation beyond one): an E motor each, and a hot-end each with\n`with-hot-end`, `T<n>` selecting the one that extrudes. A build-time parameter rather than a\nfeature: more than one sets `cfg(multi_extruder)` (see `build.rs`), so that their code is not\neven compiled with one, the default. At most the drivers and heaters of the board\n([HwiContract::MAX_EXTRUDERS]). Only with an E axis."
@@ -8816,7 +9016,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/processing/gcode_processor.rs",
-          "line": 3717,
+          "line": 4052,
           "cfg": "all(feature = \"with-ps-on\", not(test))",
           "default": "500",
           "docs": "Wait after turning the power supply on (M80, or at boot with `with-ps-on-default-on`) before\nconfiguring the drivers (Marlin's `PSU_POWERUP_DELAY`). Overridable at build time"
@@ -8841,7 +9041,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 47,
+          "line": 50,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-sd-card\")",
           "default": "2400000",
           "docs": "The SDIO clock once the card is initialized (the identification runs at 400 kHz): 72 MHz /\n(2 + divider). 2.4 MHz on 4 lines is ~1.2 MB/s, far beyond what a print job reads, and slow\nenough for the polled FIFO (see `io::sd_card`). Overridable at build time with the\n`SDIO_FREQUENCY` environment variable"
@@ -8867,7 +9067,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 609,
+          "line": 612,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-sd-card\")",
           "default": "4",
           "docs": ""
@@ -8875,7 +9075,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 495,
+          "line": 519,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-sd-card\")",
           "default": "4",
           "docs": ""
@@ -8915,7 +9115,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 569,
+          "line": 669,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-sd-card\")",
           "default": "4",
           "docs": ""
@@ -8941,7 +9141,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 607,
+          "line": 610,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-sd-card\")",
           "default": "4",
           "docs": ""
@@ -8949,7 +9149,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 493,
+          "line": 517,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-sd-card\")",
           "default": "4",
           "docs": ""
@@ -8989,7 +9189,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 567,
+          "line": 667,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-sd-card\")",
           "default": "4",
           "docs": ""
@@ -9015,7 +9215,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 360,
+          "line": 363,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-motion\")",
           "default": "10",
           "docs": ""
@@ -9023,7 +9223,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 155,
+          "line": 166,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\")",
           "default": "10",
           "docs": ""
@@ -9031,7 +9231,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 219,
+          "line": 230,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": "10",
           "docs": ""
@@ -9095,7 +9295,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 187,
+          "line": 278,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\")",
           "default": "40",
           "docs": ""
@@ -9103,7 +9303,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 335,
+          "line": 426,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": "40",
           "docs": ""
@@ -9128,7 +9328,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 510,
+          "line": 513,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-serial-port-1\")",
           "default": "115200",
           "docs": ""
@@ -9136,7 +9336,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 355,
+          "line": 366,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-serial-port-1\")",
           "default": "115200",
           "docs": ""
@@ -9184,7 +9384,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 447,
+          "line": 538,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-serial-port-1\")",
           "default": "115200",
           "docs": ""
@@ -9210,7 +9410,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 512,
+          "line": 515,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-serial-port-1\")",
           "default": "128",
           "docs": ""
@@ -9218,7 +9418,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 357,
+          "line": 368,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-serial-port-1\")",
           "default": "128",
           "docs": ""
@@ -9266,7 +9466,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 449,
+          "line": 540,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-serial-port-1\")",
           "default": "128",
           "docs": ""
@@ -9291,7 +9491,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 522,
+          "line": 525,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-serial-port-2\")",
           "default": "115200",
           "docs": ""
@@ -9299,7 +9499,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 367,
+          "line": 378,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-serial-port-2\")",
           "default": "115200",
           "docs": ""
@@ -9339,7 +9539,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 459,
+          "line": 550,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-serial-port-2\")",
           "default": "250000",
           "docs": ""
@@ -9365,7 +9565,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 524,
+          "line": 527,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-serial-port-2\")",
           "default": "128",
           "docs": ""
@@ -9373,7 +9573,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 369,
+          "line": 380,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-serial-port-2\")",
           "default": "128",
           "docs": ""
@@ -9413,7 +9613,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 461,
+          "line": 552,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-serial-port-2\")",
           "default": "128",
           "docs": ""
@@ -9438,7 +9638,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 54,
+          "line": 57,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-serial-usb\")",
           "default": "115200",
           "docs": "The baud rate of the USB port (`with-serial-usb`): the board has no native USB, its USB port is\na CH340 (USB to UART) on USART3. Overridable at build time with the `SERIAL_USB_BAUD_RATE`\nenvironment variable"
@@ -9464,7 +9664,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 344,
+          "line": 355,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-serial-usb\")",
           "default": "64",
           "docs": ""
@@ -9496,7 +9696,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 436,
+          "line": 527,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-serial-usb\")",
           "default": "64",
           "docs": ""
@@ -9522,7 +9722,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 59,
+          "line": 62,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-serial-usb\")",
           "default": "128",
           "docs": "The receive buffer of the USB port (`with-serial-usb`, the CH340 on USART3), filled by DMA.\nOverridable at build time with the `SERIAL_USB_RX_BUFFER_SIZE` environment variable"
@@ -9647,7 +9847,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 379,
+          "line": 390,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-spi\")",
           "default": "20000000",
           "docs": ""
@@ -9687,10 +9887,68 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 471,
+          "line": 562,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-spi\")",
           "default": "20000000",
           "docs": ""
+        }
+      ]
+    },
+    {
+      "name": "STEP_DIR_HOLD_NS",
+      "kind": {
+        "kind": "scalar",
+        "ty": "u32"
+      },
+      "group": "motion_timing",
+      "label": "DIR setup and hold (step engine)",
+      "unit": "ns",
+      "advanced": true,
+      "help": "Where the step engine writes the DIR pins with the steps (the MKS Robin Nano V3.1: BSRR), how long a DIR pin holds before and after a step edge. 1 µs covers the common drivers (TMC2209 20 ns, A4988 200 ns, DRV8825 650 ns).",
+      "min": 20.0,
+      "max": 10000.0,
+      "config_default": null,
+      "definitions": [
+        {
+          "crate": "printhor-hwi_mks_robin_nano",
+          "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/step_engine.rs",
+          "line": 59,
+          "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"step-engine-dma\")",
+          "default": "1000",
+          "docs": "The setup and hold times of a DIR pin around a step edge (`STEP_DIR_HOLD_NS`, nanoseconds):\n1 µs covers every common driver (TMC2209 20 ns, A4988 200 ns, DRV8825 650 ns)"
+        }
+      ]
+    },
+    {
+      "name": "STEP_ENGINE_RING_ENTRIES",
+      "kind": {
+        "kind": "scalar",
+        "ty": "usize"
+      },
+      "group": "motion_timing",
+      "label": "Step engine ring",
+      "unit": "entries",
+      "advanced": true,
+      "help": "The entries of the step engine's rings (a power of two). The SKR Mini E3: a ring of step times per motor (2 bytes each for X and Z, 4 for Y and E: 64 take 768 bytes), one per step (two in pulsed mode); they hold the steps of a motor at a step per tick between two interrupts of the engine: 32 at least, 64 pulsed (the default). The MKS Robin Nano V3.1: a single ring of 24-byte entries, one per tick with steps (two in pulsed mode), rendered from the queued moves every few entries; 256 hold 0.64 ms of pulses at 200 kHz (its default).",
+      "min": 16.0,
+      "max": 1024.0,
+      "config_default": null,
+      "definitions": [
+        {
+          "crate": "printhor-hwi_mks_robin_nano",
+          "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/step_engine.rs",
+          "line": 65,
+          "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"step-engine-dma\")",
+          "default": "256",
+          "docs": "The entries of the ring (`STEP_ENGINE_RING_ENTRIES`, a power of two): 24 bytes each. 256\nentries are 0.64 ms of a pulse on every tick at 200 kHz (two entries per step, pulsed); the\nengine's interrupt renders them (from the queued plans) every few entries"
+        },
+        {
+          "crate": "printhor-hwi_skr_mini_e3",
+          "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/step_engine.rs",
+          "line": 84,
+          "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"step-engine-dma\")",
+          "default": "64",
+          "docs": "The entries of each motor's ring (`STEP_ENGINE_RING_ENTRIES`, a power of two): two bytes each\nfor X and Z, four for Y and E (64: 768 bytes). The steps of a motor at its fastest (a step per\ntick) between two interrupts of the engine, with room to spare: 64 at least pulsed (two entries\nper step), 32 in edge mode"
         }
       ]
     },
@@ -9712,7 +9970,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 357,
+          "line": 360,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-motion\")",
           "default": "40000",
           "docs": ""
@@ -9720,7 +9978,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 152,
+          "line": 163,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\")",
           "default": "200000",
           "docs": ""
@@ -9728,7 +9986,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 216,
+          "line": 227,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": "200000",
           "docs": ""
@@ -9792,7 +10050,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 184,
+          "line": 275,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\")",
           "default": "50000",
           "docs": "One step (pin toggle, `dedge`) per tick at most: the max feed rate per motor is\nthis frequency / 80 steps/mm = 625 mm/s. A 600 mm/s diagonal move drives one\nCore-XY motor at ~850 mm/s (~68 kHz): raise it to 100 kHz for that, at the cost of\ndoubling the step ticker load (~47% of the CPU at 100 kHz on the 64 MHz M0+)"
@@ -9800,10 +10058,92 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 332,
+          "line": 423,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": "40000",
           "docs": "One step (pin toggle, `dedge`) per tick at most: 40 kHz / 80 steps/mm = 500 mm/s\nper motor (benchmark 2026-11-27, see SKR_perf.md). The CPU is the limit on this\n64 MHz M0+: the ticker costs ~5.4 µs per tick (~9 µs with `motion-metrics`), so\n40 kHz takes 22% of the CPU (35% with the metrics) against 27% (44%) at 50 kHz,\nand the time it frees goes to the planner and the step windows"
+        }
+      ]
+    },
+    {
+      "name": "STEP_PULSE_MODE",
+      "kind": {
+        "kind": "scalar",
+        "ty": "&str"
+      },
+      "group": "motion_timing",
+      "label": "Step pulse mode (step engine)",
+      "unit": null,
+      "advanced": true,
+      "help": "How the step engine (step-engine-dma) tells a driver to step: edge (one edge per step, rising or falling: the TMC2209 with dedge, which with-trinamic sets; the default with it) or pulsed (a pulse per step: every driver; the default without with-trinamic). Edge needs drivers that step on both edges: without them it makes half the steps.",
+      "min": null,
+      "max": null,
+      "config_default": null,
+      "definitions": [
+        {
+          "crate": "printhor-hwi_mks_robin_nano",
+          "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/step_engine.rs",
+          "line": 43,
+          "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"step-engine-dma\", feature = \"with-trinamic\")",
+          "default": "edge",
+          "docs": "The step mode (`STEP_PULSE_MODE`): `edge` (one edge per step: the TMC2209 with `dedge`, which\n`with-trinamic` sets) or `pulsed` (a pulse per step: every driver)"
+        },
+        {
+          "crate": "printhor-hwi_mks_robin_nano",
+          "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/step_engine.rs",
+          "line": 48,
+          "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"step-engine-dma\", not(feature = \"with-trinamic\"))",
+          "default": "pulsed",
+          "docs": "The step mode (`STEP_PULSE_MODE`): `pulsed` (a pulse per step), or `edge` (one edge per step,\nonly for drivers that step on both edges: `dedge`)"
+        },
+        {
+          "crate": "printhor-hwi_skr_mini_e3",
+          "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/step_engine.rs",
+          "line": 51,
+          "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"step-engine-dma\", feature = \"with-trinamic\")",
+          "default": "edge",
+          "docs": "The step mode (`STEP_PULSE_MODE`): `edge` (one edge per step: the TMC2209 with `dedge`, which\n`with-trinamic` sets) or `pulsed` (a pulse per step: every driver)"
+        },
+        {
+          "crate": "printhor-hwi_skr_mini_e3",
+          "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/step_engine.rs",
+          "line": 56,
+          "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"step-engine-dma\", not(feature = \"with-trinamic\"))",
+          "default": "pulsed",
+          "docs": "The step mode (`STEP_PULSE_MODE`): `pulsed` (a pulse per step), or `edge` (one edge per step,\nonly for drivers that step on both edges: `dedge`)"
+        }
+      ]
+    },
+    {
+      "name": "STEP_PULSE_WIDTH_NS",
+      "kind": {
+        "kind": "scalar",
+        "ty": "u32"
+      },
+      "group": "motion_timing",
+      "label": "Step pulse width (step engine)",
+      "unit": "ns",
+      "advanced": true,
+      "help": "The high time of a step pulse in pulsed mode (STEP_PULSE_MODE), with as much low time after it: a tick of the step clock must hold both. 2 µs covers the common drivers (A4988 1 µs, DRV8825 1.9 µs, TMC2209 100 ns).",
+      "min": 100.0,
+      "max": 10000.0,
+      "config_default": null,
+      "definitions": [
+        {
+          "crate": "printhor-hwi_mks_robin_nano",
+          "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/step_engine.rs",
+          "line": 54,
+          "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"step-engine-dma\")",
+          "default": "2000",
+          "docs": "The width of a step pulse, `pulsed` mode (`STEP_PULSE_WIDTH_NS`, nanoseconds): the high time,\nand as much low time after it at least. 2 µs covers every common driver (A4988 1 µs, DRV8825\n1.9 µs, TMC2209 100 ns)"
+        },
+        {
+          "crate": "printhor-hwi_skr_mini_e3",
+          "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/step_engine.rs",
+          "line": 77,
+          "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"step-engine-dma\")",
+          "default": "2000",
+          "docs": "The width of a step pulse, `pulsed` mode (`STEP_PULSE_WIDTH_NS`, nanoseconds): the high time,\nand as much low time after it at least. 2 µs covers every common driver (A4988 1 µs, DRV8825\n1.9 µs, TMC2209 100 ns)"
         }
       ]
     },
@@ -9975,7 +10315,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 392,
+          "line": 395,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-trinamic\")",
           "default": "1.0",
           "docs": "The standstill current, a fraction of the run current: none less, as Klipper without\na `hold_current` (Marlin's `HOLD_MULTIPLIER` is 0.5: cooler motors at rest)"
@@ -9991,7 +10331,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 598,
+          "line": 698,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-trinamic\")",
           "default": "0.5",
           "docs": "As Marlin's `HOLD_MULTIPLIER`"
@@ -10016,7 +10356,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 381,
+          "line": 384,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-trinamic\")",
           "default": "0.11",
           "docs": "The sense resistor of the TMC2208 / TMC2209 step sticks (0R11), as Klipper's\ndefault `sense_resistor`"
@@ -10032,7 +10372,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 588,
+          "line": 688,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-trinamic\")",
           "default": "0.11",
           "docs": "The on-board TMC2209 (0R11), as Marlin's `X_RSENSE`..."
@@ -10057,7 +10397,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 385,
+          "line": 388,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-trinamic\")",
           "default": {
             "e": "400",
@@ -10083,7 +10423,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 592,
+          "line": 692,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-trinamic\")",
           "default": {
             "e": "800",
@@ -10113,7 +10453,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 375,
+          "line": 378,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-trinamic\")",
           "default": "9600",
           "docs": ""
@@ -10121,7 +10461,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 236,
+          "line": 247,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\", feature = \"with-trinamic\")",
           "default": "9600",
           "docs": ""
@@ -10169,7 +10509,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 583,
+          "line": 683,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-trinamic\")",
           "default": "4096",
           "docs": ""
@@ -10211,7 +10551,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 193,
+          "line": 284,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", feature = \"with-motion-core-xy-kinematics\")",
           "default": "16",
           "docs": "Step plans (windows) queued ahead of the ticker: 16 windows are 128 ms at 125 Hz.\nThe look-ahead chaining of a curve of short segments holds the CPU for up to\n~115 ms on this MCU (`M800`), and the ticker stalls once the queue runs out"
@@ -10219,7 +10559,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 341,
+          "line": 432,
           "cfg": "all(feature = \"skr_mini_e3_v3\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": "16",
           "docs": "Step plans (windows) queued ahead of the ticker: 16 windows are 128 ms at 125 Hz.\nThe look-ahead chaining of a curve of short segments holds the CPU for up to\n~115 ms on this MCU (`M800`), and the ticker stalls once the queue runs out"
@@ -10244,7 +10584,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/controllers/motion_control/motion_config.rs",
-          "line": 881,
+          "line": 958,
           "cfg": "all(feature = \"with-motion\", feature = \"with-volumetric-extrusion\")",
           "default": "20",
           "docs": "The highest volumetric flow limit (world units³/s) that `M200 L` takes (Marlin's\n`VOLUMETRIC_EXTRUDER_LIMIT_MAX`, 20 as its default). A larger `L` is refused (`?L value out of\nrange`): high flow hot ends melt more (a Volcano ~30 mm³/s). Overridable at build time"
@@ -10269,7 +10609,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 228,
+          "line": 231,
           "cfg": "feature = \"mks_robin_nano_v1_2\"",
           "default": "10000000",
           "docs": ""
@@ -10277,7 +10617,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f4/mod.rs",
-          "line": 77,
+          "line": 88,
           "cfg": "all(not(feature = \"mks_robin_nano_v1_2\"), feature = \"mks_robin_nano_v3_1\")",
           "default": "10000000",
           "docs": ""
@@ -10325,7 +10665,7 @@
         {
           "crate": "printhor-hwi_skr_mini_e3",
           "file": "hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/mod.rs",
-          "line": 73,
+          "line": 164,
           "cfg": "feature = \"skr_mini_e3_v3\"",
           "default": "8000000",
           "docs": ""
@@ -10383,7 +10723,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 98,
+          "line": 101,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-endstops\", feature = \"with-x-axis\")",
           "default": "true",
           "docs": "The X and Y end-stops read low when triggered (Klipper's `!PA15`, `!PA12`): the line rests\nhigh, held up by the pull-up of the input"
@@ -10416,7 +10756,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 110,
+          "line": 113,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-x-axis\")",
           "default": "false",
           "docs": "X homes to the left (Klipper's `position_endstop: 0`)"
@@ -10449,7 +10789,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 101,
+          "line": 104,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-endstops\", feature = \"with-y-axis\")",
           "default": "true",
           "docs": ""
@@ -10482,7 +10822,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 115,
+          "line": 118,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-y-axis\")",
           "default": "true",
           "docs": "Y homes to the back: the end-stop at the maximum (Klipper's `position_endstop: 235`, its\n`position_max`)"
@@ -10540,7 +10880,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 105,
+          "line": 108,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-endstops\", feature = \"with-z-axis\")",
           "default": "false",
           "docs": "The Z- end-stop is the signal of the BLTouch: high when triggered (Klipper's `^PA11`)"
@@ -10680,8 +11020,18 @@
     },
     {
       "board": "skr_mini_e3_v3",
+      "resource": "DMA2_CH1",
+      "features": [
+        "step-engine-dma",
+        "with-motion"
+      ]
+    },
+    {
+      "board": "skr_mini_e3_v3",
       "resource": "DMA2_CH2",
       "features": [
+        "step-engine-dma",
+        "with-motion",
         "with-serial-port-1"
       ],
       "roles": [
@@ -10695,6 +11045,8 @@
       "board": "skr_mini_e3_v3",
       "resource": "DMA2_CH3",
       "features": [
+        "step-engine-dma",
+        "with-motion",
         "with-serial-port-1"
       ],
       "roles": [
@@ -10742,6 +11094,16 @@
     },
     {
       "board": "skr_mini_e3_v3",
+      "resource": "LPTIM2",
+      "features": [
+        "with-laser-or-spindle"
+      ],
+      "roles": [
+        "laser_pwm"
+      ]
+    },
+    {
+      "board": "skr_mini_e3_v3",
       "resource": "PA0",
       "features": [
         "with-hot-end"
@@ -10754,12 +11116,15 @@
       "board": "skr_mini_e3_v3",
       "resource": "PA1",
       "features": [
+        "step-engine-dma",
         "with-probe"
       ],
       "roles": [
-        "pwm_servo"
+        "pwm_servo",
+        "servo"
       ],
       "signals": [
+        "ch2",
         "ch2/pwm_out"
       ]
     },
@@ -10891,7 +11256,7 @@
         "laser_pwm"
       ],
       "signals": [
-        "ch1/pwm_out"
+        "pwm_out"
       ]
     },
     {
@@ -11306,26 +11671,29 @@
       "board": "skr_mini_e3_v3",
       "resource": "TIM1",
       "features": [
-        "with-laser-or-spindle"
-      ],
-      "roles": [
-        "laser_pwm"
+        "step-engine-dma",
+        "with-motion"
       ]
     },
     {
       "board": "skr_mini_e3_v3",
       "resource": "TIM15",
       "features": [
-        "with-coolant"
+        "step-engine-dma",
+        "with-coolant",
+        "with-probe"
       ],
       "roles": [
-        "coolant_pwm"
+        "coolant_pwm",
+        "servo"
       ]
     },
     {
       "board": "skr_mini_e3_v3",
       "resource": "TIM2",
       "features": [
+        "step-engine-dma",
+        "with-motion",
         "with-probe"
       ],
       "roles": [
@@ -12028,6 +12396,27 @@
     },
     {
       "board": "mks_robin_nano_v3_1",
+      "resource": "DMA2_CH0",
+      "features": [
+        "with-spi"
+      ],
+      "roles": [
+        "spi1"
+      ],
+      "signals": [
+        "rx_dma"
+      ]
+    },
+    {
+      "board": "mks_robin_nano_v3_1",
+      "resource": "DMA2_CH1",
+      "features": [
+        "step-engine-dma",
+        "with-motion"
+      ]
+    },
+    {
+      "board": "mks_robin_nano_v3_1",
       "resource": "DMA2_CH2",
       "features": [
         "with-spi"
@@ -12043,6 +12432,8 @@
       "board": "mks_robin_nano_v3_1",
       "resource": "DMA2_CH3",
       "features": [
+        "step-engine-dma",
+        "with-motion",
         "with-spi"
       ],
       "roles": [
@@ -12054,21 +12445,34 @@
     },
     {
       "board": "mks_robin_nano_v3_1",
+      "resource": "DMA2_CH4",
+      "features": [
+        "step-engine-dma",
+        "with-motion"
+      ]
+    },
+    {
+      "board": "mks_robin_nano_v3_1",
       "resource": "DMA2_CH5",
       "features": [
-        "with-serial-port-1"
+        "with-serial-port-1",
+        "with-spi"
       ],
       "roles": [
-        "serial_port_1"
+        "serial_port_1",
+        "spi1"
       ],
       "signals": [
-        "rx_dma"
+        "rx_dma",
+        "tx_dma"
       ]
     },
     {
       "board": "mks_robin_nano_v3_1",
       "resource": "DMA2_CH7",
       "features": [
+        "step-engine-dma",
+        "with-motion",
         "with-serial-port-1"
       ],
       "roles": [
@@ -12825,6 +13229,14 @@
       ],
       "roles": [
         "hot_bed_pwm"
+      ]
+    },
+    {
+      "board": "mks_robin_nano_v3_1",
+      "resource": "TIM8",
+      "features": [
+        "step-engine-dma",
+        "with-motion"
       ]
     },
     {

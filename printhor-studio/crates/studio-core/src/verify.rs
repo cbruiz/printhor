@@ -400,6 +400,119 @@ pub fn parse_probe_offset<S: AsRef<str>>(lines: &[S]) -> Option<[Option<f64>; 3]
     })
 }
 
+/// The laser/spindle of an FDM machine (`with-laser-or-spindle` with an extruder): the tool after
+/// the extruders (`T1` with one). Selected, the G-code positions are those of its tip, shifted by
+/// its offset (`M218`: from the probe, plus the probe offset `M851`; from the nozzle without a
+/// probe)
+pub fn laser_spindle_tool(extruders: usize) -> usize {
+    extruders
+}
+
+/// The query of the laser/spindle tool offset of the board: `M218` without words reports it
+pub const LASER_SPINDLE_OFFSET_QUERY: &str = "M218";
+
+/// How far the tip goes up (and back down) along the test fire of the laser (mm)
+pub const LASER_TEST_FIRE_RISE: f64 = 5.0;
+
+/// The test fire of the laser, the tip at the height `z` (G-code coordinate): constant mode (`M3`,
+/// also along `G1` jogs; a `G0` switches it off) at 1 % of its power (`S3` of 255: a dot to aim
+/// with, not to burn), and a `G1` [LASER_TEST_FIRE_RISE] mm up and back down to `z` with it on.
+/// `M3` fires while stopped too, but the dot shows up as well where the laser only fires along a
+/// motion, and its size changing with the height marks the focus. Up first (never towards the
+/// bed), and absolute: back at `z` exactly, also when the rise was clamped at the end of the travel.
+/// The `M5` of after waits for the motion queued before it: a quick stop (`M410`) turns it off at once
+pub fn laser_test_fire(z: f64) -> Vec<String> {
+    let n = crate::settings::gcode_number;
+    vec![
+        "G90".into(),
+        "M3 S3".into(),
+        format!("G1 Z{} F{}", n(z + LASER_TEST_FIRE_RISE), n(JOG_FEED_Z)),
+        format!("G1 Z{} F{}", n(z), n(JOG_FEED_Z)),
+    ]
+}
+
+/// The laser (or the spindle) off
+pub const LASER_OFF: &str = "M5";
+
+/// The test fire lasts this long at most (seconds): then off by itself
+pub const LASER_TEST_FIRE_S: u32 = 20;
+
+/// How high the nozzle marks the paper: over the bed, the mark right under its tip
+pub const MARK_Z: f64 = 1.0;
+
+/// The laser/spindle tool offset a board reports (X, Y, Z; `None`: not in the reply): the
+/// `echo:M218 T1 X20.00 Y-10.00 Z-2.00` of `M218` without words, or the same line of `M503`
+pub fn parse_laser_spindle_offset<S: AsRef<str>>(lines: &[S]) -> Option<[Option<f64>; 3]> {
+    lines.iter().rev().find_map(|l| {
+        let text = l.as_ref().trim();
+        let text = text.strip_prefix("echo:").unwrap_or(text).trim();
+        let rest = text.strip_prefix("M218")?;
+        let mut out = [None; 3];
+        for word in rest.split(';').next().unwrap_or_default().split_whitespace() {
+            let Some(i) = word.chars().next().and_then(|c| "XYZ".find(c.to_ascii_uppercase())) else { continue };
+            if let Ok(v) = word[1..].parse::<f64>() {
+                out[i] = Some(v);
+            }
+        }
+        out.iter().any(Option::is_some).then_some(out)
+    })
+}
+
+/// The nozzle over the point to mark (X, Y), [MARK_Z] above the bed: the nozzle selected (`T0`),
+/// up first, then over the point, then down
+pub fn nozzle_to_mark(mark: [f64; 2]) -> Vec<String> {
+    let n = crate::settings::gcode_number;
+    vec![
+        "T0".into(),
+        "G90".into(),
+        format!("G1 Z{} F{}", n(MARK_Z + 5.0), n(JOG_FEED_Z)),
+        format!("G1 X{} Y{} F{}", n(mark[0]), n(mark[1]), n(JOG_FEED * 5.0)),
+        format!("G1 Z{} F{}", n(MARK_Z), n(JOG_FEED_Z)),
+        "M400".into(),
+    ]
+}
+
+/// The laser/spindle (tool `tool`) over the mark (X, Y): 5 mm up first, with the nozzle, then the
+/// tool selected (its frame: the position does not change), then over the point. Its height stays:
+/// it is lowered by hand to the focus (or to touch the paper)
+pub fn laser_spindle_to_mark(tool: usize, mark: [f64; 2]) -> Vec<String> {
+    let n = crate::settings::gcode_number;
+    let mut commands = jog('Z', 5.0, JOG_FEED_Z);
+    commands.extend([
+        format!("T{tool}"),
+        "G90".into(),
+        format!("G1 X{} Y{} F{}", n(mark[0]), n(mark[1]), n(JOG_FEED * 5.0)),
+        "M400".into(),
+    ]);
+    commands
+}
+
+/// The laser/spindle tool offset once its tip was brought over the mark left by the nozzle:
+/// `reached` is the position read then (`M114`, in the frame of the laser/spindle, shifted by its
+/// offset `current` and, with a probe, by the probe offset P too) and `mark` where the nozzle
+/// marked (X, Y, and Z the surface of the paper). The nozzle is at `reached - P - current`, the tip
+/// at `mark`: the offset is `mark - reached + current`, P out of it (the offset is from the
+/// probe, P stays). `with_z`: Z too (the focus of the laser, the bit touching the paper), else kept
+pub fn laser_spindle_offset_from_mark(current: [f64; 3], reached: [f64; 3], mark: [f64; 3], with_z: bool) -> [f64; 3] {
+    let mut out = current;
+    for i in 0..if with_z { 3 } else { 2 } {
+        out[i] = mark[i] - reached[i] + current[i];
+    }
+    out
+}
+
+/// The check of the offset: away from the mark and back, with the tool still selected (its tip
+/// must end over the mark)
+pub fn away_and_back(mark: [f64; 2], away: f64) -> Vec<String> {
+    let n = crate::settings::gcode_number;
+    vec![
+        "G90".into(),
+        format!("G1 X{} Y{} F{}", n(mark[0] + away), n(mark[1] + away), n(JOG_FEED * 5.0)),
+        format!("G1 X{} Y{} F{}", n(mark[0]), n(mark[1]), n(JOG_FEED * 5.0)),
+        "M400".into(),
+    ]
+}
+
 /// A probing (`G30`, each point of `G29`): where the probe touched the bed (X, Y) and the height
 /// of the bed there above the bed plane of the homing (Z), from `Bed X: 110.00 Y: 110.00 Z: 0.12`
 pub fn parse_probe<S: AsRef<str>>(lines: &[S]) -> Option<[f64; 3]> {
@@ -1120,6 +1233,26 @@ pub fn parse_mesh<S: AsRef<str>>(lines: &[S]) -> MeshReport {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_laser_spindle_offset_from_the_mark() {
+        // Over the mark, the tip reads X113 Y109 Z0.5 in its frame (the mark is X110 Y110 Z0): its
+        // offset was 3 mm too large in X, 1 mm too small in Y, 0.5 mm too large in Z
+        let current = [20.0, -10.0, -2.0];
+        let reached = [113.0, 109.0, 0.5];
+        let mark = [110.0, 110.0, 0.0];
+        assert_eq!(laser_spindle_offset_from_mark(current, reached, mark, true), [17.0, -9.0, -2.5]);
+        assert_eq!(laser_spindle_offset_from_mark(current, reached, mark, false), [17.0, -9.0, -2.0]);
+        // Already right: unchanged
+        assert_eq!(laser_spindle_offset_from_mark(current, [110.0, 110.0, 0.0], mark, true), current);
+        assert_eq!(laser_spindle_tool(1), 1);
+        let to = laser_spindle_to_mark(1, [110.0, 110.0]);
+        assert_eq!(to[..4], ["G91".to_string(), "G1 Z5 F300".into(), "G90".into(), "T1".into()]);
+        assert_eq!(nozzle_to_mark([110.0, 110.0])[0], "T0");
+        // The test fire: on, then the tip up and back down to where it was (absolute)
+        assert_eq!(laser_test_fire(2.5), ["G90", "M3 S3", "G1 Z7.5 F300", "G1 Z2.5 F300"]);
+        assert_eq!(laser_test_fire(-1.14)[2..], ["G1 Z3.86 F300", "G1 Z-1.14 F300"]);
+    }
+
+    #[test]
     fn the_mesh_report_is_read() {
         let report = super::parse_mesh(&[
             "echo:Bed Leveling ON",
@@ -1257,6 +1390,9 @@ mod tests {
         // Marlin: a comment after the words; a Z only
         assert_eq!(parse_probe_offset(&["echo:  M851 X-30.00 Y-10.00 Z-1.86 ; (mm)"]), Some([Some(-30.0), Some(-10.0), Some(-1.86)]));
         assert_eq!(parse_probe_offset(&["M851 Z-2.1"]), Some([None, None, Some(-2.1)]));
+        assert_eq!(parse_laser_spindle_offset(&["echo:M218 T1 X20.00 Y-10.00 Z-2.00", "ok"]), Some([Some(20.0), Some(-10.0), Some(-2.0)]));
+        assert_eq!(parse_laser_spindle_offset(&["echo:; Laser/spindle tool offset (mm):", "echo:  M218 T1 X0 Y0 Z0"]), Some([Some(0.0), Some(0.0), Some(0.0)]));
+        assert_eq!(parse_laser_spindle_offset(&["ok"]), None);
         assert_eq!(parse_probe_offset(&["error; M851 (NotImplemented)", "ok"]), None);
         assert_eq!(parse_probe(&["Bed X: 170.00 Y: 30.00 Z: -0.30", "ok"]), Some([170.0, 30.0, -0.3]));
         assert_eq!(parse_probe(&["echo: G30: probing aborted", "ok"]), None);

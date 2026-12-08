@@ -659,6 +659,82 @@ impl Parse for RealArgs {
     }
 }
 
+/// The bits of a decimal literal (`[-]digits[.digits][e[±]digits]`) as a Q31.32 fixed point value
+/// (the `fixed-point-i64-impl` backend): value·2^32, rounded to the nearest (ties away from zero).
+/// An error out of its range (±2^31)
+#[cfg_attr(not(any(feature = "fixed-point-i64-impl", test)), allow(dead_code))]
+fn q32_bits(literal: &str) -> Result<i64, String> {
+    let malformed = || format!("malformed real literal `{literal}`");
+    let (negative, text) = match literal.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, literal),
+    };
+    let (mantissa, exponent) = match text.find(['e', 'E']) {
+        Some(at) => (&text[..at], text[at + 1..].parse::<i32>().map_err(|_| malformed())?),
+        None => (text, 0),
+    };
+    let (int_digits, frac_digits) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if int_digits.is_empty() && frac_digits.is_empty() {
+        return Err(malformed());
+    }
+    // digits·10^exp10. Beyond 27 significant digits (2^96 > 10^28.9: digits·2^32 fits a u128) the
+    // others are rounded off: far below the resolution
+    let mut digits: u128 = 0;
+    let mut exp10 = exponent;
+    let mut significant = 0;
+    let mut rest_rounds_up = false;
+    let mut dropped = false;
+    for (k, c) in int_digits.chars().chain(frac_digits.chars()).enumerate() {
+        let d = c.to_digit(10).ok_or_else(malformed)? as u128;
+        let is_frac = k >= int_digits.len();
+        if significant < 27 {
+            digits = digits * 10 + d;
+            if digits != 0 {
+                significant += 1;
+            }
+            if is_frac {
+                exp10 -= 1;
+            }
+        } else {
+            if !dropped {
+                rest_rounds_up = d >= 5;
+                dropped = true;
+            }
+            if !is_frac {
+                exp10 += 1;
+            }
+        }
+    }
+    if rest_rounds_up {
+        digits += 1;
+    }
+    let out_of_range = || format!("real literal `{literal}` out of the Q31.32 range (±2^31)");
+    let magnitude: u128 = if exp10 >= 0 {
+        let scale = 10u128.checked_pow(exp10 as u32).ok_or_else(out_of_range)?;
+        digits
+            .checked_mul(scale)
+            .and_then(|v| v.checked_mul(1 << 32))
+            .ok_or_else(out_of_range)?
+    } else if -exp10 > 38 {
+        // Below 10^27 / 10^39: zero
+        0
+    } else {
+        let scale = 10u128.pow((-exp10) as u32);
+        ((digits << 32) + scale / 2) / scale
+    };
+    let limit = match negative {
+        true => 1u128 << 63,
+        false => (1u128 << 63) - 1,
+    };
+    if magnitude > limit {
+        return Err(out_of_range());
+    }
+    Ok(match negative {
+        true => (magnitude as i128).wrapping_neg() as i64,
+        false => magnitude as i64,
+    })
+}
+
 fn real_from_literal(number: &syn::LitFloat) -> proc_macro2::TokenStream {
     cfg_if::cfg_if! {
         if #[cfg(feature="fixed-point-128-impl")] {
@@ -669,6 +745,19 @@ fn real_from_literal(number: &syn::LitFloat) -> proc_macro2::TokenStream {
         else if #[cfg(feature="float-point-f64-impl")] {
             quote! {
                 hwa::math::Real::from_f64(#number)
+            }
+        }
+        else if #[cfg(feature="fixed-point-i64-impl")] {
+            // The bits of the Q31.32 value, computed here: exact (rounded to the nearest unit) and
+            // const, without parsing at run time
+            match q32_bits(number.base10_digits()) {
+                Ok(bits) => {
+                    let bits = proc_macro2::Literal::i64_suffixed(bits);
+                    quote! {
+                        hwa::math::Real::from_bits(#bits)
+                    }
+                }
+                Err(message) => syn::Error::new(number.span(), message).to_compile_error(),
             }
         }
         else {
@@ -742,6 +831,26 @@ pub fn make_real(input: TokenStream) -> TokenStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn q32_literals_are_rounded_to_the_nearest_unit() {
+        assert_eq!(q32_bits("0.0"), Ok(0));
+        assert_eq!(q32_bits("-0.0"), Ok(0));
+        assert_eq!(q32_bits("1.0"), Ok(1 << 32));
+        assert_eq!(q32_bits("-2.5"), Ok(-(5 << 31)));
+        // 0.1·2^32 = 429496729.6
+        assert_eq!(q32_bits("0.1"), Ok(429_496_730));
+        assert_eq!(q32_bits("-0.1"), Ok(-429_496_730));
+        assert_eq!(q32_bits("3.14159265358979323846264338327950288"), Ok(13_493_037_705));
+        assert_eq!(q32_bits("1e-3"), Ok(4_294_967));
+        assert_eq!(q32_bits("2.5E2"), Ok(250 << 32));
+        assert_eq!(q32_bits("1e-40"), Ok(0));
+        assert_eq!(q32_bits("1000000.0"), Ok(1_000_000 << 32));
+        assert_eq!(q32_bits("-2147483648.0"), Ok(i64::MIN));
+        assert!(q32_bits("2147483648.0").is_err());
+        assert!(q32_bits("1e10").is_err());
+        assert!(q32_bits("1.x").is_err());
+    }
 
     #[test]
     fn axis_variable_names() {

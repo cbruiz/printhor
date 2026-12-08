@@ -594,7 +594,7 @@ fn direct_kinematics(
 // The f64 backend computes sin/cos/atan2 with micromath (f32 approximations, ~1e-3 rad):
 // FK/IK round trips then deviate up to ~0.7 mm, beyond these tests' tolerances. With `std`
 // (host tests) the f32 backend uses the exact std functions instead, so they run in f32 only.
-#[cfg(all(test, not(feature = "float-point-f64-impl")))]
+#[cfg(all(test, not(real_backend = "f64")))]
 mod tests {
     use crate as hwa;
     use crate::kinematics::anthropomorphic_3dof::{

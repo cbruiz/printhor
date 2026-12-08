@@ -1811,6 +1811,14 @@ input.value.invalid {
   flex-wrap: wrap;
   gap: 6px;
 }
+/* The jog buttons: a row per axis, the steps in columns (X −10 over Y −10) */
+.row-actions.jog-row {
+  margin: 6px 0;
+}
+.jog-row .btn-small {
+  min-width: 5.5em;
+  font-variant-numeric: tabular-nums;
+}
 .steps {
   margin: 0 0 12px;
   padding-left: 20px;
@@ -1906,6 +1914,48 @@ input.value.invalid {
 }
 .meter-indicator.over strong {
   color: var(--error);
+}
+/* The flash split: the code (.text, the fill) and the data after it (.rodata, .data: hatched) */
+.meter-fill.split {
+  border-radius: 999px 0 0 999px;
+}
+.meter-fill-data {
+  position: absolute;
+  top: 0;
+  height: 100%;
+  border-radius: 0 999px 999px 0;
+  background: repeating-linear-gradient(135deg, rgba(255, 255, 255, 0.35) 0 2px, transparent 2px 5px), #8a7dff;
+}
+.meter-indicator.estimated .meter-fill-data {
+  opacity: 0.45;
+}
+.meter.warn .meter-fill-data,
+.meter-indicator.warn .meter-fill-data {
+  background: repeating-linear-gradient(135deg, rgba(255, 255, 255, 0.35) 0 2px, transparent 2px 5px), #b9770e;
+}
+.meter.over .meter-fill-data,
+.meter-indicator.over .meter-fill-data {
+  background: repeating-linear-gradient(135deg, rgba(255, 255, 255, 0.35) 0 2px, transparent 2px 5px), var(--error);
+}
+.meter-split {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  margin-top: 3px;
+}
+.meter-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 8px;
+  border-radius: 2px;
+}
+.meter-swatch-text {
+  background: linear-gradient(90deg, #3d8bff, #5aa9ff);
+}
+.meter-swatch-data {
+  margin-left: 4px;
+  background: repeating-linear-gradient(135deg, rgba(255, 255, 255, 0.35) 0 2px, transparent 2px 5px), #8a7dff;
 }
 .meter-pending {
   margin-top: 4px;
@@ -3392,6 +3442,42 @@ button.info-btn::before {
 }
 .tests-label {
   fill: var(--text);
+}
+/* The laser focus test: the bed with where the cuts go, and the cuts close up */
+.tests-laser-previews {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 12px;
+  margin: 10px 0;
+}
+.tests-laser-previews .tests-preview {
+  margin: 0;
+}
+.tests-preview-bed {
+  max-width: 200px;
+}
+.tests-preview-cuts {
+  max-width: 320px;
+}
+.tests-reach {
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 0.6;
+  stroke-dasharray: 3 2;
+}
+.tests-cut {
+  stroke: var(--text);
+  stroke-width: 0.5;
+  stroke-linecap: round;
+}
+.tests-cut.tests-first {
+  stroke: var(--accent);
+}
+.tests-mark {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 0.5;
 }
 .tests-progress {
   width: 100%;

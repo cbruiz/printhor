@@ -2,7 +2,7 @@
 
 This document explains how printhor turns a G-code coordinate into a point of the machine: why
 `G0 X0 Y0 Z0` takes the tool to one precise place, how that place is tied to the end-stops, and how
-the build-time parameters and the runtime G-codes (`G28`, `G92`, `M206`, `M851`, `M211`) move it.
+the build-time parameters and the runtime G-codes (`G28`, `G92`, `M206`, `M851`, `M218`, `M211`) move it.
 
 In one sentence: **the end-stops are the only physical reference; the offset to origin (the homing
 point) tells the firmware which G-code coordinate the tool has when it sits at the end-stops;
@@ -87,9 +87,10 @@ A target goes through these frames on its way to the motors:
 
 * **Logical coordinates**: the ones in your G-code and the ones `M114` reports. In the code they are
   the `world_pos` of a `Position`.
-* **Native (machine) coordinates**: the logical ones minus the home offset of `M206`
-  (`MotionConfig::native_from_logical`). They are the frame where the end-stops have fixed,
-  configured coordinates. Without `M206` both frames are the same.
+* **Native (machine) coordinates**: the logical ones minus the home offset of `M206` and the offset
+  of the active tool (`MotionConfig::native_from_logical`). They are the frame where the end-stops
+  have fixed, configured coordinates. Without `M206` (and with the nozzle selected) both frames are
+  the same.
 * **Space coordinates**: the position of each actuator, after the kinematics
   (`HwiContract::project_to_space`). Cartesian: the same numbers as the world ones. Core-XY: motor
   A = X + Y and motor B = X − Y. Robots: joint angles.
@@ -113,7 +114,8 @@ All of them are per axis (`<NAME>_X`, `<NAME>_Y`, `<NAME>_Z` at build time, see 
 | `X_HOME_TO_MAX`, `Y_HOME_TO_MAX` | The end-stop of X/Y is at the **maximum** of the travel (Marlin's `X_HOME_DIR 1`, e.g. a Voron): the tool is at the right end (X) or over the back edge of the bed (Y) when it triggers. Not for a bed slinger whose bed homes to the back: that is the Y minimum (section 1). Z always homes downwards | – |
 | `INVERT_X_DIR`, `INVERT_Y_DIR`, `INVERT_Z_DIR` | The motor turns the other way round (Marlin's `INVERT_X_DIR`...). Right when `X+` moves the head right, `Y+` the nozzle towards the back of the bed, `Z+` the nozzle away from the bed (section 1) | – |
 | `DEFAULT_HOME_OFFSET_FU` (**O**), *home offset* | Where the **logical origin** of the machine is (X0 Y0 Z0 of the G-code, the origin of every Frame Units value), from the world origin (Marlin's `M206`). Applied at boot and by `M502`. Default 0 on every board (`DEFAULT_HOME_OFFSET_FU_<AXIS>`) | `M206`, saved with `M500` |
-| `DEFAULT_PROBE_OFFSET_FU` (**P**) | Where the probe is relative to the tool tip (Marlin's `NOZZLE_TO_PROBE_OFFSET`; a negative Z means the probe triggers below the nozzle) | `M851` |
+| `DEFAULT_PROBE_OFFSET_FU` (**P**) | Where the probe is relative to the nozzle tip (Marlin's `NOZZLE_TO_PROBE_OFFSET`; a negative Z means the probe triggers below the nozzle) | `M851` |
+| `DEFAULT_LASER_SPINDLE_OFFSET_FU` (**L**), *laser/spindle tool offset* | On an FDM machine with a laser or a spindle (`with-laser-or-spindle` with an extruder): where the tip of that tool (the focus of the laser, the end of the bit) is relative to the probe, where it triggers (relative to the nozzle tip without a probe). Applied while that tool is selected (section 4b) | `M218 T<n>`, saved with `M500` |
 | `DEFAULT_Z_PROBE_POINT_FU` | The X, Y of the bed where the probe homes Z (Marlin's `Z_SAFE_HOMING_X/Y_POINT`), in G-code coordinates. Default: the center of the travel (section 5) | – |
 | `HOMING_Z_RAISE_MM` | Z raise before homing X and Y (default 10) | – |
 | `Z_AFTER_HOMING_MM` | Height above the bed plane where `G28` leaves the tool (default 10) | – |
@@ -199,6 +201,34 @@ the point (`G30 X… Y…`).
 The tool goes to the probe point **minus** the probe offset, so that the probe (not the nozzle) is
 over it. The Z of the bed plane is `H.z` by definition: with `H.z = 0`, a nozzle touching a flat
 bed is at `Z0`. With a probe, the nozzle is `−P.z` above the bed when the probe triggers.
+
+### 4b. The laser/spindle tool of an FDM machine
+
+An FDM build with a laser or a spindle (`with-laser-or-spindle` and an extruder) has one more tool
+after the extruders: `T1` with one extruder (`T<number of extruders>`). Selected, the G-code
+positions are those of **its** tip: logical = native + O + P + L, where L is its offset from the
+probe (`M218`) and P the offset of the probe from the nozzle tip (`M851`). Without a probe
+(`with-probe` off) L is from the nozzle tip: logical = native + O + L. `G0 X0 Y0 Z0` takes the
+nozzle to the origin with `T0` and the laser/spindle to the same point with `T1`.
+
+L is from the probe because the laser or the spindle and the probe are fixed to the carriage, and
+the nozzle tip is not: a new nozzle (or one screwed in a bit further) changes the probe Z offset,
+measured again with the paper (`M851 Z`), and the laser/spindle follows it with L unchanged: the
+focus of the laser stays at the same height over the bed the probe measures, whatever the nozzle.
+
+* The tool change does not move the machine: the logical position shifts by the difference of the
+  offsets (`M114` reports the new tip), the next move takes the tip where the G-code says. Raise Z
+  before changing tools when the tips are at different heights.
+* Back to a nozzle (`T0`), the laser or the spindle is switched off first (`M5`, queued).
+* `M218 T1 X Y Z` sets L (the active frame follows at once when the tool is selected), `M218` alone
+  reports it, `M500` stores it (`M503` lists it), `M502` restores `DEFAULT_LASER_SPINDLE_OFFSET_FU`.
+* The probe offset (`M851`) is relative to the nozzle: `G29` and `G30` probe in its frame (the tool
+  frame is restored after them). A new `M851` with the laser/spindle selected moves its tip too
+  (the frame follows at once, as with `M218`).
+* printhor-studio measures L in *Verify and adjust* → *Laser/spindle tool*: the nozzle marks a
+  sheet of paper, the tip of the tool is brought over the mark (the laser aiming with a test fire
+  at 1 % of its power, `M3 S3`) and L follows from where it is. Measure it once the probe offset
+  is right (*Positioning* and the paper test of *Leveling*): L is from the probe.
 
 ## 5. The center of the travel
 
@@ -325,6 +355,7 @@ size and the home offset.
 | What does `G92` change? | The current logical position only, without moving; not the end-stops or the soft limits |
 | What does `M206` change? | The whole logical frame (position and travel) by O, kept across homings |
 | What does `M851` change? | Where the probe is relative to the tool: the X, Y parking of `G28` and the Z of the bed plane |
+| What does `M218` change? | Where the tip of the laser/spindle is relative to the probe (to the nozzle without a probe): the logical frame while that tool (`T1` with one extruder) is selected |
 | What does `M92` change? | Steps per unit: how many steps a world unit is, not where anything is |
 
 ## 10. Where it is in the code
@@ -334,7 +365,7 @@ size and the home offset.
 | Parameters and their documentation | `printhor-hwa-common/src/contract.rs` (`HwiContract`) |
 | Logical / native frames, travel, end-stops, post-homing position | `printhor/src/bin/hwa/controllers/motion_control/motion_config.rs` |
 | Absolute/relative targets, soft end-stops, homing plans, `G92` | `printhor/src/bin/hwa/controllers/motion_control/motion_planner.rs` |
-| `M206`, `M211`, `M114` | `printhor/src/bin/processing/gcode_processor.rs` |
+| `M206`, `M211`, `M114`, `M218` and the tool change (`T`) | `printhor/src/bin/processing/gcode_processor.rs` |
 | World ↔ space projection | `printhor-hwa-common/src/kinematics/` and each board's `project_to_space` |
 | Step counting from an anchor | `printhor/src/bin/motion/motor_position.rs` |
 | printhor-studio geometry (home offset, world size, offset to origin, world center, margin after the area) | `printhor-studio/crates/studio-core/src/geometry.rs` |

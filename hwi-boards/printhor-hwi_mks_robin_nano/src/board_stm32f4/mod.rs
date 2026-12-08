@@ -14,6 +14,17 @@ pub(crate) mod io;
 compile_error!("MKS Robin Nano V3.1: `with-motion-core` needs a dual-core MCU and the STM32F407 has a single core (only the SKR Pico implements it)");
 pub(crate) mod types;
 pub(crate) mod comm;
+#[cfg(feature = "step-engine-dma")]
+mod step_engine;
+
+/// The interrupt priorities of the motion (`step-engine-dma`)
+#[cfg(feature = "step-engine-dma")]
+mod irq_priority {
+    use embassy_stm32::interrupt::Priority;
+    /// The step engine's interrupt (TIM8_CC), level 0 with the step ticker (SysTick), which only
+    /// runs while the engine is stopped
+    pub const STEP_ENGINE: Priority = Priority::P0;
+}
 
 #[global_allocator]
 static HEAP: embedded_alloc::LlffHeap = embedded_alloc::LlffHeap::empty();
@@ -396,6 +407,19 @@ impl HwiContract for Contract {
         }
     }
 
+    /// TIM8 and the DMA streams writing the ports (see [step_engine])
+    #[cfg(feature = "step-engine-dma")]
+    type StepEngine = step_engine::MksStepEngine;
+
+    /// What the step engine keeps up with, all the motors together: X alone at 160 mm/s at 400
+    /// steps/mm. Measured on the bench (pulsed, 2026-12-09): the engine runs clean up to 80K
+    /// steps/s with the steps of two motors apart (86 % of the CPU), to 88K with one motor and to
+    /// 96K and more with two together (a diagonal at 45º); at 64K it takes 75 % at most, and the
+    /// host is answered within 3 ms
+    #[cfg(all(feature = "with-motion", feature = "step-engine-dma"))]
+    #[const_env::env_item("MAX_STEP_RATE")]
+    const MAX_STEP_RATE: u32 = 64000;
+
     cfg_if::cfg_if! {
         if #[cfg(all(feature = "with-motion", feature = "with-motion-broadcast"))] {
             type MotionBroadcastChannelMutexType = types::MotionBroadcastChannelMutexType;
@@ -761,7 +785,7 @@ impl HwiContract for Contract {
         }
 
         cfg_if::cfg_if! {
-            if #[cfg(feature = "with-spi")] {
+            if #[cfg(all(feature = "with-spi", not(feature = "step-engine-dma")))] {
                 embassy_stm32::bind_interrupts!(struct Spi1IRQs {
                     DMA2_STREAM3 => embassy_stm32::dma::InterruptHandler<embassy_stm32::peripherals::DMA2_CH3>;
                     DMA2_STREAM2 => embassy_stm32::dma::InterruptHandler<embassy_stm32::peripherals::DMA2_CH2>;
@@ -774,6 +798,25 @@ impl HwiContract for Contract {
                         types::Spi1MutexStrategyType,
                         device::Spi1::new(
                             p.SPI1, p.PA5, p.PA7, p.PA6, p.DMA2_CH3, p.DMA2_CH2, Spi1IRQs, cfg,
+                        )
+                    )
+                };
+            }
+            else if #[cfg(feature = "with-spi")] {
+                // The step engine takes DMA2 streams 3 and 2 (TIM8_CH2 and the GPIOE port): SPI1
+                // on its other streams, 5 (TX) and 0 (RX)
+                embassy_stm32::bind_interrupts!(struct Spi1IRQs {
+                    DMA2_STREAM5 => embassy_stm32::dma::InterruptHandler<embassy_stm32::peripherals::DMA2_CH5>;
+                    DMA2_STREAM0 => embassy_stm32::dma::InterruptHandler<embassy_stm32::peripherals::DMA2_CH0>;
+                });
+                let spi1 = {
+                    let mut cfg = embassy_stm32::spi::Config::default();
+                    cfg.frequency = embassy_stm32::time::Hertz(Self::SPI_FREQUENCY);
+                    hwa::make_static_async_controller!(
+                        "SPI1Controller",
+                        types::Spi1MutexStrategyType,
+                        device::Spi1::new(
+                            p.SPI1, p.PA5, p.PA7, p.PA6, p.DMA2_CH5, p.DMA2_CH0, Spi1IRQs, cfg,
                         )
                     )
                 };
@@ -889,6 +932,8 @@ impl HwiContract for Contract {
                     #[cfg(all(feature = "with-e-axis", multi_extruder))]
                     active_extruder: 0,
                 };
+                #[cfg(feature = "step-engine-dma")]
+                step_engine::init(p.TIM8, p.DMA2_CH1, p.DMA2_CH3, p.DMA2_CH4, p.DMA2_CH7);
             }
         }
 
@@ -1253,19 +1298,31 @@ impl HwiContract for Contract {
                     syst.disable_counter();
                     syst.disable_interrupt();
                 }
+                // A tick pended meanwhile would still fire once
+                #[cfg(feature = "step-engine-dma")]
+                cortex_m::peripheral::SCB::clear_pendst();
+                #[cfg(not(feature = "step-engine-dma"))]
                 hwa::info!("Ticker Paused");
             }
 
             fn resume_ticker() {
-                hwa::debug!("Ticker Resumed");
                 unsafe {
                     let p = cortex_m::Peripherals::steal();
                     let mut syst = p.SYST;
+                    #[cfg(feature = "step-engine-dma")]
+                    syst.clear_current();
                     syst.enable_counter();
                     syst.enable_interrupt();
                 }
+                #[cfg(not(feature = "step-engine-dma"))]
                 hwa::info!("Ticker Resumed");
             }
+
+            /// With the step engine, the ticker only runs the watched plans (homing, probing) and
+            /// stops when it has nothing to step: also from the step interrupt and from critical
+            /// sections (pause and resume do not log then)
+            #[cfg(feature = "step-engine-dma")]
+            const TICKER_STOPS_WHEN_IDLE: bool = true;
         }
     }
 

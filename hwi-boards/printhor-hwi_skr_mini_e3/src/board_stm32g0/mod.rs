@@ -9,6 +9,8 @@ mod device;
 mod types;
 
 pub(crate) mod io;
+#[cfg(feature = "step-engine-dma")]
+mod step_engine;
 
 // The motion on its own core needs a second core: the STM32G0B1 has one
 #[cfg(feature = "with-motion-core")]
@@ -45,6 +47,95 @@ const HOST_CHANNEL: &str = "serial-port-1";
 #[cfg(not(any(feature = "with-serial-usb", feature = "with-serial-port-1")))]
 #[const_env::env_item("HOST_CHANNEL")]
 const HOST_CHANNEL: &str = "internal";
+
+/// Interrupt priorities. The NVIC of the G0B1 (Cortex-M0+) implements 2 priority bits: 4 levels.
+/// embassy-stm32 0.6 builds its `Priority` for 4 bits on every chip, and the NVIC keeps only the
+/// top 2 bits of its value: `P0`..`P3` are all level 0, `P4`..`P7` level 1, `P8`..`P11` level 2 and
+/// `P12`..`P15` level 3. Only those 4 values are used here.
+///
+/// The step ticker (SysTick) is alone at level 0: no interrupt can delay a step, and it preempts
+/// every other one (only the critical sections hold it off). Measured with `M800`'s tick entry
+/// delay (`isr_plan.md`, Phase 0)
+mod irq_priority {
+    use embassy_stm32::interrupt::Priority;
+    /// The step ticker (SysTick), level 0. A raw byte: the `cortex-m` SCB API
+    #[cfg(feature = "with-motion")]
+    pub const STEP_TICKER: u8 = 0x00;
+    /// Z's step stream (`step-engine-dma`: its compare interrupt, TIM1_CC), level 0 with the step
+    /// ticker, which only runs while the step streams are stopped
+    #[cfg(feature = "step-engine-dma")]
+    pub const STEP_ENGINE: Priority = Priority::P0;
+    /// The engine of the step streams (`step-engine-dma`: TIM2's compare 4), level 1: Z's stream
+    /// preempts it. Level 0 with the executor of the motion at level 1 (`with-motion-broadcast`)
+    #[cfg(all(feature = "step-engine-dma", not(feature = "with-motion-broadcast")))]
+    pub const STEP_STREAMS: Priority = Priority::P4;
+    #[cfg(all(feature = "step-engine-dma", feature = "with-motion-broadcast"))]
+    pub const STEP_STREAMS: Priority = Priority::P0;
+    /// The executor of the motion (`with-motion-broadcast`): level 1
+    #[cfg(feature = "with-motion-broadcast")]
+    pub const MOTION_EXECUTOR: Priority = Priority::P4;
+    /// The time driver of embassy-time (TIM3_TIM4): level 2
+    pub const TIME_DRIVER: Priority = Priority::P8;
+    /// The communication and storage peripherals (USB, UARTs, SPI, I2C) and every DMA channel:
+    /// level 3
+    pub const PERIPHERAL: Priority = Priority::P12;
+}
+
+/// The step pins, all on GPIOB: X PB13, Y PB10, Z PB0 and E PB3, as set up for the step actuator
+/// (`motion_pins` in [Contract::init]). The step ticker toggles them with one write (see
+/// [Contract::step_toggle_direct])
+#[cfg(feature = "with-motion")]
+mod step_pins {
+    use printhor_hwa_common as hwa;
+
+    /// The GPIOB pins of a set of motors: indexed by the four bits of E, X, Y and Z in
+    /// [hwa::CoordSel] (bits 2 to 5)
+    const TABLE: [u16; 16] = {
+        let mut table = [0u16; 16];
+        let mut i = 0;
+        while i < 16 {
+            #[allow(unused)]
+            let axes = hwa::CoordSel::from_bits_retain((i << 2) as _);
+            #[allow(unused_mut)]
+            let mut pins = 0u16;
+            #[cfg(feature = "with-x-axis")]
+            if axes.contains(hwa::CoordSel::X) {
+                pins |= 1 << 13;
+            }
+            #[cfg(feature = "with-y-axis")]
+            if axes.contains(hwa::CoordSel::Y) {
+                pins |= 1 << 10;
+            }
+            #[cfg(feature = "with-z-axis")]
+            if axes.contains(hwa::CoordSel::Z) {
+                pins |= 1;
+            }
+            #[cfg(feature = "with-e-axis")]
+            if axes.contains(hwa::CoordSel::E) {
+                pins |= 1 << 3;
+            }
+            table[i] = pins;
+            i += 1;
+        }
+        table
+    };
+
+    // The motors of the table are those four bits
+    #[cfg(feature = "with-x-axis")]
+    const _: () = assert!(hwa::CoordSel::X.bits() >> 2 < 16);
+    #[cfg(feature = "with-y-axis")]
+    const _: () = assert!(hwa::CoordSel::Y.bits() >> 2 < 16);
+    #[cfg(feature = "with-z-axis")]
+    const _: () = assert!(hwa::CoordSel::Z.bits() >> 2 < 16);
+    #[cfg(feature = "with-e-axis")]
+    const _: () = assert!(hwa::CoordSel::E.bits() >> 2 < 16 && hwa::CoordSel::E.bits() >= 1 << 2);
+
+    /// The GPIOB pins of the step pins of `channels`
+    #[inline(always)]
+    pub fn of(channels: hwa::CoordSel) -> u32 {
+        TABLE[(channels.bits() as usize >> 2) & 0xF] as u32
+    }
+}
 
 pub struct Contract;
 impl HwiContract for Contract {
@@ -488,6 +579,15 @@ impl HwiContract for Contract {
         }
     }
 
+    /// TIM1 and TIM2 running free, a stream of step times per motor (see [step_engine])
+    #[cfg(feature = "step-engine-dma")]
+    type StepStreams = step_engine::SkrStreams;
+
+    /// What the step engine keeps up with, all the motors together (see
+    /// [step_engine::MAX_STEP_RATE]): X alone at 350 mm/s at 80 steps/mm in edge mode
+    #[cfg(all(feature = "with-motion", feature = "step-engine-dma"))]
+    const MAX_STEP_RATE: u32 = step_engine::MAX_STEP_RATE;
+
     cfg_if::cfg_if! {
         if #[cfg(all(feature = "with-motion", feature = "with-motion-broadcast"))] {
             type MotionBroadcastChannelMutexType = types::MotionBroadcastChannelMutexType;
@@ -543,7 +643,7 @@ impl HwiContract for Contract {
     cfg_if::cfg_if! {
         if #[cfg(feature = "with-laser-or-spindle")] {
             type LaserPwm = types::LaserPwmMutexStrategy;
-            type LaserPwmChannel = hwa::HwiResource<device::PwmChannel>;
+            type LaserPwmChannel = hwa::HwiResource<device::LaserPwmChannel>;
         }
     }
 
@@ -702,6 +802,15 @@ impl HwiContract for Contract {
         // TPCLK = APOB timer clocks = 64MHz
         config.rcc.ahb_pre = embassy_stm32::rcc::AHBPrescaler::DIV1;
         config.rcc.low_power_run = false;
+        // The laser PWM's LPTIM2 on PCLK (its reset value, set for the record): 64 MHz, a period
+        // of 12 800 clocks at 5 kHz
+        #[cfg(feature = "with-laser-or-spindle")]
+        {
+            config.rcc.mux.lptim2sel = embassy_stm32::rcc::mux::Lptim2sel::PCLK1;
+        }
+        // Every DMA channel interrupt (`dma::init` enables them all; the default, P0, is the step
+        // ticker's level)
+        config.bdma_interrupt_priority = irq_priority::PERIPHERAL;
         let p = embassy_stm32::init(config);
 
         // Flash prefetch. embassy-stm32 0.6 leaves it off (reset value): with 2 wait states at
@@ -775,7 +884,7 @@ impl HwiContract for Contract {
 
         {
             use embassy_stm32::interrupt::InterruptExt;
-            embassy_stm32::interrupt::TIM3_TIM4.set_priority(embassy_stm32::interrupt::Priority::P3);
+            embassy_stm32::interrupt::TIM3_TIM4.set_priority(irq_priority::TIME_DRIVER);
         }
 
         //#region "with-serial-usb"
@@ -789,7 +898,7 @@ impl HwiContract for Contract {
 
                 {
                     use embassy_stm32::interrupt::InterruptExt;
-                    embassy_stm32::interrupt::USB_UCPD1_2.set_priority(embassy_stm32::interrupt::Priority::P4);
+                    embassy_stm32::interrupt::USB_UCPD1_2.set_priority(irq_priority::PERIPHERAL);
                 }
 
                 hwa::info!("Creating USB Driver");
@@ -819,8 +928,8 @@ impl HwiContract for Contract {
 
                 {
                     use embassy_stm32::interrupt::InterruptExt;
-                    embassy_stm32::interrupt::USART1.set_priority(embassy_stm32::interrupt::Priority::P4);
-                    embassy_stm32::interrupt::DMA1_CHANNEL2_3.set_priority(embassy_stm32::interrupt::Priority::P4);
+                    embassy_stm32::interrupt::USART1.set_priority(irq_priority::PERIPHERAL);
+                    embassy_stm32::interrupt::DMA1_CHANNEL2_3.set_priority(irq_priority::PERIPHERAL);
                 }
 
                 let mut cfg = embassy_stm32::usart::Config::default();
@@ -854,8 +963,8 @@ impl HwiContract for Contract {
 
                 {
                     use embassy_stm32::interrupt::InterruptExt;
-                    embassy_stm32::interrupt::USART2_LPUART2.set_priority(embassy_stm32::interrupt::Priority::P4);
-                    embassy_stm32::interrupt::DMA1_CH4_7_DMA2_CH1_5_DMAMUX1_OVR.set_priority(embassy_stm32::interrupt::Priority::P4);
+                    embassy_stm32::interrupt::USART2_LPUART2.set_priority(irq_priority::PERIPHERAL);
+                    embassy_stm32::interrupt::DMA1_CH4_7_DMA2_CH1_5_DMAMUX1_OVR.set_priority(irq_priority::PERIPHERAL);
                 }
 
                 let mut cfg = embassy_stm32::usart::Config::default();
@@ -920,6 +1029,9 @@ impl HwiContract for Contract {
                     #[cfg(feature = "with-e-axis")]
                     e_dir_pin: embassy_stm32::gpio::Output::new(p.PB4, embassy_stm32::gpio::Level::Low, embassy_stm32::gpio::Speed::VeryHigh),
                 };
+                // The STEP pins above stay GPIO outputs (the step ticker's) until the engine starts
+                #[cfg(feature = "step-engine-dma")]
+                step_engine::init(p.TIM1, p.TIM2, p.DMA2_CH1, p.DMA2_CH2, p.DMA2_CH3);
             }
         }
 
@@ -930,8 +1042,8 @@ impl HwiContract for Contract {
 
                 {
                     use embassy_stm32::interrupt::InterruptExt;
-                    embassy_stm32::interrupt::SPI1.set_priority(embassy_stm32::interrupt::Priority::P4);
-                    embassy_stm32::interrupt::DMA1_CHANNEL2_3.set_priority(embassy_stm32::interrupt::Priority::P4);
+                    embassy_stm32::interrupt::SPI1.set_priority(irq_priority::PERIPHERAL);
+                    embassy_stm32::interrupt::DMA1_CHANNEL2_3.set_priority(irq_priority::PERIPHERAL);
                 }
 
                 let spi = {
@@ -972,6 +1084,10 @@ impl HwiContract for Contract {
 
         cfg_if::cfg_if! {
             if #[cfg(feature = "with-trinamic")] {
+                {
+                    use embassy_stm32::interrupt::InterruptExt;
+                    embassy_stm32::interrupt::USART3_4_5_6_LPUART1.set_priority(irq_priority::PERIPHERAL);
+                }
                 let trinamic_uart = {
                     let mut cfg = embassy_stm32::usart::Config::default();
                     cfg.baudrate = Self::TRINAMIC_UART_BAUD_RATE;
@@ -990,6 +1106,10 @@ impl HwiContract for Contract {
 
         cfg_if::cfg_if! {
             if #[cfg(feature = "with-eeprom")] {
+                {
+                    use embassy_stm32::interrupt::InterruptExt;
+                    embassy_stm32::interrupt::I2C1.set_priority(irq_priority::PERIPHERAL);
+                }
                 let eeprom = {
                     let mut cfg = embassy_stm32::i2c::Config::default();
                     cfg.frequency = embassy_stm32::time::khz(400);
@@ -1019,7 +1139,29 @@ impl HwiContract for Contract {
         }
         
         cfg_if::cfg_if!{
-            if #[cfg(any(feature = "with-probe"))] {
+            if #[cfg(all(feature = "with-probe", feature = "step-engine-dma"))] {
+                // TIM2 is the step engine's: the servo on PA1's other timer output, TIM15_CH1N
+                // (AF5). The driver enables CH1 and CH1N (complementary: OC1N is the inverse of
+                // OC1REF), CC1NP inverts it back. CH1's pin (PA2) is not set to TIM15: no output
+                let pwm_servo = hwa::make_static_sync_controller!(
+                    "PwmServo",
+                    types::ServoPwmMutexStrategy,
+                    {
+                        let servo = device::PwmServo::new(
+                            p.TIM15,
+                            None,
+                            Some(embassy_stm32::timer::complementary_pwm::ComplementaryPwmPin::new(p.PA1, embassy_stm32::gpio::OutputType::PushPull)),
+                            None, None, None, None, None, None,
+                            embassy_stm32::time::hz(50),
+                            embassy_stm32::timer::low_level::CountingMode::EdgeAlignedUp,
+                        );
+                        embassy_stm32::pac::TIM15.ccer().modify(|w| w.set_ccnp(0, true));
+                        servo
+                    }
+                );
+                let probe_pwm = pwm_servo.clone();
+                let probe_pwm_channel = hwa::HwiResource::new(device::PwmProbeChannel::Ch1);
+            } else if #[cfg(any(feature = "with-probe"))] {
                 let pwm_servo = hwa::make_static_sync_controller!(
                     "PwmServo",
                     types::ServoPwmMutexStrategy,
@@ -1038,7 +1180,7 @@ impl HwiContract for Contract {
         }
 
         cfg_if::cfg_if!{
-            if #[cfg(any(feature = "with-probe"))] {
+            if #[cfg(all(feature = "with-probe", not(feature = "step-engine-dma")))] {
                 let probe_pwm = pwm_servo.clone();
                 let probe_pwm_channel = hwa::HwiResource::new(device::PwmProbeChannel::Ch2);
             }
@@ -1132,28 +1274,21 @@ impl HwiContract for Contract {
 
         //#endregion
 
-        //#region "Laser (TIM1)"
+        //#region "Laser (LPTIM2)"
 
         // The TTL input of a laser module, on the Neopixel1 header (GND, PA8, PWR): PA8
-        // (TIM1_CH1), 5 kHz (as the MKS Robin Nano and the Nucleo CNC hat). The RGB LEDs are not
-        // driven by printhor. Switched by the step executor along the motion (M3/M4 power, off on
-        // the rapids): a critical section mutex (see `types::LaserMutexType`)
+        // (LPTIM2_OUT), 5 kHz (as the MKS Robin Nano and the Nucleo CNC hat). Not on PA8's TIM1_CH1:
+        // TIM1 is the step engine's (see `io::laser`). The RGB LEDs are not driven by printhor.
+        // Switched by the step executor along the motion (M3/M4 power, off on the rapids): a
+        // critical section mutex (see `types::LaserMutexType`)
         cfg_if::cfg_if! {
             if #[cfg(feature = "with-laser-or-spindle")] {
                 let laser_pwm = hwa::make_static_sync_controller!(
                     "PwmLaser",
                     types::LaserPwmMutexStrategy,
-                    device::PwmLaser::new(
-                        p.TIM1,
-                        Some(embassy_stm32::timer::simple_pwm::PwmPin::new(p.PA8, embassy_stm32::gpio::OutputType::PushPull)),
-                        None,
-                        None,
-                        None,
-                        embassy_stm32::time::hz(5_000),
-                        embassy_stm32::timer::low_level::CountingMode::EdgeAlignedUp,
-                    )
+                    device::PwmLaser::new(p.LPTIM2, p.PA8, embassy_stm32::time::hz(5_000))
                 );
-                let laser_pwm_channel = hwa::HwiResource::new(embassy_stm32::timer::Channel::Ch1);
+                let laser_pwm_channel = hwa::HwiResource::new(io::laser::LaserChannel);
             }
         }
 
@@ -1294,10 +1429,11 @@ impl HwiContract for Contract {
                     );
                     syst.set_reload(reload);
                     syst.clear_current();
-                    p.SCB.set_priority(cortex_m::peripheral::scb::SystemHandler::SysTick, 2);
+                    p.SCB.set_priority(cortex_m::peripheral::scb::SystemHandler::SysTick, irq_priority::STEP_TICKER);
                 }
             }
 
+            /// Also from the step interrupt (see [Self::TICKER_STOPS_WHEN_IDLE]): no logging
             fn pause_ticker() {
                 unsafe {
                     let p = cortex_m::Peripherals::steal();
@@ -1305,11 +1441,13 @@ impl HwiContract for Contract {
                     syst.disable_counter();
                     syst.disable_interrupt();
                 }
-                hwa::info!("Ticker Paused");
+                // A tick pended meanwhile would still fire once
+                cortex_m::peripheral::SCB::clear_pendst();
             }
 
+            /// Also from a critical section (see [Self::TICKER_STOPS_WHEN_IDLE]): no logging. The
+            /// first tick comes a whole period later
             fn resume_ticker() {
-                hwa::debug!("Ticker Resumed");
                 unsafe {
                     let p = cortex_m::Peripherals::steal();
                     let mut syst = p.SYST;
@@ -1317,7 +1455,23 @@ impl HwiContract for Contract {
                     syst.enable_counter();
                     syst.enable_interrupt();
                 }
-                hwa::info!("Ticker Resumed");
+            }
+
+            /// The step interrupt costs nothing while there is nothing to step
+            const TICKER_STOPS_WHEN_IDLE: bool = true;
+
+            /// Every step pin is on GPIOB (see [step_pins])
+            const STEP_TOGGLE_DIRECT: bool = true;
+
+            /// One write to GPIOB's BSRR: the step pins of `channels` that are low are set, the high
+            /// ones reset. The other pins of the port are left alone (the ticker reads ODR, but
+            /// only writes the bits of its pins)
+            #[inline(always)]
+            fn step_toggle_direct(channels: hwa::CoordSel) {
+                let pins = step_pins::of(channels);
+                let gpiob = embassy_stm32::pac::GPIOB;
+                let odr = gpiob.odr().read().0;
+                gpiob.bsrr().write_value(embassy_stm32::pac::gpio::regs::Bsrr((pins & !odr) | ((pins & odr) << 16)));
             }
         }
     }
@@ -1338,7 +1492,7 @@ impl HwiContract for Contract {
 
                 use embassy_stm32::interrupt;
                 use embassy_stm32::interrupt::InterruptExt;
-                interrupt::RTC_ALARM.set_priority(interrupt::Priority::P2);
+                interrupt::RTC_ALARM.set_priority(irq_priority::MOTION_EXECUTOR);
 
                 let spawner = EXECUTOR_HIGH.start(interrupt::RTC_ALARM);
                 spawner.spawn(_token);
@@ -1356,9 +1510,19 @@ cfg_if::cfg_if! {
         }
 
         use cortex_m_rt::exception;
+        /// The step ticker. In RAM with the motion (`motion-in-ram`): a call from the flash to the
+        /// step interrupt in RAM goes through a veneer, both fetched from the flash on every tick
+        #[cfg(feature = "motion-in-ram")]
+        #[exception]
+        #[unsafe(link_section = ".data.ram_func")]
+        fn SysTick() {
+            unsafe {
+                do_tick();
+            }
+        }
+        #[cfg(not(feature = "motion-in-ram"))]
         #[exception]
         fn SysTick() {
-            #[cfg(feature = "with-motion")]
             unsafe {
                 do_tick();
             }

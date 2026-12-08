@@ -513,6 +513,21 @@ impl TrinamicController {
         health
     }
 
+    /// Reads the micro-step counter (MSCNT, 0..1023) of the driver of `axis` (`M122`): where its
+    /// coil currents are in their sine table, 1024 entries over 4 full steps, which each step
+    /// advances by 256 / micro-steps. Read at rest, before and after a motion back to the same
+    /// place, it is the same when every step reached the driver (an error of a multiple of 4 full
+    /// steps excepted): a check of the step pulses without probing the pins. Only meaningful when
+    /// [TrinamicController::can_read]
+    pub async fn read_mscnt(&mut self, axis: CoordSel) -> Result<u16, TrinamicError> {
+        use hwa::traits::TrinamicUartTrait;
+        let address = self.uart.get_tmc_address(axis).map_err(|_| TrinamicError::BadSettings)?;
+        self.uart.select_stepper_of_axis(axis).map_err(|_| TrinamicError::BadSettings)?;
+        let mscnt = Self::read_raw(&mut self.uart, address, tmc2209::reg::Address::MSCNT).await;
+        let _ = self.uart.select_stepper_of_axis(CoordSel::empty());
+        mscnt.map(|raw| tmc2209::reg::MSCNT::from(raw).get())
+    }
+
     async fn init_channel(
         uart: &mut hwa::types::TrinamicUart,
         channel: hwa::CoordSel,

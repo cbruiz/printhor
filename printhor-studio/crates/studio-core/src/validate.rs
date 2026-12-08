@@ -69,6 +69,7 @@ pub fn validate(catalog: &Catalog, spec: &BuildSpec) -> Vec<Issue> {
     check_extruders(&resolved, &mut issues);
     check_overrides(&resolved, &mut issues);
     check_motion(&resolved, &mut issues);
+    check_extrusion(&resolved, &mut issues);
     issues.sort_by_key(|i| i.severity);
     issues
 }
@@ -117,9 +118,41 @@ fn check_features(r: &ResolvedSpec, issues: &mut Vec<Issue>) {
             crate::t!("a numeric precision is required: one of {precisions}", precisions = precisions.join(", ")),
         ));
     }
+    // Qfplib-M0: written for a Cortex-M0/M0+ (the build fails on other cores), under the GPL v2
+    if let Some(precision) = r.precision()
+        && precision.gpl()
+    {
+        if !precision.runs_on(r.board) {
+            issues.push(
+                Issue::new(
+                    Severity::Error,
+                    "precision-core",
+                    crate::t!(
+                        "{precision} is written for a Cortex-M0/M0+: it does not build for the {mcu} of this board. \
+                         Choose 32-bit float.",
+                        precision = precision.label(),
+                        mcu = r.board.mcu
+                    ),
+                )
+                .feature(precision.feature()),
+            );
+        }
+        issues.push(
+            Issue::new(
+                Severity::Info,
+                "precision-licence",
+                crate::t!(
+                    "{precision}: Qfplib-M0 is licensed under the GPL v2, unlike printhor (MIT). A firmware built \
+                     with it is GPL v2 as a whole: share its sources under the GPL v2 if you distribute it.",
+                    precision = precision.label()
+                ),
+            )
+            .feature(precision.feature()),
+        );
+    }
     // 64-bit float and 128-bit fixed point: emulated in software on a microcontroller
     if let Some(precision) = r.precision()
-        && precision != crate::machine::Precision::F32
+        && precision.demanding()
         && !r.board.is_high_performance()
     {
         issues.push(
@@ -317,6 +350,30 @@ fn check_extruders(r: &ResolvedSpec, issues: &mut Vec<Issue>) {
                 .feature(feature),
             );
         }
+    }
+}
+
+/// The default volumetric flow limit within what `M200 L` takes: the firmware does not build
+/// otherwise (a compile-time check)
+fn check_extrusion(r: &ResolvedSpec, issues: &mut Vec<Issue>) {
+    if !r.has_feature("with-volumetric-extrusion") {
+        return;
+    }
+    if let (Some(limit), Some(max)) = (r.scalar("DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT"), r.scalar("VOLUMETRIC_EXTRUDER_LIMIT_MAX"))
+        && limit > max
+    {
+        issues.push(
+            Issue::new(
+                Severity::Error,
+                "flow-limit",
+                crate::t!(
+                    "Volumetric flow limit {limit} mm\u{b3}/s above the highest one M200 L takes ({max} mm\u{b3}/s): raise that maximum, or the firmware does not build",
+                    limit = crate::settings::gcode_number(limit),
+                    max = crate::settings::gcode_number(max)
+                ),
+            )
+            .param("DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT"),
+        );
     }
 }
 

@@ -24,8 +24,8 @@ use hwa::math::{CoordSel, Real, TVector};
 /// * `micro_steps_per_axis` - A `TVector` representing the micro-stepping scale for each axis.
 /// * `world_center_fu` - A `TVector` representing the machine's world center.
 /// * `world_size_wu` - A `TVector` representing the machine's world size.
-/// * `tool_offset_wu` - The tool tip (nozzle, laser, spindle) offset in world units respect to homing end-stops or logical 0
-/// * `probe_offset_fu` - The tool to probe offset in world units: the probe position relative to the tool tip (M851)
+/// * `tool_offset_fu` - The offset of the active tool from the nozzle (the laser/spindle of an FDM machine, `T<NUM_EXTRUDERS>`): it shifts the logical frame along with the home offsets
+/// * `probe_offset_fu` - The tool to probe offset in world units: the probe position relative to the nozzle tip (M851)
 /// * `flow_rate` - The flow rate for the motion, represented as a percentage.
 /// * `speed_rate` - The speed rate for the motion, represented as a percentage.
 /// # Example
@@ -162,17 +162,72 @@ impl MotionConfig {
         );
     }
 
+    /// Sets the offset of the active tool from the nozzle tip (zero for a nozzle): the logical
+    /// positions are then those of its tip (logical = native + home offsets + tool offset). The
+    /// position held by the motion is not shifted here (see the tool change of the G-code
+    /// processor)
     pub fn set_tool_offset(&self, mut offset: TVector<Real>) {
         offset.set_coord(CoordSel::motion_relevant_axis().complement(), None);
-        self.cfg.apply_mut(|m| m.tool_offset_wu = offset);
-        hwa::info!(
-            "[MotionConfig:MachineConf] Tool offset updated to world: [{:?}] {}",
+        self.cfg.apply_mut(|m| m.tool_offset_fu = offset);
+        hwa::debug!(
+            "[MotionConfig:MachineConf] Tool offset updated to: [{:?}] {}",
             offset,
             Contract::WORLD_UNIT_MAGNITUDE,
         );
     }
 
-    /// The tool to probe offset (M851): the probe position relative to the tool tip (world units)
+    /// The offset of the active tool from the nozzle tip (zero for a nozzle)
+    pub fn get_tool_offset(&self) -> TVector<Real> {
+        self.cfg.apply(|m| m.tool_offset_fu)
+    }
+
+    /// The laser/spindle tool offset (`M218`), on an FDM machine with both: the tip of the laser or
+    /// spindle relative to the probe (where it triggers), or to the nozzle tip without a probe
+    #[cfg(laser_spindle_tool)]
+    pub fn get_laser_spindle_offset(&self) -> TVector<Real> {
+        self.cfg.apply(|m| m.laser_spindle_offset_fu)
+    }
+
+    /// The offset of the laser/spindle tip from the nozzle tip: the offset of its frame (see
+    /// [Self::set_tool_offset]). With a probe, the laser/spindle tool offset (`M218`) is from the
+    /// probe: the probe offset (`M851`, from the nozzle) plus it. The laser or the spindle and the
+    /// probe are fixed to the carriage, the nozzle tip is not (a new nozzle, its Z offset measured
+    /// again): `M218` stays right when `M851` changes. Without a probe, from the nozzle
+    #[cfg(laser_spindle_tool)]
+    pub fn get_laser_spindle_tool_offset(&self) -> TVector<Real> {
+        self.cfg.apply(|m| {
+            #[allow(unused_mut)]
+            let mut offset = m.laser_spindle_offset_fu;
+            #[cfg(feature = "with-probe")]
+            offset.apply_values(|coord, v| Some(*v + m.probe_offset_fu.get_coord(coord).unwrap_or(hwa::math::ZERO)));
+            offset
+        })
+    }
+
+    /// Sets the laser/spindle tool offset (`M218`) of the given axes. Not applied to the frame
+    /// here, even with the laser/spindle selected (see the tool change of the G-code processor)
+    #[cfg(laser_spindle_tool)]
+    pub fn update_laser_spindle_offset(&self, offset: &TVector<Real>) {
+        let mut offset = *offset;
+        offset.set_coord(CoordSel::motion_relevant_axis().complement(), None);
+        self.cfg.apply_mut(|m| {
+            m.laser_spindle_offset_fu
+                .assign_if_set(CoordSel::motion_relevant_axis(), &offset);
+        });
+    }
+
+    /// The shift of the logical frame from the native one: the home offsets (M206) plus the offset
+    /// of the active tool
+    fn frame_offset(&self) -> TVector<Real> {
+        self.cfg.apply(|m| {
+            let mut offset = m.home_offset_fu;
+            offset.apply_values(|coord, v| Some(*v + m.tool_offset_fu.get_coord(coord).unwrap_or(hwa::math::ZERO)));
+            offset
+        })
+    }
+
+    /// The tool to probe offset (M851): the probe position relative to the nozzle tip (world units).
+    /// The probing runs with the nozzle selected (`G29`, `G30`)
     pub fn get_probe_offset(&self) -> TVector<Real> {
         self.cfg.apply(|m| m.probe_offset_fu)
     }
@@ -213,9 +268,9 @@ impl MotionConfig {
     }
 
     /// The logical position of the machine right after homing: the homing point shifted by the
-    /// home offsets (M206)
+    /// home offsets (M206) and the offset of the active tool
     pub fn get_logical_homing_point(&self) -> TVector<Real> {
-        let offset = self.get_home_offset();
+        let offset = self.frame_offset();
         let mut point = Contract::DEFAULT_WORLD_ORIGIN_WU;
         point.apply_values(|coord, v| Some(*v + offset.get_coord(coord).unwrap_or(hwa::math::ZERO)));
         point
@@ -296,10 +351,11 @@ impl MotionConfig {
     }
 
     /// The travel of the axes in logical coordinates `(min, max)`: from the end-stop (the homing
-    /// point) to the end of the frame (the machine bounds), shifted by the home offsets (M206), as
-    /// Marlin's soft end-stops. Only the axes with both a homing point and a size are set.
+    /// point) to the end of the frame (the machine bounds), shifted by the home offsets (M206) and
+    /// the offset of the active tool, as Marlin's soft end-stops. Only the axes with both a homing
+    /// point and a size are set.
     pub fn get_logical_travel(&self) -> (TVector<Real>, TVector<Real>) {
-        let offset = self.get_home_offset();
+        let offset = self.frame_offset();
         let size = self.get_machine_bounds();
         let (mut min, mut max) = (TVector::new(), TVector::new());
         Contract::DEFAULT_WORLD_ORIGIN_WU.foreach_values(|coord, home| {
@@ -313,8 +369,9 @@ impl MotionConfig {
     }
 
     /// The logical position of a native (machine) position: shifted by the home offsets (M206)
+    /// and the offset of the active tool (the position of its tip)
     pub fn logical_from_native(&self, native: &TVector<Real>) -> TVector<Real> {
-        let offset = self.get_home_offset();
+        let offset = self.frame_offset();
         let mut point = *native;
         point.apply_values(|coord, v| Some(*v + offset.get_coord(coord).unwrap_or(hwa::math::ZERO)));
         point
@@ -323,7 +380,7 @@ impl MotionConfig {
     /// The native (machine) position of a logical position: the inverse of
     /// [Self::logical_from_native]
     pub fn native_from_logical(&self, logical: &TVector<Real>) -> TVector<Real> {
-        let offset = self.get_home_offset();
+        let offset = self.frame_offset();
         let mut point = *logical;
         point.apply_values(|coord, v| Some(*v - offset.get_coord(coord).unwrap_or(hwa::math::ZERO)));
         point
@@ -584,7 +641,14 @@ impl MotionConfig {
         self.set_micro_steps_per_axis(Contract::DEFAULT_MICRO_STEPS_PER_AXIS);
         self.set_world_center(Contract::DEFAULT_WORLD_CENTER_FU);
         self.set_world_size(Contract::DEFAULT_WORLD_SIZE_FU);
-        self.set_tool_offset(TVector::new_with_const_value(hwa::math::ZERO));
+        // The offset of the active tool is not a setting: the tool stays selected (see the tool
+        // change of the G-code processor, which follows a new laser/spindle offset)
+        #[cfg(laser_spindle_tool)]
+        self.cfg.apply_mut(|m| {
+            m.laser_spindle_offset_fu = TVector::new_with_coord(CoordSel::motion_relevant_axis(), Some(hwa::math::ZERO))
+        });
+        #[cfg(laser_spindle_tool)]
+        self.update_laser_spindle_offset(&Contract::DEFAULT_LASER_SPINDLE_OFFSET_FU);
         self.set_probe_offset(Contract::DEFAULT_PROBE_OFFSET_FU);
         self.cfg.apply_mut(|m| {
             m.home_offset_fu = TVector::new_with_coord(CoordSel::motion_relevant_axis(), Some(hwa::math::ZERO))
@@ -727,8 +791,8 @@ impl Clone for MotionConfig {
 /// * `micro_steps_per_axis` - A `TVector` representing the micro-stepping scale for each axis.
 /// * `world_center_fu` - A `TVector` representing the machine's world center.
 /// * `world_size_wu` - A `TVector` representing the machine's world size.
-/// * `tool_offset_wu` - The tool tip (nozzle, laser, spindle) offset in world units respect to homing end-stops or logical 0
-/// * `probe_offset_fu` - The tool to probe offset in world units: the probe position relative to the tool tip (M851)
+/// * `tool_offset_fu` - The offset of the active tool from the nozzle (the laser/spindle of an FDM machine, `T<NUM_EXTRUDERS>`): it shifts the logical frame along with the home offsets
+/// * `probe_offset_fu` - The tool to probe offset in world units: the probe position relative to the nozzle tip (M851)
 /// * `flow_rate` - The flow rate for the motion, represented as a percentage.
 /// * `speed_rate` - The speed rate for the motion, represented as a percentage.
 pub struct MotionConfigContent {
@@ -762,9 +826,14 @@ pub struct MotionConfigContent {
     /// the machine's world size
     world_size_wu: TVector<Real>,
 
-    /// The tool tip (nozzle, laser, spindle) offset respect to homing end-stops or logical 0
-    tool_offset_wu: TVector<Real>,
-    /// The tool to probe offset (M851): the probe position relative to the tool tip
+    /// The offset of the active tool from the nozzle tip (zero for a nozzle): it shifts the
+    /// logical frame along with the home offsets
+    tool_offset_fu: TVector<Real>,
+    /// The laser/spindle tool offset (M218): its tip relative to the probe (the nozzle tip without
+    /// a probe)
+    #[cfg(laser_spindle_tool)]
+    laser_spindle_offset_fu: TVector<Real>,
+    /// The tool to probe offset (M851): the probe position relative to the nozzle tip
     probe_offset_fu: TVector<Real>,
     /// The home offsets (M206): logical position = native position + offset
     home_offset_fu: TVector<Real>,
@@ -888,6 +957,23 @@ const DEFAULT_FILAMENT_DIAMETER_MM: f32 = 1.75;
 #[const_env::env_item("VOLUMETRIC_EXTRUDER_LIMIT_MAX")]
 const VOLUMETRIC_EXTRUDER_LIMIT_MAX: u16 = 20;
 
+/// The volumetric flow limit (world units³/s) at boot and after `M502` (Marlin's
+/// `DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT`): the filament feed rate of the extruding moves is capped to
+/// `limit / A`, the cross-section `A` of the filament (see [VolumetricConfig::limit]). `0`, the
+/// default: unlimited. The maximum flow of the hot-end (Studio's "Maximum volumetric flow" test
+/// finds it): a standard one melts ~10-15 mm³/s of PLA, a Volcano ~30. Up to
+/// [VOLUMETRIC_EXTRUDER_LIMIT_MAX]. Overridable at build time; `M200 L` changes it and `M500`
+/// stores it
+#[cfg(feature = "with-volumetric-extrusion")]
+#[const_env::env_item("DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT")]
+const DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT: f32 = 0.0;
+
+#[cfg(feature = "with-volumetric-extrusion")]
+const _: () = assert!(
+    DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT >= 0.0 && DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT <= VOLUMETRIC_EXTRUDER_LIMIT_MAX as f32,
+    "DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT must be within 0 and VOLUMETRIC_EXTRUDER_LIMIT_MAX (M200 L would refuse it)"
+);
+
 /// The refusal of a larger `M200 L` (Marlin's message), with [VOLUMETRIC_EXTRUDER_LIMIT_MAX]:
 /// written at compile time, a plain string at runtime
 #[cfg(feature = "with-volumetric-extrusion")]
@@ -993,12 +1079,13 @@ impl VolumetricConfig {
     }
 
     /// The defaults (`M502`, Marlin's with `VOLUMETRIC_DEFAULT_ON`): enabled, the nominal diameter
-    /// and no flow limit
+    /// and the default flow limit ([DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT], unlimited unless built
+    /// with one)
     pub fn defaults() -> Self {
         Self {
             enabled: true,
             diameter: Real::from_f32(DEFAULT_FILAMENT_DIAMETER_MM),
-            ..Self::new()
+            limit: Real::from_f32(DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT),
         }
     }
 
@@ -1061,7 +1148,9 @@ impl MotionConfigContent {
             world_center_fu: TVector::new_with_const_value(hwa::math::ZERO),
             world_size_wu: TVector::new_with_const_value(hwa::math::ONE),
 
-            tool_offset_wu: TVector::new_with_const_value(hwa::math::ZERO),
+            tool_offset_fu: TVector::new_with_coord(CoordSel::motion_relevant_axis(), Some(hwa::math::ZERO)),
+            #[cfg(laser_spindle_tool)]
+            laser_spindle_offset_fu: TVector::new_with_coord(CoordSel::motion_relevant_axis(), Some(hwa::math::ZERO)),
             probe_offset_fu: TVector::new_with_const_value(hwa::math::ZERO),
             home_offset_fu: TVector::new_with_coord(CoordSel::motion_relevant_axis(), Some(hwa::math::ZERO)),
 

@@ -523,20 +523,24 @@ fn cbrt_rough(x: Real) -> Real {
     (t - (t * t * t - x) / (math::THREE * t * t)) * Real::from_f32(1.0001)
 }
 
-/// Positive root of `t³ + p·t = q` (`p ≥ 0`, `q > 0`) given an upper bound `t_up` of it, to ~1e-5
-/// relative. The root also lies above `q/(p + t_up²)`: Newton starts at the middle of both bounds
-/// (from below the root, its first step lands above it, convexity, then it decreases to it), a
-/// couple of iterations of a few operations.
-fn cubic_root_bounded(p: Real, q: Real, t_up: Real) -> Real {
-    let mut t = (t_up + q / (p + t_up * t_up)) * HALF;
+/// Positive root of `k·t³ + p·t = q` (`k > 0`, `p ≥ 0`, `q > 0`) given an upper bound `t_up` of
+/// it, to ~1e-5 relative. The root also lies above `q/(p + k·t_up²)`: Newton starts at the middle
+/// of both bounds (from below the root, its first step lands above it, convexity, then it decreases
+/// to it), a couple of iterations of a few operations.
+///
+/// Not normalized by `k` (the jerk, up to 10⁶): every term is a speed (`k·t²`, `p`) or a distance,
+/// where the quotients by `k` (`q/k` ≈ 10⁻⁹ for the short ramps) would keep a few significant bits
+/// in the fixed point backends. The products by `k` come first, `(k·t)·t`
+fn cubic_root_bounded(k: Real, p: Real, q: Real, t_up: Real) -> Real {
+    let mut t = (t_up + q / (p + k * t_up * t_up)) * HALF;
     for _ in 0..12 {
         count(4);
-        let t2 = t * t;
-        let den = math::THREE * t2 + p;
+        let kt2 = k * t * t;
+        let den = math::THREE * kt2 + p;
         if !(den > math::ZERO) {
             break;
         }
-        let dt = ((t2 + p) * t - q) / den;
+        let dt = ((kt2 + p) * t - q) / den;
         t = t - dt;
         // Quadratic convergence: the relative error left after a step is below the square of
         // the relative step (f''/2f' ≤ 1/t here), so a step under √1e-5 leaves it under 1e-5
@@ -577,7 +581,7 @@ fn ramp_distance(v0: Real, v1: Real, a: Real, j: Real) -> Real {
 #[derive(Clone, Copy, Default)]
 struct PeakHint {
     consts: Option<PeakConsts>,
-    /// `(key, q, r)` of the last call in the short regime
+    /// `(key, d, r)` of the last call in the short regime
     root: Option<((Real, Real, Real), Real, Real)>,
 }
 
@@ -590,8 +594,6 @@ struct PeakConsts {
     d_b: Real,
     /// Long regime: `b`, `b²` and `v₀·t_j`
     long: Option<(Real, Real, Real)>,
-    /// Short regime: `1/j` and `p`
-    short: Option<(Real, Real)>,
 }
 
 /// Highest `v₁ ≥ v₀` with `R(v₀, v₁) ≤ d`: the speed reachable (or, backwards, the speed from
@@ -620,7 +622,6 @@ fn ramp_peak_hinted(v0: Real, d: Real, a: Real, j: Real, hint: &mut PeakHint) ->
                 // Displacement at the regime boundary (Δ = a²/j, T = 2·t_j)
                 d_b: (v0 + v0 + dv_b) * t_j,
                 long: None,
-                short: None,
             })
         }
     };
@@ -636,32 +637,33 @@ fn ramp_peak_hinted(v0: Real, d: Real, a: Real, j: Real, hint: &mut PeakHint) ->
         let den = b + disc.sqrt().unwrap_or(math::ZERO);
         if den > math::ZERO { -math::TWO * c / den } else { math::ZERO }
     } else {
-        // (2v₀ + j·r²)·r = d with r = √(Δ/j) < t_j, i.e. r³ + (2v₀/j)·r = d/j. Upper bounds of
-        // the root: t_j and each term alone (the cubic one through a cheap cube root, with a margin
-        // that keeps it above the root, only when it is the smallest)
-        let (inv_j, p) = *k.short.get_or_insert_with(|| {
-            let inv_j = j.recip();
-            (inv_j, math::TWO * v0 * inv_j)
-        });
-        let q = d * inv_j;
+        // (2v₀ + j·r²)·r = d with r = √(Δ/j) < t_j: j·r³ + 2v₀·r = d (see [cubic_root_bounded]).
+        // Upper bounds of the root: t_j and each term alone (the cubic one through a cheap cube
+        // root, with a margin that keeps it above the root, only when it is the smallest)
+        let p = v0 + v0;
         let mut r = t_j;
         if v0 > math::ZERO {
-            r = r.min(d / (math::TWO * v0));
+            r = r.min(d / p);
         }
         match hint.root {
-            // The previous root r₀ (of q₀ ≤ q) is below this one: the tangent there (Newton from
+            // The previous root r₀ (of d₀ ≤ d) is below this one: the tangent there (Newton from
             // below a convex function) lands above it, and close when the displacement grew little
-            Some((k0, q0, r0)) if k0 == key && !(q < q0) => {
-                r = r.min(r0 + (q - q0) / (math::THREE * r0 * r0 + p));
+            Some((k0, d0, r0)) if k0 == key && !(d < d0) => {
+                r = r.min(r0 + (d - d0) / (math::THREE * j * r0 * r0 + p));
             }
             _ => {
-                if !(r * r * r <= q) {
-                    r = r.min(cbrt_rough(q));
+                if !(j * r * r * r <= d) {
+                    // Above the root unless the rounding of a tiny d/j (fixed point) took the
+                    // margin: then it is not a bound
+                    let c = cbrt_rough(d / j);
+                    if !(j * c * c * c < d) {
+                        r = r.min(c);
+                    }
                 }
             }
         }
-        let r = cubic_root_bounded(p, q, r);
-        hint.root = Some((key, q, r));
+        let r = cubic_root_bounded(j, p, d, r);
+        hint.root = Some((key, d, r));
         j * r * r
     };
     v0 + dv.max(math::ZERO)
@@ -789,7 +791,7 @@ fn ramp_state_hinted(v0: Real, v1: Real, x: Real, a: Real, j: Real, hint: &mut O
         return (v1, math::ZERO);
     }
     if !(x > x1) {
-        // v₀·t + j·t³/6 = x  ⇔  t³ + (6v₀/j)·t = 6x/j: upper bounds t_p, x/v₀, and the previous
+        // j/6·t³ + v₀·t = x (see [cubic_root_bounded]): upper bounds t_p, x/v₀, and the previous
         // root (a shorter x: the tangent there, Newton from below a convex function, lands above)
         let mut t = t_p;
         if v0 > math::ZERO {
@@ -801,8 +803,7 @@ fn ramp_state_hinted(v0: Real, v1: Real, x: Real, a: Real, j: Real, hint: &mut O
                 false => t_prev + (x - x_prev) / (v0 + j2 * t_prev * t_prev),
             });
         }
-        let inv_j6 = j6.recip();
-        let t = cubic_root_bounded(v0 * inv_j6, x * inv_j6, t);
+        let t = cubic_root_bounded(j6, v0, x, t);
         h.prev = Some((1, x, t));
         return (v0 + j2 * t * t, j * t);
     }
@@ -1468,7 +1469,10 @@ fn chain_plan(
                         for k in (ka + 1)..kb {
                             x += s[k - 1];
                             if cap[k] < hi && !(cap[k] < lo) {
-                                let xc = ramp_position(lo, hi, cap[k], ra, rj);
+                                // Aimed a millionth below the cap: placed exactly at it, the
+                                // speed sampled there (`ramp_state`, a root to the last bit) lands
+                                // on either side of the cap, and above it splits the run (below)
+                                let xc = ramp_position(lo, hi, cap[k] - cap[k] * Real::from_f32(1.0e-6), ra, rj);
                                 // Ramp coordinate of the junction must stay below `xc`
                                 let need = if vb > va { x - xc } else { r + slack - x - xc };
                                 e = e.max(need);
@@ -3232,7 +3236,7 @@ mod tests {
         #[derive(Clone, Copy)]
         struct OldHint {
             key: (Real, Real, Real),
-            q: Real,
+            d: Real,
             r: Real,
         }
         fn old(v0: Real, d: Real, a: Real, j: Real, hint: &mut Option<OldHint>) -> Real {
@@ -3249,25 +3253,27 @@ mod tests {
                 let den = b + disc.sqrt().unwrap_or(math::ZERO);
                 if den > math::ZERO { -math::TWO * c / den } else { math::ZERO }
             } else {
-                let inv_j = j.recip();
-                let (p, q) = (math::TWO * v0 * inv_j, d * inv_j);
+                let p = math::TWO * v0;
                 let mut r = t_j;
                 if v0 > math::ZERO {
-                    r = r.min(d / (math::TWO * v0));
+                    r = r.min(d / p);
                 }
                 let key = (v0, a, j);
                 match *hint {
-                    Some(h) if h.key == key && !(q < h.q) => {
-                        r = r.min(h.r + (q - h.q) / (math::THREE * h.r * h.r + p));
+                    Some(h) if h.key == key && !(d < h.d) => {
+                        r = r.min(h.r + (d - h.d) / (math::THREE * j * h.r * h.r + p));
                     }
                     _ => {
-                        if !(r * r * r <= q) {
-                            r = r.min(cbrt_rough(q));
+                        if !(j * r * r * r <= d) {
+                            let c = cbrt_rough(d / j);
+                            if !(j * c * c * c < d) {
+                                r = r.min(c);
+                            }
                         }
                     }
                 }
-                let r = cubic_root_bounded(p, q, r);
-                *hint = Some(OldHint { key, q, r });
+                let r = cubic_root_bounded(j, p, d, r);
+                *hint = Some(OldHint { key, d, r });
                 j * r * r
             };
             v0 + dv.max(math::ZERO)

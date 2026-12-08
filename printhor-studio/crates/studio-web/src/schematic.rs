@@ -545,6 +545,51 @@ fn scene(g: &MachineGeometry) -> Scene {
         );
     }
 
+    // --- The laser/spindle of an FDM machine and its offset (M218): the tool selected with T1
+    // (one extruder), whose tip the G-code positions are then. From the probe (where it triggers),
+    // or from the nozzle tip without a probe
+    if let (Some(o), Some(Purpose::Fdm) | None) = (g.laser_spindle_offset, g.purpose) {
+        let probe = g.probe_offset.filter(|_| !robot);
+        let from = probe.map_or(tip, |po| add(tip, po));
+        let p = add(from, o);
+        let s = l;
+        let target = |axis: Option<&str>| Some(param_or(targets::LASER_SPINDLE_OFFSET, axis, offsets_panel()));
+        let corner_x = [p[0], from[1], from[2]];
+        let corner_y = [p[0], p[1], from[2]];
+        for (axis, a, b, value) in [(0, from, corner_x, o[0]), (1, corner_x, corner_y, o[1]), (2, corner_y, p, o[2])] {
+            if value.abs() < 1e-9 {
+                continue;
+            }
+            let title = t!("Laser/spindle tool offset {axis}: {value} mm", axis = XYZ[axis].to_uppercase(), value = fmt_mm(value));
+            items.push(Item::new("sx-offset", title.clone(), target(Some(XYZ[axis]))).with([dashed(a, b)]));
+            let label_at = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0];
+            items.push(
+                Item::new("sx-offset", title, target(Some(XYZ[axis])))
+                    .with([text(label_at, format!("\u{394}{} {}", XYZ[axis], fmt_mm(value)), "start")])
+                    .shown_from_zoom(2.0),
+            );
+        }
+        // The module, up to the carriage, and its tip (the focus of the laser, the end of the bit)
+        let top = gantry_z.max(p[2] + 0.1 * s);
+        items.push(
+            Item::new(
+                "sx-laser",
+                match probe {
+                    Some(_) => t!("Laser/spindle: its tip X {x} Y {y} Z {z} mm from the probe (laser/spindle tool offset, M218). Selected with T1, the G-code positions are those of its tip", x = fmt_mm(o[0]), y = fmt_mm(o[1]), z = fmt_mm(o[2])),
+                    None => t!("Laser/spindle: its tip X {x} Y {y} Z {z} mm from the nozzle tip (laser/spindle tool offset, M218). Selected with T1, the G-code positions are those of its tip", x = fmt_mm(o[0]), y = fmt_mm(o[1]), z = fmt_mm(o[2])),
+                },
+                target(None),
+            )
+            .with(cuboid([p[0] - 0.025 * s, p[1] - 0.02 * s, p[2] + 0.03 * s], [p[0] + 0.025 * s, p[1] + 0.02 * s, top], "sx-solid"))
+            .with([line(p, [p[0], p[1], p[2] + 0.03 * s]), Shape::Dot { at: p, radius: 0.25 }]),
+        );
+        items.push(
+            Item::new("sx-laser", t!("Laser/spindle tool offset (X / Y / Z, mm)"), target(None))
+                .with([text([p[0] + 0.03 * s, p[1], p[2] + 0.05 * s], t!("laser/spindle {x} / {y} / {z}", x = fmt_mm(o[0]), y = fmt_mm(o[1]), z = fmt_mm(o[2])), "start")])
+                .hidden_from_zoom(2.0),
+        );
+    }
+
     // --- The Z probe point: where the probe touches the bed to home Z
     if let (Some(zp), false) = (g.z_probe_point, robot) {
         let at = fu([zp[0], zp[1], pmin[2] - logical_origin[2]]);

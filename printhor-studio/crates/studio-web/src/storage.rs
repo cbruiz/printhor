@@ -139,6 +139,9 @@ pub struct PrintTests {
     /// The tests the user marked done (by id)
     #[serde(default)]
     pub done: std::collections::BTreeSet<String>,
+    /// The settings of the laser focus test, changed from its defaults (`with-laser-or-spindle`)
+    #[serde(default)]
+    pub laser: Option<studio_core::laser_tests::LaserSetup>,
 }
 
 /// The settings of the calibration tests, by machine (the name of its configuration)

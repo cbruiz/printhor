@@ -160,9 +160,9 @@ pub const PANELS: &[Panel] = &[
     Panel {
         id: "offsets",
         title: crate::n!("Offsets"),
-        intro: crate::n!("Frame Units (FU): coordinates and displacements relative to the frame. The tool to probe offset is where the probe is relative to the tool tip (the nozzle, laser or spindle): Marlin's NOZZLE_TO_PROBE_OFFSET, settable at runtime with M851 and stored with M500. And the Z probe point: where the probe touches the bed to home Z."),
+        intro: crate::n!("Frame Units (FU): coordinates and displacements relative to the frame. The tool to probe offset is where the probe is relative to the nozzle tip (the tool tip on a machine without a nozzle): Marlin's NOZZLE_TO_PROBE_OFFSET, settable at runtime with M851 and stored with M500. The laser/spindle tool offset, on an FDM printer with a laser or a spindle: where its tip is relative to the probe (to the nozzle tip without a probe), applied while that tool is selected (T1 with one extruder), settable with M218. And the Z probe point: where the probe touches the bed to home Z."),
         columns: Columns::Axes,
-        rows: &[Row::Vector("DEFAULT_PROBE_OFFSET_FU"), Row::Vector("DEFAULT_Z_PROBE_POINT_FU")],
+        rows: &[Row::Vector("DEFAULT_PROBE_OFFSET_FU"), Row::Vector("DEFAULT_LASER_SPINDLE_OFFSET_FU"), Row::Vector("DEFAULT_Z_PROBE_POINT_FU")],
         scalars: &["PROBE_DEPLOY_CLEARANCE_MM"],
     },
     Panel {
@@ -193,6 +193,11 @@ pub const PANELS: &[Panel] = &[
         rows: &[],
         scalars: &[
             "STEP_PLANNER_CLOCK_FREQUENCY",
+            "STEP_PULSE_MODE",
+            "STEP_PULSE_WIDTH_NS",
+            "STEP_DIR_HOLD_NS",
+            "STEP_ENGINE_RING_ENTRIES",
+            "MAX_STEP_RATE",
             "MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY",
             "SEGMENT_QUEUE_SIZE",
             "U_SEGMENT_QUEUE_SIZE",
@@ -354,6 +359,7 @@ pub const PANELS: &[Panel] = &[
         scalars: &[
             "NUM_EXTRUDERS",
             "DEFAULT_FILAMENT_DIAMETER_MM",
+            "DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT",
             "VOLUMETRIC_EXTRUDER_LIMIT_MAX",
             "DEFAULT_PRESSURE_ADVANCE_K",
             "DEFAULT_RETRACT_LENGTH_MM",

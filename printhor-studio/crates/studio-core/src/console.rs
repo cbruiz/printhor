@@ -297,7 +297,8 @@ pub fn report_key(command: &str, code: &str, words: &mut BTreeMap<char, f64>) ->
 
 /// The commands `M503` reports (a setting applied with another command cannot be checked there).
 /// `M301` stands for `M301 E<n>` too (see [report_key])
-pub const REPORTED: [&str; 15] = ["M92", "M203", "M201", "M204", "M205", "M800", "M851", "M206", "M900", "M907", "M593", "M301", "M304", "M309", "M302"];
+pub const REPORTED: [&str; 17] =
+    ["M92", "M203", "M201", "M204", "M205", "M800", "M851", "M218", "M206", "M900", "M907", "M593", "M301", "M304", "M309", "M302", "M200"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Check {
@@ -477,6 +478,14 @@ ok";
         assert_eq!(status("M851", 'Z'), Some(CheckStatus::Same));
         assert!(!checks.iter().any(|c| c.code == "M500" || c.code == "M503"));
         assert_eq!(checks.len(), 4 + 4 + 2 + 2 + 3);
+
+        // The volumetric flow limit (printhor's `M503`, Marlin's format): `L` only, the mode and the
+        // diameter are not the script's
+        let report = parse_report(&["echo:; Filament settings:", "echo:  M200 S1 D1.75 L14.50"]);
+        let checks = verify("M200 L14.5 ; volumetric flow limit\nM500\n", &report);
+        assert_eq!(checks.len(), 1);
+        assert_eq!((checks[0].code.as_str(), checks[0].word, checks[0].status), ("M200", 'L', CheckStatus::Same));
+        assert_eq!(verify("M200 L20\n", &report)[0].status, CheckStatus::Different);
 
         // Two extruders (printhor's `M503`): the PID of each hot-end apart, and the chamber's
         let report = parse_report(&[

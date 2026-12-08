@@ -8,6 +8,8 @@ pub mod settings_store;
 pub use gcode_parser::{GCodeLineParser, GCodeLineParserError, ParseFailure};
 pub use gcode_processor::GCodeProcessor;
 pub use gcode_processor::LineBuf;
+#[cfg(laser_spindle_tool)]
+pub use gcode_processor::{LASER_SPINDLE_TOOL, laser_spindle_selected};
 #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
 pub(crate) use gcode_processor::M105_CAPACITY;
 #[cfg(feature = "with-fan-extra-1")]
@@ -238,6 +240,13 @@ gcode_args!(
     /// M593 input shaping: `F`=frequency (Hz, 0 disables it), `D`=damping ratio, `T`=type (0 ZV,
     /// 1 EI, 2 MZV, 3 ZVD); `X`, `Y`: the axes set (flags: none means both)
     DFTXY { d, f, t, x, y }
+);
+
+#[cfg(laser_spindle_tool)]
+gcode_args!(
+    /// M218 tool offset: `T`=tool (the laser/spindle, its index by default), `X`, `Y`, `Z`=its tip
+    /// relative to the probe, or to the nozzle tip without a probe (world units)
+    TXYZ { t, x, y, z }
 );
 
 /// Arc move (G2/G3) in the selected plane (G17 XY, G18 ZX, G19 YZ).
@@ -1102,6 +1111,11 @@ pub enum GCodeValue {
     /// Get Endstop Status
     M119,
 
+    /// Report the micro-step counter (MSCNT, 0-1023) of each Trinamic driver: compared before and
+    /// after a motion back to the same place, it tells whether every step reached the driver
+    #[cfg(all(feature = "with-motion", feature = "with-trinamic"))]
+    M122,
+
     /// Set servo/probe angle (P=servo index, only 0 supported, S=angle in degrees).
     /// With a BLTouch: S10 deploy, S90 stow, S120 self-test, S160 alarm release
     #[cfg(feature = "with-probe")]
@@ -1188,6 +1202,8 @@ pub enum GCodeValue {
 
     M212,
 
+    /// Tool offset: only on an FDM machine with a laser or a spindle (see below)
+    #[cfg(not(laser_spindle_tool))]
     M218, // Settings
 
     /// Feed rate percentage: set (`S`), back up (`B`), restore (`R`) or report it
@@ -1312,6 +1328,11 @@ pub enum GCodeValue {
     /// Set (`X Y Z`) or report the probe offset (the probe position relative to the nozzle)
     #[cfg(feature = "with-motion")]
     M851(EXYZ),
+
+    /// Set (`X Y Z`) or report the laser/spindle tool offset: its tip relative to the nozzle tip
+    /// (`T`, optional, its tool index), on an FDM machine with a laser or a spindle
+    #[cfg(laser_spindle_tool)]
+    M218(TXYZ),
 
     /// Report the status of position encoder modules.
     #[cfg(feature = "with-motion")]
