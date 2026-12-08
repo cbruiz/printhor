@@ -268,6 +268,16 @@ impl Machine {
             self.notes.push(text);
         }
     }
+
+    /// The max temperature (MAXTEMP) of a heater: the lowest one given (printhor has one for every
+    /// hot-end)
+    fn max_temp(&mut self, which: Heater, value: f64, from: String) {
+        let param = which.max_temp();
+        let lower = self.settings.iter().any(|s| s.param == param && s.value.parse::<f64>().is_ok_and(|v| v <= value));
+        if value.is_finite() && !lower {
+            self.set_num(param, None, value, from);
+        }
+    }
 }
 
 /// A value for a parameter: no exponent, at most 6 decimals, no trailing zeros
@@ -517,18 +527,86 @@ const CHAMBER_WORK_C: f64 = 40.0;
 #[derive(Clone, Copy, PartialEq)]
 enum Heater {
     HotEnd,
+    /// The hot-end of an extra extruder, T1 to [EXTRA_HOT_ENDS] (the next ones take the first's)
+    ExtraHotEnd(usize),
     HotBed,
     Chamber,
 }
+
+/// The extra hot-ends with parameters of their own: T1 to T3 (`HOT_END_1_THERM_BETA`...)
+const EXTRA_HOT_ENDS: usize = 3;
+
+/// The thermistor (beta, nominal resistance, pull-up) and PID (Kp, Ki, Kd) parameters of T1 to T3
+const EXTRA_HOT_END_PARAMS: [[&str; 6]; EXTRA_HOT_ENDS] = [
+    [
+        "HOT_END_1_THERM_BETA",
+        "HOT_END_1_THERM_NOMINAL_RESISTANCE",
+        "HOT_END_1_THERM_PULL_UP_RESISTANCE",
+        "HOT_END_1_PID_KP",
+        "HOT_END_1_PID_KI",
+        "HOT_END_1_PID_KD",
+    ],
+    [
+        "HOT_END_2_THERM_BETA",
+        "HOT_END_2_THERM_NOMINAL_RESISTANCE",
+        "HOT_END_2_THERM_PULL_UP_RESISTANCE",
+        "HOT_END_2_PID_KP",
+        "HOT_END_2_PID_KI",
+        "HOT_END_2_PID_KD",
+    ],
+    [
+        "HOT_END_3_THERM_BETA",
+        "HOT_END_3_THERM_NOMINAL_RESISTANCE",
+        "HOT_END_3_THERM_PULL_UP_RESISTANCE",
+        "HOT_END_3_PID_KP",
+        "HOT_END_3_PID_KI",
+        "HOT_END_3_PID_KD",
+    ],
+];
 
 impl Heater {
     /// Its thermistor parameters (beta, nominal resistance, pull-up) and the temperature it works at
     fn thermistor(self) -> (&'static str, &'static str, &'static str, f64) {
         match self {
             Heater::HotEnd => ("HOT_END_THERM_BETA", "HOT_END_THERM_NOMINAL_RESISTANCE", "HOT_END_THERM_PULL_UP_RESISTANCE", HOT_END_WORK_C),
+            Heater::ExtraHotEnd(n) => {
+                let [beta, r25, pull_up, ..] = EXTRA_HOT_END_PARAMS[n.clamp(1, EXTRA_HOT_ENDS) - 1];
+                (beta, r25, pull_up, HOT_END_WORK_C)
+            }
             Heater::HotBed => ("HOT_BED_THERM_BETA", "HOT_BED_THERM_NOMINAL_RESISTANCE", "HOT_BED_THERM_PULL_UP_RESISTANCE", HOT_BED_WORK_C),
             Heater::Chamber => ("CHAMBER_THERM_BETA", "CHAMBER_THERM_NOMINAL_RESISTANCE", "CHAMBER_THERM_PULL_UP_RESISTANCE", CHAMBER_WORK_C),
         }
+    }
+
+    /// Its max temperature (MAXTEMP): beyond it printhor shuts every heater down (one for every
+    /// hot-end)
+    fn max_temp(self) -> &'static str {
+        match self {
+            Heater::HotEnd | Heater::ExtraHotEnd(_) => "HOT_END_MAX_TEMP",
+            Heater::HotBed => "HOT_BED_MAX_TEMP",
+            Heater::Chamber => "CHAMBER_MAX_TEMP",
+        }
+    }
+
+    /// Its PID (Kp, Ki, Kd): `M301`, `M301 E<n>`, `M304`, `M309` at runtime
+    fn pid(self) -> [&'static str; 3] {
+        match self {
+            Heater::HotEnd => ["HOT_END_PID_KP", "HOT_END_PID_KI", "HOT_END_PID_KD"],
+            Heater::ExtraHotEnd(n) => {
+                let [.., kp, ki, kd] = EXTRA_HOT_END_PARAMS[n.clamp(1, EXTRA_HOT_ENDS) - 1];
+                [kp, ki, kd]
+            }
+            Heater::HotBed => ["HOT_BED_PID_KP", "HOT_BED_PID_KI", "HOT_BED_PID_KD"],
+            Heater::Chamber => ["CHAMBER_PID_KP", "CHAMBER_PID_KI", "CHAMBER_PID_KD"],
+        }
+    }
+
+    /// Sets its PID
+    fn set_pid(self, m: &mut Machine, [p, i, d]: [f64; 3], from: impl Fn(&str, f64) -> String) {
+        let [kp, ki, kd] = self.pid();
+        m.set_num(kp, None, p, from(kp, p));
+        m.set_num(ki, None, i, from(ki, i));
+        m.set_num(kd, None, d, from(kd, d));
     }
 
     /// Its heater and sensor pins, checked against the board (the chamber's are the board's own)
@@ -536,7 +614,7 @@ impl Heater {
         match self {
             Heater::HotEnd => Some((PinFunction::HotEndHeater, PinFunction::HotEndSensor)),
             Heater::HotBed => Some((PinFunction::HotBedHeater, PinFunction::HotBedSensor)),
-            Heater::Chamber => None,
+            Heater::ExtraHotEnd(_) | Heater::Chamber => None,
         }
     }
 }
@@ -968,7 +1046,7 @@ mod klipper {
         if extruders > 1 {
             m.set("NUM_EXTRUDERS", None, extruders.to_string(), format!("[extruder{}]", extruders - 1));
             m.note(crate::t!(
-                "{n} extruders (Incubation in printhor): the extra ones take the settings of [extruder] (temperatures, current) but their PID, and only some boards drive them.",
+                "{n} extruders (Incubation in printhor): the extra ones take the settings of [extruder] (max temperature, current) but their thermistor and PID (T1 to T3), and only some boards drive them.",
                 n = extruders
             ));
         }
@@ -995,6 +1073,19 @@ mod klipper {
                 None => m.feature("with-pressure-advance", false, crate::t!("no pressure_advance in [extruder]")),
             }
             heater(&mut m, &ini, e, Heater::HotEnd);
+            // The hot-ends of the other extruders: their thermistor and PID (those of the first
+            // one past T3), and one max temperature for every hot-end: the lowest
+            for n in 1..extruders {
+                let s = format!("extruder{n}");
+                match n <= EXTRA_HOT_ENDS {
+                    true => heater(&mut m, &ini, &s, Heater::ExtraHotEnd(n)),
+                    false => {
+                        if let Some(v) = ini.num(&s, "max_temp") {
+                            m.max_temp(Heater::HotEnd, v, from(&s, "max_temp", &number(v)));
+                        }
+                    }
+                }
+            }
         }
         if ini.has("heater_bed") {
             m.feature("with-hot-bed", true, "[heater_bed]");
@@ -1106,18 +1197,6 @@ mod klipper {
             m.feature("with-arcs", true, "[gcode_arcs]");
         }
 
-        // PID: set at runtime (each extruder its own, the chamber's)
-        let mut pid: Vec<(String, String)> = vec![("extruder".into(), "M301".into()), ("heater_bed".into(), "M304".into())];
-        pid.extend((1..extruders).map(|n| (format!("extruder{n}"), format!("M301 E{n}"))));
-        pid.extend(chamber.map(|name| (name, "M309".to_string())));
-        for (section, code) in &pid {
-            if ini.get(section, "control").is_some_and(|c| c.trim() == "pid")
-                && let (Some(p), Some(i), Some(d)) = (ini.num(section, "pid_kp"), ini.num(section, "pid_ki"), ini.num(section, "pid_kd"))
-            {
-                m.runtime.push(format!("{code} P{} I{} D{}", number(p), number(i), number(d)));
-            }
-        }
-
         // Pins of things printhor does not do: compared with the ones it uses
         for (name, options) in &ini.sections {
             if Some(name) == hot_end_fan_name.as_ref() {
@@ -1165,7 +1244,7 @@ mod klipper {
                 None => m.set_num("MESH_LEVELING_FADE_HEIGHT_MM", None, 0.0, crate::t!("[bed_mesh] without fade_end: no fade (Klipper's default)")),
             }
             if ini.get("bed_mesh", "mesh_min").is_some() || ini.get("bed_mesh", "mesh_max").is_some() {
-                m.note(crate::t!("[bed_mesh] mesh_min/mesh_max: not imported, printhor probes the travel within MESH_LEVELING_INSET_MM where the probe can go."));
+                m.note(crate::t!("[bed_mesh] mesh_min/mesh_max: not imported, printhor probes the bed within MESH_LEVELING_INSET_MM where the probe can go, centered on the world center."));
             }
         }
         // The firmware retraction (with-firmware-retraction): Klipper's defaults where not given
@@ -1188,12 +1267,6 @@ mod klipper {
             }
         }
 
-        // What is not imported
-        for (section, key) in [("extruder", "max_temp"), ("heater_bed", "max_temp")] {
-            if let Some(v) = ini.get(section, key) {
-                m.note(crate::t!("[{section}] {key}: {value} \u{b0}C is not a build-time parameter of printhor.", section = section, key = key, value = v));
-            }
-        }
         let handled = |name: &str| {
             let kind = name.split_whitespace().next().unwrap_or_default();
             READ.contains(&name)
@@ -1236,6 +1309,21 @@ mod klipper {
         }
         if let Some(v) = ini.num(s, "pullup_resistor") {
             m.set_num(pull_up_param, None, v, from(s, "pullup_resistor", &number(v)));
+        }
+        // Klipper shuts down beyond it, as printhor (which takes targets up to 15 °C below)
+        if let Some(v) = ini.num(s, "max_temp") {
+            m.max_temp(which, v, from(s, "max_temp", &number(v)));
+        }
+        // The PID, a parameter of each heater (Klipper's units are Marlin's)
+        if ini.get(s, "control").is_some_and(|c| c.trim() == "pid")
+            && let (Some(p), Some(i), Some(d)) = (ini.num(s, "pid_kp"), ini.num(s, "pid_ki"), ini.num(s, "pid_kd"))
+        {
+            let keys = |param: &str| match param.rsplit('_').next() {
+                Some("KP") => "pid_kp",
+                Some("KI") => "pid_ki",
+                _ => "pid_kd",
+            };
+            which.set_pid(m, [p, i, d], |param, v| from(s, keys(param), &number(v)));
         }
         let Some(kind) = ini.get(s, "sensor_type").map(str::trim) else { return };
         let known = KLIPPER_THERMISTORS.iter().find(|(name, _)| name.eq_ignore_ascii_case(kind)).map(|(_, t)| *t);
@@ -2130,6 +2218,10 @@ mod marlin {
         if let Some(v) = d.num("DEFAULT_NOMINAL_FILAMENT_DIA") {
             m.set_num("DEFAULT_FILAMENT_DIAMETER_MM", None, v, defv(&d, "DEFAULT_NOMINAL_FILAMENT_DIA"));
         }
+        // The highest M200 L (Marlin's has no M200 L without VOLUMETRIC_EXTRUDER_LIMIT)
+        if let Some(v) = d.num("VOLUMETRIC_EXTRUDER_LIMIT_MAX").filter(|_| d.enabled("VOLUMETRIC_EXTRUDER_LIMIT")) {
+            m.set_num("VOLUMETRIC_EXTRUDER_LIMIT_MAX", None, v, defv(&d, "VOLUMETRIC_EXTRUDER_LIMIT_MAX"));
+        }
         // Volumetric extrusion from the boot: Marlin's is off unless VOLUMETRIC_DEFAULT_ON (and
         // NO_VOLUMETRICS leaves M200 out). Without it the G-code in filament lengths prints as there
         if m.purpose == Purpose::Fdm {
@@ -2151,24 +2243,32 @@ mod marlin {
             m.feature("with-chamber", true, defv(&d, "TEMP_SENSOR_CHAMBER"));
             thermistor(&mut m, &d, "TEMP_SENSOR_CHAMBER", "CHAMBER", Heater::Chamber);
         }
-        if d.enabled("PIDTEMP")
-            && let (Some(p), Some(i), Some(dd)) = (d.num("DEFAULT_Kp"), d.num("DEFAULT_Ki"), d.num("DEFAULT_Kd"))
-        {
-            m.runtime.push(format!("M301 P{} I{} D{}", number(p), number(i), number(dd)));
+        // The PID of each heater: parameters (every hot-end takes DEFAULT_Kp...)
+        for (enabled, names, which) in [
+            ("PIDTEMP", ["DEFAULT_Kp", "DEFAULT_Ki", "DEFAULT_Kd"], Heater::HotEnd),
+            ("PIDTEMPBED", ["DEFAULT_bedKp", "DEFAULT_bedKi", "DEFAULT_bedKd"], Heater::HotBed),
+            ("PIDTEMPCHAMBER", ["DEFAULT_chamberKp", "DEFAULT_chamberKi", "DEFAULT_chamberKd"], Heater::Chamber),
+        ] {
+            if d.enabled(enabled)
+                && let [Some(p), Some(i), Some(dd)] = names.map(|n| d.num(n))
+            {
+                let [kp, ki, _] = which.pid();
+                which.set_pid(&mut m, [p, i, dd], |param, _| {
+                    let name = if param == kp { names[0] } else if param == ki { names[1] } else { names[2] };
+                    defv(&d, name)
+                });
+            }
         }
-        if d.enabled("PIDTEMPBED")
-            && let (Some(p), Some(i), Some(dd)) = (d.num("DEFAULT_bedKp"), d.num("DEFAULT_bedKi"), d.num("DEFAULT_bedKd"))
-        {
-            m.runtime.push(format!("M304 P{} I{} D{}", number(p), number(i), number(dd)));
-        }
-        if d.enabled("PIDTEMPCHAMBER")
-            && let (Some(p), Some(i), Some(dd)) = (d.num("DEFAULT_chamberKp"), d.num("DEFAULT_chamberKi"), d.num("DEFAULT_chamberKd"))
-        {
-            m.runtime.push(format!("M309 P{} I{} D{}", number(p), number(i), number(dd)));
-        }
-        for name in ["HEATER_0_MAXTEMP", "BED_MAXTEMP"] {
-            if let Some(v) = d.text(name) {
-                m.note(crate::t!("{name} {value} \u{b0}C is not a build-time parameter of printhor.", name = name, value = v));
+        // The max temperatures, as Marlin's (which also takes targets up to 15 °C below the
+        // hot-end's): the hot-ends of the extruders, the bed and the chamber of the build
+        let hot_ends = d.num("EXTRUDERS").filter(|n| n.is_finite() && *n >= 1.0).map_or(1, |n| n as usize).min(8);
+        let maxtemps = (0..hot_ends)
+            .map(|n| (format!("HEATER_{n}_MAXTEMP"), Heater::HotEnd))
+            .chain(d.num("TEMP_SENSOR_BED").is_some_and(|v| v != 0.0).then(|| ("BED_MAXTEMP".to_string(), Heater::HotBed)))
+            .chain(d.num("TEMP_SENSOR_CHAMBER").is_some_and(|v| v != 0.0).then(|| ("CHAMBER_MAXTEMP".to_string(), Heater::Chamber)));
+        for (name, which) in maxtemps.collect::<Vec<_>>() {
+            if let Some(v) = d.num(&name) {
+                m.max_temp(which, v, defv(&d, &name));
             }
         }
 
@@ -3228,7 +3328,11 @@ gcode:
         assert_eq!(value(&m, "DEFAULT_CORNER_SPEED_CHANGE_PS", None), Some("8"));
         assert!(m.features.iter().any(|f| f.feature == "with-trinamic" && f.on));
         assert!(m.features.iter().any(|f| f.feature == "with-input-shaping" && !f.on));
-        assert_eq!(m.runtime, vec!["M301 P13.284 I0.447 D98.636".to_string(), "M304 P69.37 I1.253 D959.913".to_string()]);
+        // The PIDs: parameters, nothing left to send
+        assert_eq!(value(&m, "HOT_END_PID_KP", None), Some("13.284"));
+        assert_eq!(value(&m, "HOT_END_PID_KD", None), Some("98.636"));
+        assert_eq!(value(&m, "HOT_BED_PID_KI", None), Some("1.253"));
+        assert!(m.runtime.is_empty(), "{:?}", m.runtime);
         assert!(m.notes.iter().any(|n| n.contains("macros.cfg")), "{:?}", m.notes);
         // The fan of the hot-end heat sink: the extra fan
         assert!(m.features.iter().any(|f| f.feature == "with-fan-extra-1" && f.on));
@@ -3428,6 +3532,19 @@ gcode:
         assert_eq!(feature(&off, "with-ps-on-default-on"), (Some(false), false));
     }
 
+    /// The highest flow limit of `M200 L`: Marlin's `VOLUMETRIC_EXTRUDER_LIMIT_MAX`, with
+    /// `VOLUMETRIC_EXTRUDER_LIMIT` (without it Marlin has no `M200 L`)
+    #[test]
+    fn marlin_volumetric_extruder_limit_max() {
+        let catalog = real_catalog();
+        let marlin = |text: &str| parse(&catalog, &[file("Configuration.h", text)]).unwrap();
+        let limit = "#define VOLUMETRIC_EXTRUDER_LIMIT_MAX 35";
+        assert_eq!(value(&marlin(MARLIN), "VOLUMETRIC_EXTRUDER_LIMIT_MAX", None), None);
+        assert_eq!(value(&marlin(&format!("{MARLIN}\n{limit}\n")), "VOLUMETRIC_EXTRUDER_LIMIT_MAX", None), None);
+        let on = marlin(&format!("{MARLIN}\n#define VOLUMETRIC_EXTRUDER_LIMIT\n{limit}\n"));
+        assert_eq!(value(&on, "VOLUMETRIC_EXTRUDER_LIMIT_MAX", None), Some("35"));
+    }
+
     /// The extruders: Marlin's `EXTRUDERS`, Klipper's `[extruder1]`...: `NUM_EXTRUDERS`
     #[test]
     fn extruders() {
@@ -3441,6 +3558,30 @@ gcode:
         let two = klipper(&format!("{SAPPHIRE_PRO}\n[extruder1]\nstep_pin: PB0\n\n[tmc2209 extruder1]\nuart_pin: PC11\n"));
         assert_eq!(value(&two, "NUM_EXTRUDERS", None), Some("2"));
         assert!(!two.notes.iter().any(|n| n.contains("one motor per axis")), "{:?}", two.notes);
+    }
+
+    /// The max temperatures: Klipper's `max_temp` of each heater, Marlin's `HEATER_<n>_MAXTEMP` of
+    /// the extruders (the lowest one), `BED_MAXTEMP` and `CHAMBER_MAXTEMP` of the heaters it has
+    #[test]
+    fn max_temperatures() {
+        let catalog = real_catalog();
+        let klipper = |text: &str| parse(&catalog, &[file("printer.cfg", text)]).unwrap();
+        let sapphire = klipper(SAPPHIRE_PRO);
+        assert_eq!(value(&sapphire, "HOT_END_MAX_TEMP", None), Some("310"));
+        assert_eq!(value(&sapphire, "HOT_BED_MAX_TEMP", None), Some("130"));
+        assert!(!sapphire.notes.iter().any(|n| n.contains("max_temp")), "{:?}", sapphire.notes);
+        let two = klipper(&format!("{SAPPHIRE_PRO}\n[extruder1]\nstep_pin: PB0\nmax_temp: 280\n"));
+        assert_eq!(value(&two, "HOT_END_MAX_TEMP", None), Some("280"));
+        let marlin = |text: &str| parse(&catalog, &[file("Configuration.h", text)]).unwrap();
+        let maxtemps = "#define HEATER_0_MAXTEMP 275\n#define HEATER_1_MAXTEMP 260\n#define BED_MAXTEMP 125\n#define CHAMBER_MAXTEMP 60\n";
+        let one = marlin(&format!("{MARLIN}\n{maxtemps}"));
+        assert_eq!(value(&one, "HOT_END_MAX_TEMP", None), Some("275"));
+        assert_eq!(value(&one, "HOT_BED_MAX_TEMP", None), Some("125"));
+        assert_eq!(value(&one, "CHAMBER_MAX_TEMP", None), None);
+        let two = marlin(&format!("{MARLIN}\n#undef EXTRUDERS\n#define EXTRUDERS 2\n#define TEMP_SENSOR_CHAMBER 1\n{maxtemps}"));
+        assert_eq!(value(&two, "HOT_END_MAX_TEMP", None), Some("260"));
+        assert_eq!(value(&two, "CHAMBER_MAX_TEMP", None), Some("60"));
+        assert_eq!(value(&marlin(MARLIN), "HOT_END_MAX_TEMP", None), None);
     }
 
     /// The PID of each extruder (`M301 E<n>`) and the chamber: Marlin's `TEMP_SENSOR_CHAMBER` and
@@ -3457,7 +3598,7 @@ gcode:
         ));
         assert_eq!(on(&heated, "with-chamber"), Some(true));
         assert!(value(&heated, "CHAMBER_THERM_BETA", None).is_some());
-        assert!(heated.runtime.contains(&"M309 P37.04 I1.4 D655.17".to_string()), "{:?}", heated.runtime);
+        assert_eq!(value(&heated, "CHAMBER_PID_KD", None), Some("655.17"));
         let klipper = |text: &str| parse(&catalog, &[file("printer.cfg", text)]).unwrap();
         let m = klipper(&format!(
             "{SAPPHIRE_PRO}\n[extruder1]\nstep_pin: PB0\ncontrol: pid\npid_kp: 21.73\npid_ki: 1.54\npid_kd: 76.55\n\n\
@@ -3467,9 +3608,15 @@ gcode:
         assert_eq!(on(&m, "with-chamber"), Some(true));
         assert_eq!(value(&m, "CHAMBER_THERM_PULL_UP_RESISTANCE", None), Some("2200"));
         assert!(value(&m, "CHAMBER_THERM_BETA", None).is_some());
-        for pid in ["M301 E1 P21.73 I1.54 D76.55", "M309 P37.04 I1.4 D655.17"] {
-            assert!(m.runtime.contains(&pid.to_string()), "{pid}: {:?}", m.runtime);
-        }
+        assert_eq!(value(&m, "HOT_END_1_PID_KP", None), Some("21.73"));
+        assert_eq!(value(&m, "HOT_END_1_PID_KD", None), Some("76.55"));
+        assert_eq!(value(&m, "CHAMBER_PID_KI", None), Some("1.4"));
+        assert!(m.runtime.is_empty(), "{:?}", m.runtime);
+        // The thermistor of T1 its own; T0's kept
+        let other = klipper(&format!("{SAPPHIRE_PRO}\n[extruder1]\nstep_pin: PB0\nsensor_type: ATC Semitec 104GT-2\npullup_resistor: 2200\n"));
+        assert_eq!(value(&other, "HOT_END_1_THERM_PULL_UP_RESISTANCE", None), Some("2200"));
+        assert!(value(&other, "HOT_END_1_THERM_BETA", None).is_some_and(|b| b != "3950.0"));
+        assert_eq!(value(&other, "HOT_END_THERM_PULL_UP_RESISTANCE", None), Some("2000"));
     }
 
     /// The baud rate of the link with the host (Klipper's `[mcu] baud`, Marlin's `BAUDRATE`): the
@@ -3539,7 +3686,9 @@ gcode:
         assert_eq!(value(&m, "TRINAMIC_RUN_CURRENT_MA", Some("e")), Some("650"));
         assert_eq!(value(&m, "DEFAULT_PRESSURE_ADVANCE_K", None), Some("0.05"), "the #else branch");
         assert!(m.features.iter().any(|f| f.feature == "with-probe" && !f.on), "BLTOUCH is commented out");
-        assert_eq!(m.runtime, vec!["M301 P28.72 I2.62 D78.81".to_string()]);
+        assert_eq!(value(&m, "HOT_END_PID_KP", None), Some("28.72"));
+        assert_eq!(value(&m, "HOT_END_PID_KD", None), Some("78.81"));
+        assert!(m.runtime.is_empty(), "{:?}", m.runtime);
         let applied = apply(&catalog, &m, "skr_mini_e3_v3", m.purpose, m.kinematics).unwrap();
         // The SKR pulls its end-stops up, as ENDSTOPPULLUPS
         assert!(applied.pins.iter().filter(|p| p.from.contains("HIT_STATE")).all(|p| p.status == PinStatus::Matches), "{:#?}", applied.pins);

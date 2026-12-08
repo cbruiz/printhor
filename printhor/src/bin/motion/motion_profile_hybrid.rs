@@ -743,6 +743,7 @@ impl HybridMotionProfile {
     /// * `constraints` — Kinematic limits `{v_max, a_max, j_max}`.
     /// * `_error_correction` — Kept for API compatibility: the rounding residual of the final
     ///   position is now always absorbed in the cruise phase.
+    #[cfg_attr(feature = "motion-in-ram", inline(never))]
     pub fn compute(
         s_o: math::Real,
         v_i: math::Real,

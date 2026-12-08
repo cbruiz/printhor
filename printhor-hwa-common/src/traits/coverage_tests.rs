@@ -59,9 +59,10 @@ mod step_actuator {
     #[test]
     fn per_axis_enable_and_disable_only_touch_their_axis() {
         use hwa::traits::StepActuatorTrait;
+        // Enables, then disables, an axis
+        type Toggle = fn(&mut RecordingActuator);
         #[allow(unused_mut)]
-        let mut cases: Vec<(CoordSel, fn(&mut RecordingActuator), fn(&mut RecordingActuator))> =
-            Vec::new();
+        let mut cases: Vec<(CoordSel, Toggle, Toggle)> = Vec::new();
         #[cfg(feature = "with-x-axis")]
         cases.push((
             CoordSel::X,
@@ -139,12 +140,12 @@ mod unified_adc {
         }
     }
 
-    /// ADCs without an internal reference report the VREF read as unsupported.
+    /// ADCs without an internal reference report the reference read as unsupported.
     #[futures_test::test]
-    async fn default_vref_read_is_unsupported() {
+    async fn default_reference_read_is_unsupported() {
         use hwa::traits::UnifiedAdc16;
         let mut adc = AdcWithoutVref;
-        assert_eq!(adc.read_vref().await, Err(()));
+        assert_eq!(adc.read_reference_mv().await, Err(()));
         assert_eq!(adc.read_adc(&mut 1234u16).await, 1234);
     }
 }

@@ -18,8 +18,9 @@
 //! firmware).
 //!
 //! `--check` builds nothing: it compares the estimate of the studio with real builds, the ones of
-//! `tools/cicd_build_firmware.sh` (its `.txt`, with the `.elf` next to it), and fails when the flash
-//! or the RAM estimated is off by more than the tolerance (default 3 %).
+//! `tools/cicd_build_firmware.sh` (their `.txt`, which records the sizes; for older ones, which do
+//! not, an `.elf` next to it), and fails when the flash or the RAM estimated is off by more than the
+//! tolerance (default 3 %).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -236,11 +237,20 @@ fn check_builds(catalog_path: &Path, footprint_path: &Path, builds: &[PathBuf], 
             let imported = prebuilt::spec_from_info(&catalog, &info).map_err(|e| e.to_string())?;
             let r = imported.spec.resolve(&catalog).map_err(|e| e.to_string())?;
             let e = estimate(&footprint, &r).ok_or("no measurements of its board")?;
-            let elf = txt.with_extension("elf");
-            let fw = Firmware::from_elf(&std::fs::read(&elf).map_err(|e| format!("{}: {e}", elf.display()))?).map_err(|e| e.to_string())?;
-            let report = fw.size_report(&r.board.memory);
+            // The sizes the build recorded in its .txt; for the .txt of older builds, which lack
+            // them, the ELF next to it (tools/cicd_build_firmware.sh publishes no ELF)
+            let real = match (info.size, info.static_ram) {
+                (Some(flash), Some(ram)) => Size { flash, ram, code: info.code },
+                _ => {
+                    let elf = txt.with_extension("elf");
+                    let fw = Firmware::from_elf(&std::fs::read(&elf).map_err(|e| format!("{}: {e}", elf.display()))?)
+                        .map_err(|e| e.to_string())?;
+                    let report = fw.size_report(&r.board.memory);
+                    Size { flash: report.flash_bytes, ram: report.ram_bytes, code: report.code_bytes }
+                }
+            };
             let name = txt.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            Ok((name, Size { flash: report.flash_bytes, ram: report.ram_bytes, code: report.code_bytes }, e.flash, e.ram))
+            Ok((name, real, e.flash, e.ram))
         })();
         match result {
             Ok((name, real, flash, ram)) => {

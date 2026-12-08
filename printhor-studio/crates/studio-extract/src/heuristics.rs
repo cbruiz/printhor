@@ -12,10 +12,7 @@ pub fn feature_group(name: &str, board_features: &[String]) -> FeatureGroup {
         "nightly", "default", "pulsed",
     ];
     const DIAGNOSTICS: [&str; 2] = ["motion-metrics", "numerical-robusticity-check"];
-    const THERMAL: [&str; 8] = [
-        "with-hot-end", "with-hot-bed", "with-chamber", "bypass-hotend", "bypass-hotbed", "adc-is-async",
-        "enable_vrefint-with-delay", "without-vref-int",
-    ];
+    const THERMAL: [&str; 5] = ["with-hot-end", "with-hot-bed", "with-chamber", "bypass-hotend", "bypass-hotbed"];
     const TOOLS: [&str; 4] = ["with-laser-or-spindle", "with-fan-layer", "with-fan-extra-1", "with-coolant"];
     const STORAGE: [&str; 4] = ["with-sd-card", "sd-card-uses-spi", "with-print-job", "with-eeprom"];
     const COMMUNICATION: [&str; 7] =
@@ -64,6 +61,7 @@ pub fn feature_group(name: &str, board_features: &[String]) -> FeatureGroup {
         || [
             "with-arcs", "with-beziers", "with-mesh-leveling", "with-pressure-advance", "with-input-shaping",
             "with-volumetric-extrusion", "with-firmware-retraction", "with-joint-space-corners", "step-isr-in-ram",
+            "motion-in-ram",
         ]
         .contains(&name)
     {

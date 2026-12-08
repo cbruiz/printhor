@@ -30,6 +30,8 @@ pub struct ParamOverride {
     pub max: Option<f64>,
     /// The value sizes a static buffer or queue (its RAM cost is measured by `studio-footprint`)
     pub footprint: Option<bool>,
+    /// Another parameter whose value it takes when not set (its firmware default, negative, says so)
+    pub inherits: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]

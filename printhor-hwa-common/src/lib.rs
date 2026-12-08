@@ -1,5 +1,8 @@
 //! Common Hardware Abstraction types and traits
 #![cfg_attr(not(feature = "std"), no_std)]
+// `Result<_, ()>` is the convention of the HAL: the failure is logged where it happens and the
+// caller (printhor, the boards) only needs to know that it failed
+#![allow(clippy::result_unit_err)]
 extern crate alloc;
 extern crate core;
 
@@ -104,6 +107,7 @@ const _: () = assert!(NUM_EXTRUDERS == 1, "NUM_EXTRUDERS: more than one extruder
 /// Represents a logical channel where the request(s) come from
 #[derive(strum::EnumCount, Clone, Copy, PartialEq, Debug)]
 #[cfg_attr(feature = "with-defmt", derive(defmt::Format))]
+#[derive(Default)]
 pub enum CommChannel {
     /// Communication through Serial USB
     #[cfg(feature = "with-serial-usb")]
@@ -116,15 +120,10 @@ pub enum CommChannel {
     SerialPort2,
     /// This variant is mandatory. Used by integration tests or macro/automation.
     /// It means the source communication channel comes from programmatic and/or internal routines.
+    #[default]
     Internal,
     /// This variant is mandatory. Used by SD prints. Output is discarded.
     Sink,
-}
-
-impl Default for CommChannel {
-    fn default() -> Self {
-        CommChannel::Internal
-    }
 }
 
 impl CommChannel {
@@ -396,6 +395,7 @@ impl CommChannel {
 
 // A dummy empty structure to model whether a device is not necessary.
 // This is zero-cost in memory but useful to maintain a common method signature across boards
+#[derive(Default)]
 pub struct NoDevice;
 impl NoDevice {
     #[allow(unused)]
@@ -480,7 +480,7 @@ mod test {
         let _nd = hwa::NoDevice::new();
         let ch1 = hwa::CoordSel::X;
         hwa::debug!("{:?}", ch1);
-        let mut ch2 = ch1.clone();
+        let mut ch2 = ch1;
         assert_eq!(ch1, ch2);
         let ch3 = ch2;
         assert_eq!(ch2, ch3);

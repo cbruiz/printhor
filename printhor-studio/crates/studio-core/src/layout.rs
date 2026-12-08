@@ -96,8 +96,15 @@ pub const AXIS_COLUMNS: [&str; 13] = ["x", "y", "z", "e", "a", "b", "c", "i", "j
 const MIN_MAX: Option<(&str, &str)> = Some((crate::n!("min"), crate::n!("max")));
 const SIGNAL: Option<(&str, &str)> = Some((crate::n!("normal"), crate::n!("inverted")));
 const DIRECTION: Option<(&str, &str)> = Some((crate::n!("normal"), crate::n!("inverted")));
-const HEATERS: &[(&str, &str)] =
-    &[("hot_end", crate::n!("Hot end")), ("hot_bed", crate::n!("Hot bed")), ("chamber", crate::n!("Chamber"))];
+/// The heaters: the hot-end of each extruder (T1... with more than one), the bed and the chamber
+const HEATERS: &[(&str, &str)] = &[
+    ("hot_end", crate::n!("Hot end")),
+    ("hot_end_1", crate::n!("Hot end T1")),
+    ("hot_end_2", crate::n!("Hot end T2")),
+    ("hot_end_3", crate::n!("Hot end T3")),
+    ("hot_bed", crate::n!("Hot bed")),
+    ("chamber", crate::n!("Chamber")),
+];
 /// The USB port: its baud rate and buffer, where it is a USB to serial converter (the CH340 of the
 /// MKS Robin Nano V1.2)
 const PORTS: &[(&str, &str)] =
@@ -236,24 +243,90 @@ pub const PANELS: &[Panel] = &[
     Panel {
         id: "heaters",
         title: crate::n!("Heaters and thermistors"),
-        intro: crate::n!("The thermistor of each heater (beta model) and its voltage divider, and the fan of the hot-end heat sink."),
+        intro: crate::n!("The thermistor of each heater (beta model) and its voltage divider, its maximum, its PID (M301, M304, M309; tune it with M303 in Verify and adjust) and the fan of the hot-end heat sink. The hot-ends of the extra extruders take those of the first one unless set."),
         columns: Columns::Fixed(HEATERS),
         rows: &[
             Row::Cells {
                 label: crate::n!("Thermistor beta"),
-                cells: &[("hot_end", "HOT_END_THERM_BETA"), ("hot_bed", "HOT_BED_THERM_BETA"), ("chamber", "CHAMBER_THERM_BETA")],
+                cells: &[
+                    ("hot_end", "HOT_END_THERM_BETA"),
+                    ("hot_end_1", "HOT_END_1_THERM_BETA"),
+                    ("hot_end_2", "HOT_END_2_THERM_BETA"),
+                    ("hot_end_3", "HOT_END_3_THERM_BETA"),
+                    ("hot_bed", "HOT_BED_THERM_BETA"),
+                    ("chamber", "CHAMBER_THERM_BETA"),
+                ],
                 choices: None,
                 notes: &[],
             },
             Row::Cells {
                 label: crate::n!("Nominal resistance (25 °C)"),
-                cells: &[("hot_end", "HOT_END_THERM_NOMINAL_RESISTANCE"), ("hot_bed", "HOT_BED_THERM_NOMINAL_RESISTANCE"), ("chamber", "CHAMBER_THERM_NOMINAL_RESISTANCE")],
+                cells: &[
+                    ("hot_end", "HOT_END_THERM_NOMINAL_RESISTANCE"),
+                    ("hot_end_1", "HOT_END_1_THERM_NOMINAL_RESISTANCE"),
+                    ("hot_end_2", "HOT_END_2_THERM_NOMINAL_RESISTANCE"),
+                    ("hot_end_3", "HOT_END_3_THERM_NOMINAL_RESISTANCE"),
+                    ("hot_bed", "HOT_BED_THERM_NOMINAL_RESISTANCE"),
+                    ("chamber", "CHAMBER_THERM_NOMINAL_RESISTANCE"),
+                ],
                 choices: None,
                 notes: &[],
             },
             Row::Cells {
                 label: crate::n!("Pull-up resistance"),
-                cells: &[("hot_end", "HOT_END_THERM_PULL_UP_RESISTANCE"), ("hot_bed", "HOT_BED_THERM_PULL_UP_RESISTANCE"), ("chamber", "CHAMBER_THERM_PULL_UP_RESISTANCE")],
+                cells: &[
+                    ("hot_end", "HOT_END_THERM_PULL_UP_RESISTANCE"),
+                    ("hot_end_1", "HOT_END_1_THERM_PULL_UP_RESISTANCE"),
+                    ("hot_end_2", "HOT_END_2_THERM_PULL_UP_RESISTANCE"),
+                    ("hot_end_3", "HOT_END_3_THERM_PULL_UP_RESISTANCE"),
+                    ("hot_bed", "HOT_BED_THERM_PULL_UP_RESISTANCE"),
+                    ("chamber", "CHAMBER_THERM_PULL_UP_RESISTANCE"),
+                ],
+                choices: None,
+                notes: &[],
+            },
+            Row::Cells {
+                label: crate::n!("PID Kp"),
+                cells: &[
+                    ("hot_end", "HOT_END_PID_KP"),
+                    ("hot_end_1", "HOT_END_1_PID_KP"),
+                    ("hot_end_2", "HOT_END_2_PID_KP"),
+                    ("hot_end_3", "HOT_END_3_PID_KP"),
+                    ("hot_bed", "HOT_BED_PID_KP"),
+                    ("chamber", "CHAMBER_PID_KP"),
+                ],
+                choices: None,
+                notes: &[],
+            },
+            Row::Cells {
+                label: crate::n!("PID Ki"),
+                cells: &[
+                    ("hot_end", "HOT_END_PID_KI"),
+                    ("hot_end_1", "HOT_END_1_PID_KI"),
+                    ("hot_end_2", "HOT_END_2_PID_KI"),
+                    ("hot_end_3", "HOT_END_3_PID_KI"),
+                    ("hot_bed", "HOT_BED_PID_KI"),
+                    ("chamber", "CHAMBER_PID_KI"),
+                ],
+                choices: None,
+                notes: &[],
+            },
+            Row::Cells {
+                label: crate::n!("PID Kd"),
+                cells: &[
+                    ("hot_end", "HOT_END_PID_KD"),
+                    ("hot_end_1", "HOT_END_1_PID_KD"),
+                    ("hot_end_2", "HOT_END_2_PID_KD"),
+                    ("hot_end_3", "HOT_END_3_PID_KD"),
+                    ("hot_bed", "HOT_BED_PID_KD"),
+                    ("chamber", "CHAMBER_PID_KD"),
+                ],
+                choices: None,
+                notes: &[],
+            },
+            Row::Cells {
+                label: crate::n!("Max temperature (MAXTEMP)"),
+                cells: &[("hot_end", "HOT_END_MAX_TEMP"), ("hot_bed", "HOT_BED_MAX_TEMP"), ("chamber", "CHAMBER_MAX_TEMP")],
                 choices: None,
                 notes: &[],
             },
@@ -281,6 +354,7 @@ pub const PANELS: &[Panel] = &[
         scalars: &[
             "NUM_EXTRUDERS",
             "DEFAULT_FILAMENT_DIAMETER_MM",
+            "VOLUMETRIC_EXTRUDER_LIMIT_MAX",
             "DEFAULT_PRESSURE_ADVANCE_K",
             "DEFAULT_RETRACT_LENGTH_MM",
             "DEFAULT_RETRACT_SPEED_PS",

@@ -2,7 +2,7 @@
   "schema": 2,
   "source": {
     "version": "0.1.0",
-    "git_rev": "ef62d4d5d8767809b27fd0471a63314975dd82a1",
+    "git_rev": "7a2a44fda69282af32e2a1668181b98e1635fa77",
     "dirty": true
   },
   "boards": [
@@ -1080,7 +1080,13 @@
     },
     {
       "name": "step-isr-in-ram",
-      "description": "The step interrupt runs from RAM: the functions it calls are placed in `.data.ram_func` (the section embassy-rp uses for its own RAM code), which cortex-m-rt copies to RAM at start-up with `.data`. For the RP2040 boards, whose code in flash runs through a 16 KB XIP cache: the rest of the firmware evicts the interrupt between two ticks (see hwi-boards/printhor-hwi_rp_2040/README.md). Off elsewhere: the STM32 boards run from their own flash, with no such cache misses",
+      "description": "The step interrupt runs from RAM: the functions it calls are placed in `.data.ram_func` (the section embassy-rp uses for its own RAM code), which cortex-m-rt copies to RAM at start-up with `.data`. For the RP2040 boards, whose code in flash runs through a 16 KB XIP cache: the rest of the firmware evicts the interrupt between two ticks (see hwi-boards/printhor-hwi_rp_2040/README.md). On the SKR Mini E3 with `motion-in-ram`. Off elsewhere: the other STM32 boards run from their own flash without stalls (FPU, flash accelerator)",
+      "group": "motion",
+      "conflicts": []
+    },
+    {
+      "name": "motion-in-ram",
+      "description": "The hot paths of the motion run from RAM: the step interrupt (`step-isr-in-ram`), the planner chaining, the motion profiles, the step windows (sampling, interpolation, pressure advance, input shaping), and the soft-float, integer division and memcpy routines they call. Only the SKR Mini E3 (STM32G0B1, no FPU), whose flash stalls the core (two wait states, and no prefetch once the code reaches the second flash bank): its linker script `ram_code.x` places them (~40 KB of RAM). See hwi-boards/printhor-hwi_skr_mini_e3/SKR_perf.md",
       "group": "motion",
       "conflicts": []
     },
@@ -1142,24 +1148,6 @@
       "name": "with-sdio",
       "description": "The SDIO bus of the MCU (the SD card of the MKS Robin Nano V1.2), as `with-spi` is the SPI one",
       "group": "peripherals",
-      "conflicts": []
-    },
-    {
-      "name": "adc-is-async",
-      "description": "",
-      "group": "thermal",
-      "conflicts": []
-    },
-    {
-      "name": "enable_vrefint-with-delay",
-      "description": "",
-      "group": "thermal",
-      "conflicts": []
-    },
-    {
-      "name": "without-vref-int",
-      "description": "",
-      "group": "thermal",
       "conflicts": []
     },
     {
@@ -1467,7 +1455,6 @@
     "printhor": {
       "features": {
         "_arch": [],
-        "adc-is-async": [],
         "anthropomorphic-quad-robot": [
           "with-i2c",
           "with-motion",
@@ -1556,7 +1543,6 @@
           "native",
           "cartessian-cnc"
         ],
-        "enable_vrefint-with-delay": [],
         "fixed-point-128-impl": [
           "printhor-hwa-common/fixed-point-128-impl",
           "printhor-hwi_native?/fixed-point-128-impl",
@@ -1678,6 +1664,10 @@
           "mks_robin_nano",
           "printhor-hwi_mks_robin_nano/mks_robin_nano_v3_1"
         ],
+        "motion-in-ram": [
+          "step-isr-in-ram",
+          "printhor-hwi_skr_mini_e3?/motion-in-ram"
+        ],
         "motion-metrics": [],
         "native": [
           "printhor-hwi_native",
@@ -1784,7 +1774,8 @@
           "with-ps-on-default-on",
           "with-serial-usb",
           "with-serial-port-2",
-          "float-point-f32-impl"
+          "float-point-f32-impl",
+          "motion-in-ram"
         ],
         "skr_pico_v1": [
           "printhor-hwi_rp_2040",
@@ -2170,8 +2161,7 @@
         "without-bootloader": [
           "printhor-hwi_mks_robin_nano?/without-bootloader",
           "printhor-hwi_skr_mini_e3?/without-bootloader"
-        ],
-        "without-vref-int": []
+        ]
       },
       "optional_deps": [
         "cortex-m-rt",
@@ -2289,7 +2279,8 @@
           "with-ps-on-default-on",
           "with-serial-usb",
           "with-serial-port-2",
-          "float-point-f32-impl"
+          "float-point-f32-impl",
+          "motion-in-ram"
         ],
         "skr_pico_v1_base": [
           "with-ps-on-default-on",
@@ -2852,8 +2843,7 @@
         ],
         "with-z-axis": [
           "printhor-hwa-common/with-z-axis"
-        ],
-        "without-vref-int": []
+        ]
       },
       "optional_deps": [
         "embedded-hal-0",
@@ -3279,6 +3269,7 @@
         "float-point-f64-impl": [
           "printhor-hwa-common/float-point-f64-impl"
         ],
+        "motion-in-ram": [],
         "nightly": [
           "embassy-executor/nightly"
         ],
@@ -3432,8 +3423,7 @@
         "without-bootloader": [
           "embassy-stm32/memory-x"
         ],
-        "without-ringbuffer": [],
-        "without-vref-int": []
+        "without-ringbuffer": []
       },
       "optional_deps": [
         "defmt",
@@ -3463,7 +3453,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 443,
+          "line": 514,
           "cfg": "all(feature = \"with-motion\", any(feature = \"with-arcs\", feature = \"with-beziers\"))",
           "default": "0.2",
           "docs": "Max distance between a curve (G2/G3/G5) and the linear segments approximating it, in\nsteps of the finest XY axis (overridable at build time). The step lattice itself adds\nup to ~0.71 steps (half a step per axis), so 0.2 keeps the path within one step of the\ncurve. The number of segments of the arcs below `1 / (8 · tolerance)` of radius (50 mm\nat 0.2 step of 12.5 µm; above it, the 1 mm segments already fit) goes as\n`1 / √tolerance`: the boards without FPU, whose planner cannot keep up with arc-fitted\nG-code, take 1 step (~2.2 times fewer moves; 12.5 µm at 80 steps/mm, as PrusaSlicer's\n`gcode_resolution`, still finer than Marlin's and Klipper's fixed 1 mm segments). The\npath stays within `tolerance + 0.8` steps of the curve (integration test T29)"
@@ -3522,7 +3512,7 @@
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
           "line": 316,
           "cfg": "feature = \"with-chamber\"",
-          "default": "4096",
+          "default": "3300",
           "docs": ""
         }
       ]
@@ -3555,8 +3545,108 @@
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
           "line": 319,
           "cfg": "feature = \"with-chamber\"",
-          "default": "4096",
+          "default": "4095",
           "docs": ""
+        }
+      ]
+    },
+    {
+      "name": "CHAMBER_MAX_TEMP",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Chamber max temperature",
+      "unit": "°C",
+      "advanced": false,
+      "help": "MAXTEMP of the chamber, its air: reaching it shuts down every heater and halts the machine (SYS_ALARM), as Marlin's CHAMBER_MAXTEMP. Targets above it less 15 °C are refused, and the tests of the Studio stay below that limit. 80 °C by default: keep it below what the electronics, the motors and the printed parts in the chamber withstand.",
+      "min": 30.0,
+      "max": 120.0,
+      "config_default": null,
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 814,
+          "cfg": "feature = \"with-chamber\"",
+          "default": "80.0",
+          "docs": "Max temperature (ºC) of the **Chamber** (MAXTEMP, overridable at build time): its air,\nnot a heater block. See [HwiContract::HOT_END_MAX_TEMP]"
+        }
+      ]
+    },
+    {
+      "name": "CHAMBER_PID_KD",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Chamber PID Kd",
+      "unit": null,
+      "advanced": false,
+      "help": "The derivative constant of the PID of this heater (Marlin units: seconds). See the proportional constant (Kp).",
+      "min": 0.0,
+      "max": null,
+      "config_default": null,
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 846,
+          "cfg": "feature = \"with-chamber\"",
+          "default": "655.17",
+          "docs": "See [HwiContract::HOT_END_PID_KD]. Marlin's `DEFAULT_chamberKd`"
+        }
+      ]
+    },
+    {
+      "name": "CHAMBER_PID_KI",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Chamber PID Ki",
+      "unit": null,
+      "advanced": false,
+      "help": "The integral constant of the PID of this heater (Marlin units: per second). See the proportional constant (Kp).",
+      "min": 0.0,
+      "max": null,
+      "config_default": null,
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 842,
+          "cfg": "feature = \"with-chamber\"",
+          "default": "1.40",
+          "docs": "See [HwiContract::HOT_END_PID_KI]. Marlin's `DEFAULT_chamberKi`"
+        }
+      ]
+    },
+    {
+      "name": "CHAMBER_PID_KP",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Chamber PID Kp",
+      "unit": null,
+      "advanced": false,
+      "help": "The proportional constant of the PID of this heater (Marlin units: output 0-255 per °C of error; M301 for the hot-ends, M304 for the bed, M309 for the chamber). Tune it with M303 (the PID autotune of Verify and adjust sets it here too). A PID stored on the board with M500 prevails over the firmware's at boot: M502 restores it.",
+      "min": 0.0,
+      "max": null,
+      "config_default": null,
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 838,
+          "cfg": "feature = \"with-chamber\"",
+          "default": "37.04",
+          "docs": "See [HwiContract::HOT_END_PID_KP] (`M309`, overridable at build time). Marlin's\n`DEFAULT_chamberKp`"
         }
       ]
     },
@@ -3677,7 +3767,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 430,
+          "line": 501,
           "cfg": "feature = \"with-motion\"",
           "default": "true",
           "docs": "Apply calculated max feed rate boundaries (overridable at build time)"
@@ -3718,7 +3808,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 469,
+          "line": 540,
           "cfg": "feature = \"with-motion\"",
           "default": "5.0",
           "docs": "Largest instantaneous change of the velocity vector at the junction of two moves\n(Physical Units / second, as Marlin's `M205 X`/Klipper's square corner velocity):\na corner of angle θ is crossed at no more than `Δv / (2·sin(θ/2))`. The direction\nchanges at once at a junction, so the motors take that jump without any ramp: a\njolt that excites the frame. Collinear junctions are not limited. `0`: only the\nprojection limit (`v·cos θ`). Settable with `M205 X`."
@@ -3784,7 +3874,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 273,
+          "line": 344,
           "cfg": "feature = \"with-motion\"",
           "default": {
             "all": "0.0"
@@ -3811,7 +3901,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/controllers/motion_control/motion_config.rs",
-          "line": 901,
+          "line": 939,
           "cfg": "all(feature = \"with-motion\", feature = \"with-input-shaping\")",
           "default": "0.15",
           "docs": ""
@@ -3836,7 +3926,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/controllers/motion_control/motion_config.rs",
-          "line": 904,
+          "line": 942,
           "cfg": "all(feature = \"with-motion\", feature = \"with-input-shaping\")",
           "default": "0.15",
           "docs": ""
@@ -3861,7 +3951,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/controllers/motion_control/motion_config.rs",
-          "line": 895,
+          "line": 933,
           "cfg": "all(feature = \"with-motion\", feature = \"with-input-shaping\")",
           "default": "40.01",
           "docs": ""
@@ -3886,7 +3976,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/controllers/motion_control/motion_config.rs",
-          "line": 898,
+          "line": 936,
           "cfg": "all(feature = \"with-motion\", feature = \"with-input-shaping\")",
           "default": "40.01",
           "docs": ""
@@ -3911,7 +4001,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/controllers/motion_control/motion_config.rs",
-          "line": 892,
+          "line": 930,
           "cfg": "all(feature = \"with-motion\", feature = \"with-input-shaping\")",
           "default": "3",
           "docs": "The default input shapers (`M593`, restored by `M502`): the one `s_plot` tunes on `pen-test.gcode`\nwith the motion of the SKR Mini E3 V3 (`skr_mini_e3_v3_fdm`), on its frame model (Ender-3 like:\n40 Hz, damping 0.15, Marlin's defaults): resonance identified at 40.01 Hz and damping 0.150, ZVD\nchosen by Klipper's score (0.7% of vibration left over ±10% of the frequency, ZV 7.4%). Marlin's\nare ZV, 40 Hz, 0.15. A frequency of 0 disables the shaper of that axis; the type is `M593 T`\n(0 ZV, 1 EI, 2 MZV, 3 ZVD)"
@@ -4678,7 +4768,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/controllers/motion_control/motion_config.rs",
-          "line": 882,
+          "line": 920,
           "cfg": "all(feature = \"with-motion\", feature = \"with-pressure-advance\")",
           "default": "0.5",
           "docs": "The default pressure advance factor `K` (seconds, `M900 K`, restored by `M502`): 0.5 s, the\nmiddle of the usual Bowden range (0.3-1 s; direct drives need 0.02-0.1 s: build with\n`DEFAULT_PRESSURE_ADVANCE_K`, or set it with `M900`/`M572` and store it with `M500`). Higher\nvalues make the extruder retract at every braking (see `motion::pressure_advance`)"
@@ -4703,7 +4793,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 334,
+          "line": 405,
           "cfg": "feature = \"with-motion\"",
           "default": {
             "all": "0.0"
@@ -5389,7 +5479,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 264,
+          "line": 335,
           "cfg": "feature = \"with-motion\"",
           "default": {
             "all": "0.0"
@@ -5642,11 +5732,9 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 345,
+          "line": 416,
           "cfg": "all(feature = \"with-motion\", feature = \"with-probe\")",
-          "default": {
-            "all": "0.0"
-          },
+          "default": {},
           "docs": "The Z probe point in Frame Units: the X, Y where the probe touches the bed to home Z, as\nMarlin's `Z_SAFE_HOMING_X_POINT` / `Z_SAFE_HOMING_Y_POINT`: the head goes to this point\nminus the probe offset ([hwa::HwiContract::DEFAULT_PROBE_OFFSET_FU]), within the travel\n(`G28` then parks it at the start of the X/Y travel). An axis without a\nvalue: the center of its travel (none by default). Overridable at build time with\n`DEFAULT_Z_PROBE_POINT_FU_X` / `_Y` on every board."
         },
         {
@@ -5703,7 +5791,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/defer_channel.rs",
-          "line": 175,
+          "line": 170,
           "cfg": null,
           "default": "4",
           "docs": "The queue size of the defer channel"
@@ -5843,7 +5931,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 452,
+          "line": 523,
           "cfg": "all(feature = \"with-motion\", feature = \"with-fan-layer\")",
           "default": "200.0",
           "docs": "The speed of the head (mm/s) at which the layer fan in dynamic mode (`M106 D1`)\nreaches full power (overridable at build time). Its `M106` power is the minimum, and\nalong the moves that extrude it rises linearly with the speed of the head, up to full\npower at this speed and above. 200 mm/s: the top print speed of PrusaSlicer's\nprofiles for the MK3 (its infill)"
@@ -5868,7 +5956,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 361,
+          "line": 432,
           "cfg": "feature = \"with-motion\"",
           "default": {},
           "docs": "Homing feed rate of each axis (World Units / second), as Marlin's\n`HOMING_FEEDRATE_MM_M` (divided by 60): the fast approach to the end-stop and the\nother homing moves of the axis. The slow (fine) approach is this rate divided by\nthe bump divisor (2 for X and Y, 4 for Z, as Marlin's `HOMING_BUMP_DIVISOR`).\n\nA move with an axis without a rate (none by default) homes at fixed step rates\ninstead (whatever the steps per unit): 2000 steps/s, and 1000 steps/s the slow\napproach of X and Y; 1000 steps/s the descent of Z and 250 steps/s its slow one.\n\nThe homing moves have no acceleration ramp: the motors start (and stop) at once\nat this rate, so it must be within their start-stop range. Settable at build time\nper axis with `HOMING_FEED_RATE_PS_<AXIS>` on every board."
@@ -6291,7 +6379,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 435,
+          "line": 438,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-bed\")",
           "default": "3300",
           "docs": ""
@@ -6309,7 +6397,7 @@
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
           "line": 290,
           "cfg": "feature = \"with-hot-bed\"",
-          "default": "4096",
+          "default": "3300",
           "docs": ""
         },
         {
@@ -6317,7 +6405,7 @@
           "file": "hwi-boards/printhor-hwi_nucleo_64_arduino_cnc_hat/src/board_stm32f4/mod.rs",
           "line": 176,
           "cfg": "all(feature = \"nucleo64-f410rb\", feature = \"with-hot-bed\")",
-          "default": "4096",
+          "default": "3300",
           "docs": ""
         },
         {
@@ -6325,7 +6413,7 @@
           "file": "hwi-boards/printhor-hwi_nucleo_64_arduino_cnc_hat/src/board_stm32l4/mod.rs",
           "line": 268,
           "cfg": "all(not(feature = \"nucleo64-f410rb\"), feature = \"nucleo64-l476rg\", feature = \"with-hot-bed\")",
-          "default": "4096",
+          "default": "3300",
           "docs": ""
         },
         {
@@ -6372,7 +6460,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 438,
+          "line": 441,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-bed\")",
           "default": "4095",
           "docs": ""
@@ -6390,7 +6478,7 @@
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
           "line": 293,
           "cfg": "feature = \"with-hot-bed\"",
-          "default": "4096",
+          "default": "4095",
           "docs": ""
         },
         {
@@ -6398,7 +6486,7 @@
           "file": "hwi-boards/printhor-hwi_nucleo_64_arduino_cnc_hat/src/board_stm32f4/mod.rs",
           "line": 179,
           "cfg": "all(feature = \"nucleo64-f410rb\", feature = \"with-hot-bed\")",
-          "default": "4096",
+          "default": "4095",
           "docs": ""
         },
         {
@@ -6406,7 +6494,7 @@
           "file": "hwi-boards/printhor-hwi_nucleo_64_arduino_cnc_hat/src/board_stm32l4/mod.rs",
           "line": 271,
           "cfg": "all(not(feature = \"nucleo64-f410rb\"), feature = \"nucleo64-l476rg\", feature = \"with-hot-bed\")",
-          "default": "4096",
+          "default": "4095",
           "docs": ""
         },
         {
@@ -6436,6 +6524,138 @@
       ]
     },
     {
+      "name": "HOT_BED_MAX_TEMP",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Bed max temperature",
+      "unit": "°C",
+      "advanced": false,
+      "help": "MAXTEMP of the bed: reaching it shuts down every heater and halts the machine (SYS_ALARM), as Marlin's BED_MAXTEMP and Klipper's max_temp. Targets above it less 15 °C are refused, and the tests of the Studio stay below that limit. 150 °C by default (130 °C on the MKS Robin Nano V1.2, as Klipper's config of the Sapphire Pro): keep it below what the bed, its magnet and its sheet withstand.",
+      "min": 50.0,
+      "max": 200.0,
+      "config_default": null,
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 750,
+          "cfg": "feature = \"with-hot-bed\"",
+          "default": "150.0",
+          "docs": "Max temperature (ºC) of the **HotBed** (MAXTEMP, overridable at build time). See\n[HwiContract::HOT_END_MAX_TEMP]"
+        },
+        {
+          "crate": "printhor-hwi_mks_robin_nano",
+          "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
+          "line": 457,
+          "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-bed\")",
+          "default": "130.0",
+          "docs": "Klipper's `max_temp` of the bed of the Sapphire Pro"
+        }
+      ]
+    },
+    {
+      "name": "HOT_BED_PID_KD",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Bed PID Kd",
+      "unit": null,
+      "advanced": false,
+      "help": "The derivative constant of the PID of this heater (Marlin units: seconds). See the proportional constant (Kp).",
+      "min": 0.0,
+      "max": null,
+      "config_default": null,
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 780,
+          "cfg": "feature = \"with-hot-bed\"",
+          "default": "624.59",
+          "docs": "See [HwiContract::HOT_END_PID_KD]"
+        },
+        {
+          "crate": "printhor-hwi_mks_robin_nano",
+          "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
+          "line": 466,
+          "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-bed\")",
+          "default": "959.913",
+          "docs": ""
+        }
+      ]
+    },
+    {
+      "name": "HOT_BED_PID_KI",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Bed PID Ki",
+      "unit": null,
+      "advanced": false,
+      "help": "The integral constant of the PID of this heater (Marlin units: per second). See the proportional constant (Kp).",
+      "min": 0.0,
+      "max": null,
+      "config_default": null,
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 776,
+          "cfg": "feature = \"with-hot-bed\"",
+          "default": "85.47",
+          "docs": "See [HwiContract::HOT_END_PID_KI]"
+        },
+        {
+          "crate": "printhor-hwi_mks_robin_nano",
+          "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
+          "line": 464,
+          "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-bed\")",
+          "default": "1.253",
+          "docs": ""
+        }
+      ]
+    },
+    {
+      "name": "HOT_BED_PID_KP",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Bed PID Kp",
+      "unit": null,
+      "advanced": false,
+      "help": "The proportional constant of the PID of this heater (Marlin units: output 0-255 per °C of error; M301 for the hot-ends, M304 for the bed, M309 for the chamber). Tune it with M303 (the PID autotune of Verify and adjust sets it here too). A PID stored on the board with M500 prevails over the firmware's at boot: M502 restores it.",
+      "min": 0.0,
+      "max": null,
+      "config_default": null,
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 772,
+          "cfg": "feature = \"with-hot-bed\"",
+          "default": "462.1",
+          "docs": "See [HwiContract::HOT_END_PID_KP] (`M304`, overridable at build time)"
+        },
+        {
+          "crate": "printhor-hwi_mks_robin_nano",
+          "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
+          "line": 462,
+          "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-bed\")",
+          "default": "69.370",
+          "docs": "The PID of the Sapphire Pro bed, as tuned by Klipper (`M304` units). Tune it again\nwith `M303 E-1 S60 C8`"
+        }
+      ]
+    },
+    {
       "name": "HOT_BED_THERM_BETA",
       "kind": {
         "kind": "scalar",
@@ -6453,7 +6673,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 442,
+          "line": 445,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-bed\")",
           "default": "3950.0",
           "docs": "NTC 100K B3950"
@@ -6534,7 +6754,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 445,
+          "line": 448,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-bed\")",
           "default": "100000.0",
           "docs": ""
@@ -6615,7 +6835,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 450,
+          "line": 453,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-bed\")",
           "default": "4700.0",
           "docs": "The pull-up of TB on the board: R55, 4.7 kΩ to +3V3 (schematic and BOM of the MKS\nRobin Nano V1.2_004; R52, 100 Ω, in series to PC0 and C39, 10 µF, to ground)"
@@ -6679,6 +6899,474 @@
       ]
     },
     {
+      "name": "HOT_END_1_PID_KD",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Hot-end T1 PID Kd",
+      "unit": null,
+      "advanced": false,
+      "help": "The derivative constant of the PID of the hot-end of an extra extruder (Marlin units: seconds), that of the first hot-end unless set.",
+      "min": 0.0,
+      "max": null,
+      "config_default": null,
+      "inherits": "HOT_END_PID_KD",
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 48,
+          "cfg": "feature = \"with-hot-end\"",
+          "default": "-1.0",
+          "docs": ""
+        }
+      ]
+    },
+    {
+      "name": "HOT_END_1_PID_KI",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Hot-end T1 PID Ki",
+      "unit": null,
+      "advanced": false,
+      "help": "The integral constant of the PID of the hot-end of an extra extruder (Marlin units: per second), that of the first hot-end unless set.",
+      "min": 0.0,
+      "max": null,
+      "config_default": null,
+      "inherits": "HOT_END_PID_KI",
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 45,
+          "cfg": "feature = \"with-hot-end\"",
+          "default": "-1.0",
+          "docs": ""
+        }
+      ]
+    },
+    {
+      "name": "HOT_END_1_PID_KP",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Hot-end T1 PID Kp",
+      "unit": null,
+      "advanced": false,
+      "help": "The proportional constant of the PID of the hot-end of an extra extruder (M301 E1, E2, E3; Marlin units: output 0-255 per °C of error), that of the first hot-end unless set. Tune it with M303 E1... (Verify and adjust sets it here too). A PID stored on the board with M500 prevails over the firmware's at boot: M502 restores it.",
+      "min": 0.0,
+      "max": null,
+      "config_default": null,
+      "inherits": "HOT_END_PID_KP",
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 42,
+          "cfg": "feature = \"with-hot-end\"",
+          "default": "-1.0",
+          "docs": ""
+        }
+      ]
+    },
+    {
+      "name": "HOT_END_1_THERM_BETA",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Hot-end T1 thermistor beta",
+      "unit": null,
+      "advanced": false,
+      "help": "The beta of the thermistor of the hot-end of an extra extruder, that of the first hot-end unless set: another hot-end may have another thermistor.",
+      "min": 1000.0,
+      "max": null,
+      "config_default": null,
+      "inherits": "HOT_END_THERM_BETA",
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 33,
+          "cfg": "feature = \"with-hot-end\"",
+          "default": "-1.0",
+          "docs": "The thermistor (beta, nominal resistance at 25 ºC, pull-up) and the PID (Kp, Ki, Kd) of the\nhot-end of the extruder T1: negative (not set), those of the first hot-end (see\n[HwiContract::HOT_END_1_THERM_BETA])"
+        }
+      ]
+    },
+    {
+      "name": "HOT_END_1_THERM_NOMINAL_RESISTANCE",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Hot-end T1 nominal resistance",
+      "unit": "Ω",
+      "advanced": false,
+      "help": "The nominal resistance (at 25 °C) of the thermistor of the hot-end of an extra extruder, that of the first hot-end unless set.",
+      "min": 100.0,
+      "max": null,
+      "config_default": null,
+      "inherits": "HOT_END_THERM_NOMINAL_RESISTANCE",
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 36,
+          "cfg": "feature = \"with-hot-end\"",
+          "default": "-1.0",
+          "docs": ""
+        }
+      ]
+    },
+    {
+      "name": "HOT_END_1_THERM_PULL_UP_RESISTANCE",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Hot-end T1 pull-up resistance",
+      "unit": "Ω",
+      "advanced": false,
+      "help": "The resistor of the board between 3.3 V and the thermistor input of the hot-end of an extra extruder (TH2 of the MKS Robin Nano V3.1 for T1), from the board schematic: that of the first hot-end unless set.",
+      "min": 100.0,
+      "max": null,
+      "config_default": null,
+      "inherits": "HOT_END_THERM_PULL_UP_RESISTANCE",
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 39,
+          "cfg": "feature = \"with-hot-end\"",
+          "default": "-1.0",
+          "docs": ""
+        }
+      ]
+    },
+    {
+      "name": "HOT_END_2_PID_KD",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Hot-end T2 PID Kd",
+      "unit": null,
+      "advanced": false,
+      "help": "The derivative constant of the PID of the hot-end of an extra extruder (Marlin units: seconds), that of the first hot-end unless set.",
+      "min": 0.0,
+      "max": null,
+      "config_default": null,
+      "inherits": "HOT_END_PID_KD",
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 69,
+          "cfg": "feature = \"with-hot-end\"",
+          "default": "-1.0",
+          "docs": ""
+        }
+      ]
+    },
+    {
+      "name": "HOT_END_2_PID_KI",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Hot-end T2 PID Ki",
+      "unit": null,
+      "advanced": false,
+      "help": "The integral constant of the PID of the hot-end of an extra extruder (Marlin units: per second), that of the first hot-end unless set.",
+      "min": 0.0,
+      "max": null,
+      "config_default": null,
+      "inherits": "HOT_END_PID_KI",
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 66,
+          "cfg": "feature = \"with-hot-end\"",
+          "default": "-1.0",
+          "docs": ""
+        }
+      ]
+    },
+    {
+      "name": "HOT_END_2_PID_KP",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Hot-end T2 PID Kp",
+      "unit": null,
+      "advanced": false,
+      "help": "The proportional constant of the PID of the hot-end of an extra extruder (M301 E1, E2, E3; Marlin units: output 0-255 per °C of error), that of the first hot-end unless set. Tune it with M303 E1... (Verify and adjust sets it here too). A PID stored on the board with M500 prevails over the firmware's at boot: M502 restores it.",
+      "min": 0.0,
+      "max": null,
+      "config_default": null,
+      "inherits": "HOT_END_PID_KP",
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 63,
+          "cfg": "feature = \"with-hot-end\"",
+          "default": "-1.0",
+          "docs": ""
+        }
+      ]
+    },
+    {
+      "name": "HOT_END_2_THERM_BETA",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Hot-end T2 thermistor beta",
+      "unit": null,
+      "advanced": false,
+      "help": "The beta of the thermistor of the hot-end of an extra extruder, that of the first hot-end unless set: another hot-end may have another thermistor.",
+      "min": 1000.0,
+      "max": null,
+      "config_default": null,
+      "inherits": "HOT_END_THERM_BETA",
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 54,
+          "cfg": "feature = \"with-hot-end\"",
+          "default": "-1.0",
+          "docs": "The thermistor (beta, nominal resistance at 25 ºC, pull-up) and the PID (Kp, Ki, Kd) of the\nhot-end of the extruder T2: negative (not set), those of the first hot-end (see\n[HwiContract::HOT_END_2_THERM_BETA])"
+        }
+      ]
+    },
+    {
+      "name": "HOT_END_2_THERM_NOMINAL_RESISTANCE",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Hot-end T2 nominal resistance",
+      "unit": "Ω",
+      "advanced": false,
+      "help": "The nominal resistance (at 25 °C) of the thermistor of the hot-end of an extra extruder, that of the first hot-end unless set.",
+      "min": 100.0,
+      "max": null,
+      "config_default": null,
+      "inherits": "HOT_END_THERM_NOMINAL_RESISTANCE",
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 57,
+          "cfg": "feature = \"with-hot-end\"",
+          "default": "-1.0",
+          "docs": ""
+        }
+      ]
+    },
+    {
+      "name": "HOT_END_2_THERM_PULL_UP_RESISTANCE",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Hot-end T2 pull-up resistance",
+      "unit": "Ω",
+      "advanced": false,
+      "help": "The resistor of the board between 3.3 V and the thermistor input of the hot-end of an extra extruder (TH2 of the MKS Robin Nano V3.1 for T1), from the board schematic: that of the first hot-end unless set.",
+      "min": 100.0,
+      "max": null,
+      "config_default": null,
+      "inherits": "HOT_END_THERM_PULL_UP_RESISTANCE",
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 60,
+          "cfg": "feature = \"with-hot-end\"",
+          "default": "-1.0",
+          "docs": ""
+        }
+      ]
+    },
+    {
+      "name": "HOT_END_3_PID_KD",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Hot-end T3 PID Kd",
+      "unit": null,
+      "advanced": false,
+      "help": "The derivative constant of the PID of the hot-end of an extra extruder (Marlin units: seconds), that of the first hot-end unless set.",
+      "min": 0.0,
+      "max": null,
+      "config_default": null,
+      "inherits": "HOT_END_PID_KD",
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 90,
+          "cfg": "feature = \"with-hot-end\"",
+          "default": "-1.0",
+          "docs": ""
+        }
+      ]
+    },
+    {
+      "name": "HOT_END_3_PID_KI",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Hot-end T3 PID Ki",
+      "unit": null,
+      "advanced": false,
+      "help": "The integral constant of the PID of the hot-end of an extra extruder (Marlin units: per second), that of the first hot-end unless set.",
+      "min": 0.0,
+      "max": null,
+      "config_default": null,
+      "inherits": "HOT_END_PID_KI",
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 87,
+          "cfg": "feature = \"with-hot-end\"",
+          "default": "-1.0",
+          "docs": ""
+        }
+      ]
+    },
+    {
+      "name": "HOT_END_3_PID_KP",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Hot-end T3 PID Kp",
+      "unit": null,
+      "advanced": false,
+      "help": "The proportional constant of the PID of the hot-end of an extra extruder (M301 E1, E2, E3; Marlin units: output 0-255 per °C of error), that of the first hot-end unless set. Tune it with M303 E1... (Verify and adjust sets it here too). A PID stored on the board with M500 prevails over the firmware's at boot: M502 restores it.",
+      "min": 0.0,
+      "max": null,
+      "config_default": null,
+      "inherits": "HOT_END_PID_KP",
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 84,
+          "cfg": "feature = \"with-hot-end\"",
+          "default": "-1.0",
+          "docs": ""
+        }
+      ]
+    },
+    {
+      "name": "HOT_END_3_THERM_BETA",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Hot-end T3 thermistor beta",
+      "unit": null,
+      "advanced": false,
+      "help": "The beta of the thermistor of the hot-end of an extra extruder, that of the first hot-end unless set: another hot-end may have another thermistor.",
+      "min": 1000.0,
+      "max": null,
+      "config_default": null,
+      "inherits": "HOT_END_THERM_BETA",
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 75,
+          "cfg": "feature = \"with-hot-end\"",
+          "default": "-1.0",
+          "docs": "The thermistor (beta, nominal resistance at 25 ºC, pull-up) and the PID (Kp, Ki, Kd) of the\nhot-end of the extruder T3: negative (not set), those of the first hot-end (see\n[HwiContract::HOT_END_3_THERM_BETA])"
+        }
+      ]
+    },
+    {
+      "name": "HOT_END_3_THERM_NOMINAL_RESISTANCE",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Hot-end T3 nominal resistance",
+      "unit": "Ω",
+      "advanced": false,
+      "help": "The nominal resistance (at 25 °C) of the thermistor of the hot-end of an extra extruder, that of the first hot-end unless set.",
+      "min": 100.0,
+      "max": null,
+      "config_default": null,
+      "inherits": "HOT_END_THERM_NOMINAL_RESISTANCE",
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 78,
+          "cfg": "feature = \"with-hot-end\"",
+          "default": "-1.0",
+          "docs": ""
+        }
+      ]
+    },
+    {
+      "name": "HOT_END_3_THERM_PULL_UP_RESISTANCE",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Hot-end T3 pull-up resistance",
+      "unit": "Ω",
+      "advanced": false,
+      "help": "The resistor of the board between 3.3 V and the thermistor input of the hot-end of an extra extruder (TH2 of the MKS Robin Nano V3.1 for T1), from the board schematic: that of the first hot-end unless set.",
+      "min": 100.0,
+      "max": null,
+      "config_default": null,
+      "inherits": "HOT_END_THERM_PULL_UP_RESISTANCE",
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 81,
+          "cfg": "feature = \"with-hot-end\"",
+          "default": "-1.0",
+          "docs": ""
+        }
+      ]
+    },
+    {
       "name": "HOT_END_ADC_V_REF_DEFAULT_MV",
       "kind": {
         "kind": "scalar",
@@ -6714,7 +7402,7 @@
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
           "line": 264,
           "cfg": "feature = \"with-hot-end\"",
-          "default": "4096",
+          "default": "3300",
           "docs": ""
         },
         {
@@ -6722,7 +7410,7 @@
           "file": "hwi-boards/printhor-hwi_nucleo_64_arduino_cnc_hat/src/board_stm32f4/mod.rs",
           "line": 157,
           "cfg": "all(feature = \"nucleo64-f410rb\", feature = \"with-hot-end\")",
-          "default": "4096",
+          "default": "3300",
           "docs": ""
         },
         {
@@ -6730,7 +7418,7 @@
           "file": "hwi-boards/printhor-hwi_nucleo_64_arduino_cnc_hat/src/board_stm32l4/mod.rs",
           "line": 249,
           "cfg": "all(not(feature = \"nucleo64-f410rb\"), feature = \"nucleo64-l476rg\", feature = \"with-hot-end\")",
-          "default": "4096",
+          "default": "3300",
           "docs": ""
         },
         {
@@ -6795,7 +7483,7 @@
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
           "line": 267,
           "cfg": "feature = \"with-hot-end\"",
-          "default": "4096",
+          "default": "4095",
           "docs": ""
         },
         {
@@ -6803,7 +7491,7 @@
           "file": "hwi-boards/printhor-hwi_nucleo_64_arduino_cnc_hat/src/board_stm32f4/mod.rs",
           "line": 160,
           "cfg": "all(feature = \"nucleo64-f410rb\", feature = \"with-hot-end\")",
-          "default": "4096",
+          "default": "4095",
           "docs": ""
         },
         {
@@ -6811,7 +7499,7 @@
           "file": "hwi-boards/printhor-hwi_nucleo_64_arduino_cnc_hat/src/board_stm32l4/mod.rs",
           "line": 252,
           "cfg": "all(not(feature = \"nucleo64-f410rb\"), feature = \"nucleo64-l476rg\", feature = \"with-hot-end\")",
-          "default": "4096",
+          "default": "4095",
           "docs": ""
         },
         {
@@ -6887,6 +7575,130 @@
           "cfg": "all(any(feature = \"with-hot-end\", feature = \"with-hot-bed\", feature = \"with-chamber\"), feature = \"with-hot-end\", feature = \"with-fan-extra-1\")",
           "default": "50.0",
           "docs": "The hot-end fan runs while the hot-end heats (it has a target) or is at or above this\ntemperature (ºC): Klipper's `heater_temp`, Marlin's `EXTRUDER_AUTO_FAN_TEMPERATURE`"
+        }
+      ]
+    },
+    {
+      "name": "HOT_END_MAX_TEMP",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Hot-end max temperature",
+      "unit": "°C",
+      "advanced": false,
+      "help": "MAXTEMP of the hot-end: reaching it shuts down every heater and halts the machine (SYS_ALARM), as Marlin's HEATER_0_MAXTEMP and Klipper's max_temp. Targets above it less 15 °C are refused, and the tests of the Studio stay below that limit. 310 °C suits an all-metal hot-end; lower it to 265 °C for a hot-end lined with PTFE (targets up to 250 °C: the tube degrades above that). Raise it only with a sensor rated for it: a 100 kΩ NTC loses resolution above 300 °C.",
+      "min": 150.0,
+      "max": 500.0,
+      "config_default": null,
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 633,
+          "cfg": "feature = \"with-hot-end\"",
+          "default": "310.0",
+          "docs": "Max temperature (ºC) of the **HotEnd** (overridable at build time). Reaching it shuts\ndown every heater and raises `SYS_ALARM` (MAXTEMP). Targets above\n`HOT_END_MAX_TEMP - 15` are rejected."
+        }
+      ]
+    },
+    {
+      "name": "HOT_END_PID_KD",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Hot-end PID Kd",
+      "unit": null,
+      "advanced": false,
+      "help": "The derivative constant of the PID of this heater (Marlin units: seconds). See the proportional constant (Kp).",
+      "min": 0.0,
+      "max": null,
+      "config_default": null,
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 668,
+          "cfg": "feature = \"with-hot-end\"",
+          "default": "76.55",
+          "docs": "Default PID derivative constant (Marlin units: seconds), overridable at build time"
+        },
+        {
+          "crate": "printhor-hwi_mks_robin_nano",
+          "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
+          "line": 430,
+          "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-end\")",
+          "default": "98.636",
+          "docs": ""
+        }
+      ]
+    },
+    {
+      "name": "HOT_END_PID_KI",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Hot-end PID Ki",
+      "unit": null,
+      "advanced": false,
+      "help": "The integral constant of the PID of this heater (Marlin units: per second). See the proportional constant (Kp).",
+      "min": 0.0,
+      "max": null,
+      "config_default": null,
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 664,
+          "cfg": "feature = \"with-hot-end\"",
+          "default": "1.54",
+          "docs": "Default PID integral constant (Marlin units: per second), overridable at build time"
+        },
+        {
+          "crate": "printhor-hwi_mks_robin_nano",
+          "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
+          "line": 428,
+          "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-end\")",
+          "default": "0.447",
+          "docs": ""
+        }
+      ]
+    },
+    {
+      "name": "HOT_END_PID_KP",
+      "kind": {
+        "kind": "scalar",
+        "ty": "f32"
+      },
+      "group": "thermal",
+      "label": "Hot-end PID Kp",
+      "unit": null,
+      "advanced": false,
+      "help": "The proportional constant of the PID of this heater (Marlin units: output 0-255 per °C of error; M301 for the hot-ends, M304 for the bed, M309 for the chamber). Tune it with M303 (the PID autotune of Verify and adjust sets it here too). A PID stored on the board with M500 prevails over the firmware's at boot: M502 restores it.",
+      "min": 0.0,
+      "max": null,
+      "config_default": null,
+      "definitions": [
+        {
+          "crate": "printhor-hwa-common",
+          "file": "printhor-hwa-common/src/contract.rs",
+          "line": 660,
+          "cfg": "feature = \"with-hot-end\"",
+          "default": "21.73",
+          "docs": "Default PID proportional constant (Marlin units: output in [0, 255] per ºC),\noverridable at build time. `M301` changes it and `M500` stores it.\n\nDefaults: usual values for a 24 V hot-end. Tune them with `M303`."
+        },
+        {
+          "crate": "printhor-hwi_mks_robin_nano",
+          "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
+          "line": 426,
+          "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-hot-end\")",
+          "default": "13.284",
+          "docs": "The PID of the Sapphire Pro hot-end, as tuned by Klipper (its `SAVE_CONFIG`: the\nsame units as Marlin's `M301`). Tune it again with `M303 E0 S210 C8`"
         }
       ]
     },
@@ -7216,7 +8028,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 57,
+          "line": 128,
           "cfg": "feature = \"with-e-axis\"",
           "default": "false",
           "docs": "Whether the DIR signal of the extruder motor is inverted (see\n[HwiContract::STEPPER_DIR_INVERTED]): right when `G1 E+` pushes the filament into the hot-end"
@@ -7257,7 +8069,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 41,
+          "line": 112,
           "cfg": "feature = \"with-x-axis\"",
           "default": "false",
           "docs": "Whether the DIR signal of the X motor is inverted (see [HwiContract::STEPPER_DIR_INVERTED]):\nright when `G1 X+` moves the head to the right"
@@ -7298,7 +8110,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 47,
+          "line": 118,
           "cfg": "feature = \"with-y-axis\"",
           "default": "false",
           "docs": "Whether the DIR signal of the Y motor is inverted (see [HwiContract::STEPPER_DIR_INVERTED]):\nright when `G1 Y+` moves the nozzle towards the back of the bed (a moving bed comes towards\nthe front)"
@@ -7339,7 +8151,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 52,
+          "line": 123,
           "cfg": "feature = \"with-z-axis\"",
           "default": "false",
           "docs": "Whether the DIR signal of the Z motor is inverted (see [HwiContract::STEPPER_DIR_INVERTED]):\nright when `G1 Z+` moves the nozzle away from the bed"
@@ -7641,7 +8453,7 @@
       "label": "Bed mesh margin",
       "unit": "mm",
       "advanced": false,
-      "help": "The margin of the probed area to the edges of the bed (the world size box around the world center), as Marlin's PROBING_MARGIN: the mesh covers the bed within this margin, each side as far as the probe can go (the probe offset limits only the side it can not reach). Outside the mesh, the height of its nearest edge applies.",
+      "help": "The margin of the probed area to the edges of the bed (the world size box around the world center), as Marlin's PROBING_MARGIN: the mesh covers the bed within this margin as far as the probe can go, centered on the world center (where the probe offset limits one side, the other one gives up as much). Outside the mesh, the height of its nearest edge applies.",
       "min": 0.0,
       "max": 100.0,
       "config_default": null,
@@ -7652,7 +8464,7 @@
           "line": 47,
           "cfg": "all(feature = \"with-motion\", feature = \"with-mesh-leveling\")",
           "default": "10.0",
-          "docs": "The margin (mm) of the probed area to the edges of the world size box around the world center\n(the bed), as Marlin's `PROBING_MARGIN`: the probe also stays within what the nozzle can reach\n(its offset, `M851`), each side on its own (see [probed_area])"
+          "docs": "The margin (mm) of the probed area to the edges of the world size box around the world center\n(the bed), as Marlin's `PROBING_MARGIN`: the probe also stays within what the nozzle can reach\n(its offset, `M851`), the area centered on the world center (see [probed_area])"
         }
       ]
     },
@@ -7725,7 +8537,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/motion_broadcast.rs",
-          "line": 49,
+          "line": 58,
           "cfg": "feature = \"with-motion-broadcast\"",
           "default": "2",
           "docs": "The queue size of the motion broadcast channel"
@@ -7888,7 +8700,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/lib.rs",
-          "line": 95,
+          "line": 98,
           "cfg": "feature = \"with-e-axis\"",
           "default": "1",
           "docs": "The extruders of the machine (Incubation beyond one): an E motor each, and a hot-end each with\n`with-hot-end`, `T<n>` selecting the one that extrudes. A build-time parameter rather than a\nfeature: more than one sets `cfg(multi_extruder)` (see `build.rs`), so that their code is not\neven compiled with one, the default. At most the drivers and heaters of the board\n([HwiContract::MAX_EXTRUDERS]). Only with an E axis."
@@ -7913,7 +8725,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 222,
+          "line": 293,
           "cfg": "feature = \"with-motion\"",
           "default": "mm",
           "docs": "The physical unit magnitude. by default: mm"
@@ -8004,7 +8816,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/processing/gcode_processor.rs",
-          "line": 3695,
+          "line": 3717,
           "cfg": "all(feature = \"with-ps-on\", not(test))",
           "default": "500",
           "docs": "Wait after turning the power supply on (M80, or at boot with `with-ps-on-default-on`) before\nconfiguring the drivers (Marlin's `PSU_POWERUP_DELAY`). Overridable at build time"
@@ -8055,7 +8867,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 602,
+          "line": 609,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-sd-card\")",
           "default": "4",
           "docs": ""
@@ -8129,7 +8941,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 600,
+          "line": 607,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-sd-card\")",
           "default": "4",
           "docs": ""
@@ -8316,7 +9128,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 503,
+          "line": 510,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-serial-port-1\")",
           "default": "115200",
           "docs": ""
@@ -8398,7 +9210,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 505,
+          "line": 512,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-serial-port-1\")",
           "default": "128",
           "docs": ""
@@ -8479,7 +9291,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 515,
+          "line": 522,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-serial-port-2\")",
           "default": "115200",
           "docs": ""
@@ -8553,7 +9365,7 @@
         {
           "crate": "printhor-hwi_mks_robin_nano",
           "file": "hwi-boards/printhor-hwi_mks_robin_nano/src/board_stm32f1/mod.rs",
-          "line": 517,
+          "line": 524,
           "cfg": "all(feature = \"mks_robin_nano_v1_2\", feature = \"with-serial-port-2\")",
           "default": "128",
           "docs": ""
@@ -8794,7 +9606,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 218,
+          "line": 289,
           "cfg": "feature = \"with-motion\"",
           "default": "mm",
           "docs": "The (work)space unit magnitude. by default: mm"
@@ -9415,6 +10227,31 @@
       ]
     },
     {
+      "name": "VOLUMETRIC_EXTRUDER_LIMIT_MAX",
+      "kind": {
+        "kind": "scalar",
+        "ty": "u16"
+      },
+      "group": "dynamics",
+      "label": "Highest volumetric flow limit",
+      "unit": "mm³/s",
+      "advanced": false,
+      "help": "The highest flow limit that M200 L takes, as Marlin's VOLUMETRIC_EXTRUDER_LIMIT_MAX (20 by default): a larger L is refused. Raise it for a high flow hot-end (a Volcano melts ~30 mm³/s); the Maximum volumetric flow test (Calibration tests) proposes it when its best result is above.",
+      "min": 1.0,
+      "max": 1000.0,
+      "config_default": null,
+      "definitions": [
+        {
+          "crate": "printhor",
+          "file": "printhor/src/bin/hwa/controllers/motion_control/motion_config.rs",
+          "line": 881,
+          "cfg": "all(feature = \"with-motion\", feature = \"with-volumetric-extrusion\")",
+          "default": "20",
+          "docs": "The highest volumetric flow limit (world units³/s) that `M200 L` takes (Marlin's\n`VOLUMETRIC_EXTRUDER_LIMIT_MAX`, 20 as its default). A larger `L` is refused (`?L value out of\nrange`): high flow hot ends melt more (a Volcano ~30 mm³/s). Overridable at build time"
+        }
+      ]
+    },
+    {
       "name": "WATCHDOG_TIMEOUT_US",
       "kind": {
         "kind": "scalar",
@@ -9513,7 +10350,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 214,
+          "line": 285,
           "cfg": "feature = \"with-motion\"",
           "default": "mm",
           "docs": "The world unit magnitude. by default: mm"
@@ -9538,7 +10375,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 87,
+          "line": 158,
           "cfg": "all(feature = \"with-endstops\", feature = \"with-x-axis\")",
           "default": "false",
           "docs": "Whether the signal of each end-stop is inverted (see [HwiContract::ENDSTOP_INVERTED])"
@@ -9604,7 +10441,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 90,
+          "line": 161,
           "cfg": "all(feature = \"with-endstops\", feature = \"with-y-axis\")",
           "default": "false",
           "docs": ""
@@ -9695,7 +10532,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/contract.rs",
-          "line": 93,
+          "line": 164,
           "cfg": "all(feature = \"with-endstops\", feature = \"with-z-axis\")",
           "default": "false",
           "docs": ""

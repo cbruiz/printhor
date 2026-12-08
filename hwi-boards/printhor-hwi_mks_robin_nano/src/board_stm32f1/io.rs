@@ -151,12 +151,17 @@ pub mod serial_port_2 {
 
 #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
 /// ADC for the thermistors (TH1: PC1, TB1: PC0). The F1 ADC converts asynchronously: the task waits
-/// for the end of the conversion (EOC interrupt, `ADC1_2`) instead of holding the CPU
+/// for the end of the conversion (EOC interrupt, `ADC1_2`) instead of holding the CPU. The average
+/// of 16 conversions, rounded.
+///
+/// The reference is the nominal one (3.3 V): the F103 has no factory calibration of its internal
+/// reference (1.16 to 1.24 V), which would measure VDDA worse than assuming it. The resistance of
+/// the thermistors does not depend on it (ratiometric)
 pub mod adc {
     use printhor_hwa_common as hwa;
 
     /// Number of conversions averaged per sample (the F1 ADC has no hardware oversampling)
-    const AVERAGED_SAMPLES: u32 = 8;
+    const AVERAGED_SAMPLES: u32 = 16;
 
     embassy_stm32::bind_interrupts!(struct AdcIrqs {
         ADC1_2 => embassy_stm32::adc::InterruptHandler<embassy_stm32::peripherals::ADC1>;
@@ -196,7 +201,7 @@ pub mod adc {
                 for _ in 0..AVERAGED_SAMPLES {
                     sum += self.adc.read(pin, embassy_stm32::adc::SampleTime::CYCLES239_5).await as u32;
                 }
-                (sum / AVERAGED_SAMPLES) as u16
+                ((sum + AVERAGED_SAMPLES / 2) / AVERAGED_SAMPLES) as u16
             }
         }
     }

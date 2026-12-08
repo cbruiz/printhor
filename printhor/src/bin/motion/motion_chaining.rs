@@ -1001,6 +1001,7 @@ pub fn perform_motion_chaining(
 /// chained (the planner): only the window the new segment can influence is (re)chained (see
 /// `chain_window`), so the cost is usually bounded by the braking distance instead of the queue
 /// length (the whole queue when the window can not be planned from its pinned entry, see `chain`).
+#[cfg_attr(feature = "motion-in-ram", inline(never))]
 pub fn perform_motion_chaining_after_append(
     rb: &mut embassy_sync::mutex::MutexGuard<
         <Contract as HwiContract>::MotionRingBufferMutexType,

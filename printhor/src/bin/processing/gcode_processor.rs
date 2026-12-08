@@ -1148,8 +1148,8 @@ impl GCodeProcessor {
     }
 
     /// `G29`: probes the grid of the bed mesh (`MESH_LEVELING_POINTS_X` × `_Y` points, along rows
-    /// from the front, serpentine) over the travel within `MESH_LEVELING_INSET_MM` where the probe
-    /// can go (its offset, `M851`), as [Self::probe_single] does at each point (each one reported
+    /// from the front, serpentine) over the bed within `MESH_LEVELING_INSET_MM` where the probe can
+    /// go (its offset, `M851`), centered on the world center, as [Self::probe_single] does at each point (each one reported
     /// as `Bed X: Y: Z:`), then applies it (as Marlin's bilinear `G29`) and reports it (`M420 V`).
     /// The mesh is not applied while probing; a probing that fails leaves no mesh (`M420 S1`
     /// fails until a `G29` ends well). Then the head parks at the minimum of the X/Y travel
@@ -1164,9 +1164,9 @@ impl GCodeProcessor {
         if !self.motion_planner.motion_status().is_homed() {
             return Err(CodeExecutionFailure::HomingRequired);
         }
-        // The probed area, as Marlin's: the bed (the world size around the world center, frame
-        // coordinates) less the margin, and where the probe can go (the nozzle within the travel),
-        // each side on its own
+        // The probed area: the bed (the world size around the world center, frame coordinates) less
+        // the margin, where the probe can go (the nozzle within the travel), centered on the world
+        // center
         let config = self.motion_planner.motion_config();
         let (min, max) = config.get_logical_travel();
         let (size, center, offset) = (config.get_machine_bounds(), config.get_world_center(), config.get_probe_offset());
@@ -2304,7 +2304,10 @@ impl GCodeProcessor {
     }
 
     /// M802 of a heater: `echo:M802 T R:98765.43 C:24.90 R25:100000.00 beta:3950.00
-    /// pullup:4700.00`, what the ADC measures and the model that turns it into a temperature
+    /// pullup:4700.00 adc:3923 vadc:3161 vref:3300`, what the ADC measures and the model that turns
+    /// it into a temperature: the resistance (ratiometric), the 12-bit sample, its voltage and the
+    /// reference of the ADC (the full scale) in millivolts: `vref` when the board measured it
+    /// (its internal reference, at boot), `vnom` when it is the nominal one
     #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
     #[inline(never)]
     async fn report_thermistor<HA, HP>(
@@ -2324,13 +2327,26 @@ impl GCodeProcessor {
             core::fmt::Debug + Copy + Ord + Into<u32> + From<u16> + TryFrom<u32>,
     {
         let mut h = heater.lock().await;
-        let (r, t) = (h.get_current_resistance(), h.get_current_temp());
         let (r25, beta, pull_up) = h.thermistor_model();
+        let line = Self::thermistor_line(
+            name,
+            [h.get_current_resistance(), h.get_current_temp(), r25, beta, pull_up],
+            h.adc_reading(),
+        );
         drop(h);
+        self.write(channel, line.as_str()).await;
+    }
+
+    /// The `M802` line of a heater (see [Self::report_thermistor]): the resistance, the temperature
+    /// and the model (`R`, `C`, `R25`, `beta`, `pullup`), then what the ADC measured (see
+    /// [hwa::controllers::HeaterController::adc_reading]). Not generic: one copy for every heater
+    #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
+    #[inline(never)]
+    fn thermistor_line(name: &str, model: [f32; 5], adc: (u16, f32, f32, bool)) -> LineBuf<M802_CAPACITY> {
         let mut line = LineBuf::<M802_CAPACITY>::new();
         line.push_str("echo:M802 ");
         line.push_str(name);
-        for (key, value) in [(" R:", r), (" C:", t), (" R25:", r25), (" beta:", beta), (" pullup:", pull_up)] {
+        for (key, value) in [" R:", " C:", " R25:", " beta:", " pullup:"].into_iter().zip(model) {
             line.push_str(key);
             if value.is_finite() {
                 line.push_fixed2(value);
@@ -2338,8 +2354,14 @@ impl GCodeProcessor {
                 line.push_str("nan");
             }
         }
+        let (sample, millivolts, reference, measured) = adc;
+        let reference_key = if measured { " vref:" } else { " vnom:" };
+        for (key, value) in [(" adc:", f32::from(sample)), (" vadc:", millivolts), (reference_key, reference)] {
+            line.push_str(key);
+            line.push_u32((value + 0.5) as u32);
+        }
         line.push_str("\n");
-        self.write(channel, line.as_str()).await;
+        line
     }
 
     /// The heater commands of [Self::execute_here], split from its future: a smaller async state
@@ -2823,10 +2845,10 @@ impl GCodeProcessor {
                 }
                 v.enabled = can_enable && p.s.map_or(enable, |s| !s.is_zero());
                 if let Some(l) = p.l {
-                    if l >= math::ZERO && l <= math::TWENTY {
+                    if hwa::controllers::VolumetricConfig::accepts_limit(l) {
                         v.limit = l;
                     } else {
-                        self.write(channel, "echo:?L value out of range (0-20).\n").await;
+                        self.write(channel, hwa::controllers::VolumetricConfig::LIMIT_REFUSAL).await;
                     }
                 }
                 cfg.set_volumetric(v);
@@ -3713,9 +3735,10 @@ const G30_REPORT_CAPACITY: usize = 7 + FIXED2_LEN + 4 + FIXED2_LEN + 4 + FIXED2_
 /// The version of the firmware, as compiled (the version of this crate)
 const FIRMWARE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// `M802`: "echo:M802 T" + five " key:" + fixed2 numbers (up to 10 digits each) + "\n"
+/// `M802`: "echo:M802 T" + five " key:" + fixed2 numbers (up to 10 digits each), then " adc:",
+/// " vadc:" and " vref:" (or " vnom:") + integers (u32: up to 10 digits each) + "\n"
 #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
-const M802_CAPACITY: usize = 12 + 5 * (8 + 14) + 1;
+const M802_CAPACITY: usize = 12 + 5 * (8 + 14) + 3 * (6 + 10) + 1;
 
 /// `M114`: per enabled axis (E included) " X:" + position and " X:" + step count, plus
 /// " Count:" and "\n"

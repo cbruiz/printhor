@@ -54,6 +54,16 @@ pub use segment_sampling::*;
 #[cfg(all(feature = "with-pressure-advance", not(feature = "with-e-axis")))]
 compile_error!("feature `with-pressure-advance` requires `with-e-axis`");
 
+// `motion-in-ram`: the board's linker script places the functions of this module in RAM by their
+// path (`ram_code.x` of the SKR Mini E3). Its entry points called from elsewhere (the planner, the
+// stepper task) carry `#[cfg_attr(feature = "motion-in-ram", inline(never))]`: inlined into their
+// callers, their code would stay in the flash with them
+#[cfg(all(feature = "motion-in-ram", not(feature = "skr_mini_e3_v3")))]
+compile_error!(
+    "feature `motion-in-ram`: only the SKR Mini E3 V3 places the motion in RAM (its linker script \
+     ram_code.x). The step interrupt alone: `step-isr-in-ram`"
+);
+
 #[cfg(test)]
 mod motion_test {
 

@@ -123,10 +123,7 @@ impl Real {
             // Also a negated zero, whose sign rust_decimal keeps
             return Some(Real(Decimal::ZERO));
         }
-        match self.0.sqrt() {
-            None => None,
-            Some(v) => Some(Real(v)),
-        }
+        self.0.sqrt().map(Real)
     }
 
     pub fn sin(self) -> Self {
@@ -235,12 +232,11 @@ impl Real {
         if let Some(x) = r1 {
             m = Some(x);
         }
-        if let Some(y) = r2 {
-            if let Some(mr) = &m {
-                if mr.gt(&y) {
-                    m = Some(y)
-                }
-            }
+        if let Some(y) = r2
+            && let Some(mr) = &m
+            && mr.gt(&y)
+        {
+            m = Some(y)
         }
         m
     }
@@ -250,12 +246,11 @@ impl Real {
         if let Some(x) = r1 {
             m = Some(x);
         }
-        if let Some(y) = r2 {
-            if let Some(mr) = &m {
-                if mr.lt(&y) {
-                    m = Some(y)
-                }
-            }
+        if let Some(y) = r2
+            && let Some(mr) = &m
+            && mr.lt(&y)
+        {
+            m = Some(y)
         }
         m
     }
@@ -319,7 +314,7 @@ impl DivAssign for Real {
 
 impl core::cmp::PartialOrd<Self> for Real {
     fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
-        self.0.partial_cmp(&other.0)
+        Some(self.cmp(other))
     }
 
     fn lt(&self, other: &Self) -> bool {

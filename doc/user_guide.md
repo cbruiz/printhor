@@ -86,6 +86,11 @@ when built in, the probe offset (`M851`), the motor
 currents (`M907`), pressure advance (`M900`), input shaping (`M593`) and volumetric extrusion
 (`M200`).
 
+The steps per unit are stored as the **full steps** of the motors (`M92` divided by the
+micro-steps), unlike Marlin, which stores the micro-steps: a firmware built with other micro-steps
+(`DEFAULT_MICRO_STEPS_PER_AXIS`) keeps the distances, and `M503` reports `M92` with the new
+micro-steps.
+
 The stored image carries a format version: settings stored by a firmware with another format (or
 other features) are not restored, the defaults are kept. After such an upgrade, set them again and
 `M500`.

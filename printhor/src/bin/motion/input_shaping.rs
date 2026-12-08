@@ -494,6 +494,7 @@ impl InputShaper {
     /// * `start_offset_steps`: per axis, the ideal start of the segment minus the step the motor is
     ///   at, in the direction of the axis (as given to the interpolator).
     /// * `v0`: speed of the motion profile at its start.
+    #[cfg_attr(feature = "motion-in-ram", inline(never))]
     pub fn begin(
         &mut self,
         config: &[ShaperConfig; 2],
@@ -545,6 +546,7 @@ impl InputShaper {
     /// `multi_timer` holds the commanded steps of every axis (see [super::MicroSegmentInterpolator]);
     /// those of the shaped axes are replaced by the shaped ones, and their directions set in
     /// `dir_fwd`
+    #[cfg_attr(feature = "motion-in-ram", inline(never))]
     pub fn advance(&mut self, multi_timer: &mut MultiTimer, dir_fwd: &mut CoordSel, width_us: u32, s: Real, v: Real) {
         let (mut r, mut vel) = ([math::ZERO; 2], [math::ZERO; 2]);
         for (k, axis) in SHAPED_AXES.iter().enumerate() {
@@ -561,6 +563,7 @@ impl InputShaper {
     /// Completes the shaped motion once the commanded one stopped: the next window (`width_us`
     /// wide, the shaped axes only) and the directions of its axes, or `None` once at rest. The last
     /// window ends exactly at the commanded steps
+    #[cfg_attr(feature = "motion-in-ram", inline(never))]
     pub fn flush_window(&mut self, width_us: u32) -> Option<(MultiTimer, CoordSel)> {
         if self.at_rest {
             return None;

@@ -149,7 +149,6 @@ impl Real {
         Self(FloatCore::round(self.0 * s) / s)
     }
     /// Round to decimal digits
-
     pub fn rdp(&self, digits: u32) -> Self {
         self.round_dp(digits)
     }
@@ -255,7 +254,7 @@ impl Real {
     /// Correctly rounded square root of a positive normal `x` with integer operations only
     /// (fdlibm `e_sqrtf.c`, round to nearest): the fast path on targets without FPU.
     pub fn sqrt_bitwise(x: f32) -> f32 {
-        if !(x > 0.0) || !x.is_finite() {
+        if x <= 0.0 || !x.is_finite() {
             return x;
         }
         let mut ix = x.to_bits() as i32;
@@ -408,12 +407,11 @@ impl Real {
         if let Some(x) = r1 {
             m = Some(x);
         }
-        if let Some(y) = r2 {
-            if let Some(mr) = &m {
-                if mr.gt(&y) {
-                    m = Some(y)
-                }
-            }
+        if let Some(y) = r2
+            && let Some(mr) = &m
+            && mr.gt(&y)
+        {
+            m = Some(y)
         }
         m
     }
@@ -423,12 +421,11 @@ impl Real {
         if let Some(x) = r1 {
             m = Some(x);
         }
-        if let Some(y) = r2 {
-            if let Some(mr) = &m {
-                if mr.lt(&y) {
-                    m = Some(y)
-                }
-            }
+        if let Some(y) = r2
+            && let Some(mr) = &m
+            && mr.lt(&y)
+        {
+            m = Some(y)
         }
         m
     }
@@ -498,6 +495,9 @@ impl core::ops::DivAssign for Real {
     }
 }
 
+// The comparisons follow IEEE 754 (NaN unordered, -0 equal to +0); `Ord` is the total order
+// (`total_cmp`), for sorting and clamping: on purpose, `partial_cmp` is not `Some(cmp)`
+#[allow(clippy::non_canonical_partial_ord_impl)]
 impl PartialOrd<Self> for Real {
     fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         hit!(CMP);
@@ -783,11 +783,12 @@ mod format_tests {
 
     #[test]
     fn as_ryu() {
+        // 302/1024 (0.294921875) and 354/1024 (0.345703125): exact ties of the shortest decimal
         for (x, s) in [
             (0.0, "0.0"), (-0.0, "-0.0"), (80.0, "80.0"), (0.1, "0.1"), (-1.5, "-1.5"),
             (21.73, "21.73"), (0.001, "0.001"), (1e-5, "0.00001"), (123456.7, "123456.7"),
             (9999999.0, "9999999.0"), (16777216.0, "16777216.0"), (1e12, "1000000000000.0"),
-            (1.0 / 3.0, "0.33333334"), (0.294921875, "0.29492188"), (0.345703125, "0.34570312"),
+            (1.0 / 3.0, "0.33333334"), (302.0 / 1024.0, "0.29492188"), (354.0 / 1024.0, "0.34570312"),
             (1e-7, "1e-7"), (1.5e20, "1.5e20"), (f32::NAN, "NaN"), (f32::INFINITY, "inf"),
             (f32::NEG_INFINITY, "-inf"),
         ] {

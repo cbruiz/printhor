@@ -447,6 +447,8 @@ where
         Self::nan()
     }
 
+    // One argument per axis (13 with every axis)
+    #[allow(clippy::too_many_arguments)]
     pub const fn from_coords(
         #[cfg(feature = "with-e-axis")] e: Option<T>,
         //
@@ -819,7 +821,7 @@ where
         }
     }
 
-    pub fn apply_values<F>(&mut self, mut f: F) -> ()
+    pub fn apply_values<F>(&mut self, mut f: F)
     where
         F: FnMut(CoordSel, &T) -> Option<T>,
     {
@@ -832,9 +834,9 @@ where
         })
     }
 
-    pub fn foreach<F>(&self, mut _f: F) -> ()
+    pub fn foreach<F>(&self, mut _f: F)
     where
-        F: FnMut(CoordSel, &Option<T>) -> (),
+        F: FnMut(CoordSel, &Option<T>),
     {
         #[cfg(feature = "with-e-axis")]
         _f(CoordSel::E, &self.e);
@@ -868,9 +870,9 @@ where
         _f(CoordSel::W, &self.w);
     }
 
-    pub fn foreach_values<F>(&self, mut f: F) -> ()
+    pub fn foreach_values<F>(&self, mut f: F)
     where
-        F: FnMut(CoordSel, &T) -> (),
+        F: FnMut(CoordSel, &T),
     {
         self.foreach(|coord, value| {
             if let Some(v) = value {
@@ -979,59 +981,59 @@ where
     pub fn increment(&mut self, _coord_idx: CoordSel, _val: T) -> &Self {
         #[cfg(feature = "with-e-axis")]
         if _coord_idx.contains(CoordSel::E) {
-            self.e = self.e.and_then(|v| Some(v + _val))
+            self.e = self.e.map(|v| v + _val)
         }
         //
         #[cfg(feature = "with-x-axis")]
         if _coord_idx.contains(CoordSel::X) {
-            self.x = self.x.and_then(|v| Some(v + _val))
+            self.x = self.x.map(|v| v + _val)
         }
         #[cfg(feature = "with-y-axis")]
         if _coord_idx.contains(CoordSel::Y) {
-            self.y = self.y.and_then(|v| Some(v + _val))
+            self.y = self.y.map(|v| v + _val)
         }
         #[cfg(feature = "with-z-axis")]
         if _coord_idx.contains(CoordSel::Z) {
-            self.z = self.z.and_then(|v| Some(v + _val))
+            self.z = self.z.map(|v| v + _val)
         }
         //
         #[cfg(feature = "with-a-axis")]
         if _coord_idx.contains(CoordSel::A) {
-            self.a = self.a.and_then(|v| Some(v + _val))
+            self.a = self.a.map(|v| v + _val)
         }
         #[cfg(feature = "with-b-axis")]
         if _coord_idx.contains(CoordSel::B) {
-            self.b = self.b.and_then(|v| Some(v + _val))
+            self.b = self.b.map(|v| v + _val)
         }
         #[cfg(feature = "with-c-axis")]
         if _coord_idx.contains(CoordSel::C) {
-            self.c = self.c.and_then(|v| Some(v + _val))
+            self.c = self.c.map(|v| v + _val)
         }
         //
         #[cfg(feature = "with-i-axis")]
         if _coord_idx.contains(CoordSel::I) {
-            self.i = self.i.and_then(|v| Some(v + _val))
+            self.i = self.i.map(|v| v + _val)
         }
         #[cfg(feature = "with-j-axis")]
         if _coord_idx.contains(CoordSel::J) {
-            self.j = self.j.and_then(|v| Some(v + _val))
+            self.j = self.j.map(|v| v + _val)
         }
         #[cfg(feature = "with-k-axis")]
         if _coord_idx.contains(CoordSel::K) {
-            self.k = self.k.and_then(|v| Some(v + _val))
+            self.k = self.k.map(|v| v + _val)
         }
         //
         #[cfg(feature = "with-u-axis")]
         if _coord_idx.contains(CoordSel::U) {
-            self.u = self.u.and_then(|v| Some(v + _val))
+            self.u = self.u.map(|v| v + _val)
         }
         #[cfg(feature = "with-v-axis")]
         if _coord_idx.contains(CoordSel::V) {
-            self.v = self.v.and_then(|v| Some(v + _val))
+            self.v = self.v.map(|v| v + _val)
         }
         #[cfg(feature = "with-w-axis")]
         if _coord_idx.contains(CoordSel::W) {
-            self.w = self.w.and_then(|v| Some(v + _val))
+            self.w = self.w.map(|v| v + _val)
         }
         self
     }
@@ -1044,125 +1046,112 @@ where
         let mut changed = false;
 
         #[cfg(feature = "with-e-axis")]
-        if _coord_idx.contains(CoordSel::E) {
-            if let Some(v) = self.e {
-                if v.is_defined_positive() {
-                    changed = true;
-                    self.e = Some(v - T::one());
-                }
-            }
+        if _coord_idx.contains(CoordSel::E)
+            && let Some(v) = self.e
+            && v.is_defined_positive()
+        {
+            changed = true;
+            self.e = Some(v - T::one());
         }
 
         #[cfg(feature = "with-x-axis")]
-        if _coord_idx.contains(CoordSel::X) {
-            if let Some(v) = self.x {
-                if v.is_defined_positive() {
-                    changed = true;
-                    self.x = Some(v - T::one());
-                }
-            }
+        if _coord_idx.contains(CoordSel::X)
+            && let Some(v) = self.x
+            && v.is_defined_positive()
+        {
+            changed = true;
+            self.x = Some(v - T::one());
         }
         #[cfg(feature = "with-y-axis")]
-        if _coord_idx.contains(CoordSel::Y) {
-            if let Some(v) = self.y {
-                if v.is_defined_positive() {
-                    changed = true;
-                    self.y = Some(v - T::one());
-                }
-            }
+        if _coord_idx.contains(CoordSel::Y)
+            && let Some(v) = self.y
+            && v.is_defined_positive()
+        {
+            changed = true;
+            self.y = Some(v - T::one());
         }
         #[cfg(feature = "with-z-axis")]
-        if _coord_idx.contains(CoordSel::Z) {
-            if let Some(v) = self.z {
-                if v.is_defined_positive() {
-                    changed = true;
-                    self.z = Some(v - T::one());
-                }
-            }
+        if _coord_idx.contains(CoordSel::Z)
+            && let Some(v) = self.z
+            && v.is_defined_positive()
+        {
+            changed = true;
+            self.z = Some(v - T::one());
         }
 
         #[cfg(feature = "with-a-axis")]
-        if _coord_idx.contains(CoordSel::A) {
-            if let Some(v) = self.a {
-                if v.is_defined_positive() {
-                    changed = true;
-                    self.a = Some(v - T::one());
-                }
-            }
+        if _coord_idx.contains(CoordSel::A)
+            && let Some(v) = self.a
+            && v.is_defined_positive()
+        {
+            changed = true;
+            self.a = Some(v - T::one());
         }
         #[cfg(feature = "with-b-axis")]
-        if _coord_idx.contains(CoordSel::B) {
-            if let Some(v) = self.b {
-                if v.is_defined_positive() {
-                    changed = true;
-                    self.b = Some(v - T::one());
-                }
-            }
+        if _coord_idx.contains(CoordSel::B)
+            && let Some(v) = self.b
+            && v.is_defined_positive()
+        {
+            changed = true;
+            self.b = Some(v - T::one());
         }
         #[cfg(feature = "with-c-axis")]
-        if _coord_idx.contains(CoordSel::C) {
-            if let Some(v) = self.c {
-                if v.is_defined_positive() {
-                    changed = true;
-                    self.c = Some(v - T::one());
-                }
-            }
+        if _coord_idx.contains(CoordSel::C)
+            && let Some(v) = self.c
+            && v.is_defined_positive()
+        {
+            changed = true;
+            self.c = Some(v - T::one());
         }
 
         #[cfg(feature = "with-i-axis")]
-        if _coord_idx.contains(CoordSel::I) {
-            if let Some(v) = self.i {
-                if v.is_defined_positive() {
-                    changed = true;
-                    self.i = Some(v - T::one());
-                }
-            }
+        if _coord_idx.contains(CoordSel::I)
+            && let Some(v) = self.i
+            && v.is_defined_positive()
+        {
+            changed = true;
+            self.i = Some(v - T::one());
         }
         #[cfg(feature = "with-j-axis")]
-        if _coord_idx.contains(CoordSel::J) {
-            if let Some(v) = self.j {
-                if v.is_defined_positive() {
-                    changed = true;
-                    self.j = Some(v - T::one());
-                }
-            }
+        if _coord_idx.contains(CoordSel::J)
+            && let Some(v) = self.j
+            && v.is_defined_positive()
+        {
+            changed = true;
+            self.j = Some(v - T::one());
         }
         #[cfg(feature = "with-k-axis")]
-        if _coord_idx.contains(CoordSel::K) {
-            if let Some(v) = self.k {
-                if v.is_defined_positive() {
-                    changed = true;
-                    self.k = Some(v - T::one());
-                }
-            }
+        if _coord_idx.contains(CoordSel::K)
+            && let Some(v) = self.k
+            && v.is_defined_positive()
+        {
+            changed = true;
+            self.k = Some(v - T::one());
         }
 
         #[cfg(feature = "with-u-axis")]
-        if _coord_idx.contains(CoordSel::U) {
-            if let Some(v) = self.u {
-                if v.is_defined_positive() {
-                    changed = true;
-                    self.u = Some(v - T::one());
-                }
-            }
+        if _coord_idx.contains(CoordSel::U)
+            && let Some(v) = self.u
+            && v.is_defined_positive()
+        {
+            changed = true;
+            self.u = Some(v - T::one());
         }
         #[cfg(feature = "with-v-axis")]
-        if _coord_idx.contains(CoordSel::V) {
-            if let Some(v) = self.v {
-                if v.is_defined_positive() {
-                    changed = true;
-                    self.v = Some(v - T::one());
-                }
-            }
+        if _coord_idx.contains(CoordSel::V)
+            && let Some(v) = self.v
+            && v.is_defined_positive()
+        {
+            changed = true;
+            self.v = Some(v - T::one());
         }
         #[cfg(feature = "with-w-axis")]
-        if _coord_idx.contains(CoordSel::W) {
-            if let Some(v) = self.w {
-                if v.is_defined_positive() {
-                    changed = true;
-                    self.w = Some(v - T::one());
-                }
-            }
+        if _coord_idx.contains(CoordSel::W)
+            && let Some(v) = self.w
+            && v.is_defined_positive()
+        {
+            changed = true;
+            self.w = Some(v - T::one());
         }
         changed
     }
@@ -1771,276 +1760,185 @@ where
         #[allow(unused_mut)]
         let mut matching_point = true;
         #[cfg(feature = "with-e-axis")]
-        match self.e {
-            None => {}
-            Some(lv) => match _rhs.e {
-                None => {
-                }
-                Some(rv) => {
-                    if lv > rv {
-                        // coordinate exceeding
-                        return false;
-                    }
-                }
-            },
+        if let (Some(lv), Some(rv)) = (self.e, _rhs.e)
+            && lv > rv
+        {
+            // coordinate exceeding
+            return false;
         }
         //
         #[cfg(feature = "with-x-axis")]
-        match self.x {
-            None => {}
-            Some(lv) => match _rhs.x {
-                None => {
-                }
-                Some(rv) => {
-                    if lv > rv {
-                        // coordinate exceeding
-                        return false;
-                    }
-                }
-            },
+        if let (Some(lv), Some(rv)) = (self.x, _rhs.x)
+            && lv > rv
+        {
+            // coordinate exceeding
+            return false;
         }
         #[cfg(feature = "with-y-axis")]
-        match self.y {
-            None => {}
-            Some(lv) => match _rhs.y {
-                None => {
-                }
-                Some(rv) => {
-                    if lv > rv {
-                        // coordinate exceeding
-                        return false;
-                    }
-                }
-            },
+        if let (Some(lv), Some(rv)) = (self.y, _rhs.y)
+            && lv > rv
+        {
+            // coordinate exceeding
+            return false;
         }
         #[cfg(feature = "with-z-axis")]
-        match self.z {
-            None => {}
-            Some(lv) => match _rhs.z {
-                None => {
-                }
-                Some(rv) => {
-                    if lv > rv {
-                        // coordinate exceeding
-                        return false;
-                    }
-                }
-            },
+        if let (Some(lv), Some(rv)) = (self.z, _rhs.z)
+            && lv > rv
+        {
+            // coordinate exceeding
+            return false;
         }
         //
         #[cfg(feature = "with-a-axis")]
-        match self.a {
-            None => {}
-            Some(lv) => match _rhs.a {
-                None => {
-                }
-                Some(rv) => {
-                    if lv > rv {
-                        // coordinate exceeding
-                        return false;
-                    }
-                }
-            },
+        if let (Some(lv), Some(rv)) = (self.a, _rhs.a)
+            && lv > rv
+        {
+            // coordinate exceeding
+            return false;
         }
         #[cfg(feature = "with-b-axis")]
-        match self.b {
-            None => {}
-            Some(lv) => match _rhs.b {
-                None => {
-                }
-                Some(rv) => {
-                    if lv > rv {
-                        // coordinate exceeding
-                        return false;
-                    }
-                }
-            },
+        if let (Some(lv), Some(rv)) = (self.b, _rhs.b)
+            && lv > rv
+        {
+            // coordinate exceeding
+            return false;
         }
         #[cfg(feature = "with-c-axis")]
-        match self.c {
-            None => {}
-            Some(lv) => match _rhs.c {
-                None => {
-                }
-                Some(rv) => {
-                    if lv > rv {
-                        // coordinate exceeding
-                        return false;
-                    }
-                }
-            },
+        if let (Some(lv), Some(rv)) = (self.c, _rhs.c)
+            && lv > rv
+        {
+            // coordinate exceeding
+            return false;
         }
         //
         #[cfg(feature = "with-i-axis")]
-        match self.i {
-            None => {}
-            Some(lv) => match _rhs.i {
-                None => {
-                }
-                Some(rv) => {
-                    if lv > rv {
-                        // coordinate exceeding
-                        return false;
-                    }
-                }
-            },
+        if let (Some(lv), Some(rv)) = (self.i, _rhs.i)
+            && lv > rv
+        {
+            // coordinate exceeding
+            return false;
         }
         #[cfg(feature = "with-j-axis")]
-        match self.j {
-            None => {}
-            Some(lv) => match _rhs.j {
-                None => {
-                }
-                Some(rv) => {
-                    if lv > rv {
-                        // coordinate exceeding
-                        return false;
-                    }
-                }
-            },
+        if let (Some(lv), Some(rv)) = (self.j, _rhs.j)
+            && lv > rv
+        {
+            // coordinate exceeding
+            return false;
         }
         #[cfg(feature = "with-k-axis")]
-        match self.k {
-            None => {}
-            Some(lv) => match _rhs.k {
-                None => {
-                }
-                Some(rv) => {
-                    if lv > rv {
-                        // coordinate exceeding
-                        return false;
-                    }
-                }
-            },
+        if let (Some(lv), Some(rv)) = (self.k, _rhs.k)
+            && lv > rv
+        {
+            // coordinate exceeding
+            return false;
         }
         //
         #[cfg(feature = "with-u-axis")]
-        match self.u {
-            None => {}
-            Some(lv) => match _rhs.u {
-                None => {
-                }
-                Some(rv) => {
-                    if lv > rv {
-                        // coordinate exceeding
-                        return false;
-                    }
-                }
-            },
+        if let (Some(lv), Some(rv)) = (self.u, _rhs.u)
+            && lv > rv
+        {
+            // coordinate exceeding
+            return false;
         }
         #[cfg(feature = "with-v-axis")]
-        match self.v {
-            None => {}
-            Some(lv) => match _rhs.v {
-                None => {
-                }
-                Some(rv) => {
-                    if lv > rv {
-                        // coordinate exceeding
-                        return false;
-                    }
-                }
-            },
+        if let (Some(lv), Some(rv)) = (self.v, _rhs.v)
+            && lv > rv
+        {
+            // coordinate exceeding
+            return false;
         }
         #[cfg(feature = "with-w-axis")]
-        match self.w {
-            None => {}
-            Some(lv) => match _rhs.w {
-                None => {
-                }
-                Some(rv) => {
-                    if lv > rv {
-                        // coordinate exceeding
-                        return false;
-                    }
-                }
-            },
+        if let (Some(lv), Some(rv)) = (self.w, _rhs.w)
+            && lv > rv
+        {
+            // coordinate exceeding
+            return false;
         }
         matching_point
     }
 
     pub fn is_nan_or_zero(&self) -> bool {
         #[cfg(feature = "with-e-axis")]
-        if let Some(v) = self.e {
-            if !v.is_zero() {
-                return false;
-            }
+        if let Some(v) = self.e
+            && !v.is_zero()
+        {
+            return false;
         }
         //
         #[cfg(feature = "with-x-axis")]
-        if let Some(v) = self.x {
-            if !v.is_zero() {
-                return false;
-            }
+        if let Some(v) = self.x
+            && !v.is_zero()
+        {
+            return false;
         }
         #[cfg(feature = "with-y-axis")]
-        if let Some(v) = self.y {
-            if !v.is_zero() {
-                return false;
-            }
+        if let Some(v) = self.y
+            && !v.is_zero()
+        {
+            return false;
         }
         #[cfg(feature = "with-z-axis")]
-        if let Some(v) = self.z {
-            if !v.is_zero() {
-                return false;
-            }
+        if let Some(v) = self.z
+            && !v.is_zero()
+        {
+            return false;
         }
         //
         #[cfg(feature = "with-a-axis")]
-        if let Some(v) = self.a {
-            if !v.is_zero() {
-                return false;
-            }
+        if let Some(v) = self.a
+            && !v.is_zero()
+        {
+            return false;
         }
         #[cfg(feature = "with-b-axis")]
-        if let Some(v) = self.b {
-            if !v.is_zero() {
-                return false;
-            }
+        if let Some(v) = self.b
+            && !v.is_zero()
+        {
+            return false;
         }
         #[cfg(feature = "with-c-axis")]
-        if let Some(v) = self.c {
-            if !v.is_zero() {
-                return false;
-            }
+        if let Some(v) = self.c
+            && !v.is_zero()
+        {
+            return false;
         }
         //
         #[cfg(feature = "with-i-axis")]
-        if let Some(v) = self.i {
-            if !v.is_zero() {
-                return false;
-            }
+        if let Some(v) = self.i
+            && !v.is_zero()
+        {
+            return false;
         }
         #[cfg(feature = "with-j-axis")]
-        if let Some(v) = self.j {
-            if !v.is_zero() {
-                return false;
-            }
+        if let Some(v) = self.j
+            && !v.is_zero()
+        {
+            return false;
         }
         #[cfg(feature = "with-k-axis")]
-        if let Some(v) = self.k {
-            if !v.is_zero() {
-                return false;
-            }
+        if let Some(v) = self.k
+            && !v.is_zero()
+        {
+            return false;
         }
         //
         #[cfg(feature = "with-u-axis")]
-        if let Some(v) = self.u {
-            if !v.is_zero() {
-                return false;
-            }
+        if let Some(v) = self.u
+            && !v.is_zero()
+        {
+            return false;
         }
         #[cfg(feature = "with-v-axis")]
-        if let Some(v) = self.v {
-            if !v.is_zero() {
-                return false;
-            }
+        if let Some(v) = self.v
+            && !v.is_zero()
+        {
+            return false;
         }
         #[cfg(feature = "with-w-axis")]
-        if let Some(v) = self.w {
-            if !v.is_zero() {
-                return false;
-            }
+        if let Some(v) = self.w
+            && !v.is_zero()
+        {
+            return false;
         }
         true
     }
@@ -2343,35 +2241,35 @@ where
         Self {
             _phantom: PhantomData,
             #[cfg(feature = "with-e-axis")]
-            e: self.e.and_then(|v| Some(v.abs())),
+            e: self.e.map(|v| v.abs()),
             //
             #[cfg(feature = "with-x-axis")]
-            x: self.x.and_then(|v| Some(v.abs())),
+            x: self.x.map(|v| v.abs()),
             #[cfg(feature = "with-y-axis")]
-            y: self.y.and_then(|v| Some(v.abs())),
+            y: self.y.map(|v| v.abs()),
             #[cfg(feature = "with-z-axis")]
-            z: self.z.and_then(|v| Some(v.abs())),
+            z: self.z.map(|v| v.abs()),
             //
             #[cfg(feature = "with-a-axis")]
-            a: self.a.and_then(|v| Some(v.abs())),
+            a: self.a.map(|v| v.abs()),
             #[cfg(feature = "with-b-axis")]
-            b: self.b.and_then(|v| Some(v.abs())),
+            b: self.b.map(|v| v.abs()),
             #[cfg(feature = "with-c-axis")]
-            c: self.c.and_then(|v| Some(v.abs())),
+            c: self.c.map(|v| v.abs()),
             //
             #[cfg(feature = "with-i-axis")]
-            i: self.i.and_then(|v| Some(v.abs())),
+            i: self.i.map(|v| v.abs()),
             #[cfg(feature = "with-j-axis")]
-            j: self.j.and_then(|v| Some(v.abs())),
+            j: self.j.map(|v| v.abs()),
             #[cfg(feature = "with-k-axis")]
-            k: self.k.and_then(|v| Some(v.abs())),
+            k: self.k.map(|v| v.abs()),
             //
             #[cfg(feature = "with-u-axis")]
-            u: self.u.and_then(|v| Some(v.abs())),
+            u: self.u.map(|v| v.abs()),
             #[cfg(feature = "with-v-axis")]
-            v: self.v.and_then(|v| Some(v.abs())),
+            v: self.v.map(|v| v.abs()),
             #[cfg(feature = "with-w-axis")]
-            w: self.w.and_then(|v| Some(v.abs())),
+            w: self.w.map(|v| v.abs()),
         }
     }
 }
@@ -2462,8 +2360,8 @@ where
         #[allow(unused)]
         use core::ops::Mul;
         let n = self.mul(*self).sum();
-        let r = n.sqrt();
-        r
+
+        n.sqrt()
     }
 
     pub fn scalar_product(&self, rhs: TVector<T>) -> T
@@ -2736,35 +2634,35 @@ where
         Self {
             _phantom: PhantomData,
             #[cfg(feature = "with-e-axis")]
-            e: self.e.and_then(|lv| _rhs.e.and_then(|rv| Some(lv + rv))),
+            e: self.e.and_then(|lv| _rhs.e.map(|rv| lv + rv)),
 
             #[cfg(feature = "with-x-axis")]
-            x: self.x.and_then(|lv| _rhs.x.and_then(|rv| Some(lv + rv))),
+            x: self.x.and_then(|lv| _rhs.x.map(|rv| lv + rv)),
             #[cfg(feature = "with-y-axis")]
-            y: self.y.and_then(|lv| _rhs.y.and_then(|rv| Some(lv + rv))),
+            y: self.y.and_then(|lv| _rhs.y.map(|rv| lv + rv)),
             #[cfg(feature = "with-z-axis")]
-            z: self.z.and_then(|lv| _rhs.z.and_then(|rv| Some(lv + rv))),
+            z: self.z.and_then(|lv| _rhs.z.map(|rv| lv + rv)),
 
             #[cfg(feature = "with-a-axis")]
-            a: self.a.and_then(|lv| _rhs.a.and_then(|rv| Some(lv + rv))),
+            a: self.a.and_then(|lv| _rhs.a.map(|rv| lv + rv)),
             #[cfg(feature = "with-b-axis")]
-            b: self.b.and_then(|lv| _rhs.b.and_then(|rv| Some(lv + rv))),
+            b: self.b.and_then(|lv| _rhs.b.map(|rv| lv + rv)),
             #[cfg(feature = "with-c-axis")]
-            c: self.c.and_then(|lv| _rhs.c.and_then(|rv| Some(lv + rv))),
+            c: self.c.and_then(|lv| _rhs.c.map(|rv| lv + rv)),
 
             #[cfg(feature = "with-i-axis")]
-            i: self.i.and_then(|lv| _rhs.i.and_then(|rv| Some(lv + rv))),
+            i: self.i.and_then(|lv| _rhs.i.map(|rv| lv + rv)),
             #[cfg(feature = "with-j-axis")]
-            j: self.j.and_then(|lv| _rhs.j.and_then(|rv| Some(lv + rv))),
+            j: self.j.and_then(|lv| _rhs.j.map(|rv| lv + rv)),
             #[cfg(feature = "with-k-axis")]
-            k: self.k.and_then(|lv| _rhs.k.and_then(|rv| Some(lv + rv))),
+            k: self.k.and_then(|lv| _rhs.k.map(|rv| lv + rv)),
 
             #[cfg(feature = "with-u-axis")]
-            u: self.u.and_then(|lv| _rhs.u.and_then(|rv| Some(lv + rv))),
+            u: self.u.and_then(|lv| _rhs.u.map(|rv| lv + rv)),
             #[cfg(feature = "with-v-axis")]
-            v: self.v.and_then(|lv| _rhs.v.and_then(|rv| Some(lv + rv))),
+            v: self.v.and_then(|lv| _rhs.v.map(|rv| lv + rv)),
             #[cfg(feature = "with-w-axis")]
-            w: self.w.and_then(|lv| _rhs.w.and_then(|rv| Some(lv + rv))),
+            w: self.w.and_then(|lv| _rhs.w.map(|rv| lv + rv)),
         }
     }
 }
@@ -2828,35 +2726,35 @@ where
         Self {
             _phantom: PhantomData,
             #[cfg(feature = "with-e-axis")]
-            e: self.e.and_then(|lv| _rhs.e.and_then(|rv| Some(lv - rv))),
+            e: self.e.and_then(|lv| _rhs.e.map(|rv| lv - rv)),
 
             #[cfg(feature = "with-x-axis")]
-            x: self.x.and_then(|lv| _rhs.x.and_then(|rv| Some(lv - rv))),
+            x: self.x.and_then(|lv| _rhs.x.map(|rv| lv - rv)),
             #[cfg(feature = "with-y-axis")]
-            y: self.y.and_then(|lv| _rhs.y.and_then(|rv| Some(lv - rv))),
+            y: self.y.and_then(|lv| _rhs.y.map(|rv| lv - rv)),
             #[cfg(feature = "with-z-axis")]
-            z: self.z.and_then(|lv| _rhs.z.and_then(|rv| Some(lv - rv))),
+            z: self.z.and_then(|lv| _rhs.z.map(|rv| lv - rv)),
 
             #[cfg(feature = "with-a-axis")]
-            a: self.a.and_then(|lv| _rhs.a.and_then(|rv| Some(lv - rv))),
+            a: self.a.and_then(|lv| _rhs.a.map(|rv| lv - rv)),
             #[cfg(feature = "with-b-axis")]
-            b: self.b.and_then(|lv| _rhs.b.and_then(|rv| Some(lv - rv))),
+            b: self.b.and_then(|lv| _rhs.b.map(|rv| lv - rv)),
             #[cfg(feature = "with-c-axis")]
-            c: self.c.and_then(|lv| _rhs.c.and_then(|rv| Some(lv - rv))),
+            c: self.c.and_then(|lv| _rhs.c.map(|rv| lv - rv)),
 
             #[cfg(feature = "with-i-axis")]
-            i: self.i.and_then(|lv| _rhs.i.and_then(|rv| Some(lv - rv))),
+            i: self.i.and_then(|lv| _rhs.i.map(|rv| lv - rv)),
             #[cfg(feature = "with-j-axis")]
-            j: self.j.and_then(|lv| _rhs.j.and_then(|rv| Some(lv - rv))),
+            j: self.j.and_then(|lv| _rhs.j.map(|rv| lv - rv)),
             #[cfg(feature = "with-k-axis")]
-            k: self.k.and_then(|lv| _rhs.k.and_then(|rv| Some(lv - rv))),
+            k: self.k.and_then(|lv| _rhs.k.map(|rv| lv - rv)),
 
             #[cfg(feature = "with-u-axis")]
-            u: self.u.and_then(|lv| _rhs.u.and_then(|rv| Some(lv - rv))),
+            u: self.u.and_then(|lv| _rhs.u.map(|rv| lv - rv)),
             #[cfg(feature = "with-v-axis")]
-            v: self.v.and_then(|lv| _rhs.v.and_then(|rv| Some(lv - rv))),
+            v: self.v.and_then(|lv| _rhs.v.map(|rv| lv - rv)),
             #[cfg(feature = "with-w-axis")]
-            w: self.w.and_then(|lv| _rhs.w.and_then(|rv| Some(lv - rv))),
+            w: self.w.and_then(|lv| _rhs.w.map(|rv| lv - rv)),
         }
     }
 }
@@ -2909,35 +2807,35 @@ where
         Self {
             _phantom: PhantomData,
             #[cfg(feature = "with-e-axis")]
-            e: self.e.and_then(|lv| _rhs.e.and_then(|rv| Some(lv * rv))),
+            e: self.e.and_then(|lv| _rhs.e.map(|rv| lv * rv)),
 
             #[cfg(feature = "with-x-axis")]
-            x: self.x.and_then(|lv| _rhs.x.and_then(|rv| Some(lv * rv))),
+            x: self.x.and_then(|lv| _rhs.x.map(|rv| lv * rv)),
             #[cfg(feature = "with-y-axis")]
-            y: self.y.and_then(|lv| _rhs.y.and_then(|rv| Some(lv * rv))),
+            y: self.y.and_then(|lv| _rhs.y.map(|rv| lv * rv)),
             #[cfg(feature = "with-z-axis")]
-            z: self.z.and_then(|lv| _rhs.z.and_then(|rv| Some(lv * rv))),
+            z: self.z.and_then(|lv| _rhs.z.map(|rv| lv * rv)),
 
             #[cfg(feature = "with-a-axis")]
-            a: self.a.and_then(|lv| _rhs.a.and_then(|rv| Some(lv * rv))),
+            a: self.a.and_then(|lv| _rhs.a.map(|rv| lv * rv)),
             #[cfg(feature = "with-b-axis")]
-            b: self.b.and_then(|lv| _rhs.b.and_then(|rv| Some(lv * rv))),
+            b: self.b.and_then(|lv| _rhs.b.map(|rv| lv * rv)),
             #[cfg(feature = "with-c-axis")]
-            c: self.c.and_then(|lv| _rhs.c.and_then(|rv| Some(lv * rv))),
+            c: self.c.and_then(|lv| _rhs.c.map(|rv| lv * rv)),
 
             #[cfg(feature = "with-i-axis")]
-            i: self.i.and_then(|lv| _rhs.i.and_then(|rv| Some(lv * rv))),
+            i: self.i.and_then(|lv| _rhs.i.map(|rv| lv * rv)),
             #[cfg(feature = "with-j-axis")]
-            j: self.j.and_then(|lv| _rhs.j.and_then(|rv| Some(lv * rv))),
+            j: self.j.and_then(|lv| _rhs.j.map(|rv| lv * rv)),
             #[cfg(feature = "with-k-axis")]
-            k: self.k.and_then(|lv| _rhs.k.and_then(|rv| Some(lv * rv))),
+            k: self.k.and_then(|lv| _rhs.k.map(|rv| lv * rv)),
 
             #[cfg(feature = "with-u-axis")]
-            u: self.u.and_then(|lv| _rhs.u.and_then(|rv| Some(lv * rv))),
+            u: self.u.and_then(|lv| _rhs.u.map(|rv| lv * rv)),
             #[cfg(feature = "with-v-axis")]
-            v: self.v.and_then(|lv| _rhs.v.and_then(|rv| Some(lv * rv))),
+            v: self.v.and_then(|lv| _rhs.v.map(|rv| lv * rv)),
             #[cfg(feature = "with-w-axis")]
-            w: self.w.and_then(|lv| _rhs.w.and_then(|rv| Some(lv * rv))),
+            w: self.w.and_then(|lv| _rhs.w.map(|rv| lv * rv)),
         }
     }
 }
@@ -2952,35 +2850,35 @@ where
         Self {
             _phantom: PhantomData,
             #[cfg(feature = "with-e-axis")]
-            e: self.e.and_then(|v| Some(v * _rhs)),
+            e: self.e.map(|v| v * _rhs),
 
             #[cfg(feature = "with-x-axis")]
-            x: self.x.and_then(|v| Some(v * _rhs)),
+            x: self.x.map(|v| v * _rhs),
             #[cfg(feature = "with-y-axis")]
-            y: self.y.and_then(|v| Some(v * _rhs)),
+            y: self.y.map(|v| v * _rhs),
             #[cfg(feature = "with-z-axis")]
-            z: self.z.and_then(|v| Some(v * _rhs)),
+            z: self.z.map(|v| v * _rhs),
 
             #[cfg(feature = "with-a-axis")]
-            a: self.a.and_then(|v| Some(v * _rhs)),
+            a: self.a.map(|v| v * _rhs),
             #[cfg(feature = "with-b-axis")]
-            b: self.b.and_then(|v| Some(v * _rhs)),
+            b: self.b.map(|v| v * _rhs),
             #[cfg(feature = "with-c-axis")]
-            c: self.c.and_then(|v| Some(v * _rhs)),
+            c: self.c.map(|v| v * _rhs),
 
             #[cfg(feature = "with-i-axis")]
-            i: self.i.and_then(|v| Some(v * _rhs)),
+            i: self.i.map(|v| v * _rhs),
             #[cfg(feature = "with-j-axis")]
-            j: self.j.and_then(|v| Some(v * _rhs)),
+            j: self.j.map(|v| v * _rhs),
             #[cfg(feature = "with-k-axis")]
-            k: self.k.and_then(|v| Some(v * _rhs)),
+            k: self.k.map(|v| v * _rhs),
 
             #[cfg(feature = "with-u-axis")]
-            u: self.u.and_then(|v| Some(v * _rhs)),
+            u: self.u.map(|v| v * _rhs),
             #[cfg(feature = "with-v-axis")]
-            v: self.v.and_then(|v| Some(v * _rhs)),
+            v: self.v.map(|v| v * _rhs),
             #[cfg(feature = "with-w-axis")]
-            w: self.w.and_then(|v| Some(v * _rhs)),
+            w: self.w.map(|v| v * _rhs),
         }
     }
 }
@@ -3223,34 +3121,34 @@ where
             Self {
                 _phantom: PhantomData,
                 #[cfg(feature = "with-e-axis")]
-                e: self.e.and_then(|lv| Some(lv / rhs)),
+                e: self.e.map(|lv| lv / rhs),
                 //
                 #[cfg(feature = "with-x-axis")]
-                x: self.x.and_then(|lv| Some(lv / rhs)),
+                x: self.x.map(|lv| lv / rhs),
                 #[cfg(feature = "with-y-axis")]
-                y: self.y.and_then(|lv| Some(lv / rhs)),
+                y: self.y.map(|lv| lv / rhs),
                 #[cfg(feature = "with-z-axis")]
-                z: self.z.and_then(|lv| Some(lv / rhs)),
+                z: self.z.map(|lv| lv / rhs),
                 //
                 #[cfg(feature = "with-a-axis")]
-                a: self.a.and_then(|lv| Some(lv / rhs)),
+                a: self.a.map(|lv| lv / rhs),
                 #[cfg(feature = "with-b-axis")]
-                b: self.b.and_then(|lv| Some(lv / rhs)),
+                b: self.b.map(|lv| lv / rhs),
                 #[cfg(feature = "with-c-axis")]
-                c: self.c.and_then(|lv| Some(lv / rhs)),
+                c: self.c.map(|lv| lv / rhs),
                 #[cfg(feature = "with-i-axis")]
-                i: self.i.and_then(|lv| Some(lv / rhs)),
+                i: self.i.map(|lv| lv / rhs),
                 #[cfg(feature = "with-j-axis")]
-                j: self.j.and_then(|lv| Some(lv / rhs)),
+                j: self.j.map(|lv| lv / rhs),
                 #[cfg(feature = "with-k-axis")]
-                k: self.k.and_then(|lv| Some(lv / rhs)),
+                k: self.k.map(|lv| lv / rhs),
 
                 #[cfg(feature = "with-u-axis")]
-                u: self.u.and_then(|lv| Some(lv / rhs)),
+                u: self.u.map(|lv| lv / rhs),
                 #[cfg(feature = "with-v-axis")]
-                v: self.v.and_then(|lv| Some(lv / rhs)),
+                v: self.v.map(|lv| lv / rhs),
                 #[cfg(feature = "with-w-axis")]
-                w: self.w.and_then(|lv| Some(lv / rhs)),
+                w: self.w.map(|lv| lv / rhs),
             }
         }
     }
@@ -3479,8 +3377,11 @@ impl RealOps for f32 {
                 if #[cfg(feature = "fixed-point-128-impl")] {
                     Real::from_f32(*self).sqrt().map(|v| v.0.to_f32())?
                 }
-                else {
+                else if #[cfg(feature = "float-point-f64-impl")] {
                     Real((*self).into()).sqrt().map(|v| v.0 as f32)
+                }
+                else {
+                    Real(*self).sqrt().map(|v| v.0)
                 }
             }
         } else {

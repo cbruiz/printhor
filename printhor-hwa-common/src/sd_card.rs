@@ -355,16 +355,16 @@ where
                         } else if sub_dir_entry_name == ".." {
                             // as we are descending, we need to release current dir in our depth
                             // unless it's the root
-                            if path_stack.len() > 1 {
-                                if let Some(current_dir) = path_stack.pop() {
-                                    self.close_entry(current_dir);
-                                }
+                            if path_stack.len() > 1
+                                && let Some(current_dir) = path_stack.pop()
+                            {
+                                self.close_entry(current_dir);
                             }
                             continue;
                         }
                         hwa::debug!("---- Opening {}", sub_dir_entry_name);
-                        if let Some(&ref current_dir) = path_stack.last() {
-                            match self.raw_open_entry(&current_dir, sub_dir_entry_name) {
+                        if let Some(current_dir) = path_stack.last() {
+                            match self.raw_open_entry(current_dir, sub_dir_entry_name) {
                                 Ok(sub_dir) => {
                                     if let Err(_dir) = path_stack.push(sub_dir) {
                                         self.close_entry(_dir);
@@ -393,13 +393,8 @@ where
     }
 
     pub fn release_path(&mut self, _path_stack: &mut heapless::Vec<EntryRef, MAX_OPENED_ENTRIES>) {
-        loop {
-            match _path_stack.pop() {
-                Some(dir) => {
-                    self.close_entry(dir);
-                }
-                None => break,
-            }
+        while let Some(dir) = _path_stack.pop() {
+            self.close_entry(dir);
         }
     }
 
@@ -444,7 +439,7 @@ where
                     let d: &mut RefCounts = &mut self.opened_entries_ref_counts[_i as usize];
                     if d.ref_count > 0 && d.entry_name.is_empty() {
                         d.ref_count += 1;
-                        cached_entry_ref = Some(EntryRef(_i.into()));
+                        cached_entry_ref = Some(EntryRef(_i));
                         break;
                     }
                 }
@@ -470,9 +465,7 @@ where
                                 Err(SDCardError::MaxOpenDirs)
                             }
                         }
-                        Err(reason) => match reason {
-                            _e => Err(SDCardError::InternalError),
-                        },
+                        Err(_e) => Err(SDCardError::InternalError),
                     },
                     Some(entry_ref) => Ok(entry_ref),
                 }
@@ -567,7 +560,7 @@ where
                                 }
                             } else {
                                 hwa::error!("Unsuported entry type");
-                                return Err(SDCardError::InconsistencyError);
+                                Err(SDCardError::InconsistencyError)
                             }
                         }
                         Err(_) => Err(SDCardError::NotFound),
@@ -591,10 +584,10 @@ where
         mut long: Option<&mut LongName>,
     ) -> Option<DirEntry> {
         // A short name: found without reading the long names
-        if long.is_none() {
-            if let Ok(entry) = self.mgr.find_directory_entry(dir, name) {
-                return Some(entry);
-            }
+        if long.is_none()
+            && let Ok(entry) = self.mgr.find_directory_entry(dir, name)
+        {
+            return Some(entry);
         }
         let mut storage = [0u8; LONG_NAME_LEN];
         let mut lfn = LfnBuffer::new(&mut storage);

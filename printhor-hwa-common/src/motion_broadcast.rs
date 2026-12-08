@@ -8,6 +8,9 @@ use crate::math::TVector;
 use embassy_sync::channel::Channel;
 //#region "MotionBroadcastEvent"
 
+// No heap to box the delta in: the events travel by value through a static channel, sized for
+// the deltas anyway
+#[allow(clippy::large_enum_variant)]
 #[derive(Copy, Clone, PartialEq, Debug)]
 #[cfg_attr(feature = "with-defmt", derive(defmt::Format))]
 pub enum MotionBroadcastEvent {
@@ -37,6 +40,12 @@ impl MotionDelta {
             pos_wu: TVector::new(),
             pos_steps: TVector::new(),
         }
+    }
+}
+
+impl Default for MotionDelta {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

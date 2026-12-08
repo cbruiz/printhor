@@ -231,6 +231,26 @@ pre {
   background: var(--surface-2);
   color: var(--text);
 }
+/* The name of a step, and under it "modified" (Review & build, Flash: changes not built or not on
+   the board yet). As tall as the number: the subtitle never makes the header taller (U11) */
+.step {
+  position: relative;
+}
+.step-text {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  height: 22px;
+}
+.step.modified .step-label {
+  line-height: 1;
+}
+.step-sub {
+  font-size: 0.56rem;
+  line-height: 1;
+  letter-spacing: 0.03em;
+  color: var(--warn);
+}
 .step-number {
   display: inline-grid;
   place-items: center;
@@ -2706,6 +2726,34 @@ input.switch::before {
   .step:not(.current) {
     padding-right: 5px;
   }
+  /* Without its name, "modified" is a dot on the number */
+  .step:not(.current) .step-sub {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+  }
+  .step.modified:not(.current)::after {
+    content: "";
+    position: absolute;
+    top: 3px;
+    left: 22px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--warn);
+  }
+}
+
+/* Review & build, Flash: whether the changes reached the build or the board, and "Mark done" */
+.sync-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-height: 30px;
+  margin-bottom: 10px;
 }
 
 /* The badges of a choice card: beside each other, one per line when they do not fit, never past the
@@ -2759,6 +2807,29 @@ button.info-btn::before {
 }
 .verify-section-done .panel-body {
   opacity: 0.7;
+}
+/* What runs now (a calibration print): in its title and in the section index */
+.spinner {
+  display: inline-block;
+  flex-shrink: 0;
+  width: 0.8em;
+  height: 0.8em;
+  margin-left: 8px;
+  border: 2px solid var(--accent);
+  border-right-color: transparent;
+  border-radius: 50%;
+  vertical-align: -0.08em;
+  animation: spin 0.8s linear infinite;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .spinner {
+    animation-duration: 2.4s;
+  }
 }
 .verify-dyn-label {
   min-width: 6.5rem;
@@ -2918,6 +2989,72 @@ button.info-btn::before {
   .prebuilt-form {
     grid-template-columns: 1fr;
   }
+}
+
+/* The thermistor assistant (Verify > Heaters): at the top of the window, not centered, so what
+   appears as it is filled in (the supply, the result) grows downwards and nothing moves under the
+   pointer (U11) */
+.modal-backdrop.modal-backdrop-top {
+  align-items: flex-start;
+  padding-top: max(16px, 6vh);
+}
+.modal.thermistor-assistant {
+  width: min(640px, 100%);
+  max-height: calc(100vh - 32px - 6vh);
+  max-height: calc(100dvh - 32px - 6vh);
+}
+.info-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin-right: 6px;
+  border-radius: 50%;
+  border: 1px solid currentColor;
+  font: italic 700 0.64rem/1 Georgia, serif;
+}
+.assistant-choices {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 10px 0 6px;
+  padding: 8px 12px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.assistant-choices legend {
+  padding: 0 4px;
+  color: var(--faint);
+}
+.assistant-choice {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  cursor: pointer;
+}
+.assistant-how-to {
+  margin: 6px 0 10px;
+  color: var(--muted);
+}
+.assistant-inputs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  margin-bottom: 10px;
+}
+.assistant-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.82rem;
+  color: var(--faint);
+}
+.assistant-field .verify-number {
+  width: 9rem;
+}
+.thermistor-facts {
+  margin: 4px 0 8px;
 }
 
 /* The import dialog (Klipper / Marlin): wider, its tables scroll sideways. Never taller than the
@@ -3265,6 +3402,26 @@ button.info-btn::before {
   margin-top: 12px;
   padding-top: 8px;
   border-top: 1px solid var(--border);
+}
+/* The test profile: a feature per row, what the configuration and the board have of it */
+.tests-profile td {
+  vertical-align: top;
+}
+.tests-profile td:first-child {
+  width: 50%;
+}
+.tests-profile .tests-check {
+  font-weight: 600;
+}
+/* The validation of a test: a single result, below its calibration */
+.tests-validation {
+  margin-top: 14px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.tests-validation h3 {
+  margin: 0 0 6px;
+  font-size: 0.95rem;
 }
 /* Verify: the bed mesh, its lowest and highest points */
 .verify-mesh td {

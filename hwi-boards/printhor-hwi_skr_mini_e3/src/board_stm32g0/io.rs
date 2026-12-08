@@ -326,7 +326,12 @@ cfg_if::cfg_if! {
         /// 16 * (160.5 + 12.5) cycles / 32 MHz ~= 87 us, which a blocking read would busy-wait,
         /// stalling every other task of the executor (e.g. the homing step train). With DMA the
         /// task yields until the transfer completes.
+        ///
+        /// The reference (VDDA, the full scale) is measured through the internal reference
+        /// (VREFINT, sampled 5 us: at least 4 us) and its factory calibration (at 3.0 V): `M802`
+        /// reports the voltages of the board as they are, not of a nominal 3.3 V.
         pub mod adc {
+            use embassy_stm32::adc::AdcChannel;
             use printhor_hwa_common as hwa;
 
             embassy_stm32::bind_interrupts!(struct AdcDmaIrqs {
@@ -372,9 +377,28 @@ cfg_if::cfg_if! {
             where
                 T: embassy_stm32::adc::Instance<Regs = embassy_stm32::pac::adc::Adc>,
                 embassy_stm32::peripherals::DMA1_CH1: embassy_stm32::adc::RxDma<T>,
+                embassy_stm32::adc::VrefInt: embassy_stm32::adc::AdcChannel<T>,
             {
                 type VRefPin = ();
                 type SamplePin = embassy_stm32::adc::AnyAdcChannel<'static, T>;
+
+                fn read_reference_mv(&mut self) -> impl core::future::Future<Output = Result<u16, ()>> {
+                    async move {
+                        let vrefint = self.adc.enable_vrefint();
+                        let calibration = vrefint.calibrated_value();
+                        let mut channel = vrefint.degrade_adc();
+                        let mut reading = [0u16; 1];
+                        self.adc
+                            .read(
+                                self.dma.reborrow(),
+                                AdcDmaIrqs,
+                                [(&mut channel, SAMPLE_TIME)].into_iter(),
+                                &mut reading,
+                            )
+                            .await;
+                        hwa::reference_mv_from_vrefint(calibration, embassy_stm32::adc::VREF_CALIB_MV, reading[0])
+                    }
+                }
 
                 fn read_adc(&mut self, pin: &mut Self::SamplePin) -> impl core::future::Future<Output = u16> {
                     async move {

@@ -9,7 +9,9 @@
 //! `e_motor(t) = e(t) + K · ė(t)`
 //!
 //! As Marlin and Klipper, only the extruding moves are advanced: the extruder moving forward along
-//! with some other axis. Neither the retractions nor the extruder-only moves are.
+//! the bed (with X or Y, as Klipper's). Neither the retractions nor the extruder-only moves are,
+//! nor the recover of the firmware retraction (`G11`), which moves the extruder along with Z when
+//! it lowers the lift of `G10` (`M207 Z`).
 //!
 //! # Within a segment
 //!
@@ -100,8 +102,11 @@ impl PressureAdvance {
         self.lead_steps.abs() > math::HALF
     }
 
-    /// Whether a segment is advanced with `k`: positive, the extruder moving forward along with
-    /// some other axis (an extrusion, not a retraction nor an extruder-only move)
+    /// Whether a segment is advanced with `k`: positive, the extruder moving forward along the bed
+    /// (an extrusion: some axis but Z moves too). Not a retraction, nor an extruder-only move, nor
+    /// a move of Z alone with the extruder: the recover of the firmware retraction (`G11`) lowering
+    /// its lift, which would push a lead of `K` times the recover speed (12 mm at K 0.5 and
+    /// 25 mm/s) and pull it back within the recover
     pub fn is_advanced(k: Real, unit_vector_dir: &TVector<Real>) -> bool {
         k.is_defined_positive()
             && unit_vector_dir
@@ -109,7 +114,7 @@ impl PressureAdvance {
                 .is_some_and(|u| u.is_defined_positive())
             && unit_vector_dir
                 .not_negligible_coords()
-                .intersects(CoordSel::motion_relevant_axis())
+                .intersects(CoordSel::motion_relevant_axis().difference(CoordSel::Z))
     }
 
     /// The extruder generator of a segment about to be executed, when it is advanced (see
@@ -124,6 +129,7 @@ impl PressureAdvance {
     /// * `build_s`: the time (s) the lead mismatch is built (or released) in at the start of the
     ///   segment (see the module documentation). A constant: converted once by the caller.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(feature = "motion-in-ram", inline(never))]
     pub fn begin(
         &mut self,
         k: Real,
@@ -248,6 +254,7 @@ impl ExtruderAdvance {
     /// Adds the extruder channel of the window ending at path position `s` with speed `v` and
     /// acceleration `a` (as the profile gives them), `width_us` wide, to `multi_timer` (the window
     /// of the other axes). Its direction is then [Self::forward].
+    #[cfg_attr(feature = "motion-in-ram", inline(never))]
     pub fn advance(&mut self, multi_timer: &mut MultiTimer, s: Real, v: Real, a: Real, width_us: u32) {
         // The lead mismatch is built: the nominal ratio from here on (continuous target)
         if self.building && s >= self.build_su {
@@ -296,12 +303,16 @@ mod tests {
 
     /// The unit vector of a move of `xy` mm in X extruding `e` mm, and its length
     fn direction(xy: f64, e: f64) -> (TVector<Real>, Real) {
+        direction_xz(xy, 0.0, e)
+    }
+
+    /// The unit vector of a move of `x` mm in X and `z` mm in Z extruding `e` mm, and its length
+    fn direction_xz(x: f64, z: f64, e: f64) -> (TVector<Real>, Real) {
         let mut v = TVector::new();
-        if xy != 0.0 {
-            v.set_coord(CoordSel::X, Some(real(xy)));
-        }
-        if e != 0.0 {
-            v.set_coord(CoordSel::E, Some(real(e)));
+        for (coord, d) in [(CoordSel::X, x), (CoordSel::Z, z), (CoordSel::E, e)] {
+            if d != 0.0 {
+                v.set_coord(coord, Some(real(d)));
+            }
         }
         v.decompose_normal()
     }
@@ -348,6 +359,11 @@ mod tests {
         (v0, v1): (f64, f64),
     ) -> Option<Run> {
         let (dir, d) = direction(xy, e);
+        run_move(pa, k, (dir, d), (v0, v1))
+    }
+
+    /// [run_segment] of any move (its unit vector and length)
+    fn run_move(pa: &mut PressureAdvance, k: f64, (dir, d): (TVector<Real>, Real), (v0, v1): (f64, f64)) -> Option<Run> {
         let p = profile(d, v0, v1);
         let lead_start = pa.lead_steps().to_f64();
         let mut advance = pa.begin(
@@ -436,6 +452,60 @@ mod tests {
         assert!(run_segment(&mut pa, 0.05, (10.0, 0.0), (0.0, 0.0)).is_none());
         assert!(!pa.is_leading());
         assert_eq!(pa.release(2500, TICK_US).map(|(_, f)| f), None);
+    }
+
+    /// The firmware retraction (G10/G11) moves the extruder and the Z lift (`M207 Z`) in a single
+    /// move: the recover (G11) is the extruder forward along with Z. Not an extrusion: it must not be
+    /// advanced (at K 0.5 and a 25 mm/s recover, the lead would push ~12 mm of filament ahead and
+    /// pull it back within a 3 mm recover: a blob at every unretract). Only the moves along the bed
+    /// (X, Y) extrude, as Klipper's: a move of Z alone with the extruder is not advanced either
+    #[test]
+    fn a_recover_with_a_z_lift_is_not_advanced() {
+        let k = 0.5;
+        let recover = direction_xz(0.0, -0.4, 3.0);
+        let retract = direction_xz(0.0, 0.4, -3.0);
+        assert!(!PressureAdvance::is_advanced(real(k), &recover.0), "G11 with a Z lift");
+        assert!(!PressureAdvance::is_advanced(real(k), &retract.0), "G10 with a Z lift");
+        // An extrusion along X while Z moves (a spiral vase) still is
+        assert!(PressureAdvance::is_advanced(real(k), &direction_xz(10.0, 0.2, 0.5).0));
+        // The recover is moved as without pressure advance (no generator, no lead), at rest or at
+        // speed
+        let mut pa = PressureAdvance::new();
+        for speeds in [(0.0, 0.0), (5.0, 0.0), (0.0, 5.0)] {
+            let run = run_move(&mut pa, k, recover, speeds);
+            assert!(run.is_none(), "{speeds:?}: advanced, {} steps backwards", run.map_or(0, |r| r.backwards));
+            assert!(!pa.is_leading());
+        }
+    }
+
+    /// An extrusion at speed, then the firmware retraction with its Z lift, a travel, the recover
+    /// and the next extrusion (`G1 X E`, `G10`, `G1 X`, `G11`, `G1 X E`): the lead of the extrusion
+    /// is released at the start of the retraction (nothing pushes the plastic out during the
+    /// travel), the recover moves the extruder forward only, and no step is lost
+    #[test]
+    fn the_firmware_retraction_releases_the_lead_and_recovers_without_it() {
+        let k = 0.5;
+        let mut pa = PressureAdvance::new();
+        let mut steps = 0i64;
+        // The extrusion ends at the corner speed (the retraction is chained to it)
+        steps += run_segment(&mut pa, k, (20.0, 0.8), (0.0, 10.0)).unwrap().steps;
+        assert!(pa.is_leading(), "a lead at 10 mm/s");
+        // G10: the extruder back, Z up; not advanced, it releases the lead at its start
+        let run = run_move(&mut pa, k, direction_xz(0.0, 0.4, -2.0), (5.0, 0.0)).unwrap();
+        steps += run.steps;
+        assert!(!pa.is_leading(), "no lead after the retraction: {:?}", pa.lead_steps());
+        // The travel: nothing to release (only the rounding residue), the extruder still
+        assert!(run_segment(&mut pa, k, (30.0, 0.0), (0.0, 0.0)).is_none());
+        // G11: the extruder forward, Z down; as without pressure advance (the interpolator moves it)
+        assert!(run_move(&mut pa, k, direction_xz(0.0, -0.4, 2.0), (0.0, 5.0)).is_none());
+        steps += (2.0 * SPM) as i64;
+        // The next extrusion builds its lead from nothing
+        let run = run_segment(&mut pa, k, (20.0, 0.8), (5.0, 0.0)).unwrap();
+        steps += run.steps;
+        assert!(!pa.is_leading());
+        // Every step: the two extrusions (the retraction and the recover cancel)
+        let nominal = 2.0 * 0.8 * SPM as f64;
+        assert!((steps as f64 - nominal).abs() <= 1.0, "{steps} steps, nominal {nominal}");
     }
 
     /// An advanced extrusion between rests: every step exact, the motor tracks the nominal

@@ -182,7 +182,7 @@ fn assign_and_assign_if_set_copy_only_selected_coords() {
     // Selection: the first half of the axes
     let selection = all
         .iter()
-        .take((all.len() + 1) / 2)
+        .take(all.len().div_ceil(2))
         .fold(CoordSel::empty(), |acc, c| acc.union(*c));
 
     let mut dst = TVector::new_with_const_value(-math::ONE);

@@ -214,11 +214,60 @@ function describe_port(port) {
   return info.usbVendorId !== undefined ? `USB ${hex4(info.usbVendorId)}:${hex4(info.usbProductId)}` : "serial port";
 }
 
-/// Asks the user for a port (only the given USB device when vendor_id > 0). Returns its description
+// The port of the last connection (its USB vendor and product), to take it again without asking
+const PORT_KEY = "printhor-studio.serial-port";
+
+function port_identity(port) {
+  const info = port.getInfo();
+  return { vendor: info.usbVendorId ?? null, product: info.usbProductId ?? null };
+}
+
+/// Asks the user for a port (only the given USB device when vendor_id > 0), and remembers it.
+/// Returns its description
 export async function serial_pick(vendor_id, product_id) {
   const filters = vendor_id > 0 ? [{ usbVendorId: vendor_id, usbProductId: product_id }] : [];
   serial.port = await navigator.serial.requestPort(filters.length > 0 ? { filters } : {});
+  try {
+    localStorage.setItem(PORT_KEY, JSON.stringify(port_identity(serial.port)));
+  } catch (_) {}
   return describe_port(serial.port);
+}
+
+/// The remembered port, when the browser still lets this page use it and it is plugged in (one
+/// alike: with several, the user picks). null otherwise
+async function remembered_port() {
+  let remembered = null;
+  try {
+    remembered = JSON.parse(localStorage.getItem(PORT_KEY) || "null");
+  } catch (_) {}
+  if (!remembered || !navigator.serial?.getPorts) {
+    return null;
+  }
+  let ports = [];
+  try {
+    ports = await navigator.serial.getPorts();
+  } catch (_) {}
+  const same = ports.filter((p) => {
+    const id = port_identity(p);
+    return id.vendor === remembered.vendor && id.product === remembered.product;
+  });
+  return same.length === 1 ? same[0] : null;
+}
+
+/// The description of the remembered port (see remembered_port), or null
+export async function serial_remembered() {
+  const port = await remembered_port();
+  return port ? describe_port(port) : null;
+}
+
+/// Chooses the remembered port without asking. Its description, or null (ask then)
+export async function serial_reuse() {
+  const port = await remembered_port();
+  if (!port) {
+    return null;
+  }
+  serial.port = port;
+  return describe_port(port);
 }
 
 function line_received(line) {

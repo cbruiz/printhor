@@ -81,6 +81,10 @@ extern "C" {
     pub fn usb_supported() -> bool;
     #[wasm_bindgen(catch, js_name = serial_pick)]
     async fn serial_pick_js(vendor_id: u32, product_id: u32) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(js_name = serial_remembered)]
+    async fn serial_remembered_js() -> JsValue;
+    #[wasm_bindgen(js_name = serial_reuse)]
+    async fn serial_reuse_js() -> JsValue;
     #[wasm_bindgen(catch, js_name = serial_open)]
     async fn serial_open_js(
         baud: u32,
@@ -330,6 +334,18 @@ pub async fn serial_pick(usb: Option<(u16, u16)>) -> Result<Option<String>, Stri
         Err(error) if cancelled(&error) => Ok(None),
         Err(error) => Err(message(error)),
     }
+}
+
+/// The port of the last connection, when the browser still lets this page use it and it is
+/// plugged in: its description
+pub async fn serial_remembered() -> Option<String> {
+    serial_remembered_js().await.as_string()
+}
+
+/// Chooses the port of the last connection without asking (see [serial_remembered]): its
+/// description, `None` when the user has to pick one
+pub async fn serial_reuse() -> Option<String> {
+    serial_reuse_js().await.as_string()
 }
 
 /// Opens the chosen port: `on_line` gets every line received, `on_close` the end (`None`, or why)

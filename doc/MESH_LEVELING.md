@@ -43,17 +43,21 @@ The state is reported after every `M420` (`echo:Bed Leveling ON`/`OFF`, `echo:Fa
 | `MESH_LEVELING_INSET_MM` | 10 | The margin of the probed area to the edges of the bed (the world size box) |
 | `MESH_LEVELING_FADE_HEIGHT_MM` | 10 | The default fade height (`M420 Z`) |
 
-The probed area is chosen as Marlin's bilinear `G29` does (`probe.min_x()`..`max_x()`...), each
-side on its own: the bed within the margin, and where the probe can go. The bed is the world size
-box (`DEFAULT_WORLD_SIZE_FU`) around the world center (`DEFAULT_WORLD_CENTER_FU`, the middle of the
-bed: printhor-studio sets it so); on an FDM, from X0 Y0 when the offset to origin
-(`DEFAULT_WORLD_ORIGIN_WU`) puts the corner of the bed there. With a probe offset (`M851 X Y`), the
-nozzle must reach the point minus the offset within the travel, which limits only the side the probe
-can not get to. The travel itself is not the bed: it reaches the end-stops, which may be off the bed
-(an offset to origin of −18 mm puts the end-stop 18 mm before X0). For instance, a 220 × 220 bed
-with the end-stops at X −18.2 and Y −21 and the probe at X +33 Y −4 is probed over X 14.8..210
-(the probe reaches 14.8 on the left, the margin ends the right) and Y 10..195 (the margin in front,
-the probe reaches 195 at the back), as `echo:Mesh` reports it in `M420 V`. A 3×3 grid is enough for
+The probed area is the bed within the margin where the probe can go, centered on the world center.
+The bed is the world size box (`DEFAULT_WORLD_SIZE_FU`) around the world center
+(`DEFAULT_WORLD_CENTER_FU`, the middle of the bed: printhor-studio sets it so); on an FDM, from X0 Y0
+when the offset to origin (`DEFAULT_WORLD_ORIGIN_WU`) puts the corner of the bed there. With a probe
+offset (`M851 X Y`), the nozzle must reach the point minus the offset within the travel, which limits
+the side the probe can not get to; the opposite side gives up as much, so that the middle of the
+grid stays on the world center (the Z homing point, `DEFAULT_Z_PROBE_POINT_FU`, by default: its
+height reads about 0). Marlin's bilinear `G29` clips each side on its own instead, which moves the
+middle of the grid off the center. The travel itself is not the bed: it reaches the end-stops,
+which may be off the bed (an offset to origin of −18 mm puts the end-stop 18 mm before X0). For
+instance, a 220 × 220 bed with the end-stops at X −18.2 and Y −21 and the probe at X +33 Y −4 is
+probed over X 14.8..205.2 (the probe reaches 14.8 on the left, 95.2 mm from the center) and Y
+25..195 (the probe reaches 195 at the back, 85 mm from the center), as `echo:Mesh` reports it in
+`M420 V`; outside it, the height of the nearest edge applies. A probe that can not reach the
+center leaves no area (`?Mesh area out of reach`). A 3×3 grid is enough for
 a tilted bed (a plane is exact with 2×2); a warped bed (a bowl, a twist) needs 5×5 or more.
 
 ## 2. How it works

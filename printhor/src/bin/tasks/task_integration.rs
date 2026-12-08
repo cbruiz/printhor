@@ -1726,6 +1726,44 @@ pub async fn task_integration(
             check!(!status.is_retracted(), "G11 recovers");
             check!((step_trace::extruder().0 - e0).abs() <= 1, "G11 recovers what G10 took, not M207 S4");
             check!((step_trace::current()[2] - z0).abs() <= 1, "G11 lowers the lift of G10");
+            // With pressure advance, only the extrusions along the bed are advanced (as Klipper):
+            // G10 releases the lead of the extrusion before it, and G11, which moves E along with
+            // Z when it lowers the lift, is not advanced. An advanced recover pushes the filament
+            // K·ė ahead and pulls it back at its end: an ooze where the print restarts
+            #[cfg(feature = "with-pressure-advance")]
+            {
+                let k0 = cfg.get_pressure_advance().to_f64();
+                // The E words in mm of filament (the retraction lengths are)
+                #[cfg(feature = "with-volumetric-extrusion")]
+                let volumetric = cfg.get_volumetric().enabled;
+                #[cfg(feature = "with-volumetric-extrusion")]
+                send!("M200 S0\n", &[]);
+                send!("M900 K0.5\n", &[]);
+                send!("M207 S2 F1800 Z0.4\n", &[]);
+                send!("M83\n", &[]);
+                send!("M400\n", &[]);
+                let (e0, z0) = (step_trace::extruder().0, step_trace::current()[2]);
+                // An extrusion, the retract right after it (in the same plan) and a travel
+                send!("G1 X40 E1 F1800\n", &[]);
+                send!("G10\n", &[]);
+                send!("G1 X20\n", &[]);
+                send!("M400\n", &[]);
+                let (e1, back1) = step_trace::extruder();
+                check!(((e1 - e0) as f64 + 1.0 * e_spm).abs() <= 1.0, "With K0.5, G10 releases the lead: 1 mm extruded, 2 mm retracted");
+                send!("G11\n", &[]);
+                send!("M400\n", &[]);
+                let (e2, back2) = step_trace::extruder();
+                check!(back2 == back1, "With K0.5, G11 (with a Z lift) is not advanced: no backward steps");
+                check!(((e2 - e1) as f64 - 2.0 * e_spm).abs() <= 1.0, "With K0.5, G11 recovers 2 mm");
+                check!((step_trace::current()[2] - z0).abs() <= 1, "With K0.5, G11 lowers the lift of G10");
+                send!("M82\n", &[]);
+                send!("G92 E0\n", &[]);
+                send!(alloc::format!("M900 K{}\n", k0).as_str(), &[]);
+                #[cfg(feature = "with-volumetric-extrusion")]
+                if volumetric {
+                    send!("M200 S1\n", &[]);
+                }
+            }
             send!("M207 S2 F1800 Z0\n", &[]);
             send!("M302 P0\n", &[]);
         }
@@ -3151,6 +3189,17 @@ pub async fn task_integration(
             "M501 did not restore the stored settings",
             out
         );
+        // The image keeps the full steps of the motors (unlike Marlin, which stores the
+        // micro-steps): a firmware with other micro-steps (here, doubled) keeps the distances
+        {
+            let cfg = processor.motion_planner.motion_config();
+            let (micro, units) = (cfg.get_micro_steps(), cfg.get_units_per_space_magnitude());
+            cfg.set_micro_steps_per_axis(micro.map_values(|_, m| Some(m * 2)));
+            let out = check!("M501\n", &["Stored settings retrieved"]);
+            let restored = cfg.get_units_per_space_magnitude();
+            cfg.set_micro_steps_per_axis(micro);
+            ensure!(restored == units, "the stored steps depend on the micro-steps", (out, units, restored));
+        }
         #[cfg(feature = "with-volumetric-extrusion")]
         ensure!(out.contains("M200 S0 D2.85 L4.00"), "M501 did not restore the volumetric extrusion", out);
         #[cfg(feature = "with-volumetric-extrusion")]
@@ -3161,9 +3210,13 @@ pub async fn task_integration(
             check!("M900 K0\n", &["ok"]);
         }
 
-        // M206: after homing, the logical position is the homing point plus the offset
+        // M206: after homing, the logical position is the homing point plus the offset. G28
+        // answers before its park (X and Y to the start of their travel, from the Z probe point)
+        // ends: the commands in step with the motion (as M502 with a mesh) wait for it
         let out = serial_until("G28\n", "ok", Duration::from_secs(30)).await;
         ensure!(out.lines().any(|l| l.starts_with("ok")), "G28 failed", out);
+        let out = serial_until("M400\n", "ok", Duration::from_secs(30)).await;
+        ensure!(out.lines().any(|l| l.starts_with("ok")), "M400 failed", out);
         let expected = processor.motion_planner.motion_config().get_logical_homing_point();
         let homing_z = hwa::Contract::DEFAULT_WORLD_ORIGIN_WU.z.unwrap_or(math::ZERO);
         // The homing ends this high above the homing point (the bed plane), as Marlin
@@ -3183,6 +3236,8 @@ pub async fn task_integration(
         check!("M502\n", &["ok"]);
         let out = serial_until("G28\n", "ok", Duration::from_secs(30)).await;
         ensure!(out.lines().any(|l| l.starts_with("ok")), "G28 failed", out);
+        let out = serial_until("M400\n", "ok", Duration::from_secs(30)).await;
+        ensure!(out.lines().any(|l| l.starts_with("ok")), "M400 failed", out);
         let world = processor.motion_planner.motion_status().get_current_position().world_pos;
         ensure!(
             world.z.map(|z| (z.to_f64() - (homing_z.to_f64() + clearance)).abs() < 1e-3) == Some(true),
@@ -4310,6 +4365,9 @@ pub async fn task_integration(
         if !out.lines().any(|l| l.starts_with("ok")) {
             fail!("G28 from the corner failed: {:?}", out);
         }
+        // G28 answers before its park ends (from the Z probe point, the center of the travel by
+        // default, to the start of the travel): the steps are counted once the motion ended
+        send!("M400\n");
         // Against the end-stops at the beginning, nothing is commanded beyond them
         let lost: [i64; 3] = core::array::from_fn(|i| before[i] - motor_offset()[i]);
         if lost != [0, 0, 0] {
@@ -5007,6 +5065,10 @@ pub async fn task_integration(
         );
         check!("M200 L25\n", &["?L value out of range (0-20)."]);
         ensure!(cfg.get_volumetric().limit == hwa::math::FIVE, "an out of range L changed the limit");
+        // The maximum (VOLUMETRIC_EXTRUDER_LIMIT_MAX, 20 by default) is taken
+        check!("M200 L20\n", &["ok"]);
+        ensure!(cfg.get_volumetric().limit == hwa::math::TWENTY, "M200 L20 (the maximum)");
+        check!("M200 L5\n", &["ok"]);
         // A single extruder
         check!("M200 T1 S0\n", &["M200 Invalid extruder 1"]);
         ensure!(cfg.get_volumetric().enabled, "M200 T1 changed the extruder 0");
@@ -5616,19 +5678,35 @@ pub async fn task_integration(
         #[cfg(not(feature = "mcu-bench"))]
         check!("M801\n", &["echo:M801: build with the mcu-bench feature"]);
         // M802: the thermistor of each heater, measured and modelled (the simulator reads near room
-        // temperature: tens of kOhm on a 100 kOhm NTC)
+        // temperature: tens of kOhm on a 100 kOhm NTC), and what the ADC measured: the sample, its
+        // voltage and the reference, which the simulated board measures (3300 mV)
         #[cfg(feature = "with-hot-end")]
         {
-            match serial_expect("M802\n", &["echo:M802 T R:", " C:", " R25:", " beta:", " pullup:"]).await {
+            match serial_expect(
+                "M802\n",
+                &["echo:M802 T R:", " C:", " R25:", " beta:", " pullup:", " adc:", " vadc:", " vref:3300"],
+            )
+            .await
+            {
                 Ok(out) => {
-                    let r = out
-                        .lines()
-                        .find(|l| l.starts_with("echo:M802 T"))
-                        .and_then(|l| l.split(" R:").nth(1))
-                        .and_then(|v| v.split_whitespace().next())
-                        .and_then(|v| v.parse::<f32>().ok());
-                    if !r.is_some_and(|r| r > 0.0 && r.is_finite()) {
-                        hwa::error!("{}: M802 measured no resistance: {:?}", test_name, out.as_str());
+                    let line = out.lines().find(|l| l.starts_with("echo:M802 T")).unwrap_or("");
+                    let value = |key: &str| {
+                        line.split(key)
+                            .nth(1)
+                            .and_then(|v| v.split_whitespace().next())
+                            .and_then(|v| v.parse::<f32>().ok())
+                    };
+                    let consistent = match (value(" R:"), value(" pullup:"), value(" adc:"), value(" vadc:")) {
+                        (Some(r), Some(pull_up), Some(sample), Some(mv)) => {
+                            r > 0.0
+                                && r.is_finite()
+                                && (r - pull_up * sample / (4095.0 - sample)).abs() <= r * 0.001
+                                && (mv - sample * 3300.0 / 4095.0).abs() <= 1.0
+                        }
+                        _ => false,
+                    };
+                    if !consistent {
+                        hwa::error!("{}: M802 resistance, sample and voltage disagree: {:?}", test_name, out.as_str());
                         finish_task(Err(test_name));
                         return;
                     }
@@ -6101,7 +6179,9 @@ pub async fn task_integration(
         expect!("M851 X0 Y0 Z0\n", "ok", ["ok"]);
         expect!("M206 Z0\n", "ok", ["ok"]);
         expect!("G28\n", "ok", ["ok"]);
-        // The head parked after the homing: where the steps of a logical X, Y are
+        // The head parked after the homing (G28 answers before its park ends): where the steps of
+        // a logical X, Y are
+        expect!("M400\n", "ok", ["ok"]);
         let out = expect!("M114\n", "ok", ["X:"]);
         let head = simulation::head_position();
         let (Some(x0), Some(y0)) = (word(&out, "X:"), word(&out, "Y:")) else {
@@ -6114,10 +6194,19 @@ pub async fn task_integration(
                 head[1] + ((y - y0) * spm.y.map_or(80.0, |v| v.to_f64())).round() as i64,
             )
         };
+        // Where the probe (at the nozzle) homed Z: the safe homing point (the Z probe point, the
+        // center of the travel by default), from the park at the end-stops
+        let config = processor.motion_planner.motion_config();
+        let (safe, parked) = (config.get_native_safe_homing_point(), config.get_native_endstop_position());
+        let (Some(hx), Some(hy), Some(px), Some(py)) = (safe.x, safe.y, parked.x, parked.y) else {
+            ensure!(false, "the safe homing point", (safe, parked));
+            return;
+        };
+        let homed_at = steps(x0 + (hx - px).to_f64(), y0 + (hy - py).to_f64());
         // The height of the bed (mm) above the plane the homing found, at a logical X, Y
         let bed_mm = |x: f64, y: f64| -> f64 {
             let (sx, sy) = steps(x, y);
-            (simulation::bed_height(sx, sy) - simulation::bed_height(head[0], head[1])) as f64 / z_spm
+            (simulation::bed_height(sx, sy) - simulation::bed_height(homed_at.0, homed_at.1)) as f64 / z_spm
         };
         expect_err("M420 S1 without a mesh");
         expect!("M420 S1\n", "Fade Height", ["Bed leveling needs a mesh", "Bed Leveling OFF"]);
@@ -6152,7 +6241,7 @@ pub async fn task_integration(
         }
         // The moves follow the bed: the nozzle at the logical Z above it wherever it is, with the
         // share of the correction of the fade height (`fade`, 0: none)
-        let plane = simulation::bed_height(head[0], head[1]);
+        let plane = simulation::bed_height(homed_at.0, homed_at.1);
         let at_z = |z: f64, fade: f64| -> i64 {
             let h = simulation::head_position();
             let bed = (simulation::bed_height(h[0], h[1]) - plane) as f64;
@@ -6275,6 +6364,178 @@ pub async fn task_integration(
         }
         expect!("G28\n", "ok", ["ok"]);
         simulation::configure_bed(None);
+        end_test(test_name);
+    }
+
+    // Separator
+    hwa::info!("##");
+
+    // T45b: the bed mesh with the probe beside the nozzle, on either side (M851 X+33 Y-4 as a
+    // P3Steel, X-30 Y-10 as a Sapphire Pro), on a tilted and twisted bed (0.4 mm up towards +X: a
+    // mesh mirrored or shifted along X would leave tenths), through the steps of the leveling of
+    // Printhor Studio: G28 (the probe over the Z probe point), the paper test there (the nozzle over
+    // the point the probe touched), G29, then the nozzle at Z0 with the mesh applied, over the probe
+    // point, the corners of the probed area and the tramming corners: the same gap to the bed under
+    // the nozzle everywhere within the probed area
+    #[cfg(all(
+        test,
+        feature = "native",
+        feature = "with-serial-port-1",
+        feature = "with-mesh-leveling",
+        feature = "with-probe",
+        feature = "with-x-axis",
+        feature = "with-y-axis",
+        feature = "with-z-axis"
+    ))]
+    {
+        let test_name = "T45b [Bed mesh with a probe XY offset: the same gap at every corner]";
+        begin_test(test_name);
+        use embassy_time::Duration;
+        use printhor_hwi_native::simulation;
+        let wait = Duration::from_secs(120);
+        macro_rules! expect {
+            ($line:expr, $needle:expr, $must:expr) => {{
+                expect_err_if($line, &$must);
+                let out = serial_until($line, $needle, wait).await;
+                if !$must.iter().all(|m: &&str| out.contains(m)) {
+                    hwa::error!("{}: {:?} answered: {:?}", test_name, $line, out);
+                    simulation::configure_bed(None);
+                    finish_task(Err(test_name));
+                    return;
+                }
+                out
+            }};
+        }
+        macro_rules! ensure {
+            ($cond:expr, $what:expr, $out:expr) => {
+                if !$cond {
+                    hwa::error!("{}: {}: {:?}", test_name, $what, $out);
+                    simulation::configure_bed(None);
+                    finish_task(Err(test_name));
+                    return;
+                }
+            };
+        }
+        fn word(out: &str, key: &str) -> Option<f64> {
+            out.split_whitespace().find_map(|w| w.strip_prefix(key)).and_then(|v| v.parse::<f64>().ok())
+        }
+        // The probe beside the nozzle (head steps, 80 steps/mm): set for each case
+        use core::sync::atomic::{AtomicI64, Ordering};
+        static OFFSET: [AtomicI64; 2] = [AtomicI64::new(0), AtomicI64::new(0)];
+        // The bed under the nozzle (Z steps at head X, Y steps): 0.4 mm up along the X travel
+        // (220 mm), 0.2 mm down along Y and a twist of 0.3 mm (the bed of the user: no plane)
+        fn bed(x: i64, y: i64) -> i64 {
+            40 + x * 160 / 17_600 - y * 80 / 17_600 + x * y * 120 / (17_600 * 17_600)
+        }
+        // What the probe (the Z end-stop) touches: the bed under the probe, beside the head
+        fn under_probe(x: i64, y: i64) -> i64 {
+            bed(x + OFFSET[0].load(Ordering::Relaxed), y + OFFSET[1].load(Ordering::Relaxed))
+        }
+        let spm = processor.motion_planner.motion_config().get_steps_per_space_unit_as_vector();
+        let (x_spm, y_spm) = (spm.x.map_or(80.0, |v| v.to_f64()), spm.y.map_or(80.0, |v| v.to_f64()));
+        let z_spm = spm.z.map_or(400.0, |v| v.to_f64());
+        for steps_offset in [[2640i64, -320i64], [-2400, -800]] {
+            OFFSET[0].store(steps_offset[0], Ordering::Relaxed);
+            OFFSET[1].store(steps_offset[1], Ordering::Relaxed);
+            let offset_mm = [steps_offset[0] as f64 / x_spm, steps_offset[1] as f64 / y_spm];
+            hwa::info!("{}: the probe at X{} Y{} of the nozzle", test_name, offset_mm[0], offset_mm[1]);
+            simulation::configure_bed(Some(under_probe));
+            #[cfg(feature = "with-ps-on")]
+            let _ = serial_until("M80\n", "ok", wait).await;
+            expect!("M502\n", "ok", ["ok"]);
+            let line = alloc::format!("M851 X{:.3} Y{:.3} Z0\n", offset_mm[0], offset_mm[1]);
+            expect!(line.as_str(), "ok", ["ok"]);
+            expect!("M206 Z0\n", "ok", ["ok"]);
+            expect!("G28\n", "ok", ["ok"]);
+            // The nozzle parked after the homing (G28 answers before its park ends)
+            expect!("M400\n", "ok", ["ok"]);
+            let out = expect!("M114\n", "ok", ["X:"]);
+            let head = simulation::head_position();
+            let (Some(x0), Some(y0)) = (word(&out, "X:"), word(&out, "Y:")) else {
+                ensure!(false, "M114 after G28", out);
+                return;
+            };
+            let steps = |x: f64, y: f64| -> (i64, i64) {
+                (head[0] + ((x - x0) * x_spm).round() as i64, head[1] + ((y - y0) * y_spm).round() as i64)
+            };
+            // Where the probe touched the bed in the homing (the Z probe point): the nozzle at the safe
+            // homing point, the probe beside it. G28 parks X and Y at the end-stops (the start of the
+            // travel): the logical X, Y there are known
+            let config = processor.motion_planner.motion_config();
+            let (safe, parked) = (config.get_native_safe_homing_point(), config.get_native_endstop_position());
+            let (Some(sx), Some(sy), Some(px), Some(py)) = (safe.x, safe.y, parked.x, parked.y) else {
+                ensure!(false, "the safe homing point", (safe, parked));
+                return;
+            };
+            let probe_point = [
+                x0 + (sx - px).to_f64() + offset_mm[0],
+                y0 + (sy - py).to_f64() + offset_mm[1],
+            ];
+            // The gap between the nozzle and the bed under it (Z steps), the nozzle at Z0 at X, Y
+            macro_rules! gap_at {
+                ($x:expr, $y:expr) => {{
+                    let line = alloc::format!("G1 Z2 F600\nG1 X{:.3} Y{:.3} F6000\nG1 Z0 F600\n", $x, $y);
+                    for l in line.lines() {
+                        let l = alloc::format!("{l}\n");
+                        expect!(l.as_str(), "ok", ["ok"]);
+                    }
+                    expect!("M400\n", "ok", ["ok"]);
+                    let h = simulation::head_position();
+                    let (sx, sy) = steps($x, $y);
+                    ensure!((h[0] - sx).abs() <= 1 && (h[1] - sy).abs() <= 1, alloc::format!("the nozzle at X{} Y{}: head {:?}, expected {:?} (parked at X{x0} Y{y0}, {:?})", $x, $y, h, (sx, sy), head), h);
+                    h[2] - bed(h[0], h[1])
+                }};
+            }
+            // The paper test: the nozzle over the point the probe touched, Z0 at the bed (M851 Z0)
+            expect!("M420 S0\n", "Fade Height", ["Bed Leveling OFF"]);
+            let gap = gap_at!(probe_point[0], probe_point[1]);
+            ensure!(gap.abs() <= 2, alloc::format!("the paper test: Z0 over the probe point, {gap} steps off"), probe_point);
+            // The mesh, at the probe XY
+            let out = expect!("G29\n", "ok", ["Bilinear Leveling Grid:", "Bed Leveling ON"]);
+            let area = out.lines().find_map(|l| l.strip_prefix("echo:Mesh X:")).unwrap_or_default();
+            let bounds: alloc::vec::Vec<f64> = area
+                .split(|c: char| c == ' ' || c == ':' || c == 'Y')
+                .flat_map(|w| w.split(".."))
+                .filter_map(|v| v.parse::<f64>().ok())
+                .collect();
+            ensure!(bounds.len() == 4, "the probed area", out);
+            let (lo, hi) = ([bounds[0], bounds[2]], [bounds[1], bounds[3]]);
+            // With the mesh applied (the fade height: the whole correction at Z0), the nozzle at Z0
+            // touches the bed alike everywhere: the probe point, the corners of the probed area, the
+            // tramming corners of Printhor Studio (30 mm inside the bed) when within it, points between
+            let mut points: alloc::vec::Vec<[f64; 2]> = alloc::vec![
+                probe_point,
+                [lo[0], lo[1]],
+                [hi[0], lo[1]],
+                [hi[0], hi[1]],
+                [lo[0], hi[1]],
+                [lo[0] + (hi[0] - lo[0]) * 0.3, lo[1] + (hi[1] - lo[1]) * 0.8],
+                [lo[0] + (hi[0] - lo[0]) * 0.9, lo[1] + (hi[1] - lo[1]) * 0.15],
+            ];
+            points.extend([[30.0, 30.0], [190.0, 30.0], [190.0, 190.0], [30.0, 190.0]]);
+            // Outside the probed area the mesh holds the height of its edge (the probe point of
+            // the native build, the frame origin, may be): not where it must match
+            points.retain(|c| (lo[0] - 1e-6..=hi[0] + 1e-6).contains(&c[0]) && (lo[1] - 1e-6..=hi[1] + 1e-6).contains(&c[1]));
+            ensure!(points.len() >= 6, "points within the probed area", (points.len(), lo, hi));
+            for p in points.iter() {
+                let gap = gap_at!(p[0], p[1]);
+                ensure!(gap.abs() <= 3, alloc::format!("Z0 with the mesh at X{} Y{}: {gap} steps ({} mm) off the bed", p[0], p[1], gap as f64 / z_spm), (lo, hi));
+                let out = expect!("M114\n", "ok", ["X:"]);
+                ensure!(word(&out, "Z:").is_some_and(|z| z.abs() < 0.005), "M114 reports Z0", out);
+            }
+            // G30 at a corner (the probe there): the bed above the plane of the homing
+            let line = alloc::format!("G30 X{:.2} Y{:.2}\n", hi[0], lo[1]);
+            let out = expect!(line.as_str(), "ok", ["Bed X: "]);
+            let (sx, sy) = steps(hi[0], lo[1]);
+            let (px, py) = steps(probe_point[0], probe_point[1]);
+            let expected = (bed(sx, sy) - bed(px, py)) as f64 / z_spm;
+            let probed = out.split("Z: ").nth(1).and_then(|r| r.split_whitespace().next()).and_then(|v| v.parse::<f64>().ok());
+            ensure!(probed.is_some_and(|z| (z - expected).abs() < 0.01), alloc::format!("G30 at a corner: {expected} expected"), out);
+            expect!("M420 S0\n", "Fade Height", ["Bed Leveling OFF"]);
+        }
+        expect!("M502\n", "ok", ["ok"]);
+        simulation::configure_bed(None);
+        expect!("G28\n", "ok", ["ok"]);
         end_test(test_name);
     }
 

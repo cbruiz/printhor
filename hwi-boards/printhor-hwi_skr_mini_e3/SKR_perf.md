@@ -93,6 +93,77 @@ interpolation: 40000 Hz (25 us period)`.
    ~70 mm/s (30-36 s instead of 10-14 s), with no relation to the frequencies. The speed of the
    throughput slowdown only rises 2 % per move, so it can stay low. This is to be investigated.
 
+## Code in RAM (`motion-in-ram`)
+
+Added on 2026-12-08, on by default (`skr_mini_e3_v3_base`, `firmwares/P3Steel-skr_mini_e3_v3.conf`).
+Not measured on the board yet: see [A/B test](#ab-test) below.
+
+**Why.** The flash of the STM32G0B1 has two wait states at 64 MHz. Its prefetch hides them on
+straight-line code, but the firmware only turns it on while the whole code (up to `__etext`) sits in
+the first flash bank: with the code in both banks, the prefetch can fetch wrong instructions
+(dual-bank errata ES0548 2.2.10, see `board_stm32g0/mod.rs`). Past 256 KB the prefetch stays off,
+every instruction fetch stalls, and the whole firmware runs about twice as slow. Without this
+feature the code of a P3Steel build ends 13.8 KB before the second bank. Mesh leveling leaves 136
+bytes, and the diagnostics (`motion-metrics`, `mcu-bench`) 636 bytes. With both, the code crosses
+into the second bank by 11 KB, and every cost that `M800` and `M801` report doubles.
+
+**What.** `skr_mini_e3_v3/ram_code.x` places the hot paths of the motion in RAM, which has no wait
+states:
+
+- the step interrupt (`step-isr-in-ram`, which the feature turns on);
+- the planner chaining and the motion profiles;
+- the step windows (sampling, interpolation, pressure advance, input shaping);
+- `Real` and the vector math;
+- the step and direction pins, and the end-stops;
+- compiler-builtins: the soft-float, integer division, `memcpy` and `memset` routines.
+
+Two effects:
+
+- These paths run without flash stalls, whether the prefetch is on or not.
+- `.text` shrinks by ~40 KB, so the rest of the code stays well inside the first bank, with the
+  prefetch on.
+
+| Build (P3Steel conf) | Code before bank 2 | `.text` | `.ram_code` + `.data` | Static RAM (of 128 KB) | Flash image |
+|---|---|---|---|---|---|
+| Without `motion-in-ram` | 13800 B | 239960 B | 0 + 596 B | 38.4 KB | 254216 B |
+| With `motion-in-ram` | 54020 B | 199740 B | 39400 + 2908 B | 79.2 KB | 255708 B (+1492) |
+| + `motion-metrics`, `mcu-bench`, mesh leveling, 128 windows, without | −11020 B (prefetch off) | 264780 B | 0 + 772 B | 55.0 KB | — |
+| + the same, with | 33008 B | 220752 B | 43600 + 3276 B | 100.1 KB | — |
+
+The static RAM leaves ~28 KB to the stack in the diagnostic build, ~49 KB in the default one. Without the feature, the
+image is identical to that of a build without these changes.
+
+**How.**
+
+- `ram_code.x` selects the input sections by their (v0 mangled) names, and compiler-builtins by its
+  archive (some of its sections are named after the function, unmangled).
+- It defines an output section `.ram_code` (`> RAM AT> FLASH`) right after `.data`. cortex-m-rt's
+  start-up copy of `.data` (up to `__edata`) then copies it too.
+- printhor's `build.rs` appends it to the board's `memory.x`. It can't be a script of its own after
+  `link.x`: the linker gives each input section to the first rule in script order that matches it,
+  and `link.x`'s `.text` would take them all. `memory.x` is included at the top of `link.x`.
+- The entry points of the windows, the profiles and the chaining are `#[inline(never)]` with the
+  feature. They stay functions of their own that the script can place, instead of being inlined
+  into a caller in flash.
+- The calls between flash and RAM go through veneers the linker adds
+  (`__Thumbv6MABSLongThunk_*`): the 1.5 KB of flash above, a few cycles per call. The calls back
+  from RAM into flash are cold: panics, formatting, the PWM, task wake-ups.
+- About 3-4 KB of cold code comes along because it shares a module with the hot code (e.g. the
+  `Debug` formatting of `Real`, `atan2`).
+
+**Maintenance.** The selection is by name. After renaming a module or a type on these paths,
+check the placement. The CI (`.github/workflows/rust.yml`, *SKR Mini E3 V3 flash layout*) fails if
+a function of each group is not in RAM. To list the functions in flash that are worth placing:
+`llvm-nm -C --size-sort target/thumbv6m-none-eabi/release-opt/printhor`; RAM is 0x2000_0000 and up.
+
+### A/B test
+
+Build the firmware twice: as it is, and with `motion-in-ram` removed from the features (for example
+from the `FEATURES` of the conf). Run `M801` on each, with the machine idle and parked. Compare
+`f32 add`, `f32 mul`, `window sample+interp` and `chaining (pen, batched)`. Then run the same job
+with `motion-metrics` on each, compare `M800`'s `lock.avg`, `interp.avg` and stalls, and check that
+the job times match or improve.
+
 ## What each frequency controls
 
 **Interpolation** (`STEP_PLANNER_CLOCK_FREQUENCY`) is the rate of the step ticker (SysTick

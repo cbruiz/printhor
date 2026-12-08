@@ -128,12 +128,19 @@ cfg_if::cfg_if! {
             type VRefPin;
             type SamplePin;
 
-            fn read_vref(&mut self) -> impl core::future::Future<Output = Result<u16, ()>> {
+            /// The voltage of the ADC reference (VDDA or VREF+: the full scale of a sample), in
+            /// millivolts, measured through the internal reference of the MCU and its factory
+            /// calibration (see [crate::reference_mv_from_vrefint]). `Err(())` when the board cannot
+            /// measure it (no internal reference, or no calibration of it): the nominal one of the
+            /// contract is then assumed (`*_ADC_V_REF_DEFAULT_MV`). The resistance of a thermistor
+            /// does not depend on it (it is ratiometric): only the voltages reported do.
+            fn read_reference_mv(&mut self) -> impl core::future::Future<Output = Result<u16, ()>> {
                 async {
                     Err(())
                 }
             }
 
+            /// A 12-bit sample (0 to 4095) of the pin, averaged as the board does
             fn read_adc(&mut self, pin: &mut Self::SamplePin) -> impl core::future::Future<Output = u16>;
         }
     }

@@ -181,8 +181,16 @@ mcu-bench = []
 # section embassy-rp uses for its own RAM code), which cortex-m-rt copies to RAM at start-up with
 # `.data`. For the RP2040 boards, whose code in flash runs through a 16 KB XIP cache: the rest of
 # the firmware evicts the interrupt between two ticks (see hwi-boards/printhor-hwi_rp_2040/README.md).
-# Off elsewhere: the STM32 boards run from their own flash, with no such cache misses
+# On the SKR Mini E3 with `motion-in-ram`. Off elsewhere: the other STM32 boards run from their own
+# flash without stalls (FPU, flash accelerator)
 step-isr-in-ram = []
+# The hot paths of the motion run from RAM: the step interrupt (`step-isr-in-ram`), the planner
+# chaining, the motion profiles, the step windows (sampling, interpolation, pressure advance, input
+# shaping), and the soft-float, integer division and memcpy routines they call. Only the SKR Mini E3
+# (STM32G0B1, no FPU), whose flash stalls the core (two wait states, and no prefetch once the code
+# reaches the second flash bank): its linker script `ram_code.x` places them (~40 KB of RAM). See
+# hwi-boards/printhor-hwi_skr_mini_e3/SKR_perf.md
+motion-in-ram = ["step-isr-in-ram", "printhor-hwi_skr_mini_e3?/motion-in-ram"]
 # Soft-float operation counters (host measuring aid, see `math::op_count`)
 op-count = ["printhor-hwa-common/op-count"]
 debug-motion-displacement = []
@@ -201,9 +209,6 @@ sd-card-uses-spi = ["with-spi", "printhor-hwa-common/sd-card-spi", "printhor-hwi
 sd-card-uses-sdio = ["with-sdio", "printhor-hwa-common/sd-card-sdio", "printhor-hwi_mks_robin_nano?/sd-card-uses-sdio"]
 # The SDIO bus of the MCU (the SD card of the MKS Robin Nano V1.2), as `with-spi` is the SPI one
 with-sdio = ["printhor-hwi_mks_robin_nano?/with-sdio"]
-adc-is-async = []
-enable_vrefint-with-delay = []
-without-vref-int = []
 bypass-hotend = []
 bypass-hotbed = []
 
@@ -474,6 +479,7 @@ skr_mini_e3_v3_base = [
     "with-serial-usb", # default
     "with-serial-port-2", # default
     "float-point-f32-impl", # default
+    "motion-in-ram", # default
 ]
 
 #### RASPBERRY PI PICO (RP2040) ####################################################################

@@ -70,6 +70,8 @@ mod sd_cmd {
     pub const ACMD41: u8 = 0x29;
 }
 
+/// A board function that sets the clock (Hz) of the SPI bus (see [SPIAdapter::with_frequency_control])
+pub type SpiFrequencySetter<H> = fn(&mut <H as hwa::AsyncMutexStrategy>::Resource, u32);
 
 /// Adapter to manage multiple drivers
 pub struct SPIAdapter<H, PIN>
@@ -89,7 +91,7 @@ where
     options: AcquireOpts,
     /// Sets the SPI clock (Hz) of the bus, and the clock to use once the card is initialized (see
     /// [Self::with_frequency_control])
-    frequency: Option<(fn(&mut <H as hwa::AsyncMutexStrategy>::Resource, u32), u32)>,
+    frequency: Option<(SpiFrequencySetter<H>, u32)>,
 }
 
 impl<H, PIN> SPIAdapter<H, PIN>
@@ -114,11 +116,7 @@ where
     /// The card is initialized at [SD_INIT_FREQUENCY] and then used at `frequency`: `set` changes
     /// the clock of the SPI bus (a board function, e.g. `Spi::set_config`). Without it the card is
     /// initialized at the clock the bus was configured with, which many cards do not accept.
-    pub fn with_frequency_control(
-        mut self,
-        set: fn(&mut <H as hwa::AsyncMutexStrategy>::Resource, u32),
-        frequency: u32,
-    ) -> Self {
+    pub fn with_frequency_control(mut self, set: SpiFrequencySetter<H>, frequency: u32) -> Self {
         self.frequency = Some((set, frequency));
         self
     }

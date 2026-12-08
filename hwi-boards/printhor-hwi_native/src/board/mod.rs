@@ -261,10 +261,10 @@ impl hwa::HwiContract for Contract {
         if #[cfg(feature="with-hot-end")] {
 
             #[const_env::env_item("HOT_END_ADC_V_REF_DEFAULT_MV")]
-            const HOT_END_ADC_V_REF_DEFAULT_MV: u16 = 4096;
+            const HOT_END_ADC_V_REF_DEFAULT_MV: u16 = 3300;
 
             #[const_env::env_item("HOT_END_ADC_V_REF_DEFAULT_SAMPLE")]
-            const HOT_END_ADC_V_REF_DEFAULT_SAMPLE: u16 = 4096;
+            const HOT_END_ADC_V_REF_DEFAULT_SAMPLE: u16 = 4095;
 
             #[const_env::env_item("HOT_END_THERM_BETA")]
             const HOT_END_THERM_BETA: f32 = 3950.0;
@@ -287,10 +287,10 @@ impl hwa::HwiContract for Contract {
         if #[cfg(feature="with-hot-bed")] {
 
             #[const_env::env_item("HOT_BED_ADC_V_REF_DEFAULT_MV")]
-            const HOT_BED_ADC_V_REF_DEFAULT_MV: u16 = 4096;
+            const HOT_BED_ADC_V_REF_DEFAULT_MV: u16 = 3300;
 
             #[const_env::env_item("HOT_BED_ADC_V_REF_DEFAULT_SAMPLE")]
-            const HOT_BED_ADC_V_REF_DEFAULT_SAMPLE: u16 = 4096;
+            const HOT_BED_ADC_V_REF_DEFAULT_SAMPLE: u16 = 4095;
 
             #[const_env::env_item("HOT_BED_THERM_BETA")]
             const HOT_BED_THERM_BETA: f32 = 3950.0;
@@ -313,10 +313,10 @@ impl hwa::HwiContract for Contract {
         if #[cfg(feature="with-chamber")] {
 
             #[const_env::env_item("CHAMBER_ADC_V_REF_DEFAULT_MV")]
-            const CHAMBER_ADC_V_REF_DEFAULT_MV: u16 = 4096;
+            const CHAMBER_ADC_V_REF_DEFAULT_MV: u16 = 3300;
 
             #[const_env::env_item("CHAMBER_ADC_V_REF_DEFAULT_SAMPLE")]
-            const CHAMBER_ADC_V_REF_DEFAULT_SAMPLE: u16 = 4096;
+            const CHAMBER_ADC_V_REF_DEFAULT_SAMPLE: u16 = 4095;
 
             #[const_env::env_item("CHAMBER_THERM_BETA")]
             const CHAMBER_THERM_BETA: f32 = 3950.0;
@@ -686,7 +686,7 @@ impl hwa::HwiContract for Contract {
         let adc_any = hwa::make_static_async_controller!(
             "Adc1Controller",
             types::Adc1MutexStrategy,
-            device::Adc1::new(0, 4096)
+            device::Adc1::new(0, 3300)
         );
 
         #[cfg(feature = "with-motion")]

@@ -20,11 +20,13 @@ use studio_core::catalog::ParamValue;
 use studio_core::geometry::GeometryLayout;
 use studio_core::mcu;
 use studio_core::settings::gcode_number;
+use studio_core::thermistor::{Advice, Calibration, Measurement, Refusal, calibrate, parse_value, pull_up_param};
 use studio_core::verify::{
-    self, Endstops, JOG_FEED, JOG_FEED_Z, MAX_BED, MAX_CHAMBER, MAX_HOT_END, Temps, ThermistorState, e_steps, jog, middle_of_travel,
+    self, Endstops, JOG_FEED, JOG_FEED_Z, Limits, Temps, ThermistorState, e_steps, jog, middle_of_travel,
     CornerReading, MeshReport, TRAMMING_INSET, TRAMMING_TOLERANCE, parse_m105, parse_m114, parse_m119, parse_m802, parse_mesh, parse_pid,
-    parse_probe, parse_probe_offset, parse_probe_z, plausible_room_temp, probe_corners, probe_z_after_paper, shift_origin, spread,
-    tramming_corners, Dynamics, Extrusion, NOZZLES, SpeedProfile, dynamics_command, extruder_dynamics,
+    parse_probe, parse_probe_offset, parse_probe_z, plausible_room_temp, probe_points, probe_z_after_paper, shift_origin, spread,
+    tramming_corners, tramming_plan, turned_the_other_way, BedScrews, MeshCheck, ScrewTurn, TrammingPlan, PROBE_REPEATABILITY, SCREW_PITCHES,
+    mesh_check, Dynamics, Extrusion, NOZZLES, SpeedProfile, dynamics_command, extruder_dynamics,
     speed_test_home, speed_test_moves, speed_test_z_stroke,
 };
 
@@ -242,6 +244,12 @@ fn extruders(studio: Studio) -> usize {
     studio.with_resolved(|r| r.extruders()).unwrap_or(1)
 }
 
+/// The highest temperatures the tests set: what printhor accepts, from the max temperatures of the
+/// build
+fn limits(studio: Studio) -> Limits {
+    studio.with_resolved(Limits::of).unwrap_or_default()
+}
+
 /// The commands that turn every heater of the build off
 fn heaters_off(studio: Studio) -> Vec<String> {
     verify::heaters_off(has(studio, "with-hot-end"), extruders(studio), has(studio, "with-hot-bed"), has(studio, "with-chamber"))
@@ -295,6 +303,28 @@ fn set_flag(ctx: Ctx, name: &str, value: bool) {
         }
     });
     ctx.changed.set(true);
+}
+
+/// Sets a numeric parameter in the configuration
+fn set_number(ctx: Ctx, name: &str, value: f64) {
+    let name = name.to_string();
+    ctx.studio.update_spec(|s| {
+        s.overrides.insert(name, ParamValue::Scalar(gcode_number(value)));
+    });
+    ctx.changed.set(true);
+}
+
+/// The PID parameters (Kp, Ki, Kd) of a heater as `M303 E` numbers it: the hot-end of an extruder
+/// (0...), the bed (-1), the chamber (-2). `None`: a hot-end past T3, which takes the first's
+fn pid_params(heater: i32) -> Option<[String; 3]> {
+    let prefix = match heater {
+        -2 => "CHAMBER".to_string(),
+        -1 => "HOT_BED".to_string(),
+        0 => "HOT_END".to_string(),
+        1..=3 => format!("HOT_END_{heater}"),
+        _ => return None,
+    };
+    Some(["KP", "KI", "KD"].map(|k| format!("{prefix}_PID_{k}")))
 }
 
 /// Sets one axis of a vector parameter in the configuration
@@ -369,6 +399,9 @@ fn poll_temperatures(ctx: Ctx, on: RwSignal<bool>) {
 #[component]
 pub fn VerifyPage() -> impl IntoView {
     let studio = use_studio();
+    if glue::serial_supported() {
+        console::find_remembered(studio);
+    }
     let ctx = Ctx {
         studio,
         busy: RwSignal::new(None),
@@ -453,7 +486,7 @@ pub fn VerifyPage() -> impl IntoView {
     let entries = Signal::derive(move || {
         sections()
             .into_iter()
-            .map(|(id, label)| IndexEntry { id: id.into(), label, badge: (id != "console" && ctx.is_done(id)).then(|| "\u{2713}".to_string()) })
+            .map(|(id, label)| IndexEntry::new(id, label, (id != "console" && ctx.is_done(id)).then(|| "\u{2713}".to_string())))
             .collect()
     });
 
@@ -527,7 +560,7 @@ pub fn VerifyPage() -> impl IntoView {
                         ctx.forget_position();
                         console::disconnect(studio);
                     } else {
-                        console::connect(studio);
+                        console::connect(studio, false);
                     }
                 }
             >
@@ -643,9 +676,20 @@ fn StartSection(ctx: Ctx) -> impl IntoView {
         </ul>
         {step("1", t!("Connect to the board (USB). Everything sent and received shows in the console at the end of this page."), view! {
             <div class="row-actions">
-                <button class="btn btn-primary" id="verify-connect" prop:disabled=move || studio.console.is_open() on:click=move |_| console::connect(studio)>
+                <button class="btn btn-primary" id="verify-connect" prop:disabled=move || studio.console.is_open() on:click=move |_| console::connect(studio, false)>
                     {move || if studio.console.is_open() { t!("Connected") } else { t!("Connect") }}
                 </button>
+                // The last port is taken without asking; another one from the picker
+                {move || (!studio.console.is_open()).then(|| studio.console.remembered.get()).flatten().map(|port| view! {
+                    <button
+                        class="btn"
+                        id="verify-pick"
+                        title=t!("The last port ({port}) is taken without asking: pick another one", port = port)
+                        on:click=move |_| console::connect(studio, true)
+                    >
+                        {t!("Choose another port\u{2026}")}
+                    </button>
+                })}
             </div>
             {firmware}
         })}
@@ -946,7 +990,7 @@ fn ExtrusionSection(ctx: Ctx) -> impl IntoView {
     let hot = move || temps(studio).hot_end;
     let warm = move || hot().is_some_and(|h| h.target > 0.0 && (h.current - h.target).abs() < 4.0);
     let heat = move |_| {
-        let t = target.get_untracked().clamp(0.0, MAX_HOT_END);
+        let t = target.get_untracked().clamp(0.0, limits(studio).hot_end);
         ctx.heated.set_value(true);
         polling.set(true);
         act(ctx, t!("Heating the hot-end"), note, move || async move {
@@ -1000,7 +1044,7 @@ fn ExtrusionSection(ctx: Ctx) -> impl IntoView {
                 <p class="small muted">{t!("Every extruder shares the direction and the steps per mm (M92 E) of the firmware: check each one, the others follow what you set.")}</p>
             })}
             <div class="row-actions">
-                <input class="verify-number" type="number" min="0" max=MAX_HOT_END.to_string() prop:value=move || target.get().to_string() on:change=move |ev| target.set(event_target_value(&ev).parse().unwrap_or(200.0)) />
+                <input class="verify-number" type="number" min="0" max=move || limits(studio).hot_end.to_string() prop:value=move || target.get().to_string() on:change=move |ev| target.set(event_target_value(&ev).parse().unwrap_or(200.0)) />
                 <span class="small">"\u{b0}C"</span>
                 <button class="btn btn-primary" prop:disabled=move || !ctx.idle() on:click=heat>{t!("Heat (M104)")}</button>
                 <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| act(ctx, t!("Turning the hot-end off"), note, move || async move {
@@ -1118,7 +1162,7 @@ fn PositioningSection(ctx: Ctx) -> impl IntoView {
             }
             let s = spread(&zs).unwrap_or(f64::NAN);
             let list = zs.iter().map(|z| fmt(*z)).collect::<Vec<_>>().join(", ");
-            if s <= 0.02 {
+            if s <= PROBE_REPEATABILITY {
                 Ok(t!("Z {list}: spread {spread} mm, a good probe \u{2713}", list = list, spread = fmt(s)))
             } else {
                 Err(t!("Z {list}: spread {spread} mm (more than 0.02): check the probe mount and its pin.", list = list, spread = fmt(s)))
@@ -1267,7 +1311,23 @@ fn LevelingSection(ctx: Ctx) -> impl IntoView {
         })
     };
     let jog_btn = move |axis: char, mm: f64, label: &'static str| jog_button(ctx, paper_note, paper_pos, axis, mm, label);
+    let (corners_n, tram_n) = match (with_mesh, probe) {
+        (true, _) => ("6", "7"),
+        (false, true) => ("3", "4"),
+        (false, false) => ("", "3"),
+    };
+    let screws = bed_screws(studio);
     let tram_note = RwSignal::new(None);
+    // Where the paper drags at each tramming corner (Z, and whether the mesh was applied), the
+    // corner the nozzle is at and its position
+    let tram_z = RwSignal::new([None::<(f64, bool)>; 4]);
+    let at_corner = RwSignal::new(None::<usize>);
+    let tram_pos: Position = RwSignal::new([None; 4]);
+    // A homing (or its loss) moves the nozzle off the corner
+    Effect::new(move |_| {
+        ctx.homed.track();
+        at_corner.set(None);
+    });
     // The tramming with the bed mesh applied (what is left after its correction) or not (the bed
     // itself)
     let tram_mesh = RwSignal::new(true);
@@ -1281,19 +1341,100 @@ fn LevelingSection(ctx: Ctx) -> impl IntoView {
                 if with_mesh {
                     commands.push(if tram_mesh.get_untracked() { verify::MESH_ON } else { verify::MESH_OFF }.to_string());
                 }
-                commands.extend(["G90".into(), "G1 Z5 F300".into(), format!("G1 X{} Y{} F3000", gcode_number(c[0]), gcode_number(c[1])), "G1 Z0 F300".into(), "M400".into()]);
+                // Below Z0 allowed there (`M211 S0`), as in the paper test: the paper may drag lower
+                commands.extend(["G90".into(), "G1 Z5 F300".into(), format!("G1 X{} Y{} F3000", gcode_number(c[0]), gcode_number(c[1])), "G1 Z0 F300".into(), "M400".into(), "M211 S0".into()]);
+                at_corner.set(None);
                 send_all(studio, &powered(studio, commands), LONG_MS).await.map_err(|e| match e.contains(verify::MESH_ON) {
                     true => t!("No bed mesh to apply: probe it first (G29), or tram without it. {error}", error = e),
                     false => e,
                 })?;
-                Ok(t!("At corner {n}: turn its leveling knob until the paper drags a little, as at the probe point.", n = n + 1))
+                at_corner.set(Some(n));
+                tram_pos.set(position(studio).await?);
+                let n = n + 1;
+                Ok(match (with_mesh && tram_mesh.get_untracked(), probe) {
+                    (true, _) => t!("At corner {n}, Z0 with the mesh applied: lower or raise the nozzle until the paper drags a little and press \u{201c}The paper drags here\u{201d}. Nothing to turn.", n = n),
+                    (false, _) => t!("At corner {n}, Z0: lower or raise the nozzle until the paper drags a little and press \u{201c}The paper drags here\u{201d}.", n = n),
+                })
             })>{format!("{}", n + 1)}</button>
         }
     };
-    let (corners_n, tram_n) = match (with_mesh, probe) {
-        (true, _) => ("6", "7"),
-        (false, true) => ("3", "4"),
-        (false, false) => ("", "3"),
+    // Z jogs at the corner, the mesh kept as it is (applied or not)
+    let tram_jog = move |mm: f64, label: &'static str| {
+        view! {
+            <button class="btn btn-small" prop:disabled=move || !ctx.can_move() || at_corner.get().is_none() on:click=move |_| act(ctx, t!("Moving"), tram_note, move || async move {
+                let mut commands = jog('Z', mm, JOG_FEED_Z);
+                commands.push("M400".into());
+                send_all(studio, &powered(studio, commands), LONG_MS).await?;
+                tram_pos.set(position(studio).await?);
+                Ok(String::new())
+            })>{label}</button>
+        }
+    };
+    // The Z where the paper drags at the corner the nozzle is at
+    let paper_drags = move |_| {
+        act(ctx, t!("Reading Z"), tram_note, move || async move {
+            let n = at_corner.get_untracked().ok_or_else(|| t!("Go to a corner first"))?;
+            let p = position(studio).await?;
+            let z = p[2].ok_or_else(|| t!("M114 reported no Z"))?;
+            tram_pos.set(p);
+            let meshed = with_mesh && tram_mesh.get_untracked();
+            tram_z.update(|t| t[n] = Some((z, meshed)));
+            Ok(t!("Corner {n}: the paper drags at Z {z}.", n = n + 1, z = format!("{z:+.2}")))
+        })
+    };
+    // The corners measured with the paper: where it drags at each one and what it tells
+    let tram_table = move || {
+        let measured = tram_z.get();
+        if measured.iter().all(Option::is_none) {
+            return None;
+        }
+        let corners = layout(studio).map(|l| tramming_corners(&l, TRAMMING_INSET)).unwrap_or_default();
+        let rows = measured
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let (z, mode) = match m {
+                    Some((z, true)) => (format!("{z:+.2}"), t!("applied")),
+                    Some((z, false)) => (format!("{z:+.2}"), t!("off")),
+                    None => (String::new(), String::new()),
+                };
+                let class = if m.is_some_and(|(z, _)| z.abs() > TRAMMING_TOLERANCE) { "verify-mesh-high" } else { "" };
+                view! { <tr><th>{screw_label(studio, i, corners[i])}</th><td class=class>{z}</td>{with_mesh.then(|| view! { <td>{mode}</td> })}</tr> }
+            })
+            .collect_view();
+        // Every corner measured the same way: its verdict
+        let all: Option<Vec<(f64, bool)>> = measured.iter().copied().collect();
+        let meshed = all.as_ref().filter(|a| a.iter().all(|(_, m)| *m)).map(|a| a.iter().map(|(z, _)| *z).collect::<Vec<f64>>());
+        let bare = all.as_ref().filter(|a| a.iter().all(|(_, m)| !*m)).map(|a| a.iter().map(|(z, _)| *z).collect::<Vec<f64>>());
+        let verdict = meshed.and_then(|z| mesh_check(&z)).map(|check| match check {
+            MeshCheck::Matches => ("small ok", t!("With the mesh applied the paper drags at Z0 at every corner: the mesh matches the bed. Nothing to turn.")),
+            MeshCheck::ZOffset(m) => ("small warn-text", t!("Every corner off alike, {mm} mm: the Z offset, not the mesh. Redo the paper test (step 2), then probe the mesh again.", mm = format!("{m:+.2}"))),
+            MeshCheck::Corners(list) => {
+                let list = list.iter().map(|i| bed_side(studio, corners[*i])).collect::<Vec<_>>().join(", ");
+                ("small field-error", t!("The mesh does not match the bed at: {corners}. Below zero the nozzle stays high there (the paper loose at Z0), above zero it presses. If a knob was turned after the mesh was probed, probe it again (step 3). If not, compare with the probe by the screws (step {step}): where the probe reads the bed as the mesh holds it but the paper does not agree, the probe and the nozzle disagree there (the carriage tilts along the axis, or the probe mount bends): mechanical, a mesh cannot see it.", corners = list, step = corners_n))
+            }
+        });
+        // Without the mesh: the bed at each corner, the knobs to turn
+        let plan = bare.and_then(|z| {
+            let readings: Vec<CornerReading> = corners.iter().zip(z).map(|(c, z)| CornerReading { at: *c, bed: z, mesh: None }).collect();
+            screws.with(|s| tramming_plan(&readings, s, &screw_positions(studio, screws)).map(|p| (p, s.pitch)))
+        });
+        Some(view! {
+            <div class="verify-dyn-wrap">
+                <table class="verify-table verify-dyn-table verify-mesh" id="verify-tram-corners">
+                    <thead><tr><th>{t!("Corner")}</th><th>{t!("The paper drags at Z")}</th>{with_mesh.then(|| view! { <th>{t!("Mesh")}</th> })}</tr></thead>
+                    <tbody>{rows}</tbody>
+                </table>
+            </div>
+            {verdict.map(|(class, text)| view! { <p class=class id="verify-tram-verdict">{text}</p> })}
+            {plan.map(|(p, pitch)| view! {
+                <p class="small">{match p.level() {
+                    true => t!("Every screw within {tol} mm of the reference: the bed is trammed.", tol = fmt(TRAMMING_TOLERANCE)),
+                    false => t!("Turn each knob as the table says, then measure again: turning one moves the bed a little at the others, two or three rounds. Seen from above; a full turn moves the bed {pitch} mm.", pitch = fmt(pitch)),
+                }}</p>
+                {plan_table(studio, &p)}
+            })}
+        })
     };
     let body = view! {
         {step("1", t!("Home every axis first: these steps need the position known."), view! {
@@ -1320,10 +1461,11 @@ fn LevelingSection(ctx: Ctx) -> impl IntoView {
             {note_view(paper_note)}
         })}
         {with_mesh.then(|| view! { <MeshSteps ctx=ctx note=note /> })}
-        {probe.then(|| view! { <CornerProbeStep ctx=ctx n=corners_n /> })}
-        {step(tram_n, match with_mesh {
-            true => t!("Bed tramming: at each corner the paper must drag the same. Visit them and turn the knob under each one. With the mesh applied, the corners show what is left after its correction; without it, the bed itself."),
-            false => t!("Bed tramming: at each corner the paper must drag the same. Visit them and turn the knob under each one."),
+        {probe.then(|| view! { <CornerProbeStep ctx=ctx n=corners_n screws=screws /> })}
+        {step(tram_n, match (with_mesh, probe) {
+            (true, _) => t!("Bed tramming, checked with the paper: at each corner lower the nozzle until the paper drags a little, as at the probe point, and press \u{201c}The paper drags here\u{201d}. With the mesh applied (the switch on) nothing is turned: the paper must drag at Z0 at every corner, and the table tells why where it does not. Without it, the bed itself: the table tells which knob to turn and how much (as the probing by the screws, step {step}).", step = corners_n),
+            (false, true) => t!("Bed tramming, checked with the paper: at each corner lower the nozzle until the paper drags a little, as at the probe point, and press \u{201c}The paper drags here\u{201d}: the table tells which knob to turn and how much (as the probing by the screws, step {step}).", step = corners_n),
+            (false, false) => t!("Bed tramming: at each corner lower the nozzle until the paper drags a little, as at Z0 in the paper test, and press \u{201c}The paper drags here\u{201d}: the table tells which knob to turn and how much."),
         }, view! {
             {with_mesh.then(|| view! {
                 <label class="switch-label small">
@@ -1342,6 +1484,16 @@ fn LevelingSection(ctx: Ctx) -> impl IntoView {
                     Ok(t!("Z raised 10 mm."))
                 })>{t!("Raise Z 10 mm")}</button>
             </div>
+            <div class="row-actions">
+                {tram_jog(-0.1, "Z \u{2212}0.1")}
+                {tram_jog(-0.02, "Z \u{2212}0.02")}
+                {tram_jog(0.02, "Z +0.02")}
+                {tram_jog(0.1, "Z +0.1")}
+                <button class="btn btn-primary" id="verify-tram-drags" prop:disabled=move || !ctx.idle() || at_corner.get().is_none() on:click=paper_drags>{t!("The paper drags here")}</button>
+                <span class="small mono">{move || position_text(tram_pos)}</span>
+            </div>
+            {tram_table}
+            {(!probe).then(|| screw_settings(ctx, screws, false))}
             {note_view(tram_note)}
         })}
         {note_view(note)}
@@ -1356,29 +1508,179 @@ fn LevelingSection(ctx: Ctx) -> impl IntoView {
     section(ctx, "leveling", 5, title, intro, body, || {})
 }
 
-/// The tramming corners measured by the probe (`G30`), before the tramming: the height of the bed
-/// at each one above the bed plane of the homing (where the paper test set Z0) and, with a bed
-/// mesh, what is left at Z0 after its correction. The probe measures the bed itself (printhor
-/// turns the mesh off while it probes): the correction is the mesh's at that point (`M420 V`)
+/// The leveling screws of the machine (kept by machine, see [storage::load_bed_screws]): the
+/// thread, the way the knobs turn and where they are
+fn bed_screws(studio: Studio) -> RwSignal<BedScrews> {
+    let machine = StoredValue::new(machine_key(studio));
+    let screws = RwSignal::new(storage::load_bed_screws(&machine.get_value()));
+    Effect::new(move |_| screws.with(|s| storage::store_bed_screws(&machine.get_value(), s)));
+    screws
+}
+
+/// Where the leveling screws are: the ones given, else the tramming corners
+fn screw_positions(studio: Studio, screws: RwSignal<BedScrews>) -> Vec<[f64; 2]> {
+    layout(studio).map(|l| screws.with(|s| s.positions(&l))).unwrap_or_default()
+}
+
+/// The side of the bed of a point (its center: the world center), as seen from the front (X0 Y0
+/// at the front left, as Marlin)
+fn bed_side(studio: Studio, at: [f64; 2]) -> String {
+    let center = layout(studio).map(|l| l.world_center).unwrap_or([0.0; 3]);
+    match (at[1] < center[1], at[0] < center[0]) {
+        (true, true) => t!("front left"),
+        (true, false) => t!("front right"),
+        (false, false) => t!("back right"),
+        (false, true) => t!("back left"),
+    }
+}
+
+/// `1 front left (X30 Y30)`
+fn screw_label(studio: Studio, i: usize, at: [f64; 2]) -> String {
+    format!("{} {} (X{} Y{})", i + 1, bed_side(studio, at), fmt(at[0]), fmt(at[1]))
+}
+
+/// What to do with a knob: which way, how much (turns, degrees) and what it does to the bed, and
+/// the class of its cell
+fn turn_text(s: &ScrewTurn, reference: bool) -> (&'static str, String) {
+    if reference {
+        return ("ok", t!("reference: leave it as it is"));
+    }
+    if s.level() {
+        return ("ok", "\u{2713}".to_string());
+    }
+    // Coloured as the bed there: low (to go up) or high
+    let class = if s.change > 0.0 { "verify-mesh-low" } else { "verify-mesh-high" };
+    let way = if s.turns > 0.0 { t!("\u{21bb} clockwise") } else { t!("\u{21ba} counter-clockwise") };
+    let degrees = ((s.turns.abs() * 360.0 / 5.0).round() * 5.0) as i64;
+    let bed = if s.change > 0.0 { t!("the bed up {mm} mm", mm = fmt(s.change)) } else { t!("the bed down {mm} mm", mm = fmt(-s.change)) };
+    (class, t!("{way} {turns} turn ({degrees}\u{b0}): {bed}", way = way, turns = format!("{:.2}", s.turns.abs()), degrees = degrees, bed = bed))
+}
+
+/// The screws of a [TrammingPlan], one row each: which, and what to do with its knob
+fn plan_table(studio: Studio, plan: &TrammingPlan) -> impl IntoView + use<> {
+    let rows = plan
+        .screws
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let (class, action) = turn_text(s, plan.reference == i);
+            // No "-0.000" for what rounds to zero
+            let height = if s.height.abs() < 0.0005 { 0.0 } else { s.height };
+            view! { <tr><th>{screw_label(studio, i, s.at)}</th><td>{format!("{height:+.3}")}</td><td class=class>{action}</td></tr> }
+        })
+        .collect_view();
+    view! {
+        <div class="verify-dyn-wrap">
+            <table class="verify-table verify-dyn-table verify-mesh" id="verify-paper-screws">
+                <thead><tr><th>{t!("Screw")}</th><th>{t!("Bed")}</th><th>{t!("Knob")}</th></tr></thead>
+                <tbody>{rows}</tbody>
+            </table>
+        </div>
+    }
+}
+
+/// The thread of the leveling screws, the way their knobs turn and where they are
+fn screw_settings(ctx: Ctx, screws: RwSignal<BedScrews>, probe: bool) -> impl IntoView {
+    let studio = ctx.studio;
+    let positions = move || screw_positions(studio, screws);
+        let pitch = move || screws.with(|s| s.pitch);
+        let raises = move || screws.with(|s| s.clockwise_raises);
+        let count = positions().len();
+        view! {
+            <div class="row-actions">
+                <label for="verify-screw-thread" class="small">{t!("Screws")}</label>
+                <select id="verify-screw-thread" prop:disabled=move || !ctx.idle() on:change=move |ev| {
+                    if let Ok(p) = event_target_value(&ev).parse::<f64>() {
+                        screws.update(|s| s.pitch = p);
+                    }
+                }>
+                    {SCREW_PITCHES.iter().map(|(thread, p)| view! {
+                        <option value=p.to_string() prop:selected=move || (pitch() - p).abs() < 1e-9>{t!("{thread} ({pitch} mm per turn)", thread = *thread, pitch = fmt(*p))}</option>
+                    }).collect_view()}
+                </select>
+                <select id="verify-screw-way" prop:disabled=move || !ctx.idle() on:change=move |ev| {
+                    let raises = event_target_value(&ev) == "raises";
+                    screws.update(|s| s.clockwise_raises = raises);
+                }>
+                    <option value="raises" prop:selected=raises>{t!("Clockwise from above raises the bed")}</option>
+                    <option value="lowers" prop:selected=move || !raises()>{t!("Clockwise from above lowers the bed")}</option>
+                </select>
+            </div>
+            <details class="small">
+                <summary>{t!("Where the screws are (X, Y)")}</summary>
+                <div class="row-actions">
+                    {(0..count).map(|i| {
+                        let set = move |k: usize, v: f64| {
+                            let current = positions();
+                            screws.update(|s| {
+                                let mut list = current.clone();
+                                if let Some(point) = list.get_mut(i) {
+                                    point[k] = v;
+                                }
+                                s.at = Some(list);
+                            });
+                        };
+                        let coord = move |k: usize| positions().get(i).map(|p| fmt(p[k])).unwrap_or_default();
+                        view! {
+                            <span class="small">{move || positions().get(i).map(|p| format!("{} {}", i + 1, bed_side(studio, *p))).unwrap_or_default()}</span>
+                            <input class="verify-number" type="number" step="0.1" prop:value=move || coord(0) on:change=move |ev| if let Ok(v) = event_target_value(&ev).parse() { set(0, v) } />
+                            <input class="verify-number" type="number" step="0.1" prop:value=move || coord(1) on:change=move |ev| if let Ok(v) = event_target_value(&ev).parse() { set(1, v) } />
+                        }
+                    }).collect_view()}
+                    <button class="btn btn-small" prop:disabled=move || screws.with(|s| s.at.is_none()) on:click=move |_| screws.update(|s| s.at = None)>{t!("At the tramming corners")}</button>
+                </div>
+                <p class="small muted">{match probe {
+                    true => t!("The probe measures as near each screw as it reaches, and the height of the bed at the screw follows from the four points. The tramming corners by default."),
+                    false => t!("The height of the bed at each screw follows from the four corners measured with the paper. The tramming corners by default."),
+                }}</p>
+            </details>
+        }
+}
+
+/// The leveling screws of the bed, the bed measured by the probe by each one (`G30`), before the
+/// tramming: the height of the bed at each screw above the bed plane of the homing (where the paper
+/// test set Z0) and which way to turn its knob and how much, to bring it as high as the reference
+/// screw (left as it is). With a bed mesh, also its correction there and what is left at Z0 with it
+/// applied. The probe measures the bed itself (printhor turns the mesh off while it probes): the
+/// correction is the mesh's at that point (`M420 V`). The thread of the screws, the way the knobs
+/// turn and where the screws are (the tramming corners unless given) are kept by machine; a second
+/// measurement tells when the knobs moved the bed the other way
 #[component]
-fn CornerProbeStep(ctx: Ctx, n: &'static str) -> impl IntoView {
+fn CornerProbeStep(ctx: Ctx, n: &'static str, screws: RwSignal<BedScrews>) -> impl IntoView {
     let studio = ctx.studio;
     let with_mesh = has(studio, "with-mesh-leveling");
     let note = RwSignal::new(None);
     let readings = RwSignal::new(Vec::<CornerReading>::new());
     let mesh = RwSignal::new(None::<MeshReport>);
+    let positions = move || screw_positions(studio, screws);
+    let plan = Memo::new(move |_| tramming_plan(&readings.get(), &screws.get(), &positions()));
+    // The bed moved the other way than the last plan asked at the screws turned since: the way of
+    // the knobs switched
+    let switched = RwSignal::new(false);
+    // The bed at the probe point (Z0) before and after the screws: drift, steps lost in Z or a
+    // probe that does not repeat itself
+    let zero = RwSignal::new(None::<(f64, Option<f64>)>);
     let run = move |_| {
-        act(ctx, t!("Probing the corners"), note, move || async move {
+        act(ctx, t!("Probing by the screws"), note, move || async move {
             let layout = layout(studio).ok_or_else(|| t!("No geometry"))?;
             let offset = board_probe_offset(studio).await?.unwrap_or_default();
             let config = |axis: &str| axis_value(studio, "DEFAULT_PROBE_OFFSET_FU", axis).unwrap_or(0.0);
             let probe = [offset[0].unwrap_or_else(|| config("x")), offset[1].unwrap_or_else(|| config("y"))];
+            // The plan just followed, to compare the next one with (the same screws)
+            let at = positions();
+            let before = plan.get_untracked().filter(|p| p.screws.iter().map(|s| s.at).eq(at.iter().copied()));
+            switched.set(false);
             readings.set(Vec::new());
             mesh.set(None);
+            zero.set(None);
             // The soft end-stops back on (the paper test turns them off)
             send_all(studio, &powered(studio, vec!["M211 S1".into(), "G90".into()]), SHORT_MS).await?;
+            let center = studio.with_resolved(|r| r.z_probe_point()).unwrap_or([0.0, 0.0]);
+            let at_center = format!("G30 X{} Y{}", gcode_number(center[0]), gcode_number(center[1]));
+            let first = parse_probe(&send_all(studio, std::slice::from_ref(&at_center), LONG_MS).await?).ok_or_else(|| t!("G30 reported no Z"))?[2];
+            zero.set(Some((first, None)));
             let mut out = Vec::new();
-            for p in probe_corners(&layout, TRAMMING_INSET, probe) {
+            for p in probe_points(&layout, &at, probe) {
                 let lines = send_all(studio, &[format!("G30 X{} Y{}", gcode_number(p[0]), gcode_number(p[1]))], LONG_MS).await?;
                 let [x, y, z] = parse_probe(&lines).ok_or_else(|| t!("G30 reported no Z"))?;
                 out.push(CornerReading { at: [x, y], bed: z, mesh: None });
@@ -1392,11 +1694,18 @@ fn CornerProbeStep(ctx: Ctx, n: &'static str) -> impl IntoView {
                 readings.set(out.clone());
                 mesh.set(Some(report));
             }
+            let last = parse_probe(&send_all(studio, &[at_center], LONG_MS).await?).ok_or_else(|| t!("G30 reported no Z"))?[2];
+            zero.set(Some((first, Some(last))));
+            let now = tramming_plan(&out, &screws.get_untracked(), &at);
+            if let (Some(before), Some(now)) = (before, now)
+                && turned_the_other_way(&before, &now) == Some(true)
+            {
+                screws.update(|s| s.clockwise_raises = !s.clockwise_raises);
+                switched.set(true);
+            }
             Ok(String::new())
         })
     };
-    // Each corner: where the probe touched, the bed, and with a mesh its correction and what is
-    // left; what to do with the knob, from the bed itself
     let table = move || {
         let rows = readings.get();
         if rows.is_empty() {
@@ -1405,26 +1714,18 @@ fn CornerProbeStep(ctx: Ctx, n: &'static str) -> impl IntoView {
         let report = mesh.get();
         let has_mesh = report.as_ref().is_some_and(|m| !m.grid.is_empty());
         let signed = |v: f64| format!("{v:+.3}");
-        let knob = |v: f64| {
-            if v.abs() <= TRAMMING_TOLERANCE {
-                ("ok", "\u{2713}".to_string())
-            } else if v < 0.0 {
-                ("verify-mesh-low", t!("low: raise it {mm} mm", mm = fmt(-v)))
-            } else {
-                ("verify-mesh-high", t!("high: lower it {mm} mm", mm = fmt(v)))
-            }
-        };
-        let beds: Vec<f64> = rows.iter().map(|r| r.bed).collect();
+        let plan = plan.get();
         let lefts: Vec<f64> = rows.iter().map(|r| r.left(true)).collect();
         let outside = report.as_ref().is_some_and(|m| has_mesh && rows.iter().any(|r| !m.covers(r.at[0], r.at[1])));
         let mesh_off = report.as_ref().is_some_and(|m| has_mesh && !m.enabled);
         let left_too_much = has_mesh && lefts.iter().any(|v| v.abs() > TRAMMING_TOLERANCE);
+        let complete = rows.len() == positions().len();
         Some(view! {
             <div class="verify-dyn-wrap">
                 <table class="verify-table verify-dyn-table verify-mesh" id="verify-corners">
                     <thead>
                         <tr>
-                            <th>{t!("Corner")}</th>
+                            <th>{t!("Screw")}</th>
                             <th>{t!("Probed at")}</th>
                             <th>{t!("Bed (G30)")}</th>
                             {has_mesh.then(|| view! { <th>{t!("Mesh")}</th><th>{t!("With the mesh")}</th> })}
@@ -1433,12 +1734,14 @@ fn CornerProbeStep(ctx: Ctx, n: &'static str) -> impl IntoView {
                     </thead>
                     <tbody>
                         {rows.iter().enumerate().map(|(i, r)| {
-                            let (class, action) = knob(r.bed);
+                            let screw = plan.as_ref().filter(|_| complete).and_then(|p| p.screws.get(i).map(|s| (*s, p.reference == i)));
+                            let (class, action) = screw.map(|(s, reference)| turn_text(&s, reference)).unwrap_or(("", String::new()));
+                            let label = screw.map(|(s, _)| screw_label(studio, i, s.at)).unwrap_or_else(|| (i + 1).to_string());
                             let covered = report.as_ref().is_none_or(|m| m.covers(r.at[0], r.at[1]));
                             let left_class = if r.left(true).abs() > TRAMMING_TOLERANCE { "verify-mesh-high" } else { "" };
                             view! {
                                 <tr>
-                                    <th>{i + 1}</th>
+                                    <th>{label}</th>
                                     <td class="mono">{format!("X{} Y{}", fmt(r.at[0]), fmt(r.at[1]))}</td>
                                     <td>{signed(r.bed)}</td>
                                     {has_mesh.then(|| view! {
@@ -1452,22 +1755,56 @@ fn CornerProbeStep(ctx: Ctx, n: &'static str) -> impl IntoView {
                     </tbody>
                 </table>
             </div>
-            <p class="small">
-                {t!("Without the mesh: {spread} mm between the corners.", spread = fmt(spread(&beds).unwrap_or(0.0)))}
-                {has_mesh.then(|| format!(" {}", t!("With the mesh: {spread} mm, at most {worst} mm off Z0.", spread = fmt(spread(&lefts).unwrap_or(0.0)), worst = fmt(lefts.iter().fold(0.0f64, |m, v| m.max(v.abs()))))))}
-            </p>
+            {has_mesh.then(|| view! {
+                <p class="small">{t!("With the mesh: {spread} mm between the screws, at most {worst} mm off Z0.", spread = fmt(spread(&lefts).unwrap_or(0.0)), worst = fmt(lefts.iter().fold(0.0f64, |m, v| m.max(v.abs()))))}</p>
+            })}
+            {plan.filter(|_| complete).map(|p| {
+                let level = p.level();
+                view! {
+                    <p class=if level { "small ok" } else { "small" } id="verify-screws-verdict">
+                        {match level {
+                            true => t!("Every screw within {tol} mm of the reference: the bed is trammed.", tol = fmt(TRAMMING_TOLERANCE)),
+                            false => t!("Turn each knob as the table says, then measure again: turning one moves the bed a little at the others, two or three rounds. Seen from above; a full turn moves the bed {pitch} mm.", pitch = fmt(screws.with_untracked(|s| s.pitch))),
+                        }}
+                    </p>
+                    {(p.twist > 2.0 * TRAMMING_TOLERANCE).then(|| view! {
+                        <p class="small warn-text">{t!("The bed is twisted: the fourth screw is {twist} mm off the plane of the other three (the bed or the frame). The knobs take it out only by bending the bed; the mesh corrects what is left.", twist = fmt(p.twist))}</p>
+                    })}
+                    {(with_mesh && !level).then(|| view! {
+                        <p class="small">{t!("After turning the knobs the bed mesh no longer matches the bed: home (step 1) and probe the mesh again (step 3) once the screws are done.")}</p>
+                    })}
+                }
+            })}
+            {zero.get().and_then(|(first, last)| last.map(|last| (first, last))).map(|(first, last)| {
+                let drift = (last - first).abs();
+                view! {
+                    <p class="small" id="verify-screws-zero">{t!("At the probe point, where the paper test set Z 0: {first} mm before the screws, {last} mm after.", first = format!("{first:+.3}"), last = format!("{last:+.3}"))}</p>
+                    {(drift > PROBE_REPEATABILITY).then(|| view! {
+                        <p class="small field-error">{t!("It moved {drift} mm while probing: the probe does not repeat itself or Z loses steps. The table is not reliable: check the probe (three probes at one point) and the Z motion before turning anything.", drift = fmt(drift))}</p>
+                    })}
+                    {(drift <= PROBE_REPEATABILITY && first.abs() > TRAMMING_TOLERANCE).then(|| view! {
+                        <p class="small warn-text">{t!("The bed at the probe point is not where the homing found it (a knob turned since, or the Z offset changed): home again before the check with the paper.")}</p>
+                    })}
+                }
+            })}
+            {switched.get().then(|| view! {
+                <p class="small field-error" id="verify-screws-other-way">
+                    {t!("The bed moved the other way than asked at the screws turned: the knobs of this bed turn the other way. The direction is switched; turn them back and as the table says now.")}
+                </p>
+            })}
             {outside.then(|| view! { <p class="small muted">{t!("* Outside the probed area of the mesh: it holds the height of its edge there.")}</p> })}
             {mesh_off.then(|| view! { <p class="small muted">{t!("The mesh is not applied now: the column with the mesh is what it would leave.")}</p> })}
-            {left_too_much.then(|| view! { <p class="small field-error">{t!("The mesh leaves more than {tol} mm at a corner: it does not match the bed (probed before a change of the Z offset or of the knobs, or the corner outside its area). Probe it again (G29) after the tramming.", tol = fmt(TRAMMING_TOLERANCE))}</p> })}
+            {left_too_much.then(|| view! { <p class="small field-error">{t!("The mesh leaves more than {tol} mm at a screw: it does not match the bed (probed before a change of the Z offset or of the knobs, or the screw outside its area). Probe it again (G29).", tol = fmt(TRAMMING_TOLERANCE))}</p> })}
         })
     };
     let text = match with_mesh {
-        true => t!("Measure the tramming corners with the probe (G30): the height of the bed at each one against the probe point, where the paper test set Z 0. Below zero the corner is low (the nozzle stays above the paper at Z 0), above zero it is high. The probe measures the bed itself; with a mesh, the table also shows what is left after its correction there."),
-        false => t!("Measure the tramming corners with the probe (G30): the height of the bed at each one against the probe point, where the paper test set Z 0. Below zero the corner is low (the nozzle stays above the paper at Z 0), above zero it is high."),
+        true => t!("The leveling screws: the probe measures the bed by each one (G30), against the probe point where the paper test set Z 0, and the table tells which way to turn each knob and how much to bring it as high as the reference screw, left as it is. The probe measures the bed itself; the table also shows the mesh there and what is left with it applied."),
+        false => t!("The leveling screws: the probe measures the bed by each one (G30), against the probe point where the paper test set Z 0, and the table tells which way to turn each knob and how much to bring it as high as the reference screw, left as it is."),
     };
     step(n, text, view! {
+        {screw_settings(ctx, screws, true)}
         <div class="row-actions">
-            <button class="btn btn-primary" id="verify-corners-probe" prop:disabled=move || !ctx.idle() || !ctx.homed.get() on:click=run>{t!("Probe the 4 corners (G30)")}</button>
+            <button class="btn btn-primary" id="verify-corners-probe" prop:disabled=move || !ctx.idle() || !ctx.homed.get() on:click=run>{t!("Probe by the screws (G30)")}</button>
         </div>
         {table}
         {note_view(note)}
@@ -1541,7 +1878,7 @@ fn MeshSteps(ctx: Ctx, note: Note) -> impl IntoView {
                 </div>
                 <p class="small">
                     {t!("From {lo} to {hi} mm: {spread} mm across the bed.", lo = format!("{lo:+.3}"), hi = format!("{hi:+.3}"), spread = fmt(spread))}
-                    {(spread > 0.5).then(|| view! { " "<span class="field-error">{t!("More than 0.5 mm: tram the bed by its screws (the last step), then probe it again: the mesh corrects what is left.")}</span> })}
+                    {(spread > 0.5).then(|| view! { " "<span class="warn-text">{t!("More than 0.5 mm: the mesh corrects it, but the first layers carry the correction. Tramming the bed keeps it small: the probing by the screws (step {step}) tells which knob to turn and how much; then home and probe the mesh again.", step = "6")}</span> })}
                 </p>
             }
         })
@@ -1600,7 +1937,7 @@ fn HeatersSection(ctx: Ctx) -> impl IntoView {
     let thermistors = RwSignal::new(Vec::<verify::Thermistor>::new());
     let polling = RwSignal::new(false);
     poll_temperatures(ctx, polling);
-    let read = move |_| {
+    let read = move || {
         act(ctx, t!("Reading the thermistors"), note, move || async move {
             let lines = send(studio, "M802", SHORT_MS).await?;
             thermistors.set(parse_m802(&lines));
@@ -1608,6 +1945,8 @@ fn HeatersSection(ctx: Ctx) -> impl IntoView {
             Ok(String::new())
         })
     };
+    // The calibration assistant of the thermistors (its ⓘ)
+    let assistant = RwSignal::new(false);
     let table = move || {
         let list = thermistors.get();
         (!list.is_empty()).then(|| {
@@ -1631,6 +1970,7 @@ fn HeatersSection(ctx: Ctx) -> impl IntoView {
                             <td>{name}</td>
                             <td class="mono">{format!("{:.0} \u{3a9}", t.resistance)}</td>
                             <td class="mono">{format!("{} \u{b0}C", fmt(t.celsius))}</td>
+                            <td class="mono small" title=t.sample.map(|s| t!("ADC sample {sample} of 4095", sample = s))>{adc_text(&t).unwrap_or_else(|| "\u{2014}".into())}</td>
                             <td class="mono small">{format!("{:.0} \u{3a9} @25 \u{b0}C, \u{3b2} {:.0}, pull-up {:.0} \u{3a9}", t.r25, t.beta, t.pull_up)}</td>
                             <td class=class>{verdict}</td>
                         </tr>
@@ -1639,7 +1979,7 @@ fn HeatersSection(ctx: Ctx) -> impl IntoView {
                 .collect_view();
             view! {
                 <table class="verify-table small">
-                    <thead><tr><th>{t!("Heater")}</th><th>{t!("Resistance")}</th><th>{t!("Temperature")}</th><th>{t!("Model")}</th><th></th></tr></thead>
+                    <thead><tr><th>{t!("Heater")}</th><th>{t!("Resistance")}</th><th>{t!("Temperature")}</th><th>{t!("ADC pin")}</th><th>{t!("Model")}</th><th></th></tr></thead>
                     <tbody>{rows}</tbody>
                 </table>
             }
@@ -1662,10 +2002,11 @@ fn HeatersSection(ctx: Ctx) -> impl IntoView {
     let hot_end_index = RwSignal::new(0usize);
     // `heater`: the hot-end of an extruder (0...), the bed (-1) or the chamber (-2), as M303 E
     let autotune = move |heater: i32| {
+        let limits = limits(studio);
         let (target, max) = match heater {
-            -2 => (chamber_target.get_untracked(), MAX_CHAMBER),
-            -1 => (bed_target.get_untracked(), MAX_BED),
-            _ => (he_target.get_untracked(), MAX_HOT_END),
+            -2 => (chamber_target.get_untracked(), limits.chamber),
+            -1 => (bed_target.get_untracked(), limits.bed),
+            _ => (he_target.get_untracked(), limits.hot_end),
         };
         let target = target.clamp(30.0, max);
         ctx.heated.set_value(true);
@@ -1676,7 +2017,16 @@ fn HeatersSection(ctx: Ctx) -> impl IntoView {
             let lines = send_all(studio, &powered(studio, vec![format!("M303 E{heater} S{} C8 U1", gcode_number(target))]), LONG_MS).await?;
             let [p, i, d] = parse_pid(&lines).ok_or_else(|| t!("The autotune failed: see the console."))?;
             send_all(studio, &["M500".into()], SHORT_MS).await?;
-            Ok(t!("Kp {p} Ki {i} Kd {d}: applied (U1) and saved (M500).", p = fmt(p), i = fmt(i), d = fmt(d)))
+            // In the configuration too, so that the next firmware has it (Heaters and thermistors)
+            match pid_params(heater) {
+                Some(names) => {
+                    for (name, v) in names.iter().zip([p, i, d]) {
+                        set_number(ctx, name, v);
+                    }
+                    Ok(t!("Kp {p} Ki {i} Kd {d}: applied (U1), saved (M500) and set in the configuration (Heaters and thermistors).", p = fmt(p), i = fmt(i), d = fmt(d)))
+                }
+                None => Ok(t!("Kp {p} Ki {i} Kd {d}: applied (U1) and saved (M500).", p = fmt(p), i = fmt(i), d = fmt(d))),
+            }
         })
     };
     let fan_note = RwSignal::new(None);
@@ -1684,14 +2034,25 @@ fn HeatersSection(ctx: Ctx) -> impl IntoView {
     let body = view! {
         {step("1", t!("With the heaters cold, read the thermistors: each must read about the room temperature. M802 also gives the resistance it measures, to tell an open or shorted thermistor from a wrong model."), view! {
             <div class="row-actions">
-                <button class="btn btn-primary" id="verify-thermistors" prop:disabled=move || !ctx.idle() on:click=read>{t!("Read the thermistors (M802)")}</button>
+                <button class="btn btn-primary" id="verify-thermistors" prop:disabled=move || !ctx.idle() on:click=move |_| read()>{t!("Read the thermistors (M802)")}</button>
+                <button
+                    class="btn"
+                    id="verify-thermistor-help"
+                    title=t!("Adjust the pull-up resistances with a multimeter measurement")
+                    aria-haspopup="dialog"
+                    on:click=move |_| assistant.set(true)
+                >
+                    <span class="info-glyph" aria-hidden="true">"i"</span>
+                    {t!("Adjust the resistances")}
+                </button>
                 <span class="small">{temps_text}</span>
             </div>
             {table}
+            {move || assistant.get().then(|| thermistor_assistant(ctx, thermistors, assistant, read))}
         })}
         {hot_end.then(|| step("2", t!("Hot-end PID autotune: it heats and cools around the target a few times (several minutes) and sets the PID constants. Stay by the machine."), view! {
             <div class="row-actions">
-                <input class="verify-number" type="number" min="30" max=MAX_HOT_END.to_string() prop:value=move || he_target.get().to_string() on:change=move |ev| he_target.set(event_target_value(&ev).parse().unwrap_or(200.0)) />
+                <input class="verify-number" type="number" min="30" max=move || limits(studio).hot_end.to_string() prop:value=move || he_target.get().to_string() on:change=move |ev| he_target.set(event_target_value(&ev).parse().unwrap_or(200.0)) />
                 <span class="small">"\u{b0}C"</span>
                 {(extruders > 1).then(|| view! {
                     <select id="verify-autotune-extruder" aria-label=t!("Extruder") on:change=move |ev| hot_end_index.set(event_target_value(&ev).parse().unwrap_or(0))>
@@ -1703,14 +2064,14 @@ fn HeatersSection(ctx: Ctx) -> impl IntoView {
         }))}
         {bed.then(|| step("3", t!("Bed PID autotune, the same at the bed temperature (slower: the bed is big)."), view! {
             <div class="row-actions">
-                <input class="verify-number" type="number" min="30" max=MAX_BED.to_string() prop:value=move || bed_target.get().to_string() on:change=move |ev| bed_target.set(event_target_value(&ev).parse().unwrap_or(60.0)) />
+                <input class="verify-number" type="number" min="30" max=move || limits(studio).bed.to_string() prop:value=move || bed_target.get().to_string() on:change=move |ev| bed_target.set(event_target_value(&ev).parse().unwrap_or(60.0)) />
                 <span class="small">"\u{b0}C"</span>
                 <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| autotune(-1)>{t!("Autotune the bed (M303)")}</button>
             </div>
         }))}
         {chamber.then(|| step("4", t!("Chamber PID autotune, at the temperature of the enclosure for the material (ABS about 40 \u{b0}C). The air warms slowly: it can take an hour. Close the enclosure."), view! {
             <div class="row-actions">
-                <input class="verify-number" type="number" min="30" max=MAX_CHAMBER.to_string() prop:value=move || chamber_target.get().to_string() on:change=move |ev| chamber_target.set(event_target_value(&ev).parse().unwrap_or(40.0)) />
+                <input class="verify-number" type="number" min="30" max=move || limits(studio).chamber.to_string() prop:value=move || chamber_target.get().to_string() on:change=move |ev| chamber_target.set(event_target_value(&ev).parse().unwrap_or(40.0)) />
                 <span class="small">"\u{b0}C"</span>
                 <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| autotune(-2)>{t!("Autotune the chamber (M303 E-2)")}</button>
             </div>
@@ -1743,6 +2104,268 @@ fn HeatersSection(ctx: Ctx) -> impl IntoView {
         ctx.quietly(commands);
     };
     section(ctx, "heaters", 6, t!("Heaters"), t!("The thermistors read right, and the heaters hold their temperature (PID)."), body, on_done)
+}
+
+/// The voltage of the ADC pin of a thermistor and the reference of its ADC (`M802`, printhor 0.1.0
+/// on): `3.141 V / 3.273 V (measured)`
+fn adc_text(t: &verify::Thermistor) -> Option<String> {
+    let (pin, reference) = (t.adc_mv?, t.reference_mv?);
+    let (pin, reference) = (format!("{:.3}", pin / 1000.0), format!("{:.3}", reference / 1000.0));
+    Some(match t.reference_measured {
+        true => t!("{pin} V / {reference} V (measured)", pin = pin, reference = reference),
+        false => t!("{pin} V / {reference} V (nominal)", pin = pin, reference = reference),
+    })
+}
+
+/// The name of a heater of `M802` (`T`, `B`, `C`)
+fn heater_name(heater: char) -> String {
+    match heater {
+        'B' => t!("Bed"),
+        'C' => t!("Chamber"),
+        _ => t!("Hot-end"),
+    }
+}
+
+/// The calibration assistant of the thermistors (the ⓘ of Heaters): what the user measures with
+/// a multimeter gives the pull-up resistance that makes printhor read it (see
+/// `studio_core::thermistor`). The pull-up is a build setting: it is set in the configuration, for
+/// the next build. Shown while `open`; `read` reads the thermistors again (`M802`)
+fn thermistor_assistant(ctx: Ctx, thermistors: RwSignal<Vec<verify::Thermistor>>, open: RwSignal<bool>, read: impl Fn() + Copy + Send + Sync + 'static) -> impl IntoView {
+    let studio = ctx.studio;
+    // The heater (its `M802` letter), what was measured and its values as typed
+    let heater = RwSignal::new(thermistors.with_untracked(|l| l.first().map_or('T', |t| t.heater)));
+    let measurement = RwSignal::new(Measurement::Resistance);
+    let value = RwSignal::new(String::new());
+    let supply = RwSignal::new(String::new());
+    let applied: Note = RwSignal::new(None);
+    let close = move || open.set(false);
+    let current = move || thermistors.with(|l| l.iter().find(|t| t.heater == heater.get()).or(l.first()).copied());
+    // What the measurement says, once a value is typed
+    let result = Memo::new(move |_| -> Option<(verify::Thermistor, Result<Calibration, Refusal>)> {
+        let t = current()?;
+        let v = parse_value(&value.get())?;
+        let s = match measurement.get() {
+            Measurement::AdcVoltage => parse_value(&supply.get()),
+            _ => None,
+        };
+        Some((t, calibrate(&t, measurement.get(), v, s)))
+    });
+    // A new choice clears the note of what was set
+    Effect::new(move |_| {
+        heater.track();
+        measurement.track();
+        value.track();
+        supply.track();
+        applied.set(None);
+    });
+
+    let heaters = move || {
+        let list = thermistors.get();
+        (list.len() > 1).then(|| {
+            view! {
+                <label class="assistant-field">
+                    <span>{t!("Heater")}</span>
+                    <select id="thermistor-heater" on:change=move |ev| heater.set(event_target_value(&ev).chars().next().unwrap_or('T'))>
+                        {list
+                            .iter()
+                            .map(|t| {
+                                let h = t.heater;
+                                view! { <option value=h.to_string() prop:selected=move || heater.get() == h>{heater_name(h)}</option> }
+                            })
+                            .collect_view()}
+                    </select>
+                </label>
+            }
+        })
+    };
+    let reading = move || {
+        current().map(|t| {
+            let adc = adc_text(&t).map(|a| t!("; at the ADC pin {adc}", adc = a)).unwrap_or_default();
+            let text = t!(
+                "{heater}: printhor reads {resistance} \u{3a9} ({celsius} \u{b0}C) with a {pull_up} \u{3a9} pull-up{adc}.",
+                heater = heater_name(t.heater),
+                resistance = format!("{:.0}", t.resistance),
+                celsius = fmt(t.celsius),
+                pull_up = format!("{:.0}", t.pull_up),
+                adc = adc,
+            );
+            view! { <p class="small" id="thermistor-reading">{text}</p> }
+        })
+    };
+    let choice = move |m: Measurement, id: &'static str, label: String| {
+        view! {
+            <label class="assistant-choice">
+                <input type="radio" name="thermistor-measurement" id=id prop:checked=move || measurement.get() == m on:change=move |_| measurement.set(m) />
+                <span>{label}</span>
+            </label>
+        }
+    };
+    let how_to = move || match measurement.get() {
+        Measurement::Resistance => t!(
+            "Read the thermistors with the heaters cold, then turn the board off, unplug the thermistor and measure across its two wires (the 200 k\u{3a9} range). Do it at once, holding the plug, not the bead: the warmth of the fingers changes it. The most precise: no voltage is involved."
+        ),
+        Measurement::AdcVoltage => t!(
+            "The board on, the heaters cold and the thermistor plugged in: measure from a GND pin of the board to the signal pin of the thermistor connector. Then measure the 3.3 V (from GND to a 3.3 V pin) with the same multimeter and enter it too: its error cancels out. Without it, the reference of the board is used, much less precise (at room temperature, 10 mV are about 1.5 \u{b0}C)."
+        ),
+        Measurement::Supply => t!(
+            "The board on: measure from a GND pin to a 3.3 V pin. The reading is ratiometric (the supply cancels out), so this only checks the reference the board measured (STM32G0, L4, F4: vref in M802) against the multimeter. To adjust the pull-up, measure the resistance or the voltage at the thermistor."
+        ),
+    };
+    let value_label = move || match measurement.get() {
+        Measurement::Resistance => t!("Resistance (\u{3a9}, or 105k)"),
+        Measurement::AdcVoltage => t!("Voltage at the thermistor (V)"),
+        Measurement::Supply => t!("3.3 V supply (V)"),
+    };
+
+    // Sets the pull-up of the result in the configuration: for its heater, or for every heater
+    // with the same pull-up now (the same resistor on the board)
+    let set = move |every: bool| {
+        let Some((t, Ok(c))) = result.get_untracked() else { return };
+        let heaters: Vec<char> = match every {
+            true => thermistors.with_untracked(|l| l.iter().filter(|o| o.pull_up == t.pull_up).map(|o| o.heater).collect()),
+            false => vec![t.heater],
+        };
+        let known = |name: &str| studio.with_resolved(|r| r.params().iter().any(|p| p.name == name)).unwrap_or(false);
+        let params: Vec<&'static str> = heaters.into_iter().map(pull_up_param).filter(|p| known(p)).collect::<BTreeSet<_>>().into_iter().collect();
+        if params.is_empty() {
+            applied.set(Some((false, t!("The configuration has no pull-up parameter for this heater."))));
+            return;
+        }
+        let value = gcode_number(c.pull_up);
+        ctx.studio.update_spec(|s| {
+            for p in &params {
+                s.overrides.insert(p.to_string(), ParamValue::Scalar(value.clone()));
+            }
+        });
+        ctx.changed.set(true);
+        applied.set(Some((
+            true,
+            t!("{params} = {value} set in the configuration: build and flash it, then read the thermistors again.", params = params.join(", "), value = value),
+        )));
+    };
+    let outcome = move || {
+        let (t, r) = result.get()?;
+        let c = match r {
+            Err(refusal) => {
+                let text = match refusal {
+                    Refusal::NoReading => t!("There is no resistance to compare with: the thermistor reads open or shorted. Fix the wiring and read it again."),
+                    Refusal::NoAdcReport => t!("This firmware does not report the voltages of its ADC: update it, or measure the resistance or the voltage at the thermistor."),
+                    Refusal::Ratiometric => t!("This board does not measure the reference of its ADC: the supply cannot be compared, nor does it change the reading (it is ratiometric). Measure the resistance or the voltage at the thermistor."),
+                    Refusal::Impossible => t!("That cannot be right: a voltage is above zero and below the supply, a resistance above zero."),
+                };
+                return Some(view! { <p class="field-error small" id="thermistor-result">{text}</p> }.into_any());
+            }
+            Ok(c) => c,
+        };
+        let accuracy = match c.uncertainty.is_finite() {
+            true => format!("\u{b1} {:.1} \u{b0}C", c.uncertainty),
+            false => t!("(no accuracy at all)"),
+        };
+        let (class, advice) = match c.advice() {
+            Advice::Keep => ("ok", t!("Keep the pull-up: the difference is within the accuracy of the measurement, or the tolerance of the resistor (1 %).")),
+            Advice::Change => ("warn-text", t!("Use a {pull_up} \u{3a9} pull-up: printhor will read what you measured.", pull_up = format!("{:.0}", c.pull_up))),
+            Advice::Implausible => (
+                "field-error",
+                t!("Too far from the pull-up in use to be the resistor: check the measurement, and that the thermistor is the model configured (nominal resistance, beta)."),
+            ),
+        };
+        let shared = thermistors.with_untracked(|l| l.iter().any(|o| o.heater != t.heater && o.pull_up == t.pull_up));
+        let change = c.advice() == Advice::Change;
+        let param = pull_up_param(t.heater);
+        let value = gcode_number(c.pull_up);
+        Some(
+            view! {
+                <div id="thermistor-result">
+                    <dl class="facts thermistor-facts">
+                        <dt>{t!("Thermistor")}</dt>
+                        <dd class="mono">{format!("{:.0} \u{3a9} \u{b7} {} \u{b0}C {accuracy}", c.resistance, fmt(c.celsius))}</dd>
+                        <dt>{t!("printhor reads")}</dt>
+                        <dd class="mono">{format!("{} \u{b0}C", fmt(c.celsius_now))}</dd>
+                        <dt>{t!("Pull-up")}</dt>
+                        <dd class="mono">{format!("{:.0} \u{3a9} ({:+.1} %)", c.pull_up, c.change() * 100.0)}</dd>
+                        <dt>{t!("At 200 \u{b0}C")}</dt>
+                        <dd>{t!("what reads 200 \u{b0}C now is {real} \u{b0}C", real = format!("{:.1}", c.real_at_200))}</dd>
+                    </dl>
+                    <p class=format!("{class} small") id="thermistor-advice">{advice}</p>
+                    {change.then(|| view! {
+                        <div class="row-actions">
+                            <button class="btn btn-primary" id="thermistor-set" on:click=move |_| set(false)>{t!("Set in the configuration ({param} = {value})", param = param, value = value.clone())}</button>
+                            {shared.then(|| view! {
+                                <button class="btn" id="thermistor-set-all" on:click=move |_| set(true)>{t!("For every heater with a {pull_up} \u{3a9} pull-up", pull_up = format!("{:.0}", t.pull_up))}</button>
+                            })}
+                        </div>
+                    })}
+                </div>
+            }
+            .into_any(),
+        )
+    };
+
+    view! {
+        <div class="modal-backdrop modal-backdrop-top" on:click=move |_| close()>
+            <div
+                class="modal panel thermistor-assistant"
+                id="thermistor-dialog"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="thermistor-title"
+                tabindex="-1"
+                on:click=|ev| ev.stop_propagation()
+                on:keydown=move |ev| {
+                    if ev.key() == "Escape" {
+                        close();
+                    }
+                }
+            >
+                <header class="panel-head modal-head">
+                    <h2 id="thermistor-title">{t!("Adjust the thermistor resistances")}</h2>
+                    <button class="btn btn-small" aria-label=t!("Close") on:click=move |_| close()>"\u{2715}"</button>
+                </header>
+                <div class="panel-body">
+                    <p class="muted small">
+                        {t!("printhor reads each thermistor through a divider: a pull-up resistor from the 3.3 V of the ADC to its pin, the thermistor from the pin to ground. The pull-up must be the one on the board: a wrong one shifts every temperature, more when hot. Measure one of these with a multimeter and the assistant works out the pull-up.")}
+                    </p>
+                    {move || match thermistors.with(|l| l.is_empty()) {
+                        true => view! {
+                            <div class="row-actions">
+                                <span class="small">{t!("Read the thermistors first, with the heaters cold.")}</span>
+                                <button class="btn btn-primary" prop:disabled=move || !ctx.idle() on:click=move |_| read()>{t!("Read the thermistors (M802)")}</button>
+                            </div>
+                        }
+                        .into_any(),
+                        false => view! { {heaters} {reading} }.into_any(),
+                    }}
+                    <fieldset class="assistant-choices">
+                        <legend class="small">{t!("What did you measure?")}</legend>
+                        {choice(Measurement::Resistance, "thermistor-by-resistance", t!("The resistance of the thermistor, unplugged (the most precise)"))}
+                        {choice(Measurement::AdcVoltage, "thermistor-by-voltage", t!("The voltage at the thermistor, plugged in"))}
+                        {choice(Measurement::Supply, "thermistor-by-supply", t!("The 3.3 V supply of the board"))}
+                    </fieldset>
+                    <p class="small assistant-how-to">{how_to}</p>
+                    <div class="assistant-inputs">
+                        <label class="assistant-field">
+                            <span>{value_label}</span>
+                            <input class="verify-number" id="thermistor-value" type="text" inputmode="decimal" autocomplete="off" prop:value=move || value.get() on:input=move |ev| value.set(event_target_value(&ev)) />
+                        </label>
+                        {move || (measurement.get() == Measurement::AdcVoltage).then(|| view! {
+                            <label class="assistant-field">
+                                <span>{t!("3.3 V supply, same multimeter (V, optional)")}</span>
+                                <input class="verify-number" id="thermistor-supply" type="text" inputmode="decimal" autocomplete="off" prop:value=move || supply.get() on:input=move |ev| supply.set(event_target_value(&ev)) />
+                            </label>
+                        })}
+                    </div>
+                    {outcome}
+                    {note_view(applied)}
+                    <p class="muted small">
+                        {t!("Only the pull-up is adjusted: it is the part of the circuit that belongs to the board. If the temperature is still wrong when hot, the thermistor model is (nominal resistance, beta: Parameters > Heaters).")}
+                    </p>
+                    <div class="row-actions modal-actions">
+                        <button class="btn" on:click=move |_| close()>{t!("Close")}</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    }
 }
 
 /// The parameters of the speed, the acceleration and the jerk of each axis (set at runtime by

@@ -128,8 +128,8 @@ impl Purpose {
     /// drivers on every purpose with steppers; the EEPROM settings on the FDM, the CNC and the laser;
     /// Marlin compatibility (hosts and displays) on the FDM and the CNC; the print jobs from the SD
     /// card on the FDM, the CNC and the laser (the SD card brings SPI and the SD over SPI; a board
-    /// without them goes without SPI too); the asynchronous ADC, the pressure advance, the input
-    /// shaping, the volumetric extrusion and the firmware retraction on the FDM
+    /// without them goes without SPI too); the pressure advance, the input shaping, the volumetric
+    /// extrusion and the firmware retraction on the FDM
     pub fn defaults(&self) -> &'static [&'static str] {
         match self {
             Purpose::Fdm => &[
@@ -137,7 +137,7 @@ impl Purpose {
                 "with-hot-bed", "with-fan-layer", "marlin-compat",
                 "with-print-job", "with-sd-card",
                 "with-arcs", "with-trinamic", "with-eeprom",
-                "adc-is-async", "with-pressure-advance", "with-input-shaping", "with-volumetric-extrusion",
+                "with-pressure-advance", "with-input-shaping", "with-volumetric-extrusion",
                 "with-firmware-retraction",
             ],
             Purpose::Cnc => &[
@@ -1067,8 +1067,7 @@ mod tests {
 
 /// Features always kept for the advanced view: low-level switches of the thermal readings and the
 /// logging backends
-pub const ADVANCED_FEATURES: [&str; 6] =
-    ["enable_vrefint-with-delay", "without-vref-int", "bypass-hotend", "bypass-hotbed", "with-defmt", "with-log"];
+pub const ADVANCED_FEATURES: [&str; 4] = ["bypass-hotend", "bypass-hotbed", "with-defmt", "with-log"];
 
 /// The axes a purpose usually needs: FDM X, Y, Z, E; CNC and laser X, Y, Z; a robot all of them
 /// (its joints). `None`: every axis
@@ -1081,11 +1080,14 @@ pub fn usual_axes(purpose: Purpose) -> Option<&'static [&'static str]> {
 }
 
 /// Whether a feature is never offered on this board, not even in the advanced view (an enabled
-/// one is shown anyway: the caller keeps it): the native backend's own features, and the motion on
-/// its own core and the step interrupt in RAM on a single-core board
+/// one is shown anyway: the caller keeps it): the native backend's own features, the motion on its
+/// own core and the step interrupt in RAM on a single-core board (the SKR Mini E3's `motion-in-ram`
+/// brings the latter in: shown then, read-only), and the motion in RAM on a board without the
+/// linker script that places it (the SKR Mini E3 only)
 pub fn feature_is_hidden(board: &crate::catalog::Board, feature: &str) -> bool {
     crate::catalog::is_native_only(feature)
         || (matches!(feature, "with-motion-core" | "step-isr-in-ram") && !board.is_multicore())
+        || (feature == "motion-in-ram" && board.crate_name != "printhor-hwi_skr_mini_e3")
         // The bus of the SD card of another board (SDIO: the boards with an SD card on it only)
         || (matches!(feature, "sd-card-uses-spi" | "sd-card-uses-sdio") && feature != board.sd_card_bus.bus_feature())
         || (feature == "with-sdio" && feature != board.sd_card_bus.bus())
@@ -1125,14 +1127,33 @@ mod visibility_tests {
         crate::Catalog::from_json(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
 
-    /// The defaults of each purpose, on every board where they build: the asynchronous ADC, the
-    /// pressure advance and the input shaping on the FDM; the arcs on every machine but the robots;
+    /// A configuration saved with `adc-is-async` (an FDM default until printhor dropped it) builds
+    /// the same firmware without it: no error, not in the command line, the same fingerprint
+    #[test]
+    fn a_retired_feature_is_left_out() {
+        let catalog = catalog();
+        let mut spec = BuildSpec::new("skr_mini_e3_v3", &catalog.board("skr_mini_e3_v3").unwrap().profiles[0].id);
+        spec.set_purpose(&catalog, Purpose::Fdm);
+        let clean = spec.clone();
+        spec.extra_features.push("adc-is-async".into());
+        let r = spec.resolve(&catalog).unwrap();
+        assert!(!r.has_feature("adc-is-async"));
+        assert!(!r.command_line().unwrap().contains("adc-is-async"));
+        let issues = crate::validate::validate(&catalog, &spec);
+        assert!(!issues.iter().any(|i| i.code == "unknown-feature"), "{issues:?}");
+        assert_eq!(spec.fingerprint(), clean.fingerprint());
+        assert!(spec.drop_retired_features() && !spec.drop_retired_features());
+        assert_eq!(spec, clean);
+    }
+
+    /// The defaults of each purpose, on every board where they build: the pressure advance and the
+    /// input shaping on the FDM; the arcs on every machine but the robots;
     /// the Trinamic drivers wherever steppers move; the EEPROM on the FDM, the CNC and the laser
     #[test]
     fn purpose_defaults_on_every_board_that_builds_them() {
         let catalog = catalog();
         let expected = |purpose: Purpose, feature: &str| match feature {
-            "adc-is-async" | "with-pressure-advance" | "with-input-shaping" => purpose == Purpose::Fdm,
+            "with-pressure-advance" | "with-input-shaping" => purpose == Purpose::Fdm,
             "with-arcs" | "with-eeprom" => matches!(purpose, Purpose::Fdm | Purpose::Cnc | Purpose::Laser),
             "with-trinamic" => purpose != Purpose::Robot,
             _ => unreachable!(),
@@ -1142,7 +1163,7 @@ mod visibility_tests {
                 let mut spec = BuildSpec::new(&board.id, &board.profiles[0].id);
                 spec.set_purpose(&catalog, purpose);
                 let r = spec.resolve(&catalog).unwrap();
-                for feature in ["adc-is-async", "with-arcs", "with-pressure-advance", "with-input-shaping", "with-trinamic", "with-eeprom"] {
+                for feature in ["with-arcs", "with-pressure-advance", "with-input-shaping", "with-trinamic", "with-eeprom"] {
                     let builds = board_implements(&catalog, board, feature) && !board.broken_features.contains_key(feature);
                     assert_eq!(
                         r.has_feature(feature),
@@ -1170,6 +1191,8 @@ mod visibility_tests {
         assert!(adv(skr, Purpose::Fdm, "with-motion-core") && adv(pico, Purpose::Fdm, "with-motion-core"));
         assert!(feature_is_hidden(skr, "with-motion-core") && feature_is_hidden(skr, "step-isr-in-ram"));
         assert!(!feature_is_hidden(pico, "with-motion-core") && !feature_is_hidden(pico, "step-isr-in-ram"));
+        assert!(!feature_is_hidden(skr, "motion-in-ram") && feature_is_hidden(pico, "motion-in-ram"));
+        assert!(board_implements(&catalog, skr, "motion-in-ram") && !board_implements(&catalog, pico, "motion-in-ram"));
         assert!(feature_is_hidden(pico, "with-log") && feature_is_hidden(skr, "integration-test"));
         assert!(adv(skr, Purpose::Fdm, "with-motion-broadcast") && !adv(skr, Purpose::Robot, "with-motion-broadcast"));
         assert!(adv(skr, Purpose::Fdm, "step-isr-in-ram") && adv(pico, Purpose::Fdm, "step-isr-in-ram"));

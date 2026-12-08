@@ -3,7 +3,7 @@
 
 use leptos::prelude::*;
 use std::collections::BTreeMap;
-use studio_core::catalog::{FIRMWARE_CRATE, FeatureGroup, ResourceKind};
+use studio_core::catalog::{FIRMWARE_CRATE, FeatureGroup, ParamValue, ResourceKind};
 use studio_core::features;
 use studio_core::footprint::{Cost, Estimate};
 use studio_core::machine::{self, Precision};
@@ -158,9 +158,9 @@ pub fn FeaturesPage() -> impl IntoView {
             .iter()
             .map(|g| {
                 let on = g.features.iter().filter(|(n, _)| states.get(n).is_some_and(|s| s.enabled)).count();
-                IndexEntry { id: group_id(g.group), label: g.group.label(), badge: (on > 0).then(|| on.to_string()) }
+                IndexEntry::new(group_id(g.group), g.group.label(), (on > 0).then(|| on.to_string()))
             })
-            .chain(std::iter::once(IndexEntry { id: "glossary".into(), label: t!("Pins and peripherals"), badge: None }))
+            .chain(std::iter::once(IndexEntry::new("glossary", t!("Pins and peripherals"), None)))
             .collect()
     });
     let issues = move || {
@@ -203,7 +203,9 @@ pub fn FeaturesPage() -> impl IntoView {
                                 .into_iter()
                                 .map(|(name, description)| view! { <FeatureRow name=name description=description states=states estimate=estimate /> })
                                 .collect_view();
-                            view! { <ul class="features">{rows}</ul> }.into_any()
+                            // The extruders, the first of the tools
+                            let extruders = (group.group == FeatureGroup::Tools).then(|| view! { <ExtrudersPicker /> });
+                            view! { {extruders}<ul class="features">{rows}</ul> }.into_any()
                         };
                         view! {
                             <section class="panel" id=format!("section-{id}") data-spy>
@@ -225,6 +227,72 @@ pub fn FeaturesPage() -> impl IntoView {
                 <Glossary />
             </div>
         </div>
+    }
+}
+
+/// The number of extruders (`NUM_EXTRUDERS`): up to the ones the board drives, with an E axis
+#[component]
+fn ExtrudersPicker() -> impl IntoView {
+    let studio = use_studio();
+    // (extruders, at most, the default)
+    let info = move || {
+        studio
+            .with_resolved(|r| {
+                let default = r.catalog.param("NUM_EXTRUDERS").and_then(|p| r.default_value(p));
+                let default = match default {
+                    Some(ParamValue::Scalar(text)) => text.trim().parse::<usize>().unwrap_or(1),
+                    _ => 1,
+                };
+                r.has_feature("with-e-axis").then(|| (r.extruders(), r.board.max_extruders.max(1) as usize, default))
+            })
+            .flatten()
+    };
+    let issues = move || {
+        let catalog = studio.catalog.get()?;
+        let spec = studio.spec.get()?;
+        let found: Vec<_> = validate::validate(&catalog, &spec)
+            .into_iter()
+            .filter(|i| i.severity == Severity::Error && i.param.as_deref() == Some("NUM_EXTRUDERS"))
+            .collect();
+        (!found.is_empty()).then(|| view! { <Issues issues=found /> })
+    };
+    move || {
+        info().map(|(n, max, default)| {
+            let note = match max {
+                1 => t!("This board drives one extruder."),
+                _ => t!(
+                    "Up to {max} on this board (Incubation beyond one): T0, T1... with an E driver and a hot-end each. The thermistor and the PID of each hot-end: Parameters, Heaters and thermistors.",
+                    max = max
+                ),
+            };
+            view! {
+                <div class="extruders-picker" id="extruders-picker">
+                    <div class="row-actions">
+                        <label for="features-extruders">{t!("Extruders")}</label>
+                        <select
+                            id="features-extruders"
+                            prop:disabled=max <= 1 && n <= 1
+                            on:change=move |ev| {
+                                if let Ok(k) = event_target_value(&ev).parse::<usize>() {
+                                    studio.update_spec(|s| match k == default {
+                                        true => {
+                                            s.overrides.remove("NUM_EXTRUDERS");
+                                        }
+                                        false => {
+                                            s.overrides.insert("NUM_EXTRUDERS".into(), ParamValue::Scalar(k.to_string()));
+                                        }
+                                    });
+                                }
+                            }
+                        >
+                            {(1..=max.max(n)).map(|k| view! { <option value=k.to_string() selected=k == n>{k}</option> }).collect_view()}
+                        </select>
+                        <span class="muted small">{note}</span>
+                    </div>
+                    {issues}
+                </div>
+            }
+        })
     }
 }
 

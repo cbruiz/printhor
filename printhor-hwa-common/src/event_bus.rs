@@ -205,6 +205,13 @@ pub struct EventStatus {
     pub mask: EventFlags,
 }
 
+impl Default for EventStatus {
+    /// No flag set nor relevant ([EventStatus::new])
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl EventStatus {
     /// Updates the `flags` and `mask` of the current `EventStatus` by complementing and
     /// bitwise ANDing with the provided `flags` for `flags`, and bitwise ORing with the
@@ -255,7 +262,7 @@ impl EventStatus {
     /// # Parameters
     ///
     /// - `flags`: An `EventFlags` value that represents the current state or
-    /// condition of the event, used to initialize both the `flags` and `mask` fields.
+    ///   condition of the event, used to initialize both the `flags` and `mask` fields.
     ///
     /// # Returns
     ///
@@ -288,7 +295,7 @@ impl EventStatus {
     /// # Parameters
     ///
     /// - `flags`: An `EventFlags` value that represents the current state or
-    /// condition of the event, used to initialize the `flags` and `mask` fields.
+    ///   condition of the event, used to initialize the `flags` and `mask` fields.
     ///
     /// # Returns
     ///
@@ -359,7 +366,7 @@ impl EventStatus {
     /// # Parameters
     ///
     /// - `flags`: An `EventFlags` value that represents the current state or condition of the event,
-    /// which will be used to update the `flags` and `mask` fields.
+    ///   which will be used to update the `flags` and `mask` fields.
     ///
     /// # Returns
     ///
@@ -697,8 +704,8 @@ mod test {
     async fn test_event_bus() {
         init_logging();
         initialize();
-        let mg = EVENT_BUS.read().unwrap();
-        let event_bus = mg.as_ref().unwrap();
+        // A handle of its own: the lock is not held across the awaits
+        let event_bus = EVENT_BUS.read().unwrap().as_ref().unwrap().clone();
 
         let event_status = EventStatus::new()
             .and_containing(EventFlags::SYS_BOOTING)

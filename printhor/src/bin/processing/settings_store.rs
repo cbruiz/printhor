@@ -34,7 +34,11 @@ const MAGIC: [u8; 4] = *b"PTHR";
 /// (see [LAYOUT_TRINAMIC])
 /// 4: corner speed change (M205 X/Y, Marlin's classic jerk) added. The bed mesh (M420, G29) is an
 /// optional section, flagged in the extended layout byte (see [LAYOUT_EXT_MESH])
-const VERSION: u8 = 4;
+/// 5: the steps per unit stored as the full steps of the motors (`M92` divided by the
+/// micro-steps), unlike Marlin, which stores the micro-steps: a firmware built with other
+/// micro-steps keeps the distances. A version 4 image (its micro-steps of the build that stored
+/// it) is rejected
+const VERSION: u8 = 5;
 const HEADER_LEN: usize = 12;
 /// Exact payload length of this firmware (enabled features). The image buffers are sized with
 /// it: no heap (the smaller boards have a tiny one) and no length to trust from the memory.
@@ -310,7 +314,8 @@ struct Settings {
 
 #[cfg(feature = "with-motion")]
 struct MotionSettings {
-    steps_per_unit: TVector<Real>,
+    /// Full steps per space unit (the micro-steps are the firmware's)
+    full_steps_per_unit: TVector<Real>,
     max_speed: TVector<Real>,
     max_accel: TVector<Real>,
     max_jerk: TVector<Real>,
@@ -356,7 +361,7 @@ async fn encode(processor: &processing::GCodeProcessor) -> ([u8; PAYLOAD_LEN], u
     #[cfg(feature = "with-motion")]
     {
         let cfg = processor.motion_planner.motion_config();
-        w.vector(&cfg.get_steps_per_space_unit_as_vector());
+        w.vector(&cfg.get_units_per_space_magnitude());
         w.vector(&cfg.get_max_speed());
         w.vector(&cfg.get_max_accel());
         w.vector(&cfg.get_max_jerk());
@@ -451,7 +456,7 @@ fn decode(payload: &[u8]) -> Settings {
     #[cfg(feature = "with-motion")]
     {
         s.motion = Some(MotionSettings {
-            steps_per_unit: r.vector(),
+            full_steps_per_unit: r.vector(),
             max_speed: r.vector(),
             max_accel: r.vector(),
             max_jerk: r.vector(),
@@ -509,7 +514,7 @@ async fn apply(processor: &processing::GCodeProcessor, s: Settings) {
     if let Some(m) = s.motion {
         let positive = |v: &TVector<Real>| v.map_values(|_, x| x.is_defined_positive().then_some(x));
         let cfg = processor.motion_planner.motion_config();
-        cfg.update_steps_per_space_unit(&m.steps_per_unit);
+        cfg.update_units_per_space_magnitude(&m.full_steps_per_unit);
         cfg.update_max_speed(&positive(&m.max_speed));
         cfg.update_max_accel(&positive(&m.max_accel));
         let mut jerk = cfg.get_max_jerk();

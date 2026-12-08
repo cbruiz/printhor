@@ -620,7 +620,7 @@ async fn a_fat32_volume_is_closed_without_accessing_the_card() {
         assert!(result.is_ok(), "M21 #{}: {:?} {}", opened, result.err(), card.mount_error());
         assert_eq!(resets.load(Ordering::SeqCst), before + 1, "M21 initializes the card again");
         assert_eq!(list_root(&mut card).await, ["BENCHY.GCO"]);
-        assert!(!card.mgr.device(|d| hwa::traits::AsyncSDBlockDevice::take_fault(d)), "no access failed");
+        assert!(!card.mgr.device(hwa::traits::AsyncSDBlockDevice::take_fault), "no access failed");
     }
 
     // M22: released without accessing the card
@@ -628,7 +628,7 @@ async fn a_fat32_volume_is_closed_without_accessing_the_card() {
     assert!(card.unmount().is_ok());
     assert!(!card.is_mounted() && card.mount_error().is_empty());
     assert_eq!(accesses.load(Ordering::SeqCst), before, "M22 accessed the card");
-    assert!(!card.mgr.device(|d| hwa::traits::AsyncSDBlockDevice::take_fault(d)));
+    assert!(!card.mgr.device(hwa::traits::AsyncSDBlockDevice::take_fault));
 
     // Taken out and back between two listings: the volume closed after the failure does not access
     // the card either, and the listing is retried on the volume opened again
@@ -652,7 +652,7 @@ async fn a_fat32_volume_is_closed_without_accessing_the_card() {
 fn the_mount_error_is_truncated_to_its_buffer() {
     use core::fmt::Write;
     let mut text: heapless::String<8> = heapless::String::new();
-    assert!(write!(Truncating(&mut text), "{}", "a long description").is_ok());
+    assert!(write!(Truncating(&mut text), "a long description").is_ok());
     assert_eq!(text.as_str(), "a long d");
 }
 
@@ -737,10 +737,10 @@ fn lfn_entries(long: &str, short: &[u8; 11]) -> Vec<[u8; 32]> {
         .iter()
         .fold(0u8, |sum, b| ((sum & 1) << 7).wrapping_add(sum >> 1).wrapping_add(*b));
     let mut units: Vec<u16> = long.encode_utf16().collect();
-    if units.len() % 13 != 0 {
+    if !units.len().is_multiple_of(13) {
         units.push(0);
     }
-    while units.len() % 13 != 0 {
+    while !units.len().is_multiple_of(13) {
         units.push(0xFFFF);
     }
     let count = units.len() / 13;

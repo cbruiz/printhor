@@ -42,7 +42,7 @@ const MESH_LEVELING_POINTS_Y: u8 = 3;
 
 /// The margin (mm) of the probed area to the edges of the world size box around the world center
 /// (the bed), as Marlin's `PROBING_MARGIN`: the probe also stays within what the nozzle can reach
-/// (its offset, `M851`), each side on its own (see [probed_area])
+/// (its offset, `M851`), the area centered on the world center (see [probed_area])
 #[const_env::env_item("MESH_LEVELING_INSET_MM")]
 const MESH_LEVELING_INSET_MM: f32 = 10.0;
 
@@ -76,14 +76,16 @@ pub type Splits = heapless::Vec<Real, { POINTS_X + POINTS_Y }>;
 /// The candidate breakpoints of a move: its ends and the lines of the grid it crosses
 type Breakpoints = heapless::Vec<Real, { POINTS_X + POINTS_Y + 2 }>;
 
-/// The area `G29` probes (logical X, Y of the probe, not of the nozzle: `lo`, `hi`), as Marlin's
-/// bilinear `G29` (`probe.min_x()`..`max_x()`...): the bed within the margin
-/// ([MESH_LEVELING_INSET_MM], Marlin's `PROBING_MARGIN`), and where the probe can go, each side on
-/// its own. The bed is the world size box (`size`) around the world center (`center`:
-/// `DEFAULT_WORLD_CENTER_FU`, frame coordinates; `S/2` on an FDM whose bed has its corner at X0 Y0,
-/// 110 × 110 for a 220 mm bed; `0` on a CNC whose origin is the middle of the table). The nozzle
-/// stays within the travel (`travel_lo .. travel_hi`, which may extend off the bed, up to the
-/// end-stops), so the probe within it shifted by its offset (`M851`). `None` when nothing is left
+/// The area `G29` probes (logical X, Y of the probe, not of the nozzle: `lo`, `hi`): the bed within
+/// the margin ([MESH_LEVELING_INSET_MM], Marlin's `PROBING_MARGIN`) where the probe can go,
+/// centered on the world center. The bed is the world size box (`size`) around the world center
+/// (`center`: `DEFAULT_WORLD_CENTER_FU`, frame coordinates; `S/2` on an FDM whose bed has its corner
+/// at X0 Y0, 110 × 110 for a 220 mm bed; `0` on a CNC whose origin is the middle of the table). The
+/// nozzle stays within the travel (`travel_lo .. travel_hi`, which may extend off the bed, up to
+/// the end-stops), so the probe within it shifted by its offset (`M851`). Where the probe cannot
+/// reach one side, the other one gives up as much: the middle of the grid stays on the world center
+/// (the Z homing point, `DEFAULT_Z_PROBE_POINT_FU`, by default), unlike Marlin's bilinear `G29`,
+/// whose sides are clipped each on its own. `None` when the probe cannot reach the center
 pub fn probed_area(
     travel: ([Real; 2], [Real; 2]),
     center: [Real; 2],
@@ -103,11 +105,15 @@ fn area_within(
     let (mut lo, mut hi) = ([math::ZERO; 2], [math::ZERO; 2]);
     for k in 0..2 {
         let half = size[k] / math::TWO;
-        lo[k] = (center[k] - half + inset).max(travel_lo[k] + probe_offset[k]);
-        hi[k] = (center[k] + half - inset).min(travel_hi[k] + probe_offset[k]);
-        if !(hi[k] - lo[k]).is_defined_positive() {
+        // How far each side reaches: the bed margin, or the probe (the nozzle within the travel)
+        let low = (center[k] - half + inset).max(travel_lo[k] + probe_offset[k]);
+        let high = (center[k] + half - inset).min(travel_hi[k] + probe_offset[k]);
+        // The nearer one, on both sides of the center
+        let reach = (center[k] - low).min(high - center[k]);
+        if !reach.is_defined_positive() {
             return None;
         }
+        (lo[k], hi[k]) = (center[k] - reach, center[k] + reach);
     }
     Some((lo, hi))
 }
@@ -463,15 +469,15 @@ mod tests {
         m
     }
 
-    /// The area of `G29`, as Marlin's: the bed (the world size around the world center, frame
-    /// coordinates) within the margin, and within the reach of the probe, each side on its own. A
-    /// P3Steel: 220 × 220, the world center at 110, 110, the end-stops 18.2 mm left of and 21 mm in
-    /// front of X0 Y0 (`DEFAULT_WORLD_ORIGIN_WU`), the probe 33 mm right of and 4 mm in front of the
-    /// nozzle. Taken from the travel, it was X 14.8..191.8 Y -11..189 (off the bed in front); centered
-    /// on the world center, the same on both sides, X 14.8..205.2 Y 25..195 (15 mm of the front of
-    /// the bed and 5 mm of its right left out)
+    /// The area of `G29`: the bed (the world size around the world center, frame coordinates)
+    /// within the margin and the reach of the probe, centered on the world center. A P3Steel: 220 ×
+    /// 220, the world center at 110, 110, the end-stops 18.2 mm left of and 21 mm in front of X0 Y0
+    /// (`DEFAULT_WORLD_ORIGIN_WU`), the probe 33 mm right of and 4 mm in front of the nozzle: X
+    /// 14.8..205.2 Y 25..195, the middle point at 110, 110 (15 mm of the front of the bed and 5 mm of
+    /// its right left out). Each side on its own (Marlin's bilinear `G29`), it was X 14.8..210 Y
+    /// 10..195: the middle point at 112.4, 102.5, 8 mm from the Z homing point
     #[test]
-    fn the_probed_area_is_the_bed_within_reach_each_side_on_its_own() {
+    fn the_probed_area_is_the_bed_within_reach_centered_on_the_world_center() {
         let (center, size) = ([r(110.0), r(110.0)], [r(220.0), r(220.0)]);
         // Every point of the grid reachable by the nozzle (the point minus the offset, within the
         // travel), as G29 checks it (G30): the edges of the area are the edges of the reach, where
@@ -498,14 +504,22 @@ mod tests {
         let travel = ([r(-18.2), r(-21.0)], [r(201.8), r(199.0)]);
         let probe = [r(33.0), r(-4.0)];
         let (lo, hi) = area_within(travel, center, size, probe, r(10.0)).unwrap();
-        // X: the probe reaches 14.8 at the nozzle minimum, the bed margin 210 on the right; Y: the
-        // bed margin 10 in front, the probe 195 at the nozzle maximum
-        for (v, expected) in [(lo[0], 14.8), (hi[0], 210.0), (lo[1], 10.0), (hi[1], 195.0)] {
+        // X: the probe reaches 14.8 at the nozzle minimum (95.2 from the center, the right gives up
+        // as much); Y: the probe reaches 195 at the nozzle maximum (85 from the center, the front
+        // gives up as much)
+        for (v, expected) in [(lo[0], 14.8), (hi[0], 205.2), (lo[1], 25.0), (hi[1], 195.0)] {
             assert!(close(v, expected, 1e-3), "{} vs {expected}", v.to_f64());
         }
         reachable(travel, (lo, hi), probe);
-        // Other end-stop positions and probe offsets: the reach limits the area, always reachable,
-        // and never off the bed margin
+        // The middle point of the grid (3 × 3: the point 1, 1) at the world center
+        let mut m = BedMesh::new();
+        m.begin(lo, hi);
+        let middle = m.point((POINTS_X - 1) / 2, (POINTS_Y - 1) / 2);
+        if POINTS_X % 2 == 1 && POINTS_Y % 2 == 1 {
+            assert!(close(middle[0], 110.0, 1e-3) && close(middle[1], 110.0, 1e-3), "{:?}", middle.map(|v| v.to_f64()));
+        }
+        // Other end-stop positions and probe offsets: centered on the world center, always
+        // reachable, never off the bed margin, and one side as far as it can go
         for h in [-18.2, -17.3, -21.0, -5.5, -33.3, -0.1] {
             for p in [33.0, -4.0, 27.3, -41.7, 0.3] {
                 let travel = ([r(h), r(h)], [r(h + 220.0), r(h + 220.0)]);
@@ -514,9 +528,9 @@ mod tests {
                 reachable(travel, (lo, hi), probe);
                 for k in 0..2 {
                     assert!(lo[k].to_f64() >= 10.0 - 1e-3 && hi[k].to_f64() <= 210.0 + 1e-3, "{h} {p}");
-                    // Each side its own limit: the bed margin, or the reach of the probe
-                    let reach = (travel.0[k] + probe[k]).to_f64().max(10.0);
-                    assert!(close(lo[k], reach, 1e-3), "{h} {p}: {} vs {reach}", lo[k].to_f64());
+                    assert!(close(lo[k] + hi[k], 220.0, 1e-3), "{h} {p}: centered, {}..{}", lo[k].to_f64(), hi[k].to_f64());
+                    let (low, high) = ((travel.0[k] + probe[k]).to_f64().max(10.0), (travel.1[k] + probe[k]).to_f64().min(210.0));
+                    assert!(close(lo[k], low, 1e-3) || close(hi[k], high, 1e-3), "{h} {p}: {}..{}", lo[k].to_f64(), hi[k].to_f64());
                 }
             }
         }
@@ -528,9 +542,9 @@ mod tests {
         let table = ([r(-150.0), r(-150.0)], [r(150.0), r(150.0)]);
         let (lo, hi) = area_within(table, [r(0.0), r(0.0)], [r(300.0), r(300.0)], [r(0.0), r(0.0)], r(10.0)).unwrap();
         assert!(close(lo[0], -140.0, 1e-3) && close(hi[0], 140.0, 1e-3) && close(lo[1], -140.0, 1e-3));
-        // A probe far to the right of the nozzle: only the right of the bed, as far as the margin
-        let (lo, hi) = area_within(travel, center, size, [r(150.0), r(0.0)], r(10.0)).unwrap();
-        assert!(close(lo[0], 131.8, 1e-3) && close(hi[0], 210.0, 1e-3));
+        // A probe far to the right of the nozzle: it reaches X 131.8 at the least, past the center
+        // (the middle of the grid would not be there): no area
+        assert!(area_within(travel, center, size, [r(150.0), r(0.0)], r(10.0)).is_none());
         // A probe that cannot reach the bed at all: no area
         assert!(area_within(travel, center, size, [r(250.0), r(0.0)], r(10.0)).is_none());
         assert!(area_within(travel, center, size, [r(0.0), r(-230.0)], r(10.0)).is_none());

@@ -2,16 +2,17 @@ use printhor_hwa_common as hwa;
 use crate::board::mocked_peripherals::MockedIOPin;
 use crate::simulation::{self, Heater, Thermistor};
 
-/// A 12-bit ADC whose pins read the thermistors of the simulated heaters (see [crate::simulation])
+/// A 12-bit ADC whose pins read the thermistors of the simulated heaters (see [crate::simulation]),
+/// on a board that measures its reference (`reference_mv`), as the STM32G0, L4 and F4 boards do
 pub struct MockedAdc<PERI> {
     _peri: PERI,
-    default_sample: u16,
+    reference_mv: u16,
 }
 impl<PERI> MockedAdc<PERI> {
-    pub(crate) fn new(_peri: PERI, default_sample: u16) -> Self {
+    pub(crate) fn new(_peri: PERI, reference_mv: u16) -> Self {
         Self {
             _peri,
-            default_sample,
+            reference_mv,
         }
     }
 }
@@ -55,9 +56,8 @@ fn thermistor(heater: Heater) -> Option<Thermistor> {
 impl<PERI> hwa::traits::UnifiedAdc16 for MockedAdc<PERI> {
     type VRefPin = ();
     type SamplePin = MockedIOPin;
-    async fn read_vref(&mut self) -> Result<u16, ()>
-    {
-        Ok(self.default_sample)
+    async fn read_reference_mv(&mut self) -> Result<u16, ()> {
+        Ok(self.reference_mv)
     }
 
     async fn read_adc(&mut self, pin: &mut Self::SamplePin) -> u16 {

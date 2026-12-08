@@ -41,6 +41,7 @@ pub mod prebuilt;
 pub mod print_tests;
 pub mod settings;
 pub mod spec;
+pub mod thermistor;
 pub mod validate;
 pub mod verify;
 

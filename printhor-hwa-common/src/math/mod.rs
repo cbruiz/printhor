@@ -147,7 +147,7 @@ pub fn solve_cubic(a: Real, b: Real, c: Real, d: Real) -> Option<Real> {
                     break;
                 }
                 let dx = f / df;
-                x = x - dx;
+                x -= dx;
                 if !(dx.abs() > x.abs() * EPSILON * FOUR) {
                     break;
                 }
@@ -292,7 +292,7 @@ mod test {
         hwa::info!("Epsilon is {:?}", epsilon);
 
         assert_eq!(minus_one.sqrt(), None);
-        assert_eq!(one.sqrt().and_then(|v| Some(v.rdp(6))), Some(one));
+        assert_eq!(one.sqrt().map(|v| v.rdp(6)), Some(one));
         assert_eq!(zero.sqrt(), Some(zero));
 
         let x = hwa::make_real!(0.0);

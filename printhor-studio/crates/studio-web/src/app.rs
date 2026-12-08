@@ -48,6 +48,9 @@ pub struct BuiltSize {
 pub struct LoadedFile {
     pub name: String,
     pub bytes: Arc<Vec<u8>>,
+    /// [BuildSpec::fingerprint] of the configuration it was built from: known for the build of
+    /// the helper and a prebuilt firmware, not for a file loaded by hand
+    pub fingerprint: Option<String>,
 }
 
 /// The state shared by every page (cheap to copy: signals)
@@ -85,6 +88,8 @@ pub struct Studio {
     pub prebuilt: RwSignal<Option<LoadedPrebuilt>>,
     /// The size of the last real build of a configuration (see [Studio::built_size])
     pub built: RwSignal<Option<BuiltSize>>,
+    /// What the last build and the board have of each configuration (see [Studio::modified])
+    pub synced: RwSignal<BTreeMap<String, storage::Synced>>,
     pub notice: RwSignal<Option<String>>,
     /// The local build helper: connection, builds, log
     pub helper: Helper,
@@ -128,9 +133,67 @@ impl Studio {
         footprint::estimate(&footprint, &r)
     }
 
+    /// Whether the configuration changed since the last build (`Step::Review`) or since the
+    /// firmware on the board (`Step::Flash`) (tracks both): what is left to do for the changes to
+    /// reach the board
+    pub fn modified(&self, step: Step) -> bool {
+        let Some((key, fingerprint)) = self.spec.with(|s| s.as_ref().map(|s| (s.name.clone(), s.fingerprint()))) else { return false };
+        self.synced.with(|m| {
+            m.get(&key).is_some_and(|r| match step {
+                Step::Review => r.built != fingerprint,
+                Step::Flash => r.flashed != fingerprint,
+                _ => false,
+            })
+        })
+    }
+
+    /// Changes what is known of the configuration being edited (a record is made if it has none:
+    /// nothing known)
+    fn update_synced(&self, f: impl FnOnce(&mut storage::Synced)) {
+        let Some(key) = self.spec.with_untracked(|s| s.as_ref().map(|s| s.name.clone())) else { return };
+        self.synced.update(|m| f(m.entry(key).or_default()));
+    }
+
+    /// The configuration with this fingerprint was built (by the helper, or a prebuilt firmware)
+    pub fn mark_built(&self, fingerprint: String) {
+        self.update_synced(|r| r.built = fingerprint);
+    }
+
+    /// The configuration being edited was built by hand (its "Mark done")
+    pub fn mark_built_by_hand(&self) {
+        if let Some(fingerprint) = self.spec.with_untracked(|s| s.as_ref().map(|s| s.fingerprint())) {
+            self.mark_built(fingerprint);
+        }
+    }
+
+    /// The board runs the configuration being edited, flashed by hand (its "Mark done"): built too
+    pub fn mark_flashed_by_hand(&self) {
+        if let Some(fingerprint) = self.spec.with_untracked(|s| s.as_ref().map(|s| s.fingerprint())) {
+            self.update_synced(|r| {
+                r.built = fingerprint.clone();
+                r.flashed = fingerprint;
+            });
+        }
+    }
+
+    /// The app flashed the firmware loaded: the board runs the configuration it was built from,
+    /// when known
+    pub fn record_flash(&self) {
+        if let Some(fingerprint) = self.firmware.with_untracked(|f| f.as_ref().and_then(|f| f.fingerprint.clone())) {
+            self.update_synced(|r| r.flashed = fingerprint);
+        }
+    }
+
+    /// The configuration being edited is new (another board, imported from another firmware):
+    /// neither built nor on the board
+    pub fn forget_synced(&self) {
+        self.update_synced(|r| *r = storage::Synced::default());
+    }
+
     /// Records the size of a real build (its firmware, `None` if not valid) of the configuration
     /// with this fingerprint
     pub fn record_build(&self, fingerprint: String, name: &str, firmware: Option<&studio_core::image::Firmware>) {
+        self.mark_built(fingerprint.clone());
         let Some(memory) = self.with_resolved(|r| r.board.memory) else { return };
         self.built.set(firmware.map(|fw| {
             let report = fw.size_report(&memory);
@@ -242,6 +305,9 @@ impl Studio {
     pub fn adapt_spec(&self, catalog: &Catalog) {
         let Some(mut spec) = self.spec.get_untracked() else { return };
         let old = spec.profile.clone();
+        // Features printhor no longer has: left out silently (the same firmware, the same
+        // fingerprint)
+        let retired = spec.drop_retired_features();
         if spec.adapt_to(catalog) {
             if spec.profile == old {
                 // Only the bus of the SD card (a configuration saved before the board had its own)
@@ -253,6 +319,8 @@ impl Studio {
                     new = spec.profile
                 ));
             }
+            self.spec.set(Some(spec));
+        } else if retired {
             self.spec.set(Some(spec));
         }
     }
@@ -316,6 +384,7 @@ pub fn App() -> impl IntoView {
         firmware: RwSignal::new(None),
         prebuilt: RwSignal::new(None),
         built: RwSignal::new(None),
+        synced: RwSignal::new(storage::load_synced()),
         notice: RwSignal::new(None),
         helper: Helper::new(),
         console: Console::new(),
@@ -374,6 +443,24 @@ pub fn App() -> impl IntoView {
 
     // The configuration being edited survives reloads
     Effect::new(move |_| studio.spec.with(|spec| storage::store_current(spec.as_ref())));
+    // What the last build and the board have of it (see `Studio::modified`). A configuration seen
+    // for the first time (one from before this was kept, one loaded) is taken as built and
+    // flashed: only its changes from now on are marked. Renamed (saved under a name), it keeps
+    // what it had
+    Effect::new(move |previous: Option<Option<(String, String)>>| {
+        let now = studio.spec.with(|s| s.as_ref().map(|s| (s.name.clone(), s.fingerprint())));
+        if let Some((key, fingerprint)) = &now
+            && !studio.synced.with_untracked(|m| m.contains_key(key))
+        {
+            studio.synced.update(|m| {
+                let renamed = previous.flatten().filter(|(old, f)| old != key && f == fingerprint).and_then(|(old, _)| m.get(&old).cloned());
+                let record = renamed.unwrap_or_else(|| storage::Synced { built: fingerprint.clone(), flashed: fingerprint.clone() });
+                m.insert(key.clone(), record);
+            });
+        }
+        now
+    });
+    Effect::new(move |_| studio.synced.with(storage::store_synced));
     Effect::new(move |_| glue::set_local_number(&storage::key(SCHEMATIC_H_KEY), studio.schematic_h.get().unwrap_or(f64::NAN)));
 
     // Toggling or editing something never moves it on screen (content added above it is compensated)
@@ -610,16 +697,25 @@ fn Header(#[prop(default = true)] schematic: bool) -> impl IntoView {
     let step_link = move |step: Step| {
             let enabled = move || studio.step_enabled(step);
             let done = move || enabled() && step.index() < current.get().index() && studio.step_enabled(current.get());
+            // The configuration changed since the last build, or since the firmware on the board
+            let modified = move || matches!(step, Step::Review | Step::Flash) && enabled() && studio.modified(step);
+            let title = move || match (modified(), step) {
+                (true, Step::Review) => t!("{step}: the configuration changed since the last build", step = step.label()),
+                (true, _) => t!("{step}: the board does not run this configuration yet", step = step.label()),
+                (false, _) => step.label(),
+            };
             view! {
                 <a
                     class="step"
+                    id=format!("step-{}", step.id())
                     href=Route::step(step).href()
                     class:current=move || current.get() == step
                     class:done=done
+                    class:modified=modified
                     class:disabled=move || !enabled()
                     aria-disabled=move || (!enabled()).to_string()
                     aria-current=move || if current.get() == step { "step" } else { "false" }
-                    title=step.label()
+                    title=title
                     on:click=move |ev| {
                         ev.prevent_default();
                         if enabled() {
@@ -628,7 +724,10 @@ fn Header(#[prop(default = true)] schematic: bool) -> impl IntoView {
                     }
                 >
                     <span class="step-number">{step.index() + 1}</span>
-                    <span class="step-label">{step.label()}</span>
+                    <span class="step-text">
+                        <span class="step-label">{step.label()}</span>
+                        {move || modified().then(|| view! { <span class="step-sub">{t!("modified")}</span> })}
+                    </span>
                 </a>
             }
     };

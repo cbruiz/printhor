@@ -455,6 +455,9 @@ pub fn run_picotool(studio: Studio, board: String, firmware: Option<Arc<Vec<u8>>
         };
         if run.ok {
             studio.notify(run.message.clone());
+            if operation == "load" {
+                studio.record_flash();
+            }
         }
         helper.picotool_run.set(Some(run));
         helper.picotool_busy.set(None);
@@ -498,6 +501,7 @@ pub fn run_probe_rs(studio: Studio, board: String, firmware: Arc<Vec<u8>>) {
         };
         if run.ok {
             studio.notify(run.message.clone());
+            studio.record_flash();
         }
         helper.probe_run.set(Some(run));
         helper.probe_busy.set(false);
@@ -711,7 +715,7 @@ async fn fetch_elf(studio: Studio) {
             // Its real size prevails over the estimate while the configuration is the one built
             let firmware = studio_core::image::Firmware::from_elf(&bytes).ok();
             studio.record_build(status.fingerprint.clone(), &name, firmware.as_ref());
-            studio.firmware.set(Some(LoadedFile { name, bytes: Arc::new(bytes) }));
+            studio.firmware.set(Some(LoadedFile { name, bytes: Arc::new(bytes), fingerprint: Some(status.fingerprint.clone()) }));
             studio.notify(t!("Firmware built: it is ready on the Flash step"));
         }
         Err(error) => helper.log.update(|l| l.push(t!("Could not fetch the firmware: {error}", error = error))),

@@ -234,6 +234,7 @@ fn assemble_params(
                 max: o.max,
                 config_default: if matches!(kind, ParamKind::Scalar { .. }) { config_env.get(&name).cloned() } else { None },
                 footprint: o.footprint.unwrap_or(false),
+                inherits: o.inherits,
                 kind,
                 definitions: defs.into_iter().map(|f| f.definition).collect(),
                 name,
@@ -442,6 +443,10 @@ fn validate_overrides(catalog: &Catalog, overrides: &BTreeMap<String, ParamOverr
         }
         for (place, value) in values {
             let Ok(number) = value.parse::<f64>() else { continue };
+            // Not set: the value of the parameter it inherits
+            if param.inherits.is_some() && number < 0.0 {
+                continue;
+            }
             let below = param.min.is_some_and(|m| number < m);
             let above = param.max.is_some_and(|m| number > m);
             if below || above {

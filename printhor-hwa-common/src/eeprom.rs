@@ -62,7 +62,11 @@ where
     D: DelayNs,
 {
     const VALID_PAGE: () = assert!(
-        PAGE > 0 && PAGE <= 64 && SIZE % PAGE == 0 && SIZE <= 65536 && (!Self::ONE_BYTE_ADDRESS || 256 % PAGE == 0)
+        PAGE > 0
+            && PAGE <= 64
+            && SIZE.is_multiple_of(PAGE)
+            && SIZE <= 65536
+            && (!Self::ONE_BYTE_ADDRESS || 256 % PAGE == 0)
     );
 
     /// The 24C01 to 24C16 (up to 2 KB) take a one-byte memory address

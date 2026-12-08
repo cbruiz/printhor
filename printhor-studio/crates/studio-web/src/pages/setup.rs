@@ -11,17 +11,17 @@ use studio_core::spec::Shell;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Os {
     Linux,
-    MacOs,
+    Mac,
     Windows,
 }
 
 impl Os {
-    const ALL: [Os; 3] = [Os::Linux, Os::MacOs, Os::Windows];
+    const ALL: [Os; 3] = [Os::Linux, Os::Mac, Os::Windows];
 
     fn label(self) -> &'static str {
         match self {
             Os::Linux => "Linux",
-            Os::MacOs => "macOS",
+            Os::Mac => "macOS",
             Os::Windows => "Windows",
         }
     }
@@ -30,7 +30,7 @@ impl Os {
     fn detect() -> Os {
         match glue::host_os().as_str() {
             "windows" => Os::Windows,
-            "macos" => Os::MacOs,
+            "macos" => Os::Mac,
             _ => Os::Linux,
         }
     }
@@ -82,7 +82,7 @@ fn steps(os: Os, c: &Context) -> Vec<SetupStep> {
                 .into(),
             file_name: None,
         },
-        Os::MacOs => SetupStep {
+        Os::Mac => SetupStep {
             title: t!("Apple's Command Line Developer Tools: compiler, linker and git"),
             text: t!("Rust links with the system linker, which comes with Apple's Command Line Developer Tools (clang, ld and git; \
                  Xcode is not needed). The first command opens a dialog: accept it and wait for the download. If it says the \
@@ -105,7 +105,7 @@ fn steps(os: Os, c: &Context) -> Vec<SetupStep> {
 
     // 2. rustup, cargo and rustc
     steps.push(match os {
-        Os::Linux | Os::MacOs => SetupStep {
+        Os::Linux | Os::Mac => SetupStep {
             title: t!("Rust: rustup, cargo and rustc"),
             text: t!("rustup installs and updates the Rust toolchains, in your home folder (~/.rustup and ~/.cargo, without \
                  administrator rights). The second line loads it in this terminal (new terminals get it from the shell \
@@ -229,7 +229,7 @@ fn steps(os: Os, c: &Context) -> Vec<SetupStep> {
                 .into(),
             file_name: None,
         },
-        Os::MacOs => SetupStep {
+        Os::Mac => SetupStep {
             title: t!("Optional: probe-rs (debug probe)"),
             text: t!("Only to flash with a debug probe (ST-Link, J-Link, CMSIS-DAP) instead of the SD card or the USB drive."),
             code: "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/probe-rs/probe-rs/releases/latest/download/probe-rs-tools-installer.sh | sh".into(),

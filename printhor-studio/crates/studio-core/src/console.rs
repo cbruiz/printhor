@@ -19,6 +19,9 @@ pub enum Reply {
     Echo(String),
     /// The command failed (`error; …`, `Error:…`, `!!`)
     Error(String),
+    /// The command ran but refused a value (`echo:?…`, as Marlin: `?L value out of range (0-20).`),
+    /// without the prefix. Its `ok` follows: only this line tells
+    Rejected(String),
     /// Send line N again (checksummed protocol)
     Resend(u32),
     /// Still working on it (`echo:busy: processing`)
@@ -49,9 +52,25 @@ pub fn classify(line: &str) -> Reply {
         if rest.trim_start().starts_with("busy:") {
             return Reply::Busy;
         }
+        if let Some(refused) = rest.trim_start().strip_prefix('?') {
+            return Reply::Rejected(refused.trim().to_string());
+        }
         return Reply::Echo(rest.to_string());
     }
     Reply::Other(line.to_string())
+}
+
+/// What the reply of a command says went wrong, if anything: it failed (`error`) or refused a value
+/// (`echo:?`, its `ok` notwithstanding). Every such line, joined (a refusal and then its error)
+pub fn failure<S: AsRef<str>>(lines: &[S]) -> Option<String> {
+    let found: Vec<String> = lines
+        .iter()
+        .filter_map(|l| match classify(l.as_ref()) {
+            Reply::Error(e) | Reply::Rejected(e) => Some(e),
+            _ => None,
+        })
+        .collect();
+    (!found.is_empty()).then(|| found.join("; "))
 }
 
 /// The firmware on the other end, from its `M115` line
@@ -250,22 +269,28 @@ pub fn parse_report<S: AsRef<str>>(lines: &[S]) -> Report {
         };
         for part in text.split(';') {
             if let Some((code, mut words)) = parse_command(part.trim()) {
-                report.entry(report_key(&code, &mut words)).or_default().extend(words);
+                report.entry(report_key(part, &code, &mut words)).or_default().extend(words);
             }
         }
     }
     report
 }
 
-/// Where a command goes in a [Report]: its code, but `M301 E<n>` (the PID of the hot-end of
-/// another extruder, `NUM_EXTRUDERS` > 1) apart from the first one's (`M301` or `M301 E0`), its
-/// `E` word taken out
-pub fn report_key(code: &str, words: &mut BTreeMap<char, f64>) -> String {
+/// Where a command (`command`, its `code` and `words`) goes in a [Report]: its code, but
+/// - `M301 E<n>` (the PID of the hot-end of another extruder, `NUM_EXTRUDERS` > 1) apart from the
+///   first one's (`M301` or `M301 E0`), its `E` word taken out;
+/// - `M593 X` and `M593 Y` (the input shaper of each axis, a line each: the axis a bare word) apart
+pub fn report_key(command: &str, code: &str, words: &mut BTreeMap<char, f64>) -> String {
     if code == "M301"
         && let Some(e) = words.remove(&'E')
         && e != 0.0
     {
         return format!("M301 E{}", e);
+    }
+    if code == "M593"
+        && let Some(axis) = command.split_whitespace().skip(1).find(|w| w.eq_ignore_ascii_case("x") || w.eq_ignore_ascii_case("y"))
+    {
+        return format!("M593 {}", axis.to_ascii_uppercase());
     }
     code.to_string()
 }
@@ -303,7 +328,7 @@ pub fn verify(script: &str, report: &Report) -> Vec<Check> {
         if matches!(code.as_str(), "M500" | "M501" | "M502" | "M503") {
             continue;
         }
-        let key = report_key(&code, &mut words);
+        let key = report_key(&command, &code, &mut words);
         let reported_words = report.get(&key).filter(|_| REPORTED.contains(&code.as_str()));
         for (word, expected) in words {
             let reported = reported_words.and_then(|w| w.get(&word)).copied();
@@ -359,6 +384,14 @@ ok";
         assert_eq!(classify("Error:checksum mismatch, Last Line: 1"), Reply::Error("checksum mismatch, Last Line: 1".into()));
         assert_eq!(classify("Resend: 2"), Reply::Resend(2));
         assert_eq!(classify("echo:busy: processing"), Reply::Busy);
+        assert_eq!(classify("echo:?L value out of range (0-20)."), Reply::Rejected("L value out of range (0-20).".into()));
+        assert_eq!(failure(&["echo:?L value out of range (0-20).", "ok"]), Some("L value out of range (0-20).".into()));
+        assert_eq!(failure(&["error; M42 (NotImplemented)"]), Some("M42 (NotImplemented)".into()));
+        assert_eq!(
+            failure(&["echo:?Position out of reach", "error; { gcode: G30 } (ERR)"]),
+            Some("Position out of reach; { gcode: G30 } (ERR)".into())
+        );
+        assert_eq!(failure(&["echo:Settings Stored (184 bytes; crc 16944)", "ok"]), None);
         assert_eq!(classify("M119 X 0 Y 0 Z 0"), Reply::Other("M119 X 0 Y 0 Z 0".into()));
         // A reply that only starts like "ok"
         assert_eq!(classify("okay"), Reply::Other("okay".into()));

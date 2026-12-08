@@ -321,6 +321,34 @@ async fn init_controllers_and_spawn_tasks(
             let mut extruder: usize = 0;
             let heaters = _context.extra_hot_end_pins.map(|(adc_pin, pwm_channel)| {
                 extruder += 1;
+                // The thermistor (beta, nominal resistance, pull-up) and the PID of T1 to T3; those
+                // of the first hot-end past them
+                let (beta, r25, pull_up, pid) = match extruder {
+                    1 => (
+                        <C as HwiContract>::HOT_END_1_THERM_BETA,
+                        <C as HwiContract>::HOT_END_1_THERM_NOMINAL_RESISTANCE,
+                        <C as HwiContract>::HOT_END_1_THERM_PULL_UP_RESISTANCE,
+                        (<C as HwiContract>::HOT_END_1_PID_KP, <C as HwiContract>::HOT_END_1_PID_KI, <C as HwiContract>::HOT_END_1_PID_KD),
+                    ),
+                    2 => (
+                        <C as HwiContract>::HOT_END_2_THERM_BETA,
+                        <C as HwiContract>::HOT_END_2_THERM_NOMINAL_RESISTANCE,
+                        <C as HwiContract>::HOT_END_2_THERM_PULL_UP_RESISTANCE,
+                        (<C as HwiContract>::HOT_END_2_PID_KP, <C as HwiContract>::HOT_END_2_PID_KI, <C as HwiContract>::HOT_END_2_PID_KD),
+                    ),
+                    3 => (
+                        <C as HwiContract>::HOT_END_3_THERM_BETA,
+                        <C as HwiContract>::HOT_END_3_THERM_NOMINAL_RESISTANCE,
+                        <C as HwiContract>::HOT_END_3_THERM_PULL_UP_RESISTANCE,
+                        (<C as HwiContract>::HOT_END_3_PID_KP, <C as HwiContract>::HOT_END_3_PID_KI, <C as HwiContract>::HOT_END_3_PID_KD),
+                    ),
+                    _ => (
+                        <C as HwiContract>::HOT_END_THERM_BETA,
+                        <C as HwiContract>::HOT_END_THERM_NOMINAL_RESISTANCE,
+                        <C as HwiContract>::HOT_END_THERM_PULL_UP_RESISTANCE,
+                        (<C as HwiContract>::HOT_END_PID_KP, <C as HwiContract>::HOT_END_PID_KI, <C as HwiContract>::HOT_END_PID_KD),
+                    ),
+                };
                 hwa::AsyncMutex::<hwa::types::ControllerMutexType, hwa::types::ExtraHotEndHeater>::new(
                     hwa::controllers::HeaterController::new(
                         hwa::types::ExtraHotEndAdcController::new(
@@ -329,9 +357,9 @@ async fn init_controllers_and_spawn_tasks(
                             <C as HwiContract>::HOT_END_ADC_V_REF_DEFAULT_SAMPLE,
                         ),
                         hwa::types::ExtraHotEndPwmController::new(_context.extra_hot_end_pwm.clone(), pwm_channel.take()),
-                        <C as HwiContract>::HOT_END_THERM_BETA,
-                        <C as HwiContract>::HOT_END_THERM_NOMINAL_RESISTANCE,
-                        <C as HwiContract>::HOT_END_THERM_PULL_UP_RESISTANCE,
+                        beta,
+                        r25,
+                        pull_up,
                         _defer_channel.clone(),
                         hwa::DeferAction::ExtraHotEndTemperature(extruder as u8),
                         hwa::EventFlags::hot_end_temp_ok(extruder),
@@ -343,11 +371,7 @@ async fn init_controllers_and_spawn_tasks(
                             watch_increase: <C as HwiContract>::HOT_END_WATCH_TEMP_INCREASE,
                             watch_period_s: <C as HwiContract>::HOT_END_WATCH_TEMP_PERIOD_S,
                             temp_window: <C as HwiContract>::HOT_END_TEMP_WINDOW,
-                            pid: (
-                                <C as HwiContract>::HOT_END_PID_KP,
-                                <C as HwiContract>::HOT_END_PID_KI,
-                                <C as HwiContract>::HOT_END_PID_KD,
-                            ),
+                            pid,
                         },
                     ),
                 )

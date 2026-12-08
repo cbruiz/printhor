@@ -25,7 +25,7 @@ use hwa::event_bus::{
 /// * `channel` - A static reference to the Pub/Sub event bus channel.
 /// * `publisher` - A publisher that can send events immediately to the bus.
 /// * `status` - Flags representing the current status of the system,
-///              managed and updated by the event bus.
+///   managed and updated by the event bus.
 ///
 /// # Examples
 ///

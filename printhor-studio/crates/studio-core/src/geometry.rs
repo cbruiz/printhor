@@ -133,10 +133,11 @@ impl GeometryLayout {
         let mut out = Vec::new();
         for i in (0..3).filter(|i| axes[*i]) {
             let axis = XYZ[i].to_uppercase();
-            if !(self.world_size[i] > 0.0) {
+            // Not a number fails too
+            if self.world_size[i].is_nan() || self.world_size[i] <= 0.0 {
                 out.push(crate::t!("The world size of {axis} must be greater than 0", axis = axis.clone()));
             }
-            if !(self.margin_max[i] >= 0.0) {
+            if self.margin_max[i].is_nan() || self.margin_max[i] < 0.0 {
                 out.push(crate::t!("The margin after the area of {axis} cannot be negative", axis = axis.clone()));
             }
             if !self.homing_point[i].is_finite() || !self.world_center[i].is_finite() || !self.home_offset[i].is_finite() {
@@ -374,6 +375,14 @@ mod tests {
         spec.set_feature(&catalog, "with-probe", false);
         let r = spec.resolve(&catalog).unwrap();
         assert!(!r.params().iter().any(|p| p.name == Z_PROBE_POINT));
+        // A board without a point of its own (printhor's default has no value): the center of the
+        // travel, as the firmware takes it
+        let mut mks = BuildSpec::new("mks_robin_nano_v3_1", "mks_robin_nano_fdm");
+        mks.set_feature(&catalog, "with-probe", true);
+        let r = mks.resolve(&catalog).unwrap();
+        assert!(r.params().iter().any(|p| p.name == Z_PROBE_POINT));
+        let center = r.geometry_layout().travel_center();
+        assert_eq!(r.z_probe_point(), [center[0], center[1]]);
     }
 
     #[test]

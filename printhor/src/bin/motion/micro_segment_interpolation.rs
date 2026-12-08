@@ -79,6 +79,7 @@ impl MicroSegmentInterpolator {
     /// An offset beyond +½ is a half-step crossing the previous segment left behind (an ideal end
     /// on a half step, decided the other way by its rounding): its step is emitted at the first
     /// tick. One beyond -½ is a step taken ahead: the next one waits for its crossing.
+    #[cfg_attr(feature = "motion-in-ram", inline(never))]
     pub fn new_with_start_offset(
         v_dir_abs: TVector<Real>,
         distance: Real,
@@ -162,6 +163,7 @@ impl MicroSegmentInterpolator {
         self.advance(estimated_position, width, Some((v_start, v_end)), tick_us)
     }
 
+    #[cfg_attr(feature = "motion-in-ram", inline(never))]
     fn advance(
         &mut self,
         estimated_position: Real,

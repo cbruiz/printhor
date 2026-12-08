@@ -93,7 +93,8 @@ in the EEPROM (`M500`) are restored at boot instead: `M502` and `M500` apply the
 
 The step ticker and sampling frequencies were chosen by measuring the board: see
 [SKR_perf.md](SKR_perf.md). On this 64 MHz Cortex-M0+ the CPU is the limit: `motion-metrics` is
-off by default (add it to the features to diagnose with `M800`).
+off by default (add it to the features to diagnose with `M800`), and the hot paths of the motion run
+from RAM (`motion-in-ram`, on by default: see [Code in RAM](SKR_perf.md#code-in-ram-motion-in-ram)).
 
 ### TMC2209 drivers (`with-trinamic`)
 

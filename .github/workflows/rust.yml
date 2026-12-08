@@ -33,16 +33,30 @@ jobs:
       # The SKR Mini E3 V3 is the tightest board: the firmware turns its flash prefetch on only when the
       # whole code (up to __etext) sits in the first flash bank (dual-bank errata ES0548 2.2.10, see
       # board_stm32g0/mod.rs). Built with every feature of an FDM machine. The code in the second bank
-      # fails (every instruction fetch stalls without the prefetch); only constants there, a warning
+      # fails (every instruction fetch stalls without the prefetch); only constants there, a warning.
+      # The hot paths of the motion run from RAM (`motion-in-ram`, the board's ram_code.x selects them
+      # by name): they must be there
       - name: SKR Mini E3 V3 flash layout
         run: |
           rustup target add thumbv6m-none-eabi
-          cargo build --profile release-opt --no-default-features --target thumbv6m-none-eabi --bin printhor --features skr_mini_e3_v3,with-serial-usb,with-serial-port-2,float-point-f32-impl,with-motion,with-motion-stepper,with-x-axis,with-y-axis,with-z-axis,with-e-axis,with-hot-end,with-motion-chaining,with-ps-on,with-probe,with-homing,with-endstops,with-hot-bed,with-fan-layer,marlin-compat,with-print-job,with-sd-card,with-motion-cartessian-kinematics,adc-is-async,with-arcs,with-joint-space-corners,with-beziers,with-pressure-advance,with-input-shaping,with-trinamic,with-eeprom,with-spi,sd-card-uses-spi
+          cargo build --profile release-opt --no-default-features --target thumbv6m-none-eabi --bin printhor --features skr_mini_e3_v3,motion-in-ram,with-serial-usb,with-serial-port-2,float-point-f32-impl,with-motion,with-motion-stepper,with-x-axis,with-y-axis,with-z-axis,with-e-axis,with-hot-end,with-motion-chaining,with-ps-on,with-probe,with-homing,with-endstops,with-hot-bed,with-fan-layer,marlin-compat,with-print-job,with-sd-card,with-motion-cartessian-kinematics,with-arcs,with-joint-space-corners,with-beziers,with-pressure-advance,with-input-shaping,with-trinamic,with-eeprom,with-spi,sd-card-uses-spi,with-mesh-leveling
           nm=$(find "$(rustc --print sysroot)/lib/rustlib" -name llvm-nm -type f | head -1)
           symbol() { echo $((16#$("$nm" target/thumbv6m-none-eabi/release-opt/printhor | awk -v s="$1" '$3 == s { print $1 }'))); }
+          # A function of each group of ram_code.x and the step interrupt (by a piece of the mangled
+          # name, the call veneers left aside): its address in RAM
+          for f in __aeabi_fadd __aeabi_fmul __aeabi_fdiv __aeabi_memcpy do_tick \
+              36perform_motion_chaining_after_append 14compute_scurve 24MicroSegmentInterpolator7advance \
+              4Real4sqrt 12StepActuator; do
+            addr=$("$nm" target/thumbv6m-none-eabi/release-opt/printhor | awk -v s="$f" '$2 ~ /^[tT]$/ && index($3, s) && !index($3, "Thunk") { print $1; exit }')
+            if [ -z "$addr" ] || [ $((16#$addr)) -lt $((0x20000000)) ]; then
+              echo "::error::$f is not in RAM (${addr:-not found}): see hwi-boards/printhor-hwi_skr_mini_e3/skr_mini_e3_v3/ram_code.x"
+              exit 1
+            fi
+          done
           bank2=$((0x08040000))
           etext=$(symbol __etext)
-          # The image ends with the initial values of .data, loaded after .rodata
+          # The image ends with the initial values of .data and the RAM code (`.ram_code`, read as data by
+          # the start-up copy), loaded after .rodata
           end=$(( $(symbol __sidata) + $(symbol __edata) - $(symbol __sdata) ))
           echo "Code: $((bank2 - etext)) bytes before flash bank 2. Image: $((bank2 - end)) bytes before it"
           if [ $etext -gt $bank2 ]; then
@@ -50,7 +64,7 @@ jobs:
             exit 1
           fi
           if [ $end -gt $bank2 ]; then
-            echo "::notice::The image reaches flash bank 2 by $((end - bank2)) bytes (constants only, the prefetch stays on)"
+            echo "::notice::The image reaches flash bank 2 by $((end - bank2)) bytes (constants and the copy of the RAM code only, the prefetch stays on)"
           fi
       - name: Generate doc
         env:

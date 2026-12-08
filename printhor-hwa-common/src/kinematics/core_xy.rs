@@ -47,15 +47,15 @@ impl WorldToSpaceTransformer for CoreXYTransformer {
     fn project_to_space(&self, _world_pos: &TVector<Real>) -> Result<TVector<Real>, ()> {
         cfg_if::cfg_if! {
             if #[cfg(all(feature = "with-x-axis", feature = "with-y-axis"))] {
-                let mut space_pos = _world_pos.clone();
+                let mut space_pos = *_world_pos;
                 let _x = _world_pos.get_coord(CoordSel::X);
                 let _y = _world_pos.get_coord(CoordSel::Y);
-                if let Some(x) = _x {
-                    if let Some(y) = _y {
-                        space_pos.set_coord(CoordSel::X, Some(x + y));
-                        space_pos.set_coord(CoordSel::Y, Some(x - y));
-                        return Ok(space_pos)
-                    }
+                if let Some(x) = _x
+                    && let Some(y) = _y
+                {
+                    space_pos.set_coord(CoordSel::X, Some(x + y));
+                    space_pos.set_coord(CoordSel::Y, Some(x - y));
+                    return Ok(space_pos)
                 }
             }
             else {
@@ -68,15 +68,15 @@ impl WorldToSpaceTransformer for CoreXYTransformer {
     fn project_to_world(&self, _space_coordinate: &TVector<Real>) -> Result<TVector<Real>, ()> {
         cfg_if::cfg_if! {
             if #[cfg(all(feature = "with-x-axis", feature = "with-y-axis"))] {
-                let mut world_pos = _space_coordinate.clone();
+                let mut world_pos = *_space_coordinate;
                 let _x = _space_coordinate.get_coord(CoordSel::X);
                 let _y = _space_coordinate.get_coord(CoordSel::Y);
-                if let Some(x) = _x {
-                    if let Some(y) = _y {
-                        world_pos.set_coord(CoordSel::X, Some((x + y) / hwa::math::TWO));
-                        world_pos.set_coord(CoordSel::Y, Some((x - y) / hwa::math::TWO));
-                        return Ok(world_pos)
-                    }
+                if let Some(x) = _x
+                    && let Some(y) = _y
+                {
+                    world_pos.set_coord(CoordSel::X, Some((x + y) / hwa::math::TWO));
+                    world_pos.set_coord(CoordSel::Y, Some((x - y) / hwa::math::TWO));
+                    return Ok(world_pos)
                 }
             }
             else {

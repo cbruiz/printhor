@@ -54,6 +54,7 @@ impl Issue {
 pub const REQUIREMENTS: &[(&str, &[&str])] = &[
     ("with-input-shaping", &["with-x-axis", "with-y-axis"]),
     ("with-pressure-advance", &["with-e-axis"]),
+    ("with-volumetric-extrusion", &["with-e-axis"]),
     ("with-motion-core", &["with-motion"]),
 ];
 
@@ -77,7 +78,8 @@ pub fn has_errors(issues: &[Issue]) -> bool {
 }
 
 fn check_features(r: &ResolvedSpec, issues: &mut Vec<Issue>) {
-    for feature in &r.spec.extra_features {
+    // A retired feature is not an error: it is left out (see `RETIRED_FEATURES`)
+    for feature in r.spec.extra_features.iter().filter(|f| !crate::spec::RETIRED_FEATURES.contains(&f.as_str())) {
         if r.catalog.feature(feature).is_none() && !r.catalog.crates[FIRMWARE_CRATE].features.contains_key(feature) {
             issues.push(Issue::new(Severity::Error, "unknown-feature", crate::t!("unknown feature `{feature}`", feature = feature)).feature(feature));
         }

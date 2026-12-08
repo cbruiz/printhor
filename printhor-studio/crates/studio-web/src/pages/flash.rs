@@ -17,7 +17,7 @@ use crate::app::{LoadedFile, use_studio};
 use crate::console::{ConsolePanel, reboot_to_bootsel};
 use crate::glue;
 use crate::helper::{run_picotool, run_probe_rs};
-use crate::pages::{IndexEntry, Issues, PageHead, RouteLink, SectionIndex};
+use crate::pages::{IndexEntry, Issues, PageHead, RouteLink, SectionIndex, SyncStatus};
 use crate::route::{Route, Step};
 
 #[component]
@@ -27,7 +27,7 @@ pub fn FlashPage() -> impl IntoView {
         let Some(input) = ev.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) else { return };
         spawn_local(async move {
             match glue::read_file(&input).await {
-                Ok(Some((name, bytes))) => studio.firmware.set(Some(LoadedFile { name, bytes: Arc::new(bytes) })),
+                Ok(Some((name, bytes))) => studio.firmware.set(Some(LoadedFile { name, bytes: Arc::new(bytes), fingerprint: None })),
                 Ok(None) => {}
                 Err(error) => studio.notify(t!("Could not read the file: {error}", error = error)),
             }
@@ -105,11 +105,11 @@ pub fn FlashPage() -> impl IntoView {
         })
     };
     let entries = Signal::derive(move || {
-        let mut entries = vec![IndexEntry { id: "load".into(), label: t!("Firmware"), badge: None }];
+        let mut entries = vec![IndexEntry::new("load", t!("Firmware"), None)];
         if studio.firmware.with(|f| f.is_some()) {
-            entries.push(IndexEntry { id: "method-0".into(), label: t!("Flash it"), badge: None });
+            entries.push(IndexEntry::new("method-0", t!("Flash it"), None));
         }
-        entries.push(IndexEntry { id: "console".into(), label: t!("Board console"), badge: None });
+        entries.push(IndexEntry::new("console", t!("Board console"), None));
         entries
     });
     view! {
@@ -120,6 +120,7 @@ pub fn FlashPage() -> impl IntoView {
         <section class="panel" id="section-load" data-spy>
             <header class="panel-head"><h2>{t!("Firmware")}</h2></header>
             <div class="panel-body">
+            <SyncStatus step=Step::Flash />
             {move || match studio.firmware.get() {
                 Some(f) => view! {
                     <p class="small firmware-loaded">{t!("Firmware:")} " " <code>{f.name}</code></p>
@@ -198,6 +199,11 @@ fn MethodCard(index: usize, method: FlashMethod, firmware: Firmware) -> impl Int
                                     Ok(Some(done)) => {
                                         let notes = write_notes(&method, &file_name, done.replaced, &done.others);
                                         studio.notify(t!("Wrote {file} to {folder}", file = file_name, folder = done.folder));
+                                        // A UF2 image on the BOOTSEL drive: the board writes it and starts it
+                                        // at once (an SD card waits for the next start: "Mark done")
+                                        if uf2 {
+                                            studio.record_flash();
+                                        }
                                         written.set(Some((t!("Wrote {file} to {folder}.", file = file_name, folder = done.folder), notes)));
                                     }
                                     Ok(None) => {}
@@ -404,7 +410,7 @@ fn MethodCard(index: usize, method: FlashMethod, firmware: Firmware) -> impl Int
                                 <button
                                     class="btn btn-primary"
                                     id="probe-rs-download"
-                                    disabled=move || busy()
+                                    disabled=busy
                                     on:click=move |_| {
                                         if let Some(file) = studio.firmware.get_untracked() {
                                             run_probe_rs(studio, board.clone(), file.bytes.clone());

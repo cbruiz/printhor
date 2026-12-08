@@ -6,7 +6,9 @@
 //! The capacity of the MCU comes from the costs it measured on itself (the step interrupt, the
 //! planning, the motion profile and the interpolation of each move), not from how the moves of the
 //! test went: these come through the USB serial line, one line after the `ok` of the last, which may
-//! starve the queue on its own.
+//! starve the queue on its own. The times of `M800` are wall-clock: the step interrupt that preempts
+//! the planner and the stepper task is already in them. Those of `M801` are CPU time (the executor
+//! blocked, the machine parked): the interrupt load is taken away from the CPU they share.
 
 use crate::geometry::GeometryLayout;
 use crate::settings::gcode_number as n;
@@ -373,9 +375,10 @@ pub fn analyze(timing: &Timing, axes: &[Axis], core_xy: bool, metrics: Option<&M
     let wall_us = figure("segments.wall").map(|ms| ms * 1000.0).filter(|w| *w > 0.0);
     let segments = figure("segments.n").filter(|s| *s > 0.0);
     let profile = figure("profile.avg");
-    let interp_share = match (figure("interp.avg"), segments, wall_us) {
-        (Some(i), Some(s), Some(w)) => Some(i * s / w),
-        _ => bench(benches, "window sample+interp").map(|ns| ns / 1000.0 / window),
+    // Its share of the time, and whether it is wall-clock (M800) rather than CPU time (M801)
+    let (interp_share, interp_wall) = match (figure("interp.avg"), segments, wall_us) {
+        (Some(i), Some(s), Some(w)) => (Some(i * s / w), true),
+        _ => (bench(benches, "window sample+interp").map(|ns| ns / 1000.0 / window), false),
     };
     if let Some(share) = interp_share {
         let per_window = share * window;
@@ -396,16 +399,24 @@ pub fn analyze(timing: &Timing, axes: &[Axis], core_xy: bool, metrics: Option<&M
         });
     }
 
-    // The planner: moves per second with the CPU left
+    // The planner: moves per second with the CPU left. In CPU time: a wall-clock time of M800 holds
+    // the step interrupt that preempted it (a share `isr_load` of the time), a time of M801 does not
+    let isr = isr_load.unwrap_or(0.0).clamp(0.0, 1.0);
+    let cpu = |wall: bool| if wall { 1.0 - isr } else { 1.0 };
+    let plan_wall = figure("lock.avg").is_some();
     let plan = figure("lock.avg").or_else(|| bench(benches, "chaining (pen, batched)").map(|ns| ns / 1000.0));
+    let profile_wall = profile.is_some();
     let profile = profile.or_else(|| bench(benches, "profile 0.55mm blend 60->70").or_else(|| bench(benches, "profile 0.55mm 60->60")).map(|ns| ns / 1000.0));
     let xy_speed = axes.iter().filter(|a| matches!(a.name, 'X' | 'Y')).map(|a| a.speed).fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.min(v))));
     let mut moves_per_s = None;
     let mut shortest_mm = None;
     if let Some(plan) = plan {
         let per_move = plan + profile.unwrap_or(0.0);
-        let left = (1.0 - isr_load.unwrap_or(0.0) - interp_share.unwrap_or(0.0)).max(0.0);
-        let capacity = left * 1e6 / per_move.max(1.0);
+        let per_move_cpu = plan * cpu(plan_wall) + profile.unwrap_or(0.0) * cpu(profile_wall);
+        let left_cpu = (1.0 - isr - interp_share.unwrap_or(0.0) * cpu(interp_wall)).max(0.0);
+        let capacity = left_cpu * 1e6 / per_move_cpu.max(1.0);
+        // The share left in the time of the costs shown (wall-clock for M800): moves = left / per move
+        let left = capacity * per_move / 1e6;
         moves_per_s = Some(capacity);
         let shortest = xy_speed.map(|v| v / capacity.max(1e-9));
         shortest_mm = shortest;
@@ -559,16 +570,53 @@ ok";
         // The interpolation: 1200 µs × 420 segments in 4.15 s, 12.1% of the CPU
         let windows = r.rows.iter().find(|r| r.what.starts_with("Step windows (")).unwrap();
         assert!(windows.measured.contains("12.1%"), "{windows:?}");
-        // The planner: (1 − 0.185 − 0.121) × 1e6 / (640 + 180) ≈ 846 moves/s; at 200 mm/s,
-        // segments of 0.24 mm keep the speed
+        // The planner: its times are wall-clock, the interrupt already in them, so it gets what
+        // the interpolation leaves: (1 − 0.121) × 1e6 / (640 + 180) ≈ 1071 moves/s; at 200 mm/s,
+        // segments of 0.19 mm keep the speed
         let moves = r.moves_per_s.unwrap();
-        assert!((moves - 846.0).abs() < 2.0, "{moves}");
-        assert!((r.shortest_mm.unwrap() - 0.236).abs() < 0.01);
+        assert!((moves - 1071.0).abs() < 2.0, "{moves}");
+        assert!((r.shortest_mm.unwrap() - 0.187).abs() < 0.01);
+        let planner = r.rows.iter().find(|r| r.what == "Planner").unwrap();
+        assert!(planner.measured.contains("87.9% of the CPU left"), "{planner:?}");
         // The ramp of X: 200/3000 + 3000/50000 = 126.7 ms, a jerk phase of 60 ms (7.5 windows)
         let ramp = r.rows.iter().find(|r| r.what.starts_with("X ramp")).unwrap();
         assert_eq!(ramp.measured, "126.7 ms, each jerk phase 60.0 ms");
         assert_eq!(r.level, Level::Ok);
         assert!(r.verdict().starts_with("The MCU keeps up with these limits."));
+    }
+
+    /// The times of M800 (planning, profile, interpolation) are wall-clock (`Instant`): the step
+    /// interrupt that preempts them is already in them, and it is not taken away a second time. The
+    /// SKR report of 2026-12-08 (26 % interrupt, 32.7 % windows, 5526 + 700 µs per move): 108
+    /// moves/s and segments of 4.6 mm at 500 mm/s, not 66 moves/s and 7.54 mm
+    #[test]
+    fn the_step_interrupt_is_counted_once_in_the_planner_capacity() {
+        let lines: Vec<&str> = M800.lines().collect();
+        let mut m = parse_m800(&lines).unwrap();
+        m.0.insert("isr.load".into(), 26.0);
+        m.0.insert("lock.avg".into(), 5526.0);
+        m.0.insert("profile.avg".into(), 700.0);
+        // 420 windows in 4.15 s: 32.7 % of the time
+        m.0.insert("interp.avg".into(), 0.327 * 4_150_000.0 / 420.0);
+        let mut axes = skr();
+        axes[0].speed = 500.0;
+        axes[1].speed = 500.0;
+        let r = analyze(&m.timing().unwrap(), &axes, false, Some(&m), &[]);
+        let moves = r.moves_per_s.unwrap();
+        assert!((moves - 108.1).abs() < 0.5, "{moves}");
+        assert!((r.shortest_mm.unwrap() - 4.63).abs() < 0.02, "{:?}", r.shortest_mm);
+        // M801 costs are CPU time: there the interrupt load (from M800) is taken away
+        let benches = parse_m801(&[
+            "echo:M801 window sample+interp: 800000 ns/window",
+            "echo:M801 chaining (pen, batched): 600000 ns/move",
+            "echo:M801 profile 0.55mm blend 60->70: 400000 ns/op",
+        ]);
+        let mut isr_only = Metrics(BTreeMap::new());
+        isr_only.0.insert("isr.load".into(), 20.0);
+        let t = Timing { clock: 40000.0, sampling: 125.0, queue: None, windows: None };
+        let r = analyze(&t, &skr(), false, Some(&isr_only), &benches);
+        // (1 − 0.2 − 0.1) × 1e6 / (600 + 400) = 700 moves/s
+        assert!((r.moves_per_s.unwrap() - 700.0).abs() < 1e-6, "{:?}", r.moves_per_s);
     }
 
     #[test]

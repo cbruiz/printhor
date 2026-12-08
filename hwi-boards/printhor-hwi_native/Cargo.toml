@@ -74,7 +74,6 @@ with-w-axis = ["printhor-hwa-common/with-w-axis"]
 nightly = ["embassy-executor/nightly"]
 verbose-timings = []
 sd-card-uses-spi = []
-without-vref-int = []
 
 float-point-f32-impl = ["printhor-hwa-common/float-point-f32-impl"]
 float-point-f64-impl = ["printhor-hwa-common/float-point-f64-impl"]

@@ -11,6 +11,14 @@
 use super::*;
 use core::cmp::Ordering;
 
+/// The value of the float backend (f32 or f64, by feature) as an f64: a cast that is a no-op with
+/// the f64 backend
+#[cfg(not(feature = "fixed-point-128-impl"))]
+#[allow(clippy::unnecessary_cast)]
+fn wide(x: RealImpl) -> f64 {
+    x as f64
+}
+
 /// Builds a `Real` from an `f64` literal at the best precision the backend offers.
 fn r(v: f64) -> Real {
     cfg_if::cfg_if! {
@@ -269,7 +277,7 @@ fn sqrt_of_the_largest_finite_value() {
     type F = RealImpl;
     let s = Real(F::MAX).sqrt().unwrap();
     assert!(s.inner().is_finite(), "sqrt(MAX) = {:?}", s);
-    assert_rel("sqrt(MAX)", s, (F::MAX as f64).sqrt(), pick(2.4e-7, 4e-16, 0.0));
+    assert_rel("sqrt(MAX)", s, wide(F::MAX).sqrt(), pick(2.4e-7, 4e-16, 0.0));
 }
 
 /// Subnormal inputs defeat the magic-constant seed of the fast inverse square root (it assumes
@@ -281,7 +289,7 @@ fn sqrt_of_subnormal_values() {
     type F = RealImpl;
     for x in [F::MIN_POSITIVE / 8.0, F::MIN_POSITIVE / 1024.0] {
         let s = Real(x).sqrt().unwrap();
-        assert_rel("sqrt(subnormal)", s, (x as f64).sqrt(), 1e-6);
+        assert_rel("sqrt(subnormal)", s, wide(x).sqrt(), 1e-6);
     }
 }
 
@@ -342,8 +350,8 @@ fn libm_cbrt_is_accurate_over_the_whole_finite_range() {
                 if x == 0.0 || !x.is_finite() {
                     continue;
                 }
-                let got = Real::libm_cbrt(x) as f64;
-                let expected = (x as f64).cbrt();
+                let got = wide(Real::libm_cbrt(x));
+                let expected = wide(x).cbrt();
                 assert!(
                     (got - expected).abs() <= tol * expected.abs(),
                     "cbrt({:e}) = {:e} expected {:e}",

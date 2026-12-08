@@ -402,6 +402,14 @@ impl MotionConfig {
             },
             _ => None,
         });
+        self.update_units_per_space_magnitude(&units);
+    }
+
+    /// Updates the full steps per space unit (the motors' steps, without the micro-steps) only for
+    /// the given, positive coordinates. What the settings store keeps: a firmware built with other
+    /// micro-steps keeps the distances
+    pub fn update_units_per_space_magnitude(&self, units: &TVector<Real>) {
+        let units = units.map_values(|_, v| v.is_defined_positive().then_some(v));
         self.cfg.apply_mut(|m| {
             m.units_per_space_magnitude
                 .assign_if_set(CoordSel::all_axis(), &units);
@@ -873,6 +881,44 @@ impl RetractionConfig {
 #[const_env::env_item("DEFAULT_FILAMENT_DIAMETER_MM")]
 const DEFAULT_FILAMENT_DIAMETER_MM: f32 = 1.75;
 
+/// The highest volumetric flow limit (world units³/s) that `M200 L` takes (Marlin's
+/// `VOLUMETRIC_EXTRUDER_LIMIT_MAX`, 20 as its default). A larger `L` is refused (`?L value out of
+/// range`): high flow hot ends melt more (a Volcano ~30 mm³/s). Overridable at build time
+#[cfg(feature = "with-volumetric-extrusion")]
+#[const_env::env_item("VOLUMETRIC_EXTRUDER_LIMIT_MAX")]
+const VOLUMETRIC_EXTRUDER_LIMIT_MAX: u16 = 20;
+
+/// The refusal of a larger `M200 L` (Marlin's message), with [VOLUMETRIC_EXTRUDER_LIMIT_MAX]:
+/// written at compile time, a plain string at runtime
+#[cfg(feature = "with-volumetric-extrusion")]
+const LIMIT_REFUSAL_BYTES: ([u8; 38], usize) = {
+    const HEAD: &[u8] = b"echo:?L value out of range (0-";
+    const TAIL: &[u8] = b").\n";
+    let mut line = [0u8; 38];
+    let mut n = 0;
+    while n < HEAD.len() {
+        line[n] = HEAD[n];
+        n += 1;
+    }
+    // The digits of the maximum (at most 5), from the most significant one
+    let mut divisor = 10_000;
+    while divisor > 1 && VOLUMETRIC_EXTRUDER_LIMIT_MAX / divisor == 0 {
+        divisor /= 10;
+    }
+    while divisor > 0 {
+        line[n] = b'0' + (VOLUMETRIC_EXTRUDER_LIMIT_MAX / divisor % 10) as u8;
+        n += 1;
+        divisor /= 10;
+    }
+    let mut i = 0;
+    while i < TAIL.len() {
+        line[n] = TAIL[i];
+        n += 1;
+        i += 1;
+    }
+    (line, n)
+};
+
 /// The default pressure advance factor `K` (seconds, `M900 K`, restored by `M502`): 0.5 s, the
 /// middle of the usual Bowden range (0.3-1 s; direct drives need 0.02-0.1 s: build with
 /// `DEFAULT_PRESSURE_ADVANCE_K`, or set it with `M900`/`M572` and store it with `M500`). Higher
@@ -955,6 +1001,20 @@ impl VolumetricConfig {
             ..Self::new()
         }
     }
+
+    /// The highest flow limit `M200 L` takes ([VOLUMETRIC_EXTRUDER_LIMIT_MAX])
+    pub const LIMIT_MAX: u16 = VOLUMETRIC_EXTRUDER_LIMIT_MAX;
+
+    /// Whether `M200 L` takes `limit`: from 0 (unlimited) to [Self::LIMIT_MAX]
+    pub fn accepts_limit(limit: Real) -> bool {
+        limit >= hwa::math::ZERO && limit <= Real::from_lit(Self::LIMIT_MAX as i64, 0)
+    }
+
+    /// The reply to a larger `M200 L`: `echo:?L value out of range (0-<LIMIT_MAX>).`
+    pub const LIMIT_REFUSAL: &'static str = match core::str::from_utf8(LIMIT_REFUSAL_BYTES.0.split_at(LIMIT_REFUSAL_BYTES.1).0) {
+        Ok(line) => line,
+        Err(_) => "echo:?L value out of range.\n",
+    };
 
     /// Cross-section of the filament (world units²), `None` without a diameter
     pub fn area(&self) -> Option<Real> {

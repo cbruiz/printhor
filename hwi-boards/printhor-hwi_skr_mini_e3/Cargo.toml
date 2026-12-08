@@ -29,6 +29,9 @@ default = [
     "with-ps-on",
     "with-probe"
 ]
+# The hot paths of the motion run from RAM (printhor's `motion-in-ram`): printhor's build.rs appends
+# this crate's skr_mini_e3_v3/ram_code.x to the linker script. See SKR_perf.md
+motion-in-ram = []
 # Versions/boards
 skr_mini_e3_v3 = ["embassy-time/tick-hz-1_000_000", "embassy-time/generic-queue-32", "embassy-stm32/stm32g0b1re", "embassy-stm32/time-driver-tim4"]
 with-defmt = ["defmt", "printhor-hwa-common/with-defmt", "printhor-hwa-utils/with-defmt", "embassy-stm32/defmt", "embassy-executor/defmt", "embassy-usb?/defmt"]
@@ -89,7 +92,6 @@ with-w-axis = ["printhor-hwa-common/with-w-axis"]
 
 verbose-timings = []
 sd-card-uses-spi = ["printhor-hwa-common/with-spi", "printhor-hwa-common/with-sd-card", "printhor-hwa-common/sd-card-spi"]
-without-vref-int = []
 without-ringbuffer = []
 
 float-point-f32-impl = ["printhor-hwa-common/float-point-f32-impl"]

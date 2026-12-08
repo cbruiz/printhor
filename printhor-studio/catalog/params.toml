@@ -193,6 +193,14 @@ min = 1
 max = 200
 help = "The speed of the filament in the recover (G11), as Marlin's RETRACT_RECOVER_FEEDRATE. Also settable at runtime with M208 F (mm/min) and stored with M500."
 
+[params.VOLUMETRIC_EXTRUDER_LIMIT_MAX]
+label = "Highest volumetric flow limit"
+unit = "mm³/s"
+group = "dynamics"
+min = 1
+max = 1000
+help = "The highest flow limit that M200 L takes, as Marlin's VOLUMETRIC_EXTRUDER_LIMIT_MAX (20 by default): a larger L is refused. Raise it for a high flow hot-end (a Volcano melts ~30 mm³/s); the Maximum volumetric flow test (Calibration tests) proposes it when its best result is above."
+
 [params.MESH_LEVELING_POINTS_X]
 label = "Bed mesh points along X"
 group = "homing"
@@ -213,7 +221,7 @@ unit = "mm"
 group = "homing"
 min = 0
 max = 100
-help = "The margin of the probed area to the edges of the bed (the world size box around the world center), as Marlin's PROBING_MARGIN: the mesh covers the bed within this margin, each side as far as the probe can go (the probe offset limits only the side it can not reach). Outside the mesh, the height of its nearest edge applies."
+help = "The margin of the probed area to the edges of the bed (the world size box around the world center), as Marlin's PROBING_MARGIN: the mesh covers the bed within this margin as far as the probe can go, centered on the world center (where the probe offset limits one side, the other one gives up as much). Outside the mesh, the height of its nearest edge applies."
 
 [params.MESH_LEVELING_FADE_HEIGHT_MM]
 label = "Bed mesh fade height"
@@ -233,6 +241,216 @@ help = "The resistor of the board between 3.3 V and the thermistor input: the to
 
 [params.CHAMBER_THERM_PULL_UP_RESISTANCE]
 help = "The resistor of the board between 3.3 V and the thermistor input of the chamber: the top of the voltage divider, from the board schematic (4.7 kΩ on most boards, as Klipper's and Marlin's default). Not the internal pull-up of the MCU (an analog input has none) nor a correction of the reading: the temperature comes from the resistance that this value gives and the thermistor model (nominal resistance and beta)."
+
+[params.HOT_END_PID_KP]
+label = "Hot-end PID Kp"
+group = "thermal"
+min = 0
+help = "The proportional constant of the PID of this heater (Marlin units: output 0-255 per °C of error; M301 for the hot-ends, M304 for the bed, M309 for the chamber). Tune it with M303 (the PID autotune of Verify and adjust sets it here too). A PID stored on the board with M500 prevails over the firmware's at boot: M502 restores it."
+
+[params.HOT_BED_PID_KP]
+label = "Bed PID Kp"
+group = "thermal"
+min = 0
+help = "The proportional constant of the PID of this heater (Marlin units: output 0-255 per °C of error; M301 for the hot-ends, M304 for the bed, M309 for the chamber). Tune it with M303 (the PID autotune of Verify and adjust sets it here too). A PID stored on the board with M500 prevails over the firmware's at boot: M502 restores it."
+
+[params.CHAMBER_PID_KP]
+label = "Chamber PID Kp"
+group = "thermal"
+min = 0
+help = "The proportional constant of the PID of this heater (Marlin units: output 0-255 per °C of error; M301 for the hot-ends, M304 for the bed, M309 for the chamber). Tune it with M303 (the PID autotune of Verify and adjust sets it here too). A PID stored on the board with M500 prevails over the firmware's at boot: M502 restores it."
+
+[params.HOT_END_PID_KI]
+label = "Hot-end PID Ki"
+group = "thermal"
+min = 0
+help = "The integral constant of the PID of this heater (Marlin units: per second). See the proportional constant (Kp)."
+
+[params.HOT_BED_PID_KI]
+label = "Bed PID Ki"
+group = "thermal"
+min = 0
+help = "The integral constant of the PID of this heater (Marlin units: per second). See the proportional constant (Kp)."
+
+[params.CHAMBER_PID_KI]
+label = "Chamber PID Ki"
+group = "thermal"
+min = 0
+help = "The integral constant of the PID of this heater (Marlin units: per second). See the proportional constant (Kp)."
+
+[params.HOT_END_PID_KD]
+label = "Hot-end PID Kd"
+group = "thermal"
+min = 0
+help = "The derivative constant of the PID of this heater (Marlin units: seconds). See the proportional constant (Kp)."
+
+[params.HOT_BED_PID_KD]
+label = "Bed PID Kd"
+group = "thermal"
+min = 0
+help = "The derivative constant of the PID of this heater (Marlin units: seconds). See the proportional constant (Kp)."
+
+[params.CHAMBER_PID_KD]
+label = "Chamber PID Kd"
+group = "thermal"
+min = 0
+help = "The derivative constant of the PID of this heater (Marlin units: seconds). See the proportional constant (Kp)."
+
+[params.HOT_END_1_THERM_BETA]
+inherits = "HOT_END_THERM_BETA"
+label = "Hot-end T1 thermistor beta"
+group = "thermal"
+min = 1000
+help = "The beta of the thermistor of the hot-end of an extra extruder, that of the first hot-end unless set: another hot-end may have another thermistor."
+
+[params.HOT_END_1_THERM_NOMINAL_RESISTANCE]
+inherits = "HOT_END_THERM_NOMINAL_RESISTANCE"
+label = "Hot-end T1 nominal resistance"
+unit = "Ω"
+group = "thermal"
+min = 100
+help = "The nominal resistance (at 25 °C) of the thermistor of the hot-end of an extra extruder, that of the first hot-end unless set."
+
+[params.HOT_END_1_THERM_PULL_UP_RESISTANCE]
+inherits = "HOT_END_THERM_PULL_UP_RESISTANCE"
+label = "Hot-end T1 pull-up resistance"
+unit = "Ω"
+group = "thermal"
+min = 100
+help = "The resistor of the board between 3.3 V and the thermistor input of the hot-end of an extra extruder (TH2 of the MKS Robin Nano V3.1 for T1), from the board schematic: that of the first hot-end unless set."
+
+[params.HOT_END_1_PID_KP]
+inherits = "HOT_END_PID_KP"
+label = "Hot-end T1 PID Kp"
+group = "thermal"
+min = 0
+help = "The proportional constant of the PID of the hot-end of an extra extruder (M301 E1, E2, E3; Marlin units: output 0-255 per °C of error), that of the first hot-end unless set. Tune it with M303 E1... (Verify and adjust sets it here too). A PID stored on the board with M500 prevails over the firmware's at boot: M502 restores it."
+
+[params.HOT_END_1_PID_KI]
+inherits = "HOT_END_PID_KI"
+label = "Hot-end T1 PID Ki"
+group = "thermal"
+min = 0
+help = "The integral constant of the PID of the hot-end of an extra extruder (Marlin units: per second), that of the first hot-end unless set."
+
+[params.HOT_END_1_PID_KD]
+inherits = "HOT_END_PID_KD"
+label = "Hot-end T1 PID Kd"
+group = "thermal"
+min = 0
+help = "The derivative constant of the PID of the hot-end of an extra extruder (Marlin units: seconds), that of the first hot-end unless set."
+
+[params.HOT_END_2_THERM_BETA]
+inherits = "HOT_END_THERM_BETA"
+label = "Hot-end T2 thermistor beta"
+group = "thermal"
+min = 1000
+help = "The beta of the thermistor of the hot-end of an extra extruder, that of the first hot-end unless set: another hot-end may have another thermistor."
+
+[params.HOT_END_2_THERM_NOMINAL_RESISTANCE]
+inherits = "HOT_END_THERM_NOMINAL_RESISTANCE"
+label = "Hot-end T2 nominal resistance"
+unit = "Ω"
+group = "thermal"
+min = 100
+help = "The nominal resistance (at 25 °C) of the thermistor of the hot-end of an extra extruder, that of the first hot-end unless set."
+
+[params.HOT_END_2_THERM_PULL_UP_RESISTANCE]
+inherits = "HOT_END_THERM_PULL_UP_RESISTANCE"
+label = "Hot-end T2 pull-up resistance"
+unit = "Ω"
+group = "thermal"
+min = 100
+help = "The resistor of the board between 3.3 V and the thermistor input of the hot-end of an extra extruder (TH2 of the MKS Robin Nano V3.1 for T1), from the board schematic: that of the first hot-end unless set."
+
+[params.HOT_END_2_PID_KP]
+inherits = "HOT_END_PID_KP"
+label = "Hot-end T2 PID Kp"
+group = "thermal"
+min = 0
+help = "The proportional constant of the PID of the hot-end of an extra extruder (M301 E1, E2, E3; Marlin units: output 0-255 per °C of error), that of the first hot-end unless set. Tune it with M303 E1... (Verify and adjust sets it here too). A PID stored on the board with M500 prevails over the firmware's at boot: M502 restores it."
+
+[params.HOT_END_2_PID_KI]
+inherits = "HOT_END_PID_KI"
+label = "Hot-end T2 PID Ki"
+group = "thermal"
+min = 0
+help = "The integral constant of the PID of the hot-end of an extra extruder (Marlin units: per second), that of the first hot-end unless set."
+
+[params.HOT_END_2_PID_KD]
+inherits = "HOT_END_PID_KD"
+label = "Hot-end T2 PID Kd"
+group = "thermal"
+min = 0
+help = "The derivative constant of the PID of the hot-end of an extra extruder (Marlin units: seconds), that of the first hot-end unless set."
+
+[params.HOT_END_3_THERM_BETA]
+inherits = "HOT_END_THERM_BETA"
+label = "Hot-end T3 thermistor beta"
+group = "thermal"
+min = 1000
+help = "The beta of the thermistor of the hot-end of an extra extruder, that of the first hot-end unless set: another hot-end may have another thermistor."
+
+[params.HOT_END_3_THERM_NOMINAL_RESISTANCE]
+inherits = "HOT_END_THERM_NOMINAL_RESISTANCE"
+label = "Hot-end T3 nominal resistance"
+unit = "Ω"
+group = "thermal"
+min = 100
+help = "The nominal resistance (at 25 °C) of the thermistor of the hot-end of an extra extruder, that of the first hot-end unless set."
+
+[params.HOT_END_3_THERM_PULL_UP_RESISTANCE]
+inherits = "HOT_END_THERM_PULL_UP_RESISTANCE"
+label = "Hot-end T3 pull-up resistance"
+unit = "Ω"
+group = "thermal"
+min = 100
+help = "The resistor of the board between 3.3 V and the thermistor input of the hot-end of an extra extruder (TH2 of the MKS Robin Nano V3.1 for T1), from the board schematic: that of the first hot-end unless set."
+
+[params.HOT_END_3_PID_KP]
+inherits = "HOT_END_PID_KP"
+label = "Hot-end T3 PID Kp"
+group = "thermal"
+min = 0
+help = "The proportional constant of the PID of the hot-end of an extra extruder (M301 E1, E2, E3; Marlin units: output 0-255 per °C of error), that of the first hot-end unless set. Tune it with M303 E1... (Verify and adjust sets it here too). A PID stored on the board with M500 prevails over the firmware's at boot: M502 restores it."
+
+[params.HOT_END_3_PID_KI]
+inherits = "HOT_END_PID_KI"
+label = "Hot-end T3 PID Ki"
+group = "thermal"
+min = 0
+help = "The integral constant of the PID of the hot-end of an extra extruder (Marlin units: per second), that of the first hot-end unless set."
+
+[params.HOT_END_3_PID_KD]
+inherits = "HOT_END_PID_KD"
+label = "Hot-end T3 PID Kd"
+group = "thermal"
+min = 0
+help = "The derivative constant of the PID of the hot-end of an extra extruder (Marlin units: seconds), that of the first hot-end unless set."
+
+[params.HOT_END_MAX_TEMP]
+label = "Hot-end max temperature"
+unit = "°C"
+group = "thermal"
+min = 150
+max = 500
+help = "MAXTEMP of the hot-end: reaching it shuts down every heater and halts the machine (SYS_ALARM), as Marlin's HEATER_0_MAXTEMP and Klipper's max_temp. Targets above it less 15 °C are refused, and the tests of the Studio stay below that limit. 310 °C suits an all-metal hot-end; lower it to 265 °C for a hot-end lined with PTFE (targets up to 250 °C: the tube degrades above that). Raise it only with a sensor rated for it: a 100 kΩ NTC loses resolution above 300 °C."
+
+[params.HOT_BED_MAX_TEMP]
+label = "Bed max temperature"
+unit = "°C"
+group = "thermal"
+min = 50
+max = 200
+help = "MAXTEMP of the bed: reaching it shuts down every heater and halts the machine (SYS_ALARM), as Marlin's BED_MAXTEMP and Klipper's max_temp. Targets above it less 15 °C are refused, and the tests of the Studio stay below that limit. 150 °C by default (130 °C on the MKS Robin Nano V1.2, as Klipper's config of the Sapphire Pro): keep it below what the bed, its magnet and its sheet withstand."
+
+[params.CHAMBER_MAX_TEMP]
+label = "Chamber max temperature"
+unit = "°C"
+group = "thermal"
+min = 30
+max = 120
+help = "MAXTEMP of the chamber, its air: reaching it shuts down every heater and halts the machine (SYS_ALARM), as Marlin's CHAMBER_MAXTEMP. Targets above it less 15 °C are refused, and the tests of the Studio stay below that limit. 80 °C by default: keep it below what the electronics, the motors and the printed parts in the chamber withstand."
 
 [params.HOT_END_FAN_TEMP]
 label = "Hot-end fan temperature"

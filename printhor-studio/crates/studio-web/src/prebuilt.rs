@@ -454,8 +454,8 @@ async fn load_prebuilt(studio: Studio, base: &str, entry: PrebuiltEntry) -> Resu
     let fingerprint = spec.fingerprint();
     studio.spec.set(Some(spec));
     // Its real size prevails over the estimate while the configuration is this one
-    studio.record_build(fingerprint, &file_name, Some(&firmware));
-    studio.firmware.set(Some(LoadedFile { name: file_name, bytes: Arc::new(bin) }));
+    studio.record_build(fingerprint.clone(), &file_name, Some(&firmware));
+    studio.firmware.set(Some(LoadedFile { name: file_name, bytes: Arc::new(bin), fingerprint: Some(fingerprint) }));
     studio.navigate(Route::section(Step::Review, "build"));
     studio.notify(t!("Firmware {name} loaded: it is ready on the Flash step", name = entry.name));
     Ok(())

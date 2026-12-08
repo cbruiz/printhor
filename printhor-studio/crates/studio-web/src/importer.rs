@@ -111,6 +111,8 @@ fn ImportDialog(open: RwSignal<bool>) -> impl IntoView {
         let mismatches = result.pins.iter().filter(|p| p.status == PinStatus::Mismatch).count();
         let n = result.settings.len();
         studio.spec.set(Some(result.spec));
+        // The board runs the other firmware: neither built nor flashed
+        studio.forget_synced();
         open.set(false);
         studio.navigate(Route::section(Step::Review, "checks"));
         let source = machine.get_untracked().map(|m| m.source.label()).unwrap_or_default();

@@ -241,7 +241,7 @@ impl Constructors {
                             j += 1;
                         }
                         if let Some(target) = last
-                            && target != alias.to_string()
+                            && *alias != target
                         {
                             self.aliases.insert(alias.to_string(), target);
                         }

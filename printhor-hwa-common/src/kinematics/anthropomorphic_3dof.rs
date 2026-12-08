@@ -38,6 +38,8 @@ pub struct SingleActuator {
     pub theta3_coord: CoordSel,
 }
 impl SingleActuator {
+    // The geometry of the leg (lengths, initial angles and coordinates): one argument each
+    #[allow(clippy::too_many_arguments)]
     pub const fn new(
         h: Real,
         l1: Real,
@@ -160,7 +162,7 @@ impl WorldToSpaceTransformer for SingleActuator {
     fn project_to_space(&self, world_pos: &TVector<Real>) -> Result<TVector<Real>, ()> {
         let mut space_pos = TVector::new();
 
-        let transformation_result = inverse_kinematics(&world_pos, self);
+        let transformation_result = inverse_kinematics(world_pos, self);
         match transformation_result {
             Err(_) => {
                 hwa::error!("[i_kine] Leg [{:?}]: no inverse kinematics for the target", self.world_coords());
@@ -177,7 +179,7 @@ impl WorldToSpaceTransformer for SingleActuator {
     fn project_to_world(&self, space_pos: &TVector<Real>) -> Result<TVector<Real>, ()> {
         let mut world_pos = TVector::new();
 
-        let transformation_result = direct_kinematics(&space_pos, self);
+        let transformation_result = direct_kinematics(space_pos, self);
         match transformation_result {
             Err(()) => {
                 hwa::error!("[d_kine] Leg [{:?}]: no direct kinematics for the joint position", self.coords());

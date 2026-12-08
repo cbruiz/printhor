@@ -422,8 +422,11 @@ impl HwiContract for Contract {
 
             /// The PID of the Sapphire Pro hot-end, as tuned by Klipper (its `SAVE_CONFIG`: the
             /// same units as Marlin's `M301`). Tune it again with `M303 E0 S210 C8`
+            #[const_env::env_item("HOT_END_PID_KP")]
             const HOT_END_PID_KP: f32 = 13.284;
+            #[const_env::env_item("HOT_END_PID_KI")]
             const HOT_END_PID_KI: f32 = 0.447;
+            #[const_env::env_item("HOT_END_PID_KD")]
             const HOT_END_PID_KD: f32 = 98.636;
         }
     }
@@ -450,12 +453,16 @@ impl HwiContract for Contract {
             const HOT_BED_THERM_PULL_UP_RESISTANCE: f32 = 4700.0;
 
             /// Klipper's `max_temp` of the bed of the Sapphire Pro
+            #[const_env::env_item("HOT_BED_MAX_TEMP")]
             const HOT_BED_MAX_TEMP: f32 = 130.0;
 
             /// The PID of the Sapphire Pro bed, as tuned by Klipper (`M304` units). Tune it again
             /// with `M303 E-1 S60 C8`
+            #[const_env::env_item("HOT_BED_PID_KP")]
             const HOT_BED_PID_KP: f32 = 69.370;
+            #[const_env::env_item("HOT_BED_PID_KI")]
             const HOT_BED_PID_KI: f32 = 1.253;
+            #[const_env::env_item("HOT_BED_PID_KD")]
             const HOT_BED_PID_KD: f32 = 959.913;
         }
     }

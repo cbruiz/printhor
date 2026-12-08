@@ -11,8 +11,8 @@
 //! - the moves are short, slow and relative ([jog]), and the direction test runs before any
 //!   homing, from the middle of each axis (`G92`, [middle_of_travel]), so that a motor turning the
 //!   wrong way cannot crash the head into an end;
-//! - the temperatures are capped ([MAX_HOT_END], [MAX_BED], [MAX_CHAMBER]) and the heaters turned
-//!   off when a test ends ([heaters_off]).
+//! - the temperatures are capped ([Limits]: what printhor accepts, from the max temperatures of the
+//!   build) and the heaters turned off when a test ends ([heaters_off]).
 
 use crate::geometry::GeometryLayout;
 
@@ -23,13 +23,43 @@ pub const RESUME: &str = "M999";
 /// The quick stop of what runs (Cancel): the queued moves discarded, the ongoing one interrupted
 /// (a probing too), the heaters and the motors kept
 pub const QUICK_STOP: &str = "M410";
-/// The highest hot-end temperature a test sets (°C)
-pub const MAX_HOT_END: f64 = 260.0;
-/// The highest bed temperature a test sets (°C)
-pub const MAX_BED: f64 = 100.0;
-/// The highest chamber temperature a test sets (°C): the air of the enclosure (printhor stops at
-/// its MAXTEMP, 80 °C by default)
-pub const MAX_CHAMBER: f64 = 60.0;
+/// The margin of printhor below the max temperature (MAXTEMP) of each heater: it refuses a higher
+/// target (`TARGET_MAX_TEMP_MARGIN`)
+pub const TARGET_MARGIN: f64 = 15.0;
+
+/// The highest temperatures (°C) the tests set: what printhor accepts, the max temperature of each
+/// heater in the build (`HOT_END_MAX_TEMP`, `HOT_BED_MAX_TEMP`, `CHAMBER_MAX_TEMP`, build-time
+/// parameters) less [TARGET_MARGIN]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limits {
+    pub hot_end: f64,
+    pub bed: f64,
+    pub chamber: f64,
+}
+
+impl Limits {
+    /// Those of printhor's defaults: 310, 150 and 80 °C
+    pub const DEFAULT: Limits =
+        Limits { hot_end: 310.0 - TARGET_MARGIN, bed: 150.0 - TARGET_MARGIN, chamber: 80.0 - TARGET_MARGIN };
+
+    /// Those of a build: its max temperatures (a heater the build lacks keeps the default)
+    pub fn of(r: &crate::spec::ResolvedSpec) -> Limits {
+        let limit = |name: &str, default: f64| {
+            r.scalar(name).filter(|t| t.is_finite() && *t > TARGET_MARGIN).map_or(default, |t| t - TARGET_MARGIN)
+        };
+        Limits {
+            hot_end: limit("HOT_END_MAX_TEMP", Self::DEFAULT.hot_end),
+            bed: limit("HOT_BED_MAX_TEMP", Self::DEFAULT.bed),
+            chamber: limit("CHAMBER_MAX_TEMP", Self::DEFAULT.chamber),
+        }
+    }
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
 /// The feed rate of the test moves (mm/min): slow enough to stop by hand
 pub const JOG_FEED: f64 = 600.0;
 /// The feed rate of the Z test moves (mm/min)
@@ -190,6 +220,15 @@ pub struct Thermistor {
     pub r25: f64,
     pub beta: f64,
     pub pull_up: f64,
+    /// What the ADC measured, when the firmware reports it (`adc:`, `vadc:`, `vref:`/`vnom:`):
+    /// the 12-bit sample, its voltage at the ADC pin and the reference of the ADC (its full scale),
+    /// in millivolts
+    pub sample: Option<f64>,
+    pub adc_mv: Option<f64>,
+    pub reference_mv: Option<f64>,
+    /// The board measured its reference (its internal one, `vref:`); else it is the nominal one
+    /// (`vnom:`)
+    pub reference_measured: bool,
 }
 
 /// What a thermistor reading says
@@ -206,7 +245,8 @@ pub enum ThermistorState {
     Other,
 }
 
-/// Reads `M802` (`echo:M802 T R:98765.43 C:24.90 R25:100000.00 beta:3950.00 pullup:4700.00`)
+/// Reads `M802` (`echo:M802 T R:98765.43 C:24.90 R25:100000.00 beta:3950.00 pullup:4700.00
+/// adc:3923 vadc:3161 vref:3300`; the ADC part only since printhor 0.1.0)
 pub fn parse_m802<S: AsRef<str>>(lines: &[S]) -> Vec<Thermistor> {
     lines
         .iter()
@@ -214,12 +254,9 @@ pub fn parse_m802<S: AsRef<str>>(lines: &[S]) -> Vec<Thermistor> {
             let rest = l.as_ref().trim().strip_prefix("echo:M802 ")?;
             let mut words = rest.split_whitespace();
             let heater = words.next()?.chars().next()?;
-            let value = |key: &str| -> f64 {
-                rest.split_whitespace()
-                    .find_map(|w| w.strip_prefix(key))
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .unwrap_or(f64::NAN)
-            };
+            let optional = |key: &str| rest.split_whitespace().find_map(|w| w.strip_prefix(key)).and_then(|v| v.parse::<f64>().ok());
+            let value = |key: &str| optional(key).unwrap_or(f64::NAN);
+            let measured = optional("vref:");
             Some(Thermistor {
                 heater,
                 resistance: value("R:"),
@@ -227,6 +264,10 @@ pub fn parse_m802<S: AsRef<str>>(lines: &[S]) -> Vec<Thermistor> {
                 r25: value("R25:"),
                 beta: value("beta:"),
                 pull_up: value("pullup:"),
+                sample: optional("adc:"),
+                adc_mv: optional("vadc:"),
+                reference_mv: measured.or_else(|| optional("vnom:")),
+                reference_measured: measured.is_some(),
             })
         })
         .collect()
@@ -676,12 +717,31 @@ pub fn tramming_corners(layout: &GeometryLayout, inset: f64) -> [[f64; 2]; 4] {
 }
 
 /// Where the probe measures the tramming corners (`G30 X Y`: the probe goes there): the
-/// [tramming_corners], each within the reach of the probe (`probe`, the tool to probe offset X
-/// and Y: the nozzle within the travel, as printhor checks it). The points the nozzle visits while
-/// tramming, unless the probe can not get there
+/// [tramming_corners], each within the reach of the probe (see [probe_points]). The points the
+/// nozzle visits while tramming, unless the probe can not get there
 pub fn probe_corners(layout: &GeometryLayout, inset: f64, probe: [f64; 2]) -> [[f64; 2]; 4] {
+    tramming_corners(layout, inset).map(|c| probe_point_near(layout, c, probe))
+}
+
+/// How far inside the edge of the bed the probe measures (mm, printhor's `MESH_LEVELING_INSET_MM`,
+/// Marlin's `PROBING_MARGIN`)
+pub const PROBING_MARGIN: f64 = 10.0;
+
+/// Where the probe measures the bed nearest `p` (`G30 X Y`): within the reach of the probe
+/// (`probe`, the tool to probe offset X and Y: the nozzle within the travel, as printhor checks
+/// it) and [PROBING_MARGIN] inside the bed
+fn probe_point_near(layout: &GeometryLayout, p: [f64; 2], probe: [f64; 2]) -> [f64; 2] {
     let (lo, hi) = (layout.travel_min(), layout.travel_max());
-    tramming_corners(layout, inset).map(|c| std::array::from_fn(|k| c[k].min(hi[k] + probe[k]).max(lo[k] + probe[k])))
+    let (bed_lo, bed_hi) = (layout.box_min(), layout.box_max());
+    std::array::from_fn(|k| {
+        let (low, high) = ((lo[k] + probe[k]).max(bed_lo[k] + PROBING_MARGIN), (hi[k] + probe[k]).min(bed_hi[k] - PROBING_MARGIN));
+        if low <= high { p[k].clamp(low, high) } else { p[k].min(hi[k] + probe[k]).max(lo[k] + probe[k]) }
+    })
+}
+
+/// Where the probe measures the bed for the leveling screws at `screws` (see [probe_corners])
+pub fn probe_points(layout: &GeometryLayout, screws: &[[f64; 2]], probe: [f64; 2]) -> Vec<[f64; 2]> {
+    screws.iter().map(|s| probe_point_near(layout, *s, probe)).collect()
 }
 
 /// The difference to the bed plane of the homing up to which a tramming corner is level (mm): the
@@ -712,7 +772,244 @@ impl CornerReading {
     }
 }
 
-/// The spread (max - min) of repeated probe measurements: under 0.02 mm is a good probe
+/// The metric threads of the leveling screws: (name, pitch in mm per turn)
+pub const SCREW_PITCHES: [(&str, f64); 3] = [("M3", 0.5), ("M4", 0.7), ("M5", 0.8)];
+
+/// The leveling screws of the bed: where they are and how their knobs move it
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BedScrews {
+    /// The pitch of the thread (mm per turn, [SCREW_PITCHES])
+    pub pitch: f64,
+    /// A knob turned clockwise, seen from above, raises the bed there (closes the gap to the
+    /// nozzle): the knobs under the bed of most printers (Klipper's `CW-M3`)
+    pub clockwise_raises: bool,
+    /// Where the screws are (X, Y), from the front left, counter-clockwise seen from above.
+    /// `None`: at the [tramming_corners]
+    #[serde(default)]
+    pub at: Option<Vec<[f64; 2]>>,
+}
+
+impl Default for BedScrews {
+    fn default() -> Self {
+        Self { pitch: 0.5, clockwise_raises: true, at: None }
+    }
+}
+
+impl BedScrews {
+    /// Where the screws are: the ones given, else the [tramming_corners]
+    pub fn positions(&self, layout: &GeometryLayout) -> Vec<[f64; 2]> {
+        self.at.clone().filter(|a| !a.is_empty()).unwrap_or_else(|| tramming_corners(layout, TRAMMING_INSET).to_vec())
+    }
+
+    /// The turns of a knob (above zero clockwise, seen from above) that move the bed `mm` up there
+    pub fn turns(&self, mm: f64) -> f64 {
+        let turns = mm / self.pitch;
+        if self.clockwise_raises { turns } else { -turns }
+    }
+}
+
+/// What to do with a leveling screw
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrewTurn {
+    /// Where the screw is (X, Y)
+    pub at: [f64; 2],
+    /// The height of the bed there above the bed plane of the homing (mm), from the probed points
+    pub height: f64,
+    /// How much the bed must go up there (mm, below zero: down) to be as high as at the reference
+    pub change: f64,
+    /// The turns of its knob for it: above zero clockwise, seen from above
+    pub turns: f64,
+}
+
+impl ScrewTurn {
+    /// Within [TRAMMING_TOLERANCE]: nothing to turn
+    pub fn level(&self) -> bool {
+        self.change.abs() <= TRAMMING_TOLERANCE
+    }
+}
+
+/// How to tram the bed by its screws, from the bed measured by the probe
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrammingPlan {
+    /// The screw left as it is: the one that makes the largest change of the others the smallest
+    pub reference: usize,
+    /// Every screw, in the order given
+    pub screws: Vec<ScrewTurn>,
+    /// With four screws, how far the fourth is from the plane of the other three (mm): the bed or
+    /// the frame twisted that much. The knobs take it out only by bending the bed; the mesh
+    /// corrects what is left
+    pub twist: f64,
+}
+
+impl TrammingPlan {
+    /// Every screw within [TRAMMING_TOLERANCE] of the reference
+    pub fn level(&self) -> bool {
+        self.screws.iter().all(ScrewTurn::level)
+    }
+}
+
+/// Solves `a x = b` (Gaussian elimination, partial pivoting); `None` when singular
+fn solve<const N: usize>(mut a: [[f64; N]; N], mut b: [f64; N]) -> Option<[f64; N]> {
+    for col in 0..N {
+        let pivot = (col..N).max_by(|i, j| a[*i][col].abs().total_cmp(&a[*j][col].abs()))?;
+        if a[pivot][col].abs() < 1e-9 {
+            return None;
+        }
+        a.swap(col, pivot);
+        b.swap(col, pivot);
+        for row in col + 1..N {
+            let f = a[row][col] / a[col][col];
+            for k in col..N {
+                a[row][k] -= f * a[col][k];
+            }
+            b[row] -= f * b[col];
+        }
+    }
+    let mut x = [0.0; N];
+    for row in (0..N).rev() {
+        let s: f64 = (row + 1..N).map(|k| a[row][k] * x[k]).sum();
+        x[row] = (b[row] - s) / a[row][row];
+    }
+    Some(x)
+}
+
+/// The heights of the bed at `points` from the probed `readings` (at their X, Y): the surface
+/// `a + b x + c y + d x y` through four of them (bilinear, as the mesh: exact at the probed
+/// points), the plane that fits them best otherwise (three, or four that the bilinear surface can
+/// not pass through). `None` with fewer than three, or all on a line
+pub fn bed_heights(readings: &[CornerReading], points: &[[f64; 2]]) -> Option<Vec<f64>> {
+    let n = readings.len() as f64;
+    if readings.len() < 3 {
+        return None;
+    }
+    // Around the middle of the probed points: better conditioned
+    let mid = [0, 1].map(|k| readings.iter().map(|r| r.at[k]).sum::<f64>() / n);
+    let local = |p: [f64; 2]| [p[0] - mid[0], p[1] - mid[1]];
+    if readings.len() == 4 {
+        let rows = std::array::from_fn(|i| {
+            let [x, y] = local(readings[i].at);
+            [1.0, x, y, x * y]
+        });
+        if let Some(c) = solve(rows, std::array::from_fn(|i| readings[i].bed)) {
+            return Some(points.iter().map(|p| {
+                let [x, y] = local(*p);
+                c[0] + c[1] * x + c[2] * y + c[3] * x * y
+            }).collect());
+        }
+    }
+    // The least squares plane (normal equations)
+    let mut a = [[0.0; 3]; 3];
+    let mut b = [0.0; 3];
+    for r in readings {
+        let [x, y] = local(r.at);
+        let row = [1.0, x, y];
+        for i in 0..3 {
+            for j in 0..3 {
+                a[i][j] += row[i] * row[j];
+            }
+            b[i] += row[i] * r.bed;
+        }
+    }
+    let c = solve(a, b)?;
+    Some(points.iter().map(|p| {
+        let [x, y] = local(*p);
+        c[0] + c[1] * x + c[2] * y
+    }).collect())
+}
+
+/// How to tram the bed by its `screws` from the bed probed near them (`readings`, [probe_points]):
+/// the height of the bed at each screw ([bed_heights]), the screw left as it is (the reference) and
+/// the turns of the others to bring the bed there as high as at the reference. `None` without a
+/// screw, three probed points or a pitch
+pub fn tramming_plan(readings: &[CornerReading], screws: &BedScrews, at: &[[f64; 2]]) -> Option<TrammingPlan> {
+    if at.is_empty() || screws.pitch <= 0.0 {
+        return None;
+    }
+    let heights = bed_heights(readings, at)?;
+    // The largest change of the others with each one as the reference: the smallest wins. Two
+    // alike (the middle two of a flat bed always are): the one nearer the bed plane of the homing,
+    // the Z0 of the probe point moves less
+    let worst = |i: usize| heights.iter().fold(0.0f64, |m, h| m.max((heights[i] - h).abs()));
+    let best = (0..heights.len()).map(worst).fold(f64::INFINITY, f64::min);
+    let alike: Vec<usize> = (0..heights.len()).filter(|i| worst(*i) <= best + 0.005).collect();
+    let nearest = alike.iter().map(|i| heights[*i].abs()).fold(f64::INFINITY, f64::min);
+    // The first of those as near (the rounding of the probe and of the fit does not choose)
+    let reference = alike.into_iter().find(|i| heights[*i].abs() <= nearest + 0.005)?;
+    let list = at
+        .iter()
+        .zip(&heights)
+        .map(|(p, h)| {
+            let change = heights[reference] - h;
+            ScrewTurn { at: *p, height: *h, change, turns: screws.turns(change) }
+        })
+        .collect();
+    let twist = match (at.len(), heights.as_slice()) {
+        (4, [h0, h1, h2, h3]) => {
+            // The plane through the first three, at the fourth
+            let rows = [0, 1, 2].map(|i| [1.0, at[i][0], at[i][1]]);
+            solve(rows, [*h0, *h1, *h2]).map_or(0.0, |c| (h3 - (c[0] + c[1] * at[3][0] + c[2] * at[3][1])).abs())
+        }
+        _ => 0.0,
+    };
+    Some(TrammingPlan { reference, screws: list, twist })
+}
+
+/// Whether the knobs moved the bed the other way than asked: the change at each screw since
+/// `before` (the plan followed), against its reference, by the change asked for. `Some(true)`: the
+/// other way (the knobs turn opposite to [BedScrews::clockwise_raises]), `Some(false)`: the way
+/// asked, `None`: not turned enough to tell
+pub fn turned_the_other_way(before: &TrammingPlan, now: &TrammingPlan) -> Option<bool> {
+    if before.screws.len() != now.screws.len() {
+        return None;
+    }
+    let r = before.reference;
+    let (mut along, mut turned) = (0.0, 0);
+    for (j, (b, n)) in before.screws.iter().zip(&now.screws).enumerate() {
+        if j == r || b.change.abs() <= 2.0 * TRAMMING_TOLERANCE {
+            continue;
+        }
+        // How much the bed went up there against the reference
+        let moved = (n.height - now.screws[r].height) - (b.height - before.screws[r].height);
+        if moved.abs() > TRAMMING_TOLERANCE {
+            along += moved * b.change.signum();
+            turned += 1;
+        }
+    }
+    (turned > 0).then_some(along < 0.0)
+}
+
+/// What the paper finds at the tramming corners with the bed mesh applied: the Z where it drags
+/// at each one (the paper test set it to drag at Z0 over the probe point)
+#[derive(Clone, Debug, PartialEq)]
+pub enum MeshCheck {
+    /// Every corner within [TRAMMING_TOLERANCE] of Z0: the mesh matches the bed
+    Matches,
+    /// Every corner off alike (mm, the mean): the Z offset, not the mesh
+    ZOffset(f64),
+    /// The corners where the mesh leaves more than [TRAMMING_TOLERANCE] (indices)
+    Corners(Vec<usize>),
+}
+
+/// The verdict of the paper at the tramming corners with the mesh applied (`z`: the Z where it
+/// drags at each one). `None` without a corner
+pub fn mesh_check(z: &[f64]) -> Option<MeshCheck> {
+    if z.is_empty() {
+        return None;
+    }
+    if z.iter().all(|v| v.abs() <= TRAMMING_TOLERANCE) {
+        return Some(MeshCheck::Matches);
+    }
+    if z.len() > 1 && spread(z).is_some_and(|s| s <= TRAMMING_TOLERANCE) {
+        return Some(MeshCheck::ZOffset(z.iter().sum::<f64>() / z.len() as f64));
+    }
+    Some(MeshCheck::Corners((0..z.len()).filter(|i| z[*i].abs() > TRAMMING_TOLERANCE).collect()))
+}
+
+/// The spread of repeated probe measurements at one point (mm) up to which the probe is good
+pub const PROBE_REPEATABILITY: f64 = 0.02;
+
+/// The spread (max - min) of repeated probe measurements: within [PROBE_REPEATABILITY] a good
+/// probe
 pub fn spread(values: &[f64]) -> Option<f64> {
     let max = values.iter().cloned().fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))))?;
     let min = values.iter().cloned().fold(f64::INFINITY, f64::min);
@@ -894,6 +1191,16 @@ mod tests {
         let t = parse_m802(&["echo:M802 T R:98765.43 C:24.90 R25:100000.00 beta:3950.00 pullup:4700.00", "echo:M802 B R:nan C:nan R25:100000.00 beta:3950.00 pullup:4700.00", "ok"]);
         assert_eq!(t.len(), 2);
         assert_eq!((t[0].heater, t[0].resistance, t[0].r25), ('T', 98765.43, 100000.0));
+        // A firmware before 0.1.0: no ADC part
+        assert_eq!((t[0].sample, t[0].adc_mv, t[0].reference_mv, t[0].reference_measured), (None, None, None, false));
+        // The ADC part: the reference measured (`vref`) or nominal (`vnom`)
+        let adc = parse_m802(&[
+            "echo:M802 T R:111945.00 C:22.48 R25:100000.00 beta:3950.00 pullup:4700.00 adc:3930 vadc:3141 vref:3273",
+            "echo:M802 B R:111945.00 C:22.48 R25:100000.00 beta:3950.00 pullup:4700.00 adc:3930 vadc:3167 vnom:3300",
+        ]);
+        assert_eq!((adc[0].sample, adc[0].adc_mv, adc[0].reference_mv, adc[0].reference_measured), (Some(3930.0), Some(3141.0), Some(3273.0), true));
+        assert_eq!((adc[1].adc_mv, adc[1].reference_mv, adc[1].reference_measured), (Some(3167.0), Some(3300.0), false));
+        assert_eq!((adc[0].resistance, adc[0].pull_up), (111945.0, 4700.0));
         assert_eq!(t[0].state(), ThermistorState::RoomOk);
         assert_eq!(t[1].state(), ThermistorState::Open);
         assert_eq!(Thermistor { resistance: 3.0, ..t[0] }.state(), ThermistorState::Short);
@@ -997,6 +1304,98 @@ mod tests {
         assert_eq!(low.left(false), -0.3);
         assert!((low.left(true) - -0.02).abs() < 1e-9 && low.left(true).abs() <= TRAMMING_TOLERANCE);
         assert_eq!(CornerReading { mesh: None, ..low }.left(true), -0.3);
+        // Screws off the reach of the probe (the corners of the bed): measured as near as it gets,
+        // 10 mm inside the bed
+        let screws = [[5.0, 5.0], [215.0, 5.0], [215.0, 215.0], [5.0, 215.0]];
+        assert_eq!(probe_points(&p3, &screws, [33.0, -4.0]), [[14.8, 10.0], [210.0, 10.0], [210.0, 195.0], [14.8, 195.0]]);
+    }
+
+    fn readings(at: &[[f64; 2]], bed: impl Fn(f64, f64) -> f64) -> Vec<CornerReading> {
+        at.iter().map(|p| CornerReading { at: *p, bed: bed(p[0], p[1]), mesh: None }).collect()
+    }
+
+    #[test]
+    fn the_screws_say_which_way_and_how_much() {
+        let square = [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]];
+        // A flat tilted bed: 0.20 mm up along X, 0.12 mm down along Y from +0.12
+        let flat = readings(&square, |x, y| 0.12 + 0.002 * x - 0.0012 * y);
+        let m3 = BedScrews::default();
+        let plan = tramming_plan(&flat, &m3, &square).unwrap();
+        // The middle two (front left 0.12, back right 0.20) alike: the one nearer the homing plane
+        assert_eq!(plan.reference, 0);
+        let changes: Vec<f64> = plan.screws.iter().map(|s| s.change).collect();
+        for (c, expected) in changes.iter().zip([0.0, -0.20, -0.08, 0.12]) {
+            assert!((c - expected).abs() < 1e-9, "{changes:?}");
+        }
+        // M3, a turn clockwise raises 0.5 mm: the front right 0.4 turn counter-clockwise, the back
+        // right 0.16, the back left 0.24 clockwise
+        assert!((plan.screws[1].turns - -0.4).abs() < 1e-9 && (plan.screws[3].turns - 0.24).abs() < 1e-9);
+        assert!(plan.screws[0].level() && !plan.screws[2].level() && !plan.level());
+        assert!(plan.twist < 1e-9);
+        // The knobs the other way, an M4
+        let m4 = BedScrews { pitch: 0.7, clockwise_raises: false, at: None };
+        assert!((tramming_plan(&flat, &m4, &square).unwrap().screws[3].turns - -0.12 / 0.7).abs() < 1e-9);
+        // Screws farther out than the probed points: the bed there (the plane, the same surface)
+        let corners = [[-10.0, -10.0], [110.0, -10.0], [110.0, 110.0], [-10.0, 110.0]];
+        let out = tramming_plan(&flat, &m3, &corners).unwrap();
+        for s in &out.screws {
+            assert!((s.height - (0.12 + 0.002 * s.at[0] - 0.0012 * s.at[1])).abs() < 1e-9, "{s:?}");
+        }
+        // Twisted (the bed of a P3Steel, from its mesh): the fourth 0.225 mm off the plane of the
+        // other three, exact at the probed points
+        let p3 = [[30.0, 30.0], [171.8, 30.0], [171.8, 169.0], [30.0, 169.0]];
+        let heights = [0.114, 0.279, 0.167, -0.223];
+        let twisted: Vec<CornerReading> = p3.iter().zip(heights).map(|(p, h)| CornerReading { at: *p, bed: h, mesh: None }).collect();
+        let plan = tramming_plan(&twisted, &m3, &p3).unwrap();
+        assert!((plan.twist - 0.225).abs() < 1e-9, "{plan:?}");
+        for (s, h) in plan.screws.iter().zip(heights) {
+            assert!((s.height - h).abs() < 1e-9);
+        }
+        // The reference: the front left (0.114, the change of the others at most 0.337)
+        assert_eq!(plan.reference, 0);
+        assert!((plan.screws[3].change - 0.337).abs() < 1e-9 && (plan.screws[3].turns - 0.674).abs() < 1e-9);
+        // Alike within the rounding: the first one is the reference
+        let even = readings(&square, |x, _| if x > 50.0 { 1e-12 } else { 0.1 });
+        assert_eq!(tramming_plan(&even, &m3, &square).unwrap().reference, 1);
+        // Three points: the plane through them; fewer, nothing to tell
+        let three = tramming_plan(&flat[..3], &m3, &square).unwrap();
+        assert!((three.screws[3].height - flat[3].bed).abs() < 1e-9);
+        assert_eq!(tramming_plan(&flat[..2], &m3, &square), None);
+        assert_eq!(tramming_plan(&flat, &BedScrews { pitch: 0.0, ..m3.clone() }, &square), None);
+        // Positions: the tramming corners unless given
+        let layout = GeometryLayout { world_size: [220.0, 220.0, 220.0], ..Default::default() };
+        assert_eq!(m3.positions(&layout), tramming_corners(&layout, TRAMMING_INSET).to_vec());
+        let given = BedScrews { at: Some(corners.to_vec()), ..m3.clone() };
+        assert_eq!(given.positions(&layout), corners.to_vec());
+    }
+
+    #[test]
+    fn the_paper_checks_the_mesh_at_the_corners() {
+        assert_eq!(mesh_check(&[]), None);
+        assert_eq!(mesh_check(&[0.02, -0.03, 0.0, 0.05]), Some(MeshCheck::Matches));
+        // Alike everywhere: the Z offset
+        assert!(matches!(mesh_check(&[0.12, 0.10, 0.14, 0.11]), Some(MeshCheck::ZOffset(m)) if (m - 0.1175).abs() < 1e-9));
+        // The right corners loose (a knob lowered there after G29, or the probe and the nozzle
+        // disagree along X)
+        assert_eq!(mesh_check(&[0.01, -0.28, -0.17, 0.02]), Some(MeshCheck::Corners(vec![1, 2])));
+    }
+
+    #[test]
+    fn the_knobs_turned_the_other_way() {
+        let square = [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]];
+        let m3 = BedScrews::default();
+        let plan = |h: [f64; 4]| {
+            let r: Vec<CornerReading> = square.iter().zip(h).map(|(p, h)| CornerReading { at: *p, bed: h, mesh: None }).collect();
+            tramming_plan(&r, &m3, &square).unwrap()
+        };
+        // Asked: the front right 0.20 down, the back left 0.12 up (the back right, 0.08, too
+        // little to tell)
+        let before = plan([0.12, 0.32, 0.20, 0.0]);
+        assert_eq!(turned_the_other_way(&before, &plan([0.12, 0.12, 0.12, 0.12])), Some(false));
+        assert_eq!(turned_the_other_way(&before, &plan([0.12, 0.52, 0.20, -0.12])), Some(true));
+        // The whole bed lower (the reference too): only the differences count
+        assert_eq!(turned_the_other_way(&before, &plan([0.02, 0.42, 0.10, -0.22])), Some(true));
+        assert_eq!(turned_the_other_way(&before, &before), None);
     }
 
     #[test]

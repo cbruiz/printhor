@@ -793,6 +793,10 @@ pub struct Param {
     /// (see [crate::footprint])
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub footprint: bool,
+    /// Another parameter whose value this one takes when not set (the hot-ends of the extra
+    /// extruders take the first one's: the firmware's default, negative, says so)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherits: Option<String>,
     pub definitions: Vec<ParamDefinition>,
 }
 

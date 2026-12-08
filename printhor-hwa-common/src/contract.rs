@@ -18,6 +18,77 @@ const X_HOME_TO_MAX: bool = false;
 #[const_env::env_item("Y_HOME_TO_MAX")]
 const Y_HOME_TO_MAX: bool = false;
 
+/// `value`, or `first` when it is negative: a parameter of an extra hot-end not set takes that of
+/// the first one
+#[allow(dead_code)]
+const fn or_first(value: f32, first: f32) -> f32 {
+    if value < 0.0 { first } else { value }
+}
+
+/// The thermistor (beta, nominal resistance at 25 ºC, pull-up) and the PID (Kp, Ki, Kd) of the
+/// hot-end of the extruder T1: negative (not set), those of the first hot-end (see
+/// [HwiContract::HOT_END_1_THERM_BETA])
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_1_THERM_BETA")]
+const HOT_END_1_THERM_BETA: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_1_THERM_NOMINAL_RESISTANCE")]
+const HOT_END_1_THERM_NOMINAL_RESISTANCE: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_1_THERM_PULL_UP_RESISTANCE")]
+const HOT_END_1_THERM_PULL_UP_RESISTANCE: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_1_PID_KP")]
+const HOT_END_1_PID_KP: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_1_PID_KI")]
+const HOT_END_1_PID_KI: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_1_PID_KD")]
+const HOT_END_1_PID_KD: f32 = -1.0;
+/// The thermistor (beta, nominal resistance at 25 ºC, pull-up) and the PID (Kp, Ki, Kd) of the
+/// hot-end of the extruder T2: negative (not set), those of the first hot-end (see
+/// [HwiContract::HOT_END_2_THERM_BETA])
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_2_THERM_BETA")]
+const HOT_END_2_THERM_BETA: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_2_THERM_NOMINAL_RESISTANCE")]
+const HOT_END_2_THERM_NOMINAL_RESISTANCE: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_2_THERM_PULL_UP_RESISTANCE")]
+const HOT_END_2_THERM_PULL_UP_RESISTANCE: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_2_PID_KP")]
+const HOT_END_2_PID_KP: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_2_PID_KI")]
+const HOT_END_2_PID_KI: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_2_PID_KD")]
+const HOT_END_2_PID_KD: f32 = -1.0;
+/// The thermistor (beta, nominal resistance at 25 ºC, pull-up) and the PID (Kp, Ki, Kd) of the
+/// hot-end of the extruder T3: negative (not set), those of the first hot-end (see
+/// [HwiContract::HOT_END_3_THERM_BETA])
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_3_THERM_BETA")]
+const HOT_END_3_THERM_BETA: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_3_THERM_NOMINAL_RESISTANCE")]
+const HOT_END_3_THERM_NOMINAL_RESISTANCE: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_3_THERM_PULL_UP_RESISTANCE")]
+const HOT_END_3_THERM_PULL_UP_RESISTANCE: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_3_PID_KP")]
+const HOT_END_3_PID_KP: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_3_PID_KI")]
+const HOT_END_3_PID_KI: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_3_PID_KD")]
+const HOT_END_3_PID_KD: f32 = -1.0;
+
 /// The default of [HwiContract::HOMING_TO_MAX], from `X_HOME_TO_MAX` and `Y_HOME_TO_MAX`
 #[allow(dead_code)]
 const HOMING_TO_MAX_FROM_ENV: hwa::CoordSel = const {
@@ -343,7 +414,7 @@ pub trait HwiContract: Sized {
             /// `DEFAULT_Z_PROBE_POINT_FU_X` / `_Y` on every board.
             #[cfg(feature = "with-probe")]
             const DEFAULT_Z_PROBE_POINT_FU: hwa::math::TVector<hwa::math::Real> = const {
-                hwa::make_vector_real!(env = "DEFAULT_Z_PROBE_POINT_FU", all=0.0)
+                hwa::make_vector_real!(env = "DEFAULT_Z_PROBE_POINT_FU")
             };
 
             /// Homing feed rate of each axis (World Units / second), as Marlin's
@@ -525,8 +596,15 @@ pub trait HwiContract: Sized {
     cfg_if::cfg_if! {
         if #[cfg(feature="with-hot-end")] {
 
+            /// The nominal reference of the ADC of the **HotEnd** thermistor, in millivolts: the voltage
+            /// that gives a sample of [HwiContract::HOT_END_ADC_V_REF_DEFAULT_SAMPLE] (3300 for 4095:
+            /// a 3.3 V full scale). Only used when the board cannot measure its reference through
+            /// the internal one of its MCU, and only for the voltages reported (`M802`): the
+            /// resistance of the thermistor is ratiometric
             const HOT_END_ADC_V_REF_DEFAULT_MV: u16;
 
+            /// The sample that [HwiContract::HOT_END_ADC_V_REF_DEFAULT_MV] gives (4095: the full scale
+            /// of 12 bits)
             const HOT_END_ADC_V_REF_DEFAULT_SAMPLE: u16;
 
             /// The `Beta` value of the thermistor for **HotEnd** (see thermistor specs).
@@ -548,8 +626,10 @@ pub trait HwiContract: Sized {
             #[doc = include_str!("../doc/thermal_sensors.md")]
             const HOT_END_THERM_PULL_UP_RESISTANCE: f32;
 
-            /// Max temperature (ºC) of the **HotEnd**. Reaching it shuts down every heater and raises
-            /// `SYS_ALARM` (MAXTEMP). Targets above `HOT_END_MAX_TEMP - 15` are rejected.
+            /// Max temperature (ºC) of the **HotEnd** (overridable at build time). Reaching it shuts
+            /// down every heater and raises `SYS_ALARM` (MAXTEMP). Targets above
+            /// `HOT_END_MAX_TEMP - 15` are rejected.
+            #[const_env::env_item("HOT_END_MAX_TEMP")]
             const HOT_END_MAX_TEMP: f32 = 310.0;
 
             /// Min temperature (ºC) of the **HotEnd**. A lower reading while heating is considered a
@@ -572,16 +652,55 @@ pub trait HwiContract: Sized {
             /// The temperature is considered reached (M109) when within this window (ºC)
             const HOT_END_TEMP_WINDOW: f32 = 3.0;
 
-            /// Default PID proportional constant (Marlin units: output in [0, 255] per ºC).
+            /// Default PID proportional constant (Marlin units: output in [0, 255] per ºC),
+            /// overridable at build time. `M301` changes it and `M500` stores it.
             ///
             /// Defaults: usual values for a 24 V hot-end. Tune them with `M303`.
+            #[const_env::env_item("HOT_END_PID_KP")]
             const HOT_END_PID_KP: f32 = 21.73;
 
-            /// Default PID integral constant (Marlin units: per second)
+            /// Default PID integral constant (Marlin units: per second), overridable at build time
+            #[const_env::env_item("HOT_END_PID_KI")]
             const HOT_END_PID_KI: f32 = 1.54;
 
-            /// Default PID derivative constant (Marlin units: seconds)
+            /// Default PID derivative constant (Marlin units: seconds), overridable at build time
+            #[const_env::env_item("HOT_END_PID_KD")]
             const HOT_END_PID_KD: f32 = 76.55;
+
+            /// The thermistor and the PID of the hot-end of the extruder T1 (`NUM_EXTRUDERS` > 1):
+            /// from the build-time variables of the same names, those of the first hot-end
+            /// ([HwiContract::HOT_END_THERM_BETA]...) when not set. The PID changes with `M301 E1`.
+            /// The hot-ends past T3 take those of the first
+            const HOT_END_1_THERM_BETA: f32 = or_first(HOT_END_1_THERM_BETA, Self::HOT_END_THERM_BETA);
+            const HOT_END_1_THERM_NOMINAL_RESISTANCE: f32 =
+                or_first(HOT_END_1_THERM_NOMINAL_RESISTANCE, Self::HOT_END_THERM_NOMINAL_RESISTANCE);
+            const HOT_END_1_THERM_PULL_UP_RESISTANCE: f32 =
+                or_first(HOT_END_1_THERM_PULL_UP_RESISTANCE, Self::HOT_END_THERM_PULL_UP_RESISTANCE);
+            const HOT_END_1_PID_KP: f32 = or_first(HOT_END_1_PID_KP, Self::HOT_END_PID_KP);
+            const HOT_END_1_PID_KI: f32 = or_first(HOT_END_1_PID_KI, Self::HOT_END_PID_KI);
+            const HOT_END_1_PID_KD: f32 = or_first(HOT_END_1_PID_KD, Self::HOT_END_PID_KD);
+
+            /// The thermistor and the PID of the hot-end of the extruder T2. See
+            /// [HwiContract::HOT_END_1_THERM_BETA]
+            const HOT_END_2_THERM_BETA: f32 = or_first(HOT_END_2_THERM_BETA, Self::HOT_END_THERM_BETA);
+            const HOT_END_2_THERM_NOMINAL_RESISTANCE: f32 =
+                or_first(HOT_END_2_THERM_NOMINAL_RESISTANCE, Self::HOT_END_THERM_NOMINAL_RESISTANCE);
+            const HOT_END_2_THERM_PULL_UP_RESISTANCE: f32 =
+                or_first(HOT_END_2_THERM_PULL_UP_RESISTANCE, Self::HOT_END_THERM_PULL_UP_RESISTANCE);
+            const HOT_END_2_PID_KP: f32 = or_first(HOT_END_2_PID_KP, Self::HOT_END_PID_KP);
+            const HOT_END_2_PID_KI: f32 = or_first(HOT_END_2_PID_KI, Self::HOT_END_PID_KI);
+            const HOT_END_2_PID_KD: f32 = or_first(HOT_END_2_PID_KD, Self::HOT_END_PID_KD);
+
+            /// The thermistor and the PID of the hot-end of the extruder T3. See
+            /// [HwiContract::HOT_END_1_THERM_BETA]
+            const HOT_END_3_THERM_BETA: f32 = or_first(HOT_END_3_THERM_BETA, Self::HOT_END_THERM_BETA);
+            const HOT_END_3_THERM_NOMINAL_RESISTANCE: f32 =
+                or_first(HOT_END_3_THERM_NOMINAL_RESISTANCE, Self::HOT_END_THERM_NOMINAL_RESISTANCE);
+            const HOT_END_3_THERM_PULL_UP_RESISTANCE: f32 =
+                or_first(HOT_END_3_THERM_PULL_UP_RESISTANCE, Self::HOT_END_THERM_PULL_UP_RESISTANCE);
+            const HOT_END_3_PID_KP: f32 = or_first(HOT_END_3_PID_KP, Self::HOT_END_PID_KP);
+            const HOT_END_3_PID_KI: f32 = or_first(HOT_END_3_PID_KI, Self::HOT_END_PID_KI);
+            const HOT_END_3_PID_KD: f32 = or_first(HOT_END_3_PID_KD, Self::HOT_END_PID_KD);
 
             /// Extrusion is prevented below this hot-end temperature (ºC). See M302.
             const EXTRUDE_MIN_TEMP: f32 = 170.0;
@@ -595,8 +714,15 @@ pub trait HwiContract: Sized {
     cfg_if::cfg_if! {
         if #[cfg(feature="with-hot-bed")] {
 
+            /// The nominal reference of the ADC of the **HotBed** thermistor, in millivolts: the voltage
+            /// that gives a sample of [HwiContract::HOT_BED_ADC_V_REF_DEFAULT_SAMPLE] (3300 for 4095:
+            /// a 3.3 V full scale). Only used when the board cannot measure its reference through
+            /// the internal one of its MCU, and only for the voltages reported (`M802`): the
+            /// resistance of the thermistor is ratiometric
             const HOT_BED_ADC_V_REF_DEFAULT_MV: u16;
 
+            /// The sample that [HwiContract::HOT_BED_ADC_V_REF_DEFAULT_MV] gives (4095: the full scale
+            /// of 12 bits)
             const HOT_BED_ADC_V_REF_DEFAULT_SAMPLE: u16;
 
             /// The `Beta` value of the thermistor for **HotBed** (see thermistor specs).
@@ -618,7 +744,9 @@ pub trait HwiContract: Sized {
             #[doc = include_str!("../doc/thermal_sensors.md")]
             const HOT_BED_THERM_PULL_UP_RESISTANCE: f32;
 
-            /// Max temperature (ºC) of the **HotBed** (MAXTEMP). See [HwiContract::HOT_END_MAX_TEMP]
+            /// Max temperature (ºC) of the **HotBed** (MAXTEMP, overridable at build time). See
+            /// [HwiContract::HOT_END_MAX_TEMP]
+            #[const_env::env_item("HOT_BED_MAX_TEMP")]
             const HOT_BED_MAX_TEMP: f32 = 150.0;
 
             /// Min temperature (ºC) of the **HotBed** (MINTEMP). See [HwiContract::HOT_END_MIN_TEMP]
@@ -639,13 +767,16 @@ pub trait HwiContract: Sized {
             /// See [HwiContract::HOT_END_TEMP_WINDOW]
             const HOT_BED_TEMP_WINDOW: f32 = 2.0;
 
-            /// See [HwiContract::HOT_END_PID_KP]
+            /// See [HwiContract::HOT_END_PID_KP] (`M304`, overridable at build time)
+            #[const_env::env_item("HOT_BED_PID_KP")]
             const HOT_BED_PID_KP: f32 = 462.1;
 
             /// See [HwiContract::HOT_END_PID_KI]
+            #[const_env::env_item("HOT_BED_PID_KI")]
             const HOT_BED_PID_KI: f32 = 85.47;
 
             /// See [HwiContract::HOT_END_PID_KD]
+            #[const_env::env_item("HOT_BED_PID_KD")]
             const HOT_BED_PID_KD: f32 = 624.59;
         }
     }
@@ -656,8 +787,15 @@ pub trait HwiContract: Sized {
     cfg_if::cfg_if! {
         if #[cfg(feature="with-chamber")] {
 
+            /// The nominal reference of the ADC of the **Chamber** thermistor, in millivolts: the voltage
+            /// that gives a sample of [HwiContract::CHAMBER_ADC_V_REF_DEFAULT_SAMPLE] (3300 for 4095:
+            /// a 3.3 V full scale). Only used when the board cannot measure its reference through
+            /// the internal one of its MCU, and only for the voltages reported (`M802`): the
+            /// resistance of the thermistor is ratiometric
             const CHAMBER_ADC_V_REF_DEFAULT_MV: u16;
 
+            /// The sample that [HwiContract::CHAMBER_ADC_V_REF_DEFAULT_MV] gives (4095: the full scale
+            /// of 12 bits)
             const CHAMBER_ADC_V_REF_DEFAULT_SAMPLE: u16;
 
             /// The `Beta` value of the thermistor of the **Chamber** (see thermistor specs).
@@ -670,8 +808,9 @@ pub trait HwiContract: Sized {
             /// [HwiContract::HOT_BED_THERM_PULL_UP_RESISTANCE]
             const CHAMBER_THERM_PULL_UP_RESISTANCE: f32;
 
-            /// Max temperature (ºC) of the **Chamber** (MAXTEMP): its air, not a heater block.
-            /// See [HwiContract::HOT_END_MAX_TEMP]
+            /// Max temperature (ºC) of the **Chamber** (MAXTEMP, overridable at build time): its air,
+            /// not a heater block. See [HwiContract::HOT_END_MAX_TEMP]
+            #[const_env::env_item("CHAMBER_MAX_TEMP")]
             const CHAMBER_MAX_TEMP: f32 = 80.0;
 
             /// Min temperature (ºC) of the **Chamber** (MINTEMP). See [HwiContract::HOT_END_MIN_TEMP]
@@ -693,13 +832,17 @@ pub trait HwiContract: Sized {
             /// See [HwiContract::HOT_END_TEMP_WINDOW]
             const CHAMBER_TEMP_WINDOW: f32 = 2.0;
 
-            /// See [HwiContract::HOT_END_PID_KP]. Marlin's `DEFAULT_chamberKp`
+            /// See [HwiContract::HOT_END_PID_KP] (`M309`, overridable at build time). Marlin's
+            /// `DEFAULT_chamberKp`
+            #[const_env::env_item("CHAMBER_PID_KP")]
             const CHAMBER_PID_KP: f32 = 37.04;
 
             /// See [HwiContract::HOT_END_PID_KI]. Marlin's `DEFAULT_chamberKi`
+            #[const_env::env_item("CHAMBER_PID_KI")]
             const CHAMBER_PID_KI: f32 = 1.40;
 
             /// See [HwiContract::HOT_END_PID_KD]. Marlin's `DEFAULT_chamberKd`
+            #[const_env::env_item("CHAMBER_PID_KD")]
             const CHAMBER_PID_KD: f32 = 655.17;
         }
     }
@@ -832,8 +975,9 @@ pub trait HwiContract: Sized {
     cfg_if::cfg_if! {
     if #[cfg(all(feature = "with-hot-end", multi_extruder))] {
             /// The hot-ends of the extruders past the first (`NUM_EXTRUDERS` > 1): one ADC and one
-            /// PWM for all of them (a pin and a channel each). Their thermistor model, limits and
-            /// PID defaults are those of the first ([HwiContract::HOT_END_THERM_BETA]...)
+            /// PWM for all of them (a pin and a channel each). Their limits are those of the first;
+            /// their thermistor model and PID, [HwiContract::HOT_END_1_THERM_BETA]... (those of the
+            /// first by default)
             type ExtraHotEndAdc: hwa::AsyncMutexStrategy;
             type ExtraHotEndAdcPin: hwa::RawHwiResource;
             type ExtraHotEndPwm: hwa::SyncMutexStrategy;

@@ -83,8 +83,9 @@ impl Real {
         self.0 > 0.0
     }
 
+    /// Not below zero: also -0.0 and NaN
     pub fn is_positive(&self) -> bool {
-        !(self.0 < 0.0)
+        self.0.partial_cmp(&0.0) != Some(core::cmp::Ordering::Less)
     }
 
     pub const fn one() -> Self {
@@ -108,7 +109,7 @@ impl Real {
         Real(self.0.floor())
     }
     pub fn to_f64(&self) -> f64 {
-        self.0 as f64
+        self.0
     }
 
     pub fn to_i32(&self) -> Option<i32> {
@@ -141,19 +142,18 @@ impl Real {
         const B1: u32 = 715094163; /* B1 = (1023-1023/3-0.03306235651)*2**20 */
         const B2: u32 = 696219795; /* B2 = (1023-1023/3-54/3-0.03306235651)*2**20 */
 
-        const P0: f64 = 1.87595182427177009643; /* 0x3ffe03e6, 0x0f61e692 */
-        const P1: f64 = -1.88497979543377169875; /* 0xbffe28e0, 0x92f02420 */
-        const P2: f64 = 1.621429720105354466140; /* 0x3ff9f160, 0x4a49d6c2 */
-        const P3: f64 = -0.758397934778766047437; /* 0xbfe844cb, 0xbee751d9 */
-        const P4: f64 = 0.145996192886612446982; /* 0x3fc2b000, 0xd4e4edd7 */
+        // The exact constants of libm, by their bits
+        const P0: f64 = f64::from_bits(0x3ffe03e6_0f61e692); /* 1.87595182427177009643 */
+        const P1: f64 = f64::from_bits(0xbffe28e0_92f02420); /* -1.88497979543377169875 */
+        const P2: f64 = f64::from_bits(0x3ff9f160_4a49d6c2); /* 1.621429720105354466140 */
+        const P3: f64 = f64::from_bits(0xbfe844cb_bee751d9); /* -0.758397934778766047437 */
+        const P4: f64 = f64::from_bits(0x3fc2b000_d4e4edd7); /* 0.145996192886612446982 */
 
         let x1p54 = f64::from_bits(0x4350000000000000); // 0x1p54 === 2 ^ 54
 
         let mut ui: u64 = x.to_bits();
         let mut r: f64;
-        let s: f64;
         let mut t: f64;
-        let w: f64;
         let mut hx: u32 = (ui >> 32) as u32 & 0x7fffffff;
 
         if hx >= 0x7ff00000 {
@@ -202,7 +202,7 @@ impl Real {
          * Try to optimize for parallel evaluation as in __tanf.c.
          */
         r = (t * t) * (t / x);
-        t = t * ((P0 + r * (P1 + r * P2)) + ((r * r) * r) * (P3 + r * P4));
+        t *= (P0 + r * (P1 + r * P2)) + ((r * r) * r) * (P3 + r * P4);
 
         /*
          * Round t away from zero to 23 bits (sloppily except for ensuring that
@@ -219,9 +219,9 @@ impl Real {
         t = f64::from_bits(ui);
 
         /* one step Newton iteration to 53 bits with error < 0.667 ulps */
-        s = t * t; /* t*t is exact */
+        let s: f64 = t * t; /* t*t is exact */
         r = x / s; /* error <= 0.5 ulps; |r| < |t| */
-        w = t + t; /* t+t is exact */
+        let w: f64 = t + t; /* t+t is exact */
         r = (r - t) / (w + r); /* r-t is exact; w+r ~= 3*t */
         t = t + t * r; /* error <= 0.5 + 0.5/3 + epsilon */
         t
@@ -229,8 +229,7 @@ impl Real {
 
     /// Computes the cube root of the argument.
     pub fn cbrt(self) -> Self {
-        let r = Real::from_inner(Real::libm_cbrt(self.0));
-        r
+        Real::from_inner(Real::libm_cbrt(self.0))
     }
 
     pub fn sqrt(self) -> Option<Self> {
@@ -329,12 +328,11 @@ impl Real {
         if let Some(x) = r1 {
             m = Some(x);
         }
-        if let Some(y) = r2 {
-            if let Some(mr) = &m {
-                if mr.gt(&y) {
-                    m = Some(y)
-                }
-            }
+        if let Some(y) = r2
+            && let Some(mr) = &m
+            && mr.gt(&y)
+        {
+            m = Some(y)
         }
         m
     }
@@ -344,12 +342,11 @@ impl Real {
         if let Some(x) = r1 {
             m = Some(x);
         }
-        if let Some(y) = r2 {
-            if let Some(mr) = &m {
-                if mr.lt(&y) {
-                    m = Some(y)
-                }
-            }
+        if let Some(y) = r2
+            && let Some(mr) = &m
+            && mr.lt(&y)
+        {
+            m = Some(y)
         }
         m
     }
@@ -411,6 +408,9 @@ impl core::ops::DivAssign for Real {
     }
 }
 
+// The comparisons follow IEEE 754 (NaN unordered, -0 equal to +0); `Ord` is the total order
+// (`total_cmp`), for sorting and clamping: on purpose, `partial_cmp` is not `Some(cmp)`
+#[allow(clippy::non_canonical_partial_ord_impl)]
 impl core::cmp::PartialOrd<Self> for Real {
     fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         self.0.partial_cmp(&other.0)

@@ -837,7 +837,7 @@ pub const EXTRA_AXES: [&str; 9] =
 
 /// Switches of measured features that cost nothing measurable (0 B when measured): not measured,
 /// and counted as nothing in an estimate
-pub const NEGLIGIBLE: [&str; 6] = ["adc-is-async", "enable_vrefint-with-delay", "without-vref-int", "bypass-hotend", "bypass-hotbed", "with-log"];
+pub const NEGLIGIBLE: [&str; 3] = ["bypass-hotend", "bypass-hotbed", "with-log"];
 
 /// The SD card bus features of the other bus (`with-sdio` on a board whose card is on SPI): not
 /// built on the board
@@ -906,6 +906,9 @@ pub fn plan(catalog: &Catalog, profile_id: &str) -> Vec<Job> {
             || (EXTRA_AXES.contains(&feature.name.as_str()) && feature.name != EXTRA_AXES[0])
             || NEGLIGIBLE.contains(&feature.name.as_str())
             || board.broken_features.contains_key(&feature.name)
+            // Forwarded to the board crates, but not implemented by this one (`motion-in-ram`: the
+            // SKR Mini E3 only)
+            || !machine::board_implements(catalog, board, &feature.name)
             || other_sd_bus(board, &feature.name)
             || Some(feature.name.as_str()) == Kinematics::Cartesian.feature()
             || !(reference || board_dependent(catalog, &feature.name))
@@ -915,9 +918,11 @@ pub fn plan(catalog: &Catalog, profile_id: &str) -> Vec<Job> {
         let mut all = profile.features.clone();
         all.push(feature.name.clone());
         let Ok(resolved) = features::resolve(&catalog.crates, FIRMWARE_CRATE, &all) else { continue };
+        // The conflicts of printhor, and the board's own (pins or timers it shares: the serial USB
+        // of the MKS Robin Nano V1.2 is its serial port 1)
         let clash = catalog.features.iter().any(|f| {
             resolved.has(FIRMWARE_CRATE, &f.name) && f.conflicts.iter().any(|c| resolved.has(FIRMWARE_CRATE, c))
-        });
+        }) || board.conflicts.iter().any(|c| c.features.iter().all(|f| resolved.has(FIRMWARE_CRATE, f)));
         if clash {
             continue;
         }
@@ -1137,6 +1142,41 @@ mod tests {
         assert_eq!(needs(&catalog, "skr_mini_e3_v3", "with-x-axis"), ["with-motion", "with-motion-stepper", "with-y-axis", "with-z-axis"]);
     }
 
+    /// printhor refuses the volumetric extrusion without the E axis (`compile_error!` in
+    /// motion_config.rs, the "Requires with-e-axis" of its Cargo.toml): it is measured with it
+    /// (without it, the build failed: studio-footprint, 2026-12-08)
+    #[test]
+    fn the_volumetric_extrusion_is_measured_with_the_extruder() {
+        let catalog = real_catalog();
+        let needed = needs(&catalog, "skr_mini_e3_v3", "with-volumetric-extrusion");
+        assert!(needed.contains(&"with-e-axis".to_string()), "{needed:?}");
+    }
+
+    /// A feature that clashes on the board with one of its profile is not measured on it (it does
+    /// not build): the serial USB of the MKS Robin Nano V1.2 is its serial port 1, in its profile
+    #[test]
+    fn a_feature_clashing_on_the_board_is_not_measured() {
+        let catalog = real_catalog();
+        let jobs = plan(&catalog, "mks_robin_nano_v1_2");
+        assert!(!jobs.is_empty());
+        assert!(!jobs.iter().any(|j| j.measurement.features.iter().any(|f| f == "with-serial-usb")));
+    }
+
+    /// A feature only some board crates implement is not measured on the others (`motion-in-ram`:
+    /// the SKR Mini E3 only, where its base profile has it; on the others printhor refuses it, and
+    /// the build failed)
+    #[test]
+    fn a_board_feature_is_measured_where_the_board_implements_it() {
+        let catalog = real_catalog();
+        let measures = |profile: &str| plan(&catalog, profile).iter().any(|j| j.measurement.features.iter().any(|f| f == "motion-in-ram"));
+        let skr = catalog.board("skr_mini_e3_v3").unwrap();
+        let base = features::resolve(&catalog.crates, FIRMWARE_CRATE, &skr.profiles[0].features).unwrap();
+        assert!(base.has(FIRMWARE_CRATE, "motion-in-ram"), "in the base of the SKR: measured with it");
+        for board in catalog.boards.iter().filter(|b| b.id != "skr_mini_e3_v3") {
+            assert!(!measures(&board.profiles[0].id), "{}", board.id);
+        }
+    }
+
     #[test]
     fn a_failure_on_the_motion_stack_applies_to_every_machine_with_it() {
         // The bare SKR Mini E3 profile: the I2C measured on the motion stack (as the plan does)
@@ -1269,7 +1309,7 @@ mod tests {
         assert!(plan(&catalog, "skr_pico_v1_fdm").is_empty());
         // The SKR Mini E3: the first board of its target, everything
         let skr = plan(&catalog, "skr_mini_e3_v3");
-        let has = |jobs: &[Job], features: &[String]| jobs.iter().any(|j| &j.measurement.features == features && j.measurement.overrides.is_empty());
+        let has = |jobs: &[Job], features: &[String]| jobs.iter().any(|j| j.measurement.features == features && j.measurement.overrides.is_empty());
         assert!(has(&skr, &[]) && has(&skr, &with(&[])), "the clean base, then the motion stack");
         assert!(has(&skr, &with(&["float-point-f64-impl"])), "precisions are measured as additions");
         assert!(!has(&skr, &with(&["with-serial-usb"])), "already in the profile");
@@ -1286,7 +1326,7 @@ mod tests {
             assert!(!skr.iter().any(|j| j.measurement.features.iter().any(|f| f == feature)), "{feature}");
         }
         // (a negligible switch is in the measured machines that have it, not on its own)
-        assert!(!has(&skr, &with(&["adc-is-async"])));
+        assert!(!has(&skr, &with(&["bypass-hotend"])));
         assert!(has(&skr, &with(&["with-a-axis"])));
         // No combination names the default kinematics
         assert!(!skr.iter().any(|j| j.measurement.features.len() > 1 && j.measurement.features.iter().any(|f| f == "with-motion-cartessian-kinematics")));

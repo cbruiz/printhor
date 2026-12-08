@@ -1,13 +1,14 @@
 #[allow(unused)]
 use std::io::Write;
 
-/// The memory layout (`memory.x`) of a board crate: its build script exports the path (`links`
-/// metadata), so it is found wherever the board crate is (this repository or the crates.io registry)
+/// A linker script of a board crate (its memory layout `memory.x`, its `ram_code.x`): its build
+/// script exports the path (`links` metadata), so it is found wherever the board crate is (this
+/// repository or the crates.io registry)
 #[allow(unused)]
 fn board_memory_x(dep_env: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(
         std::env::var_os(dep_env)
-            .unwrap_or_else(|| panic!("{} is not set: the board crate does not export its memory.x", dep_env)),
+            .unwrap_or_else(|| panic!("{} is not set: the board crate does not export that linker script", dep_env)),
     )
 }
 
@@ -94,12 +95,22 @@ fn main() {
                     let out = &std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
                     let memory_x_path = board_memory_x("DEP_PRINTHOR_HWI_SKR_MINI_E3_MEMORY_X");
                     let memory_x_path_str = memory_x_path.as_path().to_str().unwrap();
-                    std::fs::File::create(out.join("memory.x"))
-                        .unwrap()
-                        .write_all(std::fs::read(memory_x_path_str).unwrap().as_slice())
-                        .unwrap();
+                    let mut memory_x = std::fs::File::create(out.join("memory.x")).unwrap();
+                    memory_x.write_all(std::fs::read(memory_x_path_str).unwrap().as_slice()).unwrap();
                     println!("cargo:rustc-link-search={}", out.display());
                     println!("cargo:rerun-if-changed={}", memory_x_path_str);
+                    // The hot paths of the motion in RAM (`motion-in-ram`): the board's
+                    // `ram_code.x`, appended to memory.x. Not a script of its own after link.x:
+                    // the linker hands each input section to the first rule of the scripts that
+                    // matches it, and the `.text` of link.x would take them first. memory.x is
+                    // included at the top of link.x
+                    #[cfg(feature = "motion-in-ram")]
+                    {
+                        let ram_code_x = board_memory_x("DEP_PRINTHOR_HWI_SKR_MINI_E3_RAM_CODE_X");
+                        memory_x.write_all(b"\n").unwrap();
+                        memory_x.write_all(std::fs::read(&ram_code_x).unwrap().as_slice()).unwrap();
+                        println!("cargo:rerun-if-changed={}", ram_code_x.display());
+                    }
                 }
             }
             println!("cargo:rustc-link-arg-bins=--nmagic");

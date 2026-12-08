@@ -4,17 +4,28 @@
 //! result says applied at once (`M900`, `M207`... then `M500`), to the configuration (the next
 //! build) or to the slicer.
 //!
+//! First the test profile: the features of the firmware the tests take into account (pressure
+//! advance, volumetric extrusion, firmware retraction, input shaping), with what the configuration
+//! and the board have of each. Each test prints its calibration (a row of results) or its
+//! validation (a single result at the current setting: the board's, the configuration's or the
+//! test settings'). Before a print the board's settings (`M503`) are read and checked: a test the
+//! firmware of the board cannot print as the profile says is not printed.
+//!
 //! The print goes on while other pages are shown (its state is the console's); STOP (or Esc) is
-//! the emergency stop, Cancel stops it before its next line and turns the heaters off.
+//! the emergency stop, Cancel stops it before its next line and turns the heaters off. The test
+//! printing shows a spinner in its title and in the index; each test can be marked done (kept
+//! with the settings of the tests of the machine).
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use studio_core::catalog::ParamValue;
 use studio_core::console::{Report, parse_report};
 use studio_core::print_tests::{
-    self, Common, ConfigChange, Machine, Material, MeshStart, Plan, Restore, TestKind, TestSetup,
+    self, BoardCheck, Common, ConfigChange, Current, Feature, Machine, Material, MeshStart, Plan, Profile, Restore, Source,
+    TestKind, TestSetup, Variable,
 };
 use studio_core::settings::gcode_number;
+use studio_core::verify::Limits;
 
 use super::verify::machine_key;
 use crate::app::{Studio, use_studio};
@@ -39,8 +50,11 @@ struct Ctx {
     /// The settings of the board (`M503`), read before a print: what a test restores, and what
     /// its outcome is computed from
     report: RwSignal<Option<Report>>,
-    /// A result is being applied
+    /// A result is being applied, or a print prepared
     busy: RwSignal<bool>,
+    /// The test whose print is being prepared (its board's settings read): then it streams (see
+    /// [Ctx::running])
+    preparing: RwSignal<Option<TestKind>>,
     /// The configuration changed: build and flash again
     changed: RwSignal<bool>,
 }
@@ -92,17 +106,175 @@ impl Ctx {
         !self.busy.get() && !self.printing() && self.studio.console.is_open()
     }
 
+    /// The test is being printed (or prepared): it goes on while other pages are shown
+    fn running(&self, kind: TestKind) -> bool {
+        self.preparing.get() == Some(kind) || self.studio.console.printing.with(|p| p.as_ref().is_some_and(|p| p.tag == kind.id()))
+    }
+
+    fn is_done(&self, kind: TestKind) -> bool {
+        self.saved.with(|s| s.done.contains(kind.id()))
+    }
+
+    /// Marks a test done (or not), kept in the browser
+    fn set_done(&self, kind: TestKind, on: bool) {
+        self.saved.update(|s| {
+            match on {
+                true => s.done.insert(kind.id().to_string()),
+                false => s.done.remove(kind.id()),
+            };
+        });
+        self.store();
+    }
+
     fn machine(&self) -> Option<Machine> {
         self.studio.with_resolved(Machine::of)
     }
 
     /// The settings a test restores: the board's (when read), else the build defaults
     fn restore(&self) -> Restore {
-        let defaults = self.studio.with_resolved(Restore::of).unwrap_or_default();
+        let defaults = self.config();
         self.report.with(|r| match r {
             Some(report) => defaults.with_report(report),
             None => defaults,
         })
+    }
+
+    /// The configuration's settings: the build defaults
+    fn config(&self) -> Restore {
+        self.studio.with_resolved(Restore::of).unwrap_or_default()
+    }
+
+    /// The board's own settings, when read
+    fn board(&self) -> Option<Restore> {
+        self.report.with(|r| r.as_ref().map(Restore::board))
+    }
+
+    fn update_profile(&self, f: impl FnOnce(&mut Profile)) {
+        self.update_common(|c| f(&mut c.profile));
+    }
+}
+
+/// The name of a print on the console
+fn print_name(kind: TestKind, validation: bool) -> String {
+    match validation {
+        false => kind.label(),
+        true => t!("{test}: validation", test = kind.label()),
+    }
+}
+
+/// Reads the board's settings (`M503`)
+async fn read_board(ctx: Ctx) -> Result<Report, String> {
+    let lines = request(ctx.studio, "M503", SHORT_MS).await?;
+    let report = parse_report(&lines);
+    ctx.report.try_set(Some(report.clone()));
+    Ok(report)
+}
+
+/// What a print needs, taken when it is asked for: the page may be left meanwhile
+struct Job {
+    kind: TestKind,
+    machine: Machine,
+    common: Common,
+    setup: TestSetup,
+    config: Restore,
+    /// `None`: the calibration; else the validation, its value from there
+    validation: Option<Source>,
+}
+
+/// Prints a test (its calibration, or its validation) after reading the board's settings, unless
+/// the firmware of the board lacks what the test needs or the profile takes. `then` runs when it
+/// starts
+fn print_test(ctx: Ctx, kind: TestKind, validation: Option<Source>, note: Note, then: impl FnOnce() + 'static) {
+    if !untrack(|| ctx.idle()) {
+        return;
+    }
+    let job = untrack(|| {
+        Some(Job { kind, machine: ctx.machine()?, common: ctx.common(), setup: ctx.setup(kind), config: ctx.config(), validation })
+    });
+    let Some(job) = job else { return };
+    ctx.busy.set(true);
+    ctx.preparing.set(Some(kind));
+    note.set(None);
+    then();
+    spawn_local(async move {
+        let plan = prepare(ctx, &job).await;
+        ctx.busy.try_set(false);
+        ctx.preparing.try_set(None);
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(e) => {
+                note.try_set(Some((false, e)));
+                return;
+            }
+        };
+        let name = print_name(kind, validation.is_some());
+        let result = console::stream(ctx.studio, name, kind.id(), plan.commands(), plan.cancel_commands()).await;
+        note.try_set(Some(match result {
+            Ok(()) => match validation {
+                None => (true, t!("Printed. Let it cool down, look at the results and pick the best one below.")),
+                Some(_) => (true, t!("Printed. Let it cool down and look at the result: if it is not right, print the calibration.")),
+            },
+            Err(e) if e == "cancelled" => (false, t!("Cancelled: the heaters are off and the settings restored.")),
+            Err(e) => (false, e),
+        }));
+    });
+}
+
+/// Reads the board's settings and generates the print for its firmware: what the test restores is
+/// what the board has, the features of the configuration the board lacks are not sent
+async fn prepare(ctx: Ctx, job: &Job) -> Result<Plan, String> {
+    let report = read_board(ctx).await?;
+    let board = Restore::board(&report);
+    let check = print_tests::check_board(&job.machine, &job.common, job.kind, job.validation.is_some(), &board);
+    if !check.errors.is_empty() {
+        return Err(check.errors.join(" "));
+    }
+    let restore = job.config.clone().with_report(&report);
+    let (m, common) = print_tests::on_board(&job.machine, &job.common, &board);
+    match job.validation {
+        None => print_tests::plan(&m, &common, &job.setup, &restore),
+        Some(source) => {
+            let current = print_tests::current(&m, &common, &job.setup, source, &job.config, Some(&board))?;
+            print_tests::validation_plan(&m, &common, &job.setup, &current, &restore)
+        }
+    }
+}
+
+/// Clears a failure of a print when the test profile changes: it may not hold any more (a feature
+/// the board lacks, left out since)
+fn clear_on_profile_change(ctx: Ctx, note: Note) {
+    Effect::new(move |previous: Option<Profile>| {
+        let profile = ctx.common().profile;
+        if previous.is_some_and(|p| p != profile) && note.get_untracked().is_some_and(|(ok, _)| !ok) {
+            note.set(None);
+        }
+        profile
+    });
+}
+
+/// The board check of a print, when the board's settings were read: errors, then warnings
+fn check_view(check: BoardCheck) -> impl IntoView {
+    let errors = check.errors.into_iter().map(|e| view! { <p class="field-error small">{e}</p> });
+    let warnings = check.warnings.into_iter().map(|w| view! { <p class="small muted">{w}</p> });
+    errors.chain(warnings).collect_view()
+}
+
+/// How long a print takes, its height and its filament
+fn summary_view(plan: &Result<Plan, String>) -> AnyView {
+    match plan {
+        Ok(p) => view! {
+            <p class="small">
+                {t!(
+                    "About {print} min of printing, plus about {heat} min of heating; {height} mm tall, {filament} m of filament.",
+                    print = minutes(p.print_s),
+                    heat = minutes(p.heat_s),
+                    height = gcode_number((p.height * 10.0).round() / 10.0),
+                    filament = gcode_number((p.filament_mm / 100.0).round() / 10.0)
+                )}
+            </p>
+        }
+        .into_any(),
+        Err(e) => view! { <p class="field-error small">{e.clone()}</p> }.into_any(),
     }
 }
 
@@ -134,6 +306,7 @@ pub fn TestsPage() -> impl IntoView {
         machine: StoredValue::new(machine),
         report: RwSignal::new(None),
         busy: RwSignal::new(false),
+        preparing: RwSignal::new(None),
         changed: RwSignal::new(false),
     };
     let stop = move || {
@@ -153,16 +326,24 @@ pub fn TestsPage() -> impl IntoView {
     on_cleanup(move || keys.remove());
     let fdm = move || has(studio, "with-e-axis") && has(studio, "with-hot-end");
     let entries = Signal::derive(move || {
-        let mut out = vec![IndexEntry { id: "common".into(), label: t!("Material and printer"), badge: None }];
+        let mut out = Vec::new();
+        if fdm() {
+            out.push(IndexEntry::new("profile", t!("Test profile"), None));
+        }
+        out.push(IndexEntry::new("common", t!("Material and printer"), None));
         if fdm() {
             let machine = ctx.machine();
-            out.extend(TestKind::ALL.into_iter().map(|k| IndexEntry {
-                id: k.id().into(),
-                label: k.label(),
-                badge: (!machine.as_ref().is_some_and(|m| m.supports(k))).then(|| "\u{2013}".to_string()),
+            let profile = ctx.common().profile;
+            // Running: a spinner; done: a check; not printable with this machine or profile: a dash
+            out.extend(TestKind::ALL.into_iter().map(|k| {
+                let badge = match ctx.is_done(k) {
+                    true => Some("\u{2713}".to_string()),
+                    false => machine.as_ref().is_none_or(|m| m.unavailable(k, &profile).is_some()).then(|| "\u{2013}".to_string()),
+                };
+                IndexEntry { busy: ctx.running(k), ..IndexEntry::new(k.id(), k.label(), badge) }
             }));
         }
-        out.push(IndexEntry { id: "console".into(), label: t!("Console"), badge: None });
+        out.push(IndexEntry::new("console", t!("Console"), None));
         out
     });
 
@@ -203,7 +384,7 @@ pub fn TestsPage() -> impl IntoView {
                     if studio.console.is_open() {
                         console::disconnect(studio);
                     } else {
-                        console::connect(studio);
+                        console::connect(studio, false);
                     }
                 }
             >
@@ -218,6 +399,9 @@ pub fn TestsPage() -> impl IntoView {
         <div class="with-index">
             <SectionIndex step=Step::Tests entries=entries />
             <div class="sections">
+                <Show when=fdm>
+                    <ProfileSection ctx=ctx />
+                </Show>
                 <CommonSection ctx=ctx />
                 <Show
                     when=fdm
@@ -263,6 +447,135 @@ fn number_field(
     }
 }
 
+/// The test profile: the features of the firmware the tests take into account, with what the
+/// configuration and the board have of each
+#[component]
+fn ProfileSection(ctx: Ctx) -> impl IntoView {
+    let studio = ctx.studio;
+    let note: Note = RwSignal::new(None);
+    let read = move |_| {
+        if !ctx.idle() {
+            return;
+        }
+        ctx.busy.set(true);
+        note.set(None);
+        spawn_local(async move {
+            let result = read_board(ctx).await;
+            ctx.busy.try_set(false);
+            note.try_set(result.err().map(|e| (false, e)));
+        });
+    };
+    let row = move |f: Feature| {
+        let has = move || ctx.machine().is_some_and(|m| m.has(f));
+        let taken = move || has() && ctx.common().profile.get(f);
+        let config = move || match has() {
+            true => ctx.config().describe(f).unwrap_or_default(),
+            false => t!("Not in this build ({feature})", feature = f.cargo()),
+        };
+        // What the board has: its setting, nothing (an error when the profile takes it), or not read
+        let board = move || match ctx.board() {
+            None => view! { <span class="muted">{t!("Not read")}</span> }.into_any(),
+            Some(b) => match b.describe(f) {
+                Some(text) => view! { <span>{text}</span> }.into_any(),
+                None => view! {
+                    <span class:field-error=taken class:muted=move || !taken()>{t!("Its firmware lacks it")}</span>
+                }
+                .into_any(),
+            },
+        };
+        view! {
+            <tr>
+                <td>
+                    <label class="tests-check">
+                        <input
+                            type="checkbox"
+                            id=format!("tests-profile-{}", f.id())
+                            prop:checked=taken
+                            prop:disabled=move || !has() || ctx.printing()
+                            on:change=move |ev| {
+                                let on = event_target_checked(&ev);
+                                ctx.update_profile(|p| p.set(f, on));
+                            }
+                        />
+                        {f.label()}
+                    </label>
+                    <div class="small muted">{f.help()}</div>
+                </td>
+                <td class="small">{config}</td>
+                <td class="small">{board}</td>
+            </tr>
+        }
+    };
+    // The layer fan: not a setting the board reports (M503), the one of the test settings
+    let has_fan = move || ctx.machine().is_some_and(|m| m.fan);
+    let fan_row = view! {
+        <tr>
+            <td>
+                <label class="tests-check">
+                    <input
+                        type="checkbox"
+                        id="tests-profile-layer-fan"
+                        prop:checked=move || has_fan() && ctx.common().profile.layer_fan
+                        prop:disabled=move || !has_fan() || ctx.printing()
+                        on:change=move |ev| {
+                            let on = event_target_checked(&ev);
+                            ctx.update_profile(|p| p.layer_fan = on);
+                        }
+                    />
+                    {t!("Layer fan")}
+                </label>
+                <div class="small muted">
+                    {t!("On: the fan of the test settings from the second layer (M106), and at full speed over the bridges, as a slicer's. Off: the tests print without it (M107).")}
+                </div>
+            </td>
+            <td class="small">
+                {move || match has_fan() {
+                    true => t!("{fan}% from the second layer (Material and printer)", fan = gcode_number(ctx.common().fan)),
+                    false => t!("Not in this build ({feature})", feature = "with-fan-layer"),
+                }}
+            </td>
+            <td class="small muted">{t!("Not reported (M503)")}</td>
+        </tr>
+    };
+    view! {
+        <section class="panel verify-section" id="section-profile" data-spy>
+            <header class="panel-head">
+                <h2>{t!("Test profile")}</h2>
+            </header>
+            <div class="panel-body">
+                <p class="muted small intro">
+                    {t!("The features of the firmware the tests take into account, and the layer fan. Taken, a feature prints as the board has it; left out, the test turns it off for the print and restores it after it, or does without it. Before each print the board's settings (M503) are read: a test is not printed when the firmware of the board lacks what it takes.")}
+                </p>
+                <table class="verify-table tests-profile">
+                    <thead>
+                        <tr>
+                            <th>{t!("Taken into account")}</th>
+                            <th>{t!("Configuration")}</th>
+                            <th>{t!("Board")}</th>
+                        </tr>
+                    </thead>
+                    <tbody>{Feature::ALL.into_iter().map(row).collect_view()}{fan_row}</tbody>
+                </table>
+                <div class="row-actions">
+                    <button class="btn btn-small" id="tests-read-board" prop:disabled=move || !ctx.idle() on:click=read>
+                        {t!("Read the board's settings (M503)")}
+                    </button>
+                    <button class="btn btn-small" prop:disabled=move || ctx.printing() on:click=move |_| ctx.update_profile(|p| *p = Profile::default())>
+                        {t!("Take everything")}
+                    </button>
+                    <button class="btn btn-small" prop:disabled=move || ctx.printing() on:click=move |_| ctx.update_profile(|p| *p = Profile::NONE)>
+                        {t!("Leave everything out")}
+                    </button>
+                </div>
+                {note_view(note)}
+                {move || (!studio.console.is_open()).then(|| view! {
+                    <p class="small muted">{t!("Connect to the board to read its settings: each print reads them again before it starts.")}</p>
+                })}
+            </div>
+        </section>
+    }
+}
+
 #[component]
 fn CommonSection(ctx: Ctx) -> impl IntoView {
     let studio = ctx.studio;
@@ -272,7 +585,8 @@ fn CommonSection(ctx: Ctx) -> impl IntoView {
     let chamber = move || machine().is_some_and(|m| m.chamber);
     let extruders = move || machine().map_or(1, |m| m.extruders);
     let fan = move || machine().is_some_and(|m| m.fan);
-    let firmware_retraction = move || machine().is_some_and(|m| m.firmware_retraction);
+    // The firmware's retractions, as the profile takes them: else E moves of the test settings
+    let firmware_retraction = move || machine().is_some_and(|m| m.uses(Feature::FirmwareRetraction, &common().profile));
     let mesh = move || machine().is_some_and(|m| m.mesh);
     let field = move |id: &'static str, label: String, unit: &'static str, step: &'static str, get: fn(&Common) -> f64, set: fn(&mut Common, f64)| {
         number_field(format!("tests-{id}"), label, unit.to_string(), step, move || get(&ctx.common()), move |v| ctx.update_common(|c| set(c, v)))
@@ -324,8 +638,8 @@ fn CommonSection(ctx: Ctx) -> impl IntoView {
                         </select>
                     })}
                     <button class="btn btn-small" on:click=move |_| {
-                        let material = ctx.common().material;
-                        ctx.update_common(|c| *c = Common::for_material(material));
+                        let (material, profile) = (ctx.common().material, ctx.common().profile);
+                        ctx.update_common(|c| *c = Common { profile, ..Common::for_material(material) });
                     }>{t!("Defaults")}</button>
                 </div>
                 <div class="tests-fields">
@@ -366,7 +680,7 @@ fn CommonSection(ctx: Ctx) -> impl IntoView {
                         </select>
                     </div>
                 })}
-                {move || common().check().err().map(|e| view! { <p class="field-error small">{e}</p> })}
+                {move || common().check(&machine().map_or(Limits::DEFAULT, |m| m.limits)).err().map(|e| view! { <p class="field-error small">{e}</p> })}
                 {move || ctx.changed.get().then(|| view! {
                     <p class="small ok">{t!("The configuration changed: build and flash again to keep it in the firmware.")}</p>
                 })}
@@ -400,56 +714,31 @@ fn apply_config(ctx: Ctx, change: &ConfigChange) {
 fn TestSection(ctx: Ctx, kind: TestKind, number: usize) -> impl IntoView {
     let studio = ctx.studio;
     let note: Note = RwSignal::new(None);
+    clear_on_profile_change(ctx, note);
     let best = RwSignal::new(None::<usize>);
     let setup = move || ctx.setup(kind);
-    let supported = move || ctx.machine().is_some_and(|m| m.supports(kind));
+    // Why the calibration (or the validation) cannot be printed, if it cannot
+    let unavailable = move || ctx.machine().map_or_else(|| Some(t!("The configuration is not complete.")), |m| m.unavailable(kind, &ctx.common().profile));
+    let validation_unavailable =
+        move || ctx.machine().map_or_else(|| Some(t!("The configuration is not complete.")), |m| m.validation_unavailable(kind, &ctx.common().profile));
     let plan = Memo::new(move |_| -> Result<Plan, String> {
         let m = ctx.machine().ok_or_else(|| t!("The configuration is not complete."))?;
         print_tests::plan(&m, &ctx.common(), &ctx.setup(kind), &ctx.restore())
     });
-    let this_printing = move || studio.console.printing.with(|p| p.as_ref().is_some_and(|p| p.name == kind.label()));
+    let this_printing =
+        move || studio.console.printing.with(|p| p.as_ref().is_some_and(|p| p.name == print_name(kind, false) || p.name == print_name(kind, true)));
     let unit = move || setup().variable.unit();
-    let print = move |_| {
-        if !ctx.idle() {
-            return;
-        }
-        ctx.busy.set(true);
-        note.set(None);
-        best.set(None);
-        spawn_local(async move {
-            // What the test changes is restored to what the board has
-            match request(studio, "M503", SHORT_MS).await {
-                Ok(lines) => {
-                    ctx.report.try_set(Some(parse_report(&lines)));
-                }
-                Err(e) => {
-                    ctx.busy.try_set(false);
-                    note.try_set(Some((false, e)));
-                    return;
-                }
-            }
-            let plan = plan.try_get_untracked();
-            ctx.busy.try_set(false);
-            let plan = match plan {
-                Some(Ok(plan)) => plan,
-                Some(Err(e)) => {
-                    note.try_set(Some((false, e)));
-                    return;
-                }
-                None => return,
-            };
-            let result = console::stream(studio, kind.label(), plan.commands(), plan.cancel_commands()).await;
-            note.try_set(Some(match result {
-                Ok(()) => (true, t!("Printed. Let it cool down, look at the results and pick the best one below.")),
-                Err(e) if e == "cancelled" => (false, t!("Cancelled: the heaters are off and the settings restored.")),
-                Err(e) => (false, e),
-            }));
-        });
-    };
+    let print = move |_| print_test(ctx, kind, None, note, move || best.set(None));
     let download = move |_| {
         if let Ok(p) = plan.get_untracked() {
             glue::download_text(&print_tests::file_name(&ctx.setup(kind)), &p.gcode);
         }
+    };
+    // What the board's firmware says, when read
+    let board_check = move |validation: bool| {
+        let m = ctx.machine()?;
+        let board = ctx.board()?;
+        Some(print_tests::check_board(&m, &ctx.common(), kind, validation, &board))
     };
     let field = move |id: &'static str, label: String, unit: String, step: &'static str, get: fn(&TestSetup) -> f64, set: fn(&mut TestSetup, f64)| {
         number_field(format!("tests-{}-{id}", kind.id()), label, unit, step, move || get(&ctx.setup(kind)), move |v| ctx.update_setup(kind, |s, _| set(s, v)))
@@ -457,9 +746,9 @@ fn TestSection(ctx: Ctx, kind: TestKind, number: usize) -> impl IntoView {
     let series = move || {
         let s = setup();
         let step = match s.variable {
-            studio_core::print_tests::Variable::PaK => "0.005",
-            studio_core::print_tests::Variable::ZOffset => "0.01",
-            studio_core::print_tests::Variable::RetractLength => "0.1",
+            Variable::PaK => "0.005",
+            Variable::ZOffset => "0.01",
+            Variable::RetractLength => "0.1",
             _ => "1",
         };
         let unit = s.variable.unit().to_string();
@@ -494,74 +783,69 @@ fn TestSection(ctx: Ctx, kind: TestKind, number: usize) -> impl IntoView {
             }));
         });
     };
-    let summary = move || {
-        plan.with(|p| match p {
-            Ok(p) => view! {
-                <p class="small">
-                    {t!(
-                        "About {print} min of printing, plus about {heat} min of heating; {height} mm tall, {filament} m of filament.",
-                        print = minutes(p.print_s),
-                        heat = minutes(p.heat_s),
-                        height = gcode_number((p.height * 10.0).round() / 10.0),
-                        filament = gcode_number((p.filament_mm / 100.0).round() / 10.0)
-                    )}
-                </p>
-            }
-                .into_any(),
-            Err(e) => view! { <p class="field-error small">{e.clone()}</p> }.into_any(),
-        })
-    };
     let values = move || {
         let s = setup();
         let unit = s.variable.unit();
         s.series.values().into_iter().map(|v| format!("{} {unit}", gcode_number(v))).collect::<Vec<_>>().join(", ")
     };
+    let variable_picker = (kind.variables().len() > 1).then(|| {
+        view! {
+            <div class="row-actions tests-material">
+                <label for=format!("tests-{}-variable", kind.id())>{t!("Vary")}</label>
+                <select id=format!("tests-{}-variable", kind.id()) prop:disabled=this_printing on:change=move |ev| {
+                    let id = event_target_value(&ev);
+                    if let Some(v) = kind.variables().iter().find(|v| v.id() == id) {
+                        let v = *v;
+                        ctx.update_setup(kind, |s, common| {
+                            s.variable = v;
+                            s.series = v.default_series(common);
+                        });
+                        best.set(None);
+                    }
+                }>
+                    {kind.variables()
+                        .iter()
+                        .map(|v| {
+                            let v = *v;
+                            view! { <option value=v.id() prop:selected=move || setup().variable == v>{v.label()}</option> }
+                        })
+                        .collect_view()}
+                </select>
+            </div>
+        }
+    });
 
     view! {
-        <section class="panel verify-section" id=format!("section-{}", kind.id()) data-spy>
+        <section class="panel verify-section" class:verify-section-done=move || ctx.is_done(kind) id=format!("section-{}", kind.id()) data-spy>
             <header class="panel-head">
-                <h2>{format!("{number}. {}", kind.label())}</h2>
+                <h2>
+                    {format!("{number}. {}", kind.label())}
+                    {move || ctx.running(kind).then(|| view! { <span class="spinner" role="status" aria-label=t!("Running")></span> })}
+                </h2>
+                <label class="verify-done-check" title=t!("Mark it done when you finish it: it shows what is left")>
+                    <input
+                        type="checkbox"
+                        id=format!("tests-done-{}", kind.id())
+                        prop:checked=move || ctx.is_done(kind)
+                        on:change=move |ev| ctx.set_done(kind, event_target_checked(&ev))
+                    />
+                    {t!("Done")}
+                </label>
             </header>
             <div class="panel-body">
                 <p class="muted small intro">{kind.description()}</p>
+                {variable_picker}
                 <Show
-                    when=supported
-                    fallback=move || view! {
-                        <p class="field-error small">
-                            {t!("This build lacks {feature}: add it in Tools & features, then build and flash again.", feature = kind.needs().unwrap_or_default())}
-                        </p>
-                    }
+                    when=move || unavailable().is_none()
+                    fallback=move || view! { <p class="field-error small">{unavailable()}</p> }
                 >
-                    {(kind.variables().len() > 1).then(|| view! {
-                        <div class="row-actions tests-material">
-                            <label for=format!("tests-{}-variable", kind.id())>{t!("Vary")}</label>
-                            <select id=format!("tests-{}-variable", kind.id()) on:change=move |ev| {
-                                let id = event_target_value(&ev);
-                                if let Some(v) = kind.variables().iter().find(|v| v.id() == id) {
-                                    let v = *v;
-                                    ctx.update_setup(kind, |s, common| {
-                                        s.variable = v;
-                                        s.series = v.default_series(common);
-                                    });
-                                    best.set(None);
-                                }
-                            }>
-                                {kind.variables()
-                                    .iter()
-                                    .map(|v| {
-                                        let v = *v;
-                                        view! { <option value=v.id() prop:selected=move || setup().variable == v>{v.label()}</option> }
-                                    })
-                                    .collect_view()}
-                            </select>
-                        </div>
-                    })}
                     <div class="tests-fields">{series}</div>
                     <p class="small">
                         <span class="muted">{move || setup().variable.label()}": "</span>
                         {values}
                     </p>
-                    {summary}
+                    {move || plan.with(summary_view)}
+                    {move || board_check(false).map(check_view)}
                     {move || {
                         let m = ctx.machine()?;
                         plan.with(|p| p.as_ref().ok().map(|p| preview(&m, p, kind)))
@@ -573,7 +857,7 @@ fn TestSection(ctx: Ctx, kind: TestKind, number: usize) -> impl IntoView {
                             prop:disabled=move || !ctx.idle() || plan.with(Result::is_err)
                             on:click=print
                         >
-                            {t!("Print")}
+                            {t!("Print the calibration")}
                         </button>
                         <button class="btn" prop:disabled=move || plan.with(Result::is_err) on:click=download>{t!("Download the G-code")}</button>
                         <button class="btn" prop:disabled=this_printing on:click=move |_| {
@@ -584,7 +868,7 @@ fn TestSection(ctx: Ctx, kind: TestKind, number: usize) -> impl IntoView {
                             <button class="btn" on:click=move |_| console::cancel_print(studio)>{t!("Cancel")}</button>
                         })}
                     </div>
-                    {move || studio.console.printing.get().filter(|p| p.name == kind.label()).map(|p| view! {
+                    {move || studio.console.printing.get().filter(|p| p.name == print_name(kind, false)).map(|p| view! {
                         <progress class="tests-progress" max=p.total.to_string() value=p.sent.to_string()></progress>
                     })}
                     {note_view(note)}
@@ -647,8 +931,134 @@ fn TestSection(ctx: Ctx, kind: TestKind, number: usize) -> impl IntoView {
                         {note_view(apply_note)}
                     </div>
                 </Show>
+                <ValidationBlock ctx=ctx kind=kind hidden=Signal::derive(move || unavailable().is_some() && unavailable() == validation_unavailable()) />
             </div>
         </section>
+    }
+}
+
+/// The validation of a test: a single result at the current value of what it calibrates (the
+/// board's, the configuration's or the test settings'), to check it
+#[component]
+fn ValidationBlock(ctx: Ctx, kind: TestKind, #[prop(into)] hidden: Signal<bool>) -> impl IntoView {
+    let studio = ctx.studio;
+    let note: Note = RwSignal::new(None);
+    clear_on_profile_change(ctx, note);
+    let source = RwSignal::new(Source::Board);
+    let unavailable =
+        move || ctx.machine().map_or_else(|| Some(t!("The configuration is not complete.")), |m| m.validation_unavailable(kind, &ctx.common().profile));
+    let sources = move || ctx.machine().map_or(&[][..], |m| print_tests::sources(&m, &ctx.common(), &ctx.setup(kind)));
+    let current = Memo::new(move |_| -> Result<Current, String> {
+        let m = ctx.machine().ok_or_else(|| t!("The configuration is not complete."))?;
+        let board = ctx.board();
+        print_tests::current(&m, &ctx.common(), &ctx.setup(kind), source.get(), &ctx.config(), board.as_ref())
+    });
+    let plan = Memo::new(move |_| -> Result<Plan, String> {
+        let m = ctx.machine().ok_or_else(|| t!("The configuration is not complete."))?;
+        let current = current.get()?;
+        print_tests::validation_plan(&m, &ctx.common(), &ctx.setup(kind), &current, &ctx.restore())
+    });
+    let this_printing = move || studio.console.printing.with(|p| p.as_ref().is_some_and(|p| p.name == print_name(kind, true)));
+    // The board's value, not read yet: the print reads it
+    let unread = move || {
+        let sources = sources();
+        let effective = if sources.contains(&source.get()) { Some(source.get()) } else { sources.first().copied() };
+        effective == Some(Source::Board) && ctx.board().is_none() && current.with(Result::is_err)
+    };
+    let print = move |_| print_test(ctx, kind, Some(source.get_untracked()), note, || ());
+    let download = move |_| {
+        if let Ok(p) = plan.get_untracked() {
+            glue::download_text(&print_tests::validation_file_name(kind), &p.gcode);
+        }
+    };
+    // What it prints: the value, and where it comes from
+    let what = move || {
+        if unread() {
+            return view! { <p class="small muted">{t!("The board's setting, read when printing (or now: Read the board's settings, above).")}</p> }.into_any();
+        }
+        current.with(|c| match c {
+            Ok(c) => {
+                let s = ctx.setup(kind);
+                let value = match (s.variable, c.held) {
+                    (Variable::RetractLength, Some(speed)) => t!("{length} mm at {speed} mm/s", length = gcode_number(c.value), speed = gcode_number(speed)),
+                    (Variable::RetractSpeed, Some(length)) => t!("{length} mm at {speed} mm/s", length = gcode_number(length), speed = gcode_number(c.value)),
+                    (variable, _) => format!("{} {}", gcode_number(c.value), variable.unit()),
+                };
+                let from = match c.source {
+                    Some(Source::Board) => t!("the board"),
+                    Some(Source::Configuration) => t!("the configuration"),
+                    None => t!("the test settings"),
+                };
+                view! { <p class="small">{t!("A single result at {value}, from {from}.", value = value, from = from)}</p> }.into_any()
+            }
+            Err(e) => view! { <p class="field-error small">{e.clone()}</p> }.into_any(),
+        })
+    };
+    // The errors of the board for the validation the calibration's check does not show
+    let board_errors = move || {
+        let m = ctx.machine()?;
+        let board = ctx.board()?;
+        let common = ctx.common();
+        let calibration = print_tests::check_board(&m, &common, kind, false, &board);
+        let mut check = print_tests::check_board(&m, &common, kind, true, &board);
+        check.errors.retain(|e| !calibration.errors.contains(e));
+        check.warnings.clear();
+        Some(check_view(check))
+    };
+    view! {
+        <Show when=move || !hidden.get()>
+            <div class="tests-validation" id=format!("tests-{}-validation", kind.id())>
+                <h3>{t!("Validation: a single result")}</h3>
+                <p class="small muted">
+                    {t!("Prints one result with the current setting, to check it: the board's or the configuration's, or the one of the test settings when the firmware has no such setting.")}
+                </p>
+                {move || match unavailable() {
+                    Some(why) => view! { <p class="field-error small">{why}</p> }.into_any(),
+                    None => view! {
+                        {move || (sources().len() > 1).then(|| view! {
+                            <div class="row-actions tests-material">
+                                <label for=format!("tests-{}-source", kind.id())>{t!("Setting")}</label>
+                                <select id=format!("tests-{}-source", kind.id()) prop:disabled=this_printing on:change=move |ev| {
+                                    if let Some(s) = Source::from_id(&event_target_value(&ev)) {
+                                        source.set(s);
+                                    }
+                                }>
+                                    {sources()
+                                        .iter()
+                                        .map(|s| {
+                                            let s = *s;
+                                            view! { <option value=s.id() prop:selected=move || source.get() == s>{s.label()}</option> }
+                                        })
+                                        .collect_view()}
+                                </select>
+                            </div>
+                        })}
+                        {what}
+                        {move || current.with(Result::is_ok).then(|| plan.with(summary_view))}
+                        {board_errors}
+                        <div class="row-actions">
+                            <button
+                                class="btn btn-primary"
+                                id=format!("tests-{}-validate", kind.id())
+                                prop:disabled=move || !ctx.idle() || (plan.with(Result::is_err) && !unread())
+                                on:click=print
+                            >
+                                {t!("Print one result")}
+                            </button>
+                            <button class="btn" prop:disabled=move || plan.with(Result::is_err) on:click=download>{t!("Download the G-code")}</button>
+                            {move || this_printing().then(|| view! {
+                                <button class="btn" on:click=move |_| console::cancel_print(studio)>{t!("Cancel")}</button>
+                            })}
+                        </div>
+                        {move || studio.console.printing.get().filter(|p| p.name == print_name(kind, true)).map(|p| view! {
+                            <progress class="tests-progress" max=p.total.to_string() value=p.sent.to_string()></progress>
+                        })}
+                        {note_view(note)}
+                    }
+                    .into_any(),
+                }}
+            </div>
+        </Show>
     }
 }
 

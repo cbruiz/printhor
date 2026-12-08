@@ -19,6 +19,26 @@ HOT_BED_THERM_NOMINAL_RESISTANCE = "100000.0"
 # BETA value of hot-bed NTC thermistor
 HOT_BED_THERM_BETA = "3950.0"
 
+# Max temperatures (MAXTEMP, ºC): reaching one shuts down every heater and raises SYS_ALARM, and
+# targets above it less 15 ºC are rejected. 310 for the hot-end (an all-metal one; lower it for a
+# hot-end lined with PTFE), 150 for the bed (130 on the MKS Robin Nano V1.2), 80 for the chamber
+#HOT_END_MAX_TEMP = "310.0"
+#HOT_BED_MAX_TEMP = "150.0"
+#CHAMBER_MAX_TEMP = "80.0"
+
+# The PID of each heater (Marlin units, as M301/M304/M309; M303 tunes it, a PID stored with M500
+# prevails at boot). Floats need their decimal point. The hot-ends of the extruders T1 to T3 have
+# their own (HOT_END_1_PID_KP..., HOT_END_1_THERM_BETA...): the first one's when not set
+#HOT_END_PID_KP = "21.73"
+#HOT_END_PID_KI = "1.54"
+#HOT_END_PID_KD = "76.55"
+#HOT_BED_PID_KP = "462.1"
+#HOT_BED_PID_KI = "85.47"
+#HOT_BED_PID_KD = "624.59"
+#CHAMBER_PID_KP = "37.04"
+#CHAMBER_PID_KI = "1.40"
+#CHAMBER_PID_KD = "655.17"
+
 ## Machine identity ##
 
 # Machine name reported to hosts and displays (M115 MACHINE_TYPE), for every board.

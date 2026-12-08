@@ -10,7 +10,7 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use studio_core::console::{
-    Check, CheckStatus, ConsolePort, FirmwareInfo, Fit, Reply, classify, console_ports, fit, parse_m115, parse_report,
+    Check, CheckStatus, ConsolePort, FirmwareInfo, Fit, Reply, classify, console_ports, failure, fit, parse_m115, parse_report,
     script_commands, verify,
 };
 use studio_core::catalog::UsbDevice;
@@ -72,6 +72,8 @@ pub struct Console {
     pub failures: RwSignal<Vec<String>>,
     /// Every serial port in the picker, not only printhor's USB device
     pub any_port: RwSignal<bool>,
+    /// The port of the last connection, taken again without the picker (its description)
+    pub remembered: RwSignal<Option<String>>,
     pub baud: RwSignal<u32>,
     /// Only the settings the configuration changes
     pub only_changed: RwSignal<bool>,
@@ -94,6 +96,8 @@ pub struct Console {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrintJob {
     pub name: String,
+    /// What streams it (the id of a calibration test): who shows it running
+    pub tag: String,
     pub sent: usize,
     pub total: usize,
 }
@@ -117,6 +121,7 @@ impl Console {
             checks: RwSignal::new(None),
             failures: RwSignal::new(Vec::new()),
             any_port: RwSignal::new(false),
+            remembered: RwSignal::new(None),
             baud: RwSignal::new(0),
             only_changed: RwSignal::new(false),
             history: StoredValue::new(Vec::new()),
@@ -177,15 +182,13 @@ pub async fn request(studio: Studio, text: &str, timeout_ms: u32) -> Result<Vec<
     studio.console.command(text, timeout_ms).await
 }
 
-/// Several commands in a row; stops at the first that fails (an `Error`/`!!` reply too)
+/// Several commands in a row; stops at the first that fails (an `Error`/`!!` reply, or a value it
+/// refused: `echo:?…`, followed by `ok`)
 pub async fn send_all(studio: Studio, commands: &[String], timeout_ms: u32) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     for command in commands {
         let lines = request(studio, command, timeout_ms).await?;
-        if let Some(error) = lines.iter().find_map(|l| match classify(l) {
-            Reply::Error(e) => Some(e),
-            _ => None,
-        }) {
+        if let Some(error) = failure(&lines) {
             return Err(format!("{command}: {error}"));
         }
         out.extend(lines);
@@ -198,7 +201,7 @@ pub async fn send_all(studio: Studio, commands: &[String], timeout_ms: u32) -> R
 /// is [Console::printing]; [cancel_print] stops it before its next line. Cancelled or failed, it
 /// sends `on_cancel` (stop the motion, the heaters off, the settings back). It runs on whatever page
 /// is shown
-pub async fn stream(studio: Studio, name: String, lines: Vec<String>, on_cancel: Vec<String>) -> Result<(), String> {
+pub async fn stream(studio: Studio, name: String, tag: &str, lines: Vec<String>, on_cancel: Vec<String>) -> Result<(), String> {
     let console = studio.console;
     if !console.is_open() {
         return Err(t!("The board is not connected"));
@@ -210,7 +213,7 @@ pub async fn stream(studio: Studio, name: String, lines: Vec<String>, on_cancel:
     console.push(LineKind::Note, t!("Printing {name}: {n} lines", name = name.clone(), n = total));
     console.cancel.set_value(Halt::No);
     console.quiet.set_value(true);
-    console.printing.set(Some(PrintJob { name, sent: 0, total }));
+    console.printing.set(Some(PrintJob { name, tag: tag.to_string(), sent: 0, total }));
     let mut result = Ok(());
     for (i, line) in lines.iter().enumerate() {
         if console.cancel.get_value() != Halt::No {
@@ -230,6 +233,8 @@ pub async fn stream(studio: Studio, name: String, lines: Vec<String>, on_cancel:
                 break;
             }
         };
+        // A failed line stops the print; a refused value (`echo:?…`) does not, as other hosts: the
+        // console shows it as an error
         if let Some(error) = replies.iter().find_map(|l| match classify(l) {
             Reply::Error(e) => Some(e),
             _ => None,
@@ -345,8 +350,19 @@ fn ports(studio: Studio) -> Vec<ConsolePort> {
     studio.with_resolved(console_ports).unwrap_or_default()
 }
 
-/// Asks for a port, opens it and identifies the firmware
-pub fn connect(studio: Studio) {
+/// Looks for the port of the last connection ([Console::remembered])
+pub fn find_remembered(studio: Studio) {
+    spawn_local(async move {
+        let remembered = glue::serial_remembered().await;
+        if studio.console.remembered.get_untracked() != remembered {
+            studio.console.remembered.set(remembered);
+        }
+    });
+}
+
+/// Opens a port and identifies the firmware: the one of the last connection when it is there,
+/// unless `choose` (or there is none): then the user picks it
+pub fn connect(studio: Studio, choose: bool) {
     let console = studio.console;
     let ports = ports(studio);
     let usb = ports.iter().find_map(|p| match p {
@@ -359,14 +375,22 @@ pub fn connect(studio: Studio) {
         b => b,
     };
     spawn_local(async move {
-        let description = match glue::serial_pick(filter).await {
-            Ok(Some(d)) => d,
-            Ok(None) => return,
-            Err(error) => {
-                console.link.set(Link::Lost(t!("No port: {error}", error = error)));
-                return;
-            }
+        let reused = match choose {
+            true => None,
+            false => glue::serial_reuse().await,
         };
+        let description = match reused {
+            Some(d) => d,
+            None => match glue::serial_pick(filter).await {
+                Ok(Some(d)) => d,
+                Ok(None) => return,
+                Err(error) => {
+                    console.link.set(Link::Lost(t!("No port: {error}", error = error)));
+                    return;
+                }
+            },
+        };
+        console.remembered.set(Some(description.clone()));
         console.link.set(Link::Opening);
         let opened = glue::serial_open(
             baud,
@@ -374,7 +398,7 @@ pub fn connect(studio: Studio) {
                 let kind = match classify(&line) {
                     Reply::Ok if console.quiet.get_value() => return,
                     Reply::Ok => LineKind::Ok,
-                    Reply::Error(_) => LineKind::Error,
+                    Reply::Error(_) | Reply::Rejected(_) => LineKind::Error,
                     _ => LineKind::Received,
                 };
                 console.push(kind, line);
@@ -454,10 +478,7 @@ pub fn apply_settings(studio: Studio) {
             console.task.set(Some(t!("Applying {n}/{total}: {command}", n = n + 1, total = total, command = command)));
             match console.command(command, SETTING_TIMEOUT_MS).await {
                 Ok(lines) => {
-                    if let Some(error) = lines.iter().find_map(|l| match classify(l) {
-                        Reply::Error(e) => Some(e),
-                        _ => None,
-                    }) {
+                    if let Some(error) = failure(&lines) {
                         failed.push(format!("{command}: {error}"));
                     }
                     if command.starts_with("M503") {
@@ -611,6 +632,9 @@ pub fn ConsolePanel() -> impl IntoView {
     let studio = use_studio();
     let console = studio.console;
     let supported = glue::serial_supported();
+    if supported {
+        find_remembered(studio);
+    }
     let ports_text = move || {
         let ports = ports(studio);
         if ports.is_empty() {
@@ -677,9 +701,22 @@ pub fn ConsolePanel() -> impl IntoView {
             </p>
             <p class="small">{ports_text}</p>
             <div class="row-actions console-connect">
-                <button class="btn btn-primary" id="console-connect" on:click=move |_| connect(studio)>
-                    {t!("Connect\u{2026}")}
+                <button class="btn btn-primary" id="console-connect" on:click=move |_| connect(studio, false)>
+                    {move || match console.remembered.get() {
+                        Some(_) => t!("Connect"),
+                        None => t!("Connect\u{2026}"),
+                    }}
                 </button>
+                {move || console.remembered.get().map(|port| view! {
+                    <button
+                        class="btn"
+                        id="console-pick"
+                        title=t!("The last port ({port}) is taken without asking: pick another one", port = port)
+                        on:click=move |_| connect(studio, true)
+                    >
+                        {t!("Choose another port\u{2026}")}
+                    </button>
+                })}
                 <label class="small">
                     {t!("Baud ")}
                     <select

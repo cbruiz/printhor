@@ -11,22 +11,33 @@
 //! - [TestKind::Temperature]: a low tower, a segment per temperature (`M109 R`), with a bridged lid;
 //! - [TestKind::Flow]: solid patches at flow percentages (`M221`, the slicer's extrusion multiplier);
 //! - [TestKind::PressureAdvance]: chevrons at pressure advance factors (`M900 K`, synchronized with
-//!   the motion: each line takes the factor in effect when it is planned);
+//!   the motion: each line takes the factor in effect when it is planned), the head stopping at the
+//!   tip of each (`G4 P0`);
 //! - [TestKind::Retraction]: pairs of pillars, a firmware retraction (`M207`, `G10`/`G11`) per pair:
 //!   the stringing between them;
 //! - [TestKind::MaxFlow]: strips at increasing volumetric flows (mm³/s), the flow limit (`M200 L`)
 //!   off;
 //! - [TestKind::Bridging]: bridges between two supports at bridge flows, speeds or fans.
 //!
-//! The E words are filament lengths (relative, `M83`): with the volumetric extrusion it is turned
-//! off for the print (`M200 S0`) and restored after it. The retractions are the firmware's (`G10`/
-//! `G11`) when the build has it. What a test changes in the machine (`M900`, `M207`, `M221`, the
-//! `M200` limit) is restored at the end, to the values the board reported (`M503`) before the print
-//! or to the build defaults.
+//! Each test also prints a single result, its validation ([validation_plan]): the current value of
+//! what it calibrates, the board's (`M503`) or the configuration's ([Source]), or the one of the
+//! test settings when it is not a setting of the firmware ([current]).
+//!
+//! The test profile ([Profile]) says which features of the firmware the tests take into account:
+//! the pressure advance, the volumetric extrusion, the firmware retraction and the input shaping.
+//! On, a feature applies as the board has it (the volumetric E words with the filament of the
+//! tests, `M200 S1 D`); off, the test turns it off for the print (`M900 K0`, `M593 F0`, `M200 S0`:
+//! E words as filament lengths) or does without it (the retractions as E moves, as a slicer's).
+//! The E words are relative (`M83`). What a test changes in the machine (`M900`, `M593`, `M207`,
+//! `M221`, `M200`) is restored at the end, to the values the board reported (`M503`) before the
+//! print or to the build defaults. Before a print the board's settings say whether its firmware has
+//! the features the test needs or the profile takes ([check_board]): a test that would have no
+//! effect is not printed.
 
 use crate::console::Report;
 use crate::settings::gcode_number;
 use crate::spec::ResolvedSpec;
+use crate::verify::Limits;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 
@@ -47,6 +58,9 @@ const RESULTS_Y: f64 = 14.0;
 const TAB: f64 = 3.0;
 /// The retraction (and the travel lift) for a travel longer than this (mm)
 const RETRACT_MIN_TRAVEL: f64 = 2.0;
+/// The highest flow limit `M200 L` takes without `VOLUMETRIC_EXTRUDER_LIMIT_MAX` in the catalog
+/// (the firmware's default, Marlin's)
+const FLOW_LIMIT_MAX: f64 = 20.0;
 /// The heating rates assumed for the time estimate (°C/s): the bed, the hot-end, and the hot-end
 /// between the segments of the temperature tower (cooling, with the fan)
 const BED_RATE: f64 = 0.4;
@@ -113,19 +127,28 @@ impl TestKind {
             TestKind::FirstLayer => crate::t!("Single-layer squares, each at a Z offset from the nominal first layer. The best one has flat, fused lines without gaps or ridges, and peels off in one piece: its offset corrects the Z of the bed (the probe offset M851 Z, or the home offset M206 Z without a probe)."),
             TestKind::Temperature => crate::t!("A low tower: a segment per temperature, from the bottom, each with a bridged lid. The best segment has a smooth glossy wall, a flat lid without sagging and no strings or blobs: its temperature is the one of the material in the slicer."),
             TestKind::Flow => crate::t!("Solid squares, each at a flow percentage (M221). Look at the top layer: the best one is smooth and closed, without gaps between the lines (too little) or ridges and a rough surface (too much). Its percentage is the extrusion multiplier of the slicer."),
-            TestKind::PressureAdvance => crate::t!("Chevrons, each printed at a pressure advance factor (M900 K). Look at the tip of each V and its ends: too low a factor bulges the tip and leaves blobs at the ends, too high a factor rounds the tip with a gap. The sharpest, even chevron has the factor of the machine."),
-            TestKind::Retraction => crate::t!("Pairs of pillars, each pair with a firmware retraction (M207, G10/G11): the travel between them strings when the retraction is short. The first pair without strings (and without gaps where the pillar starts again) has the length (or speed) of the machine."),
+            TestKind::PressureAdvance => crate::t!("Chevrons, each printed at a pressure advance factor (M900 K), the head stopping at the tip of each V (G4): a whole deceleration and acceleration, where the factor shows. Look at the tip and its sides: too low a factor bulges the tip and thins the line after it, too high a factor thins the line before the tip and leaves a gap at it. The sharpest, even chevron has the factor of the machine."),
+            TestKind::Retraction => crate::t!("Pairs of pillars, each pair with a retraction: the firmware's (M207, G10/G11) or E moves as a slicer's, as the test profile says. The travel between them strings when the retraction is short. The first pair without strings (and without gaps where the pillar starts again) has the length (or speed) of the machine."),
             TestKind::MaxFlow => crate::t!("Strips extruded at increasing volumetric flows (mm³/s), with the flow limit (M200 L) off. Where the hot-end cannot melt the plastic fast enough the strip turns thin, rough or broken: the last good strip is the maximum flow, the limit for the firmware (M200 L) and the slicer's maximum volumetric speed."),
             TestKind::Bridging => crate::t!("Bridges between two supports, each with a bridge flow, speed or fan. The best one is straight and flat underneath, with the lines touching each other and not sagging: its value goes to the bridge settings of the slicer."),
         }
     }
 
-    /// The feature of the firmware it needs
-    pub fn needs(&self) -> Option<&'static str> {
+    /// The feature of the firmware its calibration needs (the retraction test does without the
+    /// firmware's: E moves)
+    pub fn needs(&self) -> Option<Feature> {
         match self {
-            TestKind::PressureAdvance => Some("with-pressure-advance"),
-            TestKind::Retraction => Some("with-firmware-retraction"),
+            TestKind::PressureAdvance => Some(Feature::PressureAdvance),
             _ => None,
+        }
+    }
+
+    /// The feature of the firmware its validation needs: the maximum flow validates the flow limit
+    /// (`M200 L`, applied in both extrusion modes)
+    pub fn validation_needs(&self) -> Option<Feature> {
+        match self {
+            TestKind::MaxFlow => Some(Feature::Volumetric),
+            kind => kind.needs(),
         }
     }
 
@@ -178,7 +201,7 @@ impl TestKind {
             TestKind::MaxFlow => (4, common.speed),
             TestKind::Bridging => (8, 25.0),
         };
-        TestSetup { kind: *self, variable, series: variable.default_series(common), layers, speed }
+        TestSetup { kind: *self, variable, series: variable.default_series(common), layers, speed, held: None }
     }
 }
 
@@ -249,11 +272,11 @@ impl Variable {
         }
     }
 
-    /// The valid values
-    pub fn range(&self) -> (f64, f64) {
+    /// The valid values: the temperature up to what printhor accepts on the hot-end
+    pub fn range(&self, limits: &Limits) -> (f64, f64) {
         match self {
             Variable::ZOffset => (-0.5, 0.5),
-            Variable::Temperature => (150.0, crate::verify::MAX_HOT_END),
+            Variable::Temperature => (150.0, limits.hot_end),
             Variable::FlowPercent => (50.0, 150.0),
             Variable::PaK => (0.0, 2.0),
             Variable::RetractLength => (0.0, 10.0),
@@ -367,6 +390,116 @@ impl Material {
     }
 }
 
+/// A feature of the firmware the tests take into account or leave out ([Profile])
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Feature {
+    PressureAdvance,
+    Volumetric,
+    FirmwareRetraction,
+    InputShaping,
+}
+
+impl Feature {
+    pub const ALL: [Feature; 4] = [Feature::PressureAdvance, Feature::Volumetric, Feature::FirmwareRetraction, Feature::InputShaping];
+
+    /// The element id
+    pub fn id(&self) -> &'static str {
+        match self {
+            Feature::PressureAdvance => "pressure-advance",
+            Feature::Volumetric => "volumetric",
+            Feature::FirmwareRetraction => "firmware-retraction",
+            Feature::InputShaping => "input-shaping",
+        }
+    }
+
+    /// The cargo feature of the firmware
+    pub fn cargo(&self) -> &'static str {
+        match self {
+            Feature::PressureAdvance => "with-pressure-advance",
+            Feature::Volumetric => "with-volumetric-extrusion",
+            Feature::FirmwareRetraction => "with-firmware-retraction",
+            Feature::InputShaping => "with-input-shaping",
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Feature::PressureAdvance => crate::t!("Pressure advance"),
+            Feature::Volumetric => crate::t!("Volumetric extrusion"),
+            Feature::FirmwareRetraction => crate::t!("Firmware retraction"),
+            Feature::InputShaping => crate::t!("Input shaping"),
+        }
+    }
+
+    /// What the tests do with it, on and off
+    pub fn help(&self) -> String {
+        match self {
+            Feature::PressureAdvance => crate::t!("On: the board's factor (M900 K) applies. Off: K0 for the print, restored after it."),
+            Feature::Volumetric => crate::t!("On: the E words are volumes (mm³), as a slicer's volumetric E, with the filament of the tests (M200 S1 D). Off: filament lengths (M200 S0). The board's mode is restored after the print."),
+            Feature::FirmwareRetraction => crate::t!("On: the retractions are the firmware's (G10/G11, the board's M207). Off: E moves with the retraction of the test settings, as a slicer's."),
+            Feature::InputShaping => crate::t!("On: the board's shapers (M593) apply. Off: no shaping for the print (M593 F0), restored after it."),
+        }
+    }
+
+    /// The command its settings are reported with (`M503`): a firmware without the feature does
+    /// not report it
+    pub fn code(&self) -> &'static str {
+        match self {
+            Feature::PressureAdvance => "M900",
+            Feature::Volumetric => "M200",
+            Feature::FirmwareRetraction => "M207",
+            Feature::InputShaping => "M593",
+        }
+    }
+}
+
+/// The test profile: which features of the firmware the tests take into account, and the layer
+/// fan. On, a feature applies as the board has it; off, the test turns it off for the print and
+/// restores it after it, or does without it (the retractions as E moves, the E words as filament
+/// lengths). Only the features of the build count ([Machine::uses], [Machine::uses_fan])
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Profile {
+    pub pressure_advance: bool,
+    pub volumetric: bool,
+    pub firmware_retraction: bool,
+    pub input_shaping: bool,
+    /// The layer fan (`with-fan-layer`): on, the fan of the test settings from the second layer and
+    /// at full speed over the bridges, as a slicer's; off, the tests print without it (`M107`)
+    pub layer_fan: bool,
+}
+
+/// Everything the build has
+impl Default for Profile {
+    fn default() -> Self {
+        Profile { pressure_advance: true, volumetric: true, firmware_retraction: true, input_shaping: true, layer_fan: true }
+    }
+}
+
+impl Profile {
+    /// Nothing: the plain extrusion of a slicer, without the firmware's help, nor the layer fan
+    pub const NONE: Profile =
+        Profile { pressure_advance: false, volumetric: false, firmware_retraction: false, input_shaping: false, layer_fan: false };
+
+    pub fn get(&self, f: Feature) -> bool {
+        match f {
+            Feature::PressureAdvance => self.pressure_advance,
+            Feature::Volumetric => self.volumetric,
+            Feature::FirmwareRetraction => self.firmware_retraction,
+            Feature::InputShaping => self.input_shaping,
+        }
+    }
+
+    pub fn set(&mut self, f: Feature, on: bool) {
+        match f {
+            Feature::PressureAdvance => self.pressure_advance = on,
+            Feature::Volumetric => self.volumetric = on,
+            Feature::FirmwareRetraction => self.firmware_retraction = on,
+            Feature::InputShaping => self.input_shaping = on,
+        }
+    }
+}
+
 /// How the print starts with the bed leveling (`with-mesh-leveling`)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MeshStart {
@@ -410,6 +543,9 @@ pub struct Common {
     /// The chamber temperature (°C, 0: not heated), on a build with a chamber
     #[serde(default)]
     pub chamber: f64,
+    /// The features of the firmware the tests take into account
+    #[serde(default)]
+    pub profile: Profile,
 }
 
 impl Default for Common {
@@ -440,6 +576,7 @@ impl Common {
             mesh: MeshStart::Off,
             extruder: 0,
             chamber: material.chamber(),
+            profile: Profile::default(),
         }
     }
 
@@ -453,8 +590,8 @@ impl Common {
         self.chamber = material.chamber();
     }
 
-    /// What does not make sense, if anything
-    pub fn check(&self) -> Result<(), String> {
+    /// What does not make sense, if anything: the temperatures up to what printhor accepts
+    pub fn check(&self, limits: &Limits) -> Result<(), String> {
         let ok = |v: f64, lo: f64, hi: f64| v.is_finite() && v >= lo && v <= hi;
         if !ok(self.nozzle, 0.1, 2.0) || !ok(self.filament, 1.0, 3.5) {
             return Err(crate::t!("The nozzle (0.1-2 mm) or the filament (1-3.5 mm) is out of range."));
@@ -462,11 +599,18 @@ impl Common {
         if !ok(self.layer, 0.04, self.nozzle * 0.8) || !ok(self.width, self.nozzle * 0.8, self.nozzle * 2.0) {
             return Err(crate::t!("The layer height (up to 80% of the nozzle) or the line width (80-200% of the nozzle) is out of range."));
         }
-        if !ok(self.hot_end, 150.0, crate::verify::MAX_HOT_END) || !ok(self.bed, 0.0, crate::verify::MAX_BED) {
-            return Err(crate::t!("The temperatures are out of range (hot-end 150-{hot_end} °C, bed up to {bed} °C).", hot_end = crate::verify::MAX_HOT_END, bed = crate::verify::MAX_BED));
+        if !ok(self.hot_end, 150.0, limits.hot_end) || !ok(self.bed, 0.0, limits.bed) {
+            return Err(crate::t!(
+                "The temperatures are out of range (hot-end 150-{hot_end} °C, bed up to {bed} °C): printhor refuses targets above the max temperature of each heater (Heaters and thermistors) less 15 °C.",
+                hot_end = gcode_number(limits.hot_end),
+                bed = gcode_number(limits.bed)
+            ));
         }
-        if !ok(self.chamber, 0.0, crate::verify::MAX_CHAMBER) {
-            return Err(crate::t!("The chamber temperature is out of range (up to {chamber} °C).", chamber = crate::verify::MAX_CHAMBER));
+        if !ok(self.chamber, 0.0, limits.chamber) {
+            return Err(crate::t!(
+                "The chamber temperature is out of range (up to {chamber} °C): printhor refuses targets above its max temperature (Heaters and thermistors) less 15 °C.",
+                chamber = gcode_number(limits.chamber)
+            ));
         }
         if !ok(self.speed, 5.0, 500.0) || !ok(self.first_layer_speed, 5.0, 200.0) || !ok(self.travel, 10.0, 1000.0) {
             return Err(crate::t!("A speed is out of range."));
@@ -488,16 +632,39 @@ pub struct TestSetup {
     pub layers: usize,
     /// See [TestKind::speed_label] (mm/s)
     pub speed: f64,
+    /// The value held of the other variable of the retraction test: its speed (mm/s) while the
+    /// length varies, its length (mm) while the speed varies. `None`: the machine's (the board's
+    /// `M207`, or the retraction of the test settings)
+    #[serde(default)]
+    pub held: Option<f64>,
 }
 
 impl TestSetup {
     /// What does not make sense, if anything
-    pub fn check(&self) -> Result<(), String> {
-        let (lo, hi) = self.variable.range();
+    pub fn check(&self, limits: &Limits) -> Result<(), String> {
         if self.series.count < 2 || self.series.count > 15 {
             return Err(crate::t!("From 2 to 15 results."));
         }
-        if self.series.values().iter().any(|v| !v.is_finite() || *v < lo - 1e-9 || *v > hi + 1e-9) {
+        self.check_values(limits)
+    }
+
+    /// [Self::check] but the number of results
+    fn check_values(&self, limits: &Limits) -> Result<(), String> {
+        let (lo, hi) = self.variable.range(limits);
+        if self.series.count < 1 {
+            return Err(crate::t!("From 2 to 15 results."));
+        }
+        let out = self.series.values().iter().any(|v| !v.is_finite() || *v < lo - 1e-9 || *v > hi + 1e-9);
+        // The temperature: up to what printhor accepts, from the max temperature of the build
+        if out && self.variable == Variable::Temperature {
+            return Err(crate::t!(
+                "Every value must be between {lo} and {hi} °C: printhor refuses targets above the max temperature of the hot-end ({max} °C, Heaters and thermistors) less 15 °C.",
+                lo = gcode_number(lo),
+                hi = gcode_number(hi),
+                max = gcode_number(limits.hot_end + crate::verify::TARGET_MARGIN)
+            ));
+        }
+        if out {
             return Err(crate::t!(
                 "Every value must be between {lo} and {hi} {unit}.",
                 lo = gcode_number(lo),
@@ -510,6 +677,17 @@ impl TestSetup {
         }
         if self.kind.speed_label().is_some() && !(5.0..=500.0).contains(&self.speed) {
             return Err(crate::t!("A speed is out of range."));
+        }
+        let held = match self.variable {
+            Variable::RetractLength => Some(Variable::RetractSpeed),
+            Variable::RetractSpeed => Some(Variable::RetractLength),
+            _ => None,
+        };
+        if let (Some(other), Some(v)) = (held, self.held) {
+            let (lo, hi) = other.range(limits);
+            if !v.is_finite() || v < lo - 1e-9 || v > hi + 1e-9 {
+                return Err(crate::t!("The fan (0-100%) or the retraction (0-10 mm, 5-150 mm/s) is out of range."));
+            }
         }
         Ok(())
     }
@@ -532,14 +710,20 @@ pub struct Machine {
     pub extruders: usize,
     /// `with-volumetric-extrusion`: the E words are volumes unless `M200 S0`
     pub volumetric: bool,
+    /// The highest flow limit `M200 L` takes (mm³/s, `VOLUMETRIC_EXTRUDER_LIMIT_MAX`)
+    pub flow_limit_max: f64,
     /// `with-firmware-retraction`: `G10`/`G11`, `M207`
     pub firmware_retraction: bool,
     /// `with-pressure-advance`: `M900`
     pub pressure_advance: bool,
+    /// `with-input-shaping`: `M593`
+    pub input_shaping: bool,
     /// `with-mesh-leveling`: `G29`, `M420`
     pub mesh: bool,
     /// `with-probe`: the first layer test corrects `M851 Z`
     pub probe: bool,
+    /// The highest temperatures the tests set: what printhor accepts
+    pub limits: Limits,
 }
 
 impl Machine {
@@ -556,25 +740,93 @@ impl Machine {
             chamber: r.has_feature("with-chamber"),
             extruders: r.extruders(),
             volumetric: r.has_feature("with-volumetric-extrusion"),
+            flow_limit_max: r.scalar("VOLUMETRIC_EXTRUDER_LIMIT_MAX").unwrap_or(FLOW_LIMIT_MAX),
             firmware_retraction: r.has_feature("with-firmware-retraction"),
             pressure_advance: r.has_feature("with-pressure-advance"),
+            input_shaping: r.has_feature("with-input-shaping"),
             mesh: r.has_feature("with-mesh-leveling"),
             probe: r.has_feature("with-probe"),
+            limits: Limits::of(r),
         }
     }
 
-    /// Whether the build can print the test
-    pub fn supports(&self, kind: TestKind) -> bool {
-        match kind {
-            TestKind::PressureAdvance => self.pressure_advance,
-            TestKind::Retraction => self.firmware_retraction,
-            _ => true,
+    /// Whether the build has a feature
+    pub fn has(&self, f: Feature) -> bool {
+        match f {
+            Feature::PressureAdvance => self.pressure_advance,
+            Feature::Volumetric => self.volumetric,
+            Feature::FirmwareRetraction => self.firmware_retraction,
+            Feature::InputShaping => self.input_shaping,
+        }
+    }
+
+    /// Whether the tests use a feature: the build has it and the profile takes it
+    pub fn uses(&self, f: Feature, profile: &Profile) -> bool {
+        self.has(f) && profile.get(f)
+    }
+
+    /// Whether the tests use the layer fan: the build has it and the profile takes it
+    pub fn uses_fan(&self, profile: &Profile) -> bool {
+        self.fan && profile.layer_fan
+    }
+
+
+    /// Why the calibration (the row of results) of a test cannot be printed, if it cannot: the
+    /// build lacks the feature it calibrates, or the profile leaves it out
+    pub fn unavailable(&self, kind: TestKind, profile: &Profile) -> Option<String> {
+        self.lacks(kind.needs(), profile)
+    }
+
+    /// Why the validation (a single result) of a test cannot be printed, if it cannot
+    pub fn validation_unavailable(&self, kind: TestKind, profile: &Profile) -> Option<String> {
+        match kind.validation_needs() {
+            // The flow limit applies in both extrusion modes: whatever the profile says
+            Some(Feature::Volumetric) => (!self.volumetric).then(|| lacks_message(Feature::Volumetric)),
+            needs => self.lacks(needs, profile),
+        }
+    }
+
+    fn lacks(&self, needs: Option<Feature>, profile: &Profile) -> Option<String> {
+        let f = needs?;
+        match (self.has(f), profile.get(f)) {
+            (false, _) => Some(lacks_message(f)),
+            (true, false) => Some(crate::t!("The test profile leaves {feature} out: take it in (Test profile) to print this test.", feature = f.label())),
+            (true, true) => None,
+        }
+    }
+}
+
+fn lacks_message(f: Feature) -> String {
+    crate::t!("This build lacks {feature}: add it in Tools & features, then build and flash again.", feature = f.cargo())
+}
+
+/// The input shaper of an axis (`M593 X F<Hz> D<damping> T<type>`): a frequency of 0 is off
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shaper {
+    pub frequency: f64,
+    pub damping: f64,
+    /// `T`: 0 ZV, 1 EI, 2 MZV, 3 ZVD
+    pub kind: u8,
+}
+
+impl Shaper {
+    pub fn is_on(&self) -> bool {
+        self.frequency > 0.0
+    }
+
+    pub fn kind_label(&self) -> &'static str {
+        match self.kind {
+            0 => "ZV",
+            1 => "EI",
+            2 => "MZV",
+            _ => "ZVD",
         }
     }
 }
 
 /// The settings a test changes in the machine, as they are (restored at the end), and the ones its
-/// outcome is computed from
+/// outcome and its validation are computed from: the board's, the configuration's (the build
+/// defaults), or both (the board's where it reports them)
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Restore {
     /// `M900 K`
@@ -583,8 +835,14 @@ pub struct Restore {
     pub retract: Option<[f64; 3]>,
     /// `M200 S`
     pub volumetric: Option<bool>,
+    /// `M200 D` (mm)
+    pub filament: Option<f64>,
     /// `M200 L` (mm³/s, 0: none)
     pub flow_limit: Option<f64>,
+    /// `M593 X` and `M593 Y`
+    pub shapers: Option<[Shaper; 2]>,
+    /// `M221 S` (%)
+    pub flow: Option<f64>,
     /// `M851 Z`
     pub probe_z: Option<f64>,
     /// `M206 Z`
@@ -599,14 +857,29 @@ impl Restore {
             r.scalar("DEFAULT_RETRACT_SPEED_PS").unwrap_or(45.0),
             r.scalar("DEFAULT_RETRACT_Z_HOP_MM").unwrap_or(0.0),
         ];
+        let volumetric = r.has_feature("with-volumetric-extrusion");
+        let shaper = |axis: &str| Shaper {
+            frequency: r.scalar(&format!("DEFAULT_INPUT_SHAPING_FREQ_{axis}")).unwrap_or(40.01),
+            damping: r.scalar(&format!("DEFAULT_INPUT_SHAPING_DAMPING_{axis}")).unwrap_or(0.15),
+            kind: r.scalar("DEFAULT_INPUT_SHAPING_TYPE").filter(|t| (0.0..=3.0).contains(t)).map_or(3, |t| t.round() as u8),
+        };
         Restore {
             pa_k: r.has_feature("with-pressure-advance").then(|| r.scalar("DEFAULT_PRESSURE_ADVANCE_K").unwrap_or(0.5)),
             retract: r.has_feature("with-firmware-retraction").then_some(retract),
-            volumetric: r.has_feature("with-volumetric-extrusion").then_some(true),
-            flow_limit: r.has_feature("with-volumetric-extrusion").then_some(0.0),
+            volumetric: volumetric.then_some(true),
+            filament: volumetric.then(|| r.scalar("DEFAULT_FILAMENT_DIAMETER_MM").unwrap_or(1.75)),
+            flow_limit: volumetric.then_some(0.0),
+            shapers: r.has_feature("with-input-shaping").then(|| [shaper("X"), shaper("Y")]),
+            flow: Some(100.0),
             probe_z: r.has_feature("with-probe").then(|| r.vector("DEFAULT_PROBE_OFFSET_FU").get("z").copied().unwrap_or(0.0)),
             home_z: Some(r.vector("DEFAULT_HOME_OFFSET_FU").get("z").copied().unwrap_or(0.0)),
         }
+    }
+
+    /// The board's own settings, from its report of `M503`: `None` where it reports nothing (its
+    /// firmware lacks the feature)
+    pub fn board(report: &Report) -> Restore {
+        Restore::default().with_report(report)
     }
 
     /// With the values a report of `M503` has
@@ -616,13 +889,66 @@ impl Restore {
             (Some(s), Some(f)) => Some([s, f / 60.0, word("M207", 'Z').unwrap_or(0.0)]),
             _ => self.retract,
         };
+        let shaper = |axis: &str| {
+            let code = format!("M593 {axis}");
+            Some(Shaper {
+                frequency: word(&code, 'F')?,
+                damping: word(&code, 'D').unwrap_or(0.0),
+                kind: word(&code, 'T').filter(|t| (0.0..=3.0).contains(t)).map_or(0, |t| t.round() as u8),
+            })
+        };
+        let shapers = match (shaper("X"), shaper("Y")) {
+            (Some(x), Some(y)) => Some([x, y]),
+            _ => self.shapers,
+        };
         Restore {
             pa_k: word("M900", 'K').or(self.pa_k),
             retract,
             volumetric: word("M200", 'S').map(|s| s != 0.0).or(self.volumetric),
+            filament: word("M200", 'D').or(self.filament),
             flow_limit: word("M200", 'L').or(self.flow_limit),
+            shapers,
+            flow: word("M221", 'S').or(self.flow),
             probe_z: word("M851", 'Z').or(self.probe_z),
             home_z: word("M206", 'Z').or(self.home_z),
+        }
+    }
+
+    /// Whether the settings have a feature (a board reports it when its firmware has it)
+    pub fn has(&self, f: Feature) -> bool {
+        match f {
+            Feature::PressureAdvance => self.pa_k.is_some(),
+            Feature::Volumetric => self.volumetric.is_some(),
+            Feature::FirmwareRetraction => self.retract.is_some(),
+            Feature::InputShaping => self.shapers.is_some(),
+        }
+    }
+
+    /// The settings of a feature, as the command that sets them (`M900 K0.05`), `None` without
+    /// them
+    pub fn describe(&self, f: Feature) -> Option<String> {
+        let n = |v: f64| gcode_number(v);
+        match f {
+            Feature::PressureAdvance => self.pa_k.map(|k| format!("M900 K{}", n(k))),
+            Feature::Volumetric => self.volumetric.map(|on| {
+                let mut text = format!("M200 S{}", on as u8);
+                if let Some(d) = self.filament {
+                    text.push_str(&format!(" D{}", n(d)));
+                }
+                if let Some(l) = self.flow_limit {
+                    text.push_str(&format!(" L{}", n(l)));
+                }
+                text
+            }),
+            Feature::FirmwareRetraction => self.retract.map(|[s, f, z]| format!("M207 S{} F{} Z{}", n(s), n(f * 60.0), n(z))),
+            Feature::InputShaping => self.shapers.map(|shapers| {
+                ["X", "Y"]
+                    .into_iter()
+                    .zip(shapers)
+                    .map(|(axis, s)| format!("M593 {axis} F{} D{} T{} ({})", n(s.frequency), n(s.damping), s.kind, s.kind_label()))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            }),
         }
     }
 }
@@ -657,6 +983,9 @@ pub struct Plan {
     pub prime: [[f64; 2]; 2],
     /// What turns the heaters and the fan off: what the machine has ([off_commands])
     pub off: Vec<String>,
+    /// What a cancel does after the quick stop, before turning everything off: the probe stowed,
+    /// Z raised and the bed presented ([park_commands])
+    pub park: Vec<String>,
 }
 
 impl Plan {
@@ -665,12 +994,37 @@ impl Plan {
         command_lines(&self.gcode)
     }
 
-    /// What a cancelled print sends: the motion stopped (`M410`: the queued moves dropped), the
-    /// heaters and the fan off, and what the test changed restored
+    /// What a cancelled print sends: the motion stopped (`M410`: the queued moves dropped, the
+    /// ongoing one cut), the probe stowed, Z raised and the head at X min, Y max (the bed
+    /// presented), the heaters and the fan off, and what the test changed restored. Each command
+    /// on its own: one refused (a move without homing, a cancel during the `G28`) stops none of
+    /// the next ones
     pub fn cancel_commands(&self) -> Vec<String> {
         let restore = self.gcode.split_once("; restore\n").map(|(_, rest)| command_lines(rest)).unwrap_or_default();
-        std::iter::once("M410".to_string()).chain(self.off.iter().cloned()).chain(restore).collect()
+        std::iter::once("M410".to_string()).chain(self.park.iter().cloned()).chain(self.off.iter().cloned()).chain(restore).collect()
     }
+}
+
+/// The cancel of a print after the quick stop: the probe stowed (a probing cut short leaves it
+/// deployed), Z raised 10 mm (relative: where the cancel caught it; less near the top of the
+/// travel, above the highest point of the print) and the head at X min, Y max, as at the end: the
+/// bed presented
+fn park_commands(m: &Machine, c: &Common, top: f64) -> Vec<String> {
+    let mut park = Vec::new();
+    if m.probe {
+        park.push("M402".to_string());
+    }
+    let lift = (m.max[2] - m.min[2] - top).clamp(0.0, 10.0);
+    if lift > 0.0 {
+        park.extend(["G91".to_string(), format!("G0 Z{} F600", gcode_number(lift)), "G90".to_string()]);
+    }
+    park.push(format!(
+        "G0 X{} Y{} F{}",
+        gcode_number(m.min[0] + MARGIN),
+        gcode_number(m.max[1] - MARGIN),
+        gcode_number(c.travel * 60.0)
+    ));
+    park
 }
 
 /// What turns the heaters and the fan of the test off, only what the build has (a command it
@@ -708,6 +1062,11 @@ pub fn file_name(setup: &TestSetup) -> String {
     format!("printhor-test-{}-{}.gcode", setup.kind.id(), setup.variable.id())
 }
 
+/// The file name of the G-code of the validation of a test
+pub fn validation_file_name(kind: TestKind) -> String {
+    format!("printhor-validation-{}.gcode", kind.id())
+}
+
 /// The cross-section of a line (mm², Slic3r's: a rectangle with round sides)
 fn line_area(width: f64, height: f64) -> f64 {
     if width > height { (width - height) * height + PI * height * height / 4.0 } else { PI * width * width / 4.0 }
@@ -722,6 +1081,11 @@ struct Writer<'a> {
     pos: [f64; 3],
     feed: f64,
     retracted: bool,
+    /// The retraction (mm of filament, mm/s): of the E moves without the firmware's, of the time
+    /// estimate with it
+    retraction: [f64; 2],
+    /// The E word a recover gives back (the E moves)
+    retracted_e: f64,
     time_s: f64,
     heat_s: f64,
     filament: f64,
@@ -729,8 +1093,35 @@ struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
-    fn new(m: &'a Machine, c: &'a Common) -> Self {
-        Writer { m, c, gcode: String::new(), commands: 0, pos: [m.min[0], m.min[1], 10.0], feed: 0.0, retracted: false, time_s: 0.0, heat_s: 0.0, filament: 0.0, top: 0.0 }
+    fn new(m: &'a Machine, c: &'a Common, retraction: [f64; 2]) -> Self {
+        Writer {
+            m,
+            c,
+            gcode: String::new(),
+            commands: 0,
+            pos: [m.min[0], m.min[1], 10.0],
+            feed: 0.0,
+            retracted: false,
+            retraction,
+            retracted_e: 0.0,
+            time_s: 0.0,
+            heat_s: 0.0,
+            filament: 0.0,
+            top: 0.0,
+        }
+    }
+
+    /// Whether the print uses a feature ([Profile])
+    fn uses(&self, f: Feature) -> bool {
+        self.m.uses(f, &self.c.profile)
+    }
+
+    /// The E word of `filament` mm of filament: a volume (mm³) with the volumetric extrusion
+    fn e_word(&self, filament: f64) -> f64 {
+        match self.uses(Feature::Volumetric) {
+            true => filament * PI * self.c.filament * self.c.filament / 4.0,
+            false => filament,
+        }
     }
 
     fn cmd(&mut self, text: impl AsRef<str>) {
@@ -763,15 +1154,21 @@ impl<'a> Writer<'a> {
         if self.retracted {
             return;
         }
-        match self.m.firmware_retraction {
+        let [r, v] = self.retraction;
+        match self.uses(Feature::FirmwareRetraction) {
             true => self.cmd("G10"),
             false => {
-                let (r, v) = (self.c.retract, self.c.retract_speed);
-                self.cmd(format!("G1 E-{} F{}", gcode_number(r), gcode_number(v * 60.0)));
-                self.feed = v;
+                // As a slicer's: an E move (a volume with the volumetric extrusion), given back as
+                // it was by the recover
+                let e = (self.e_word(r) * 1e4).round() / 1e4;
+                self.retracted_e = e;
+                if e > 0.0 {
+                    self.cmd(format!("G1 E-{} F{}", gcode_number(e), gcode_number(v * 60.0)));
+                    self.feed = v;
+                }
             }
         }
-        self.time_s += self.c.retract / self.c.retract_speed.max(1.0);
+        self.time_s += r / v.max(1.0);
         self.retracted = true;
     }
 
@@ -779,15 +1176,18 @@ impl<'a> Writer<'a> {
         if !self.retracted {
             return;
         }
-        match self.m.firmware_retraction {
+        let [r, v] = self.retraction;
+        match self.uses(Feature::FirmwareRetraction) {
             true => self.cmd("G11"),
             false => {
-                let (r, v) = (self.c.retract, self.c.retract_speed);
-                self.cmd(format!("G1 E{} F{}", gcode_number(r), gcode_number(v * 60.0)));
-                self.feed = v;
+                if self.retracted_e > 0.0 {
+                    self.cmd(format!("G1 E{} F{}", gcode_number(self.retracted_e), gcode_number(v * 60.0)));
+                    self.feed = v;
+                }
+                self.retracted_e = 0.0;
             }
         }
-        self.time_s += self.c.retract / self.c.retract_speed.max(1.0);
+        self.time_s += r / v.max(1.0);
         self.retracted = false;
     }
 
@@ -829,19 +1229,21 @@ impl<'a> Writer<'a> {
         }
         self.unretract();
         let filament_area = PI * self.c.filament * self.c.filament / 4.0;
-        let e = d * line_area(width, height) * flow / filament_area;
+        let filament = d * line_area(width, height) * flow / filament_area;
+        let e = self.e_word(filament);
         let f = self.f(speed);
         self.cmd(format!("G1 X{} Y{} E{}{f}", gcode_number(x), gcode_number(y), gcode_number(e)));
         self.time_s += self.move_time(d, speed);
-        self.filament += e;
+        self.filament += filament;
         self.pos[0] = x;
         self.pos[1] = y;
         self.top = self.top.max(self.pos[2]);
     }
 
-    /// The layer fan (%), when the machine has it
+    /// The layer fan (%), when the machine has it. Left out of the test profile, it is only turned
+    /// off (`M107`)
     fn fan(&mut self, percent: f64) {
-        if !self.m.fan {
+        if !self.m.fan || (percent > 0.0 && !self.m.uses_fan(&self.c.profile)) {
             return;
         }
         match percent > 0.0 {
@@ -950,24 +1352,78 @@ fn grid(m: &Machine, n: usize, size: [f64; 2], gap: [f64; 2]) -> Result<Vec<[f64
         .collect())
 }
 
-/// Generates a calibration test for the machine
+/// Generates a calibration test for the machine: its row of results
 pub fn plan(m: &Machine, c: &Common, setup: &TestSetup, restore: &Restore) -> Result<Plan, String> {
-    c.check()?;
-    setup.check()?;
-    if !m.supports(setup.kind) {
-        return Err(crate::t!("This build lacks {feature}.", feature = setup.kind.needs().unwrap_or_default()));
+    setup.check(&m.limits)?;
+    if let Some(why) = m.unavailable(setup.kind, &c.profile) {
+        return Err(why);
     }
+    generate(m, c, setup, restore, false)
+}
+
+/// Generates the validation of a test: a single result at the current value of what it
+/// calibrates ([current])
+pub fn validation_plan(m: &Machine, c: &Common, setup: &TestSetup, current: &Current, restore: &Restore) -> Result<Plan, String> {
+    if let Some(why) = m.validation_unavailable(setup.kind, &c.profile) {
+        return Err(why);
+    }
+    let setup = validation_setup(setup, current);
+    setup.check_values(&m.limits)?;
+    generate(m, c, &setup, restore, true)
+}
+
+/// The setup of a validation: the test with a single result, the current value
+pub fn validation_setup(setup: &TestSetup, current: &Current) -> TestSetup {
+    TestSetup { series: Series { start: current.value, step: 0.0, count: 1 }, held: current.held, ..setup.clone() }
+}
+
+fn generate(m: &Machine, c: &Common, setup: &TestSetup, restore: &Restore, validation: bool) -> Result<Plan, String> {
+    c.check(&m.limits)?;
     if c.extruder >= m.extruders.max(1) {
         return Err(crate::t!("This build has no extruder T{n}.", n = c.extruder));
     }
-    let mut w = Writer::new(m, c);
+    // The bridges at different fan speeds: all alike without the fan
+    if setup.variable == Variable::BridgeFan {
+        match (m.fan, c.profile.layer_fan) {
+            (false, _) => return Err(crate::t!("This build has no layer fan (with-fan-layer): vary the bridge flow or speed instead.")),
+            (true, false) => return Err(crate::t!("The test profile leaves the layer fan out: take it in (Test profile) to vary the bridge fan.")),
+            (true, true) => {}
+        }
+    }
+    // The retraction of the E moves (the test settings), or the firmware's (the time estimate)
+    let retracts = match m.uses(Feature::FirmwareRetraction, &c.profile) {
+        true => restore.retract.map_or([c.retract, c.retract_speed], |[s, f, _]| [s, f]),
+        false => [c.retract, c.retract_speed],
+    };
+    let mut w = Writer::new(m, c, retracts);
     let values = setup.series.values();
     let kind = setup.kind;
     let first_temp = match kind {
         TestKind::Temperature => values[0],
         _ => c.hot_end,
     };
-    w.comment(format!("Printhor Studio calibration test: {} ({})", kind.label(), setup.variable.label()));
+    match validation {
+        true => w.comment(format!("Printhor Studio validation: {} ({})", kind.label(), setup.variable.label())),
+        false => w.comment(format!("Printhor Studio calibration test: {} ({})", kind.label(), setup.variable.label())),
+    }
+    let (mut taken, mut left): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    for f in Feature::ALL.into_iter().filter(|f| m.has(*f)) {
+        match c.profile.get(f) {
+            true => taken.push(f.label()),
+            false => left.push(f.label()),
+        }
+    }
+    if m.fan {
+        match c.profile.layer_fan {
+            true => taken.push(crate::t!("Layer fan")),
+            false => left.push(crate::t!("Layer fan")),
+        }
+    }
+    let labels = |labels: Vec<String>| match labels.is_empty() {
+        true => "-".to_string(),
+        false => labels.join(", "),
+    };
+    w.comment(format!("{}: {}; {}: {}", crate::t!("Taken into account"), labels(taken), crate::t!("Left out"), labels(left)));
     w.comment(format!(
         "{}: {} {}",
         setup.variable.label(),
@@ -995,12 +1451,13 @@ pub fn plan(m: &Machine, c: &Common, setup: &TestSetup, restore: &Restore) -> Re
     };
     let height = w.top;
     let off = off_commands(m, c);
+    let park = park_commands(m, c, height);
     end(&mut w, setup, restore, &off);
     // The bed and the chamber heat together
     let bed = if m.hot_bed { (c.bed - 25.0).max(0.0) / BED_RATE } else { 0.0 };
     let chamber = if m.chamber { (c.chamber - 25.0).max(0.0) / CHAMBER_RATE } else { 0.0 };
     let heat_s = w.heat_s + bed.max(chamber) + (first_temp - 150.0).max(0.0) / HOT_END_RATE;
-    Ok(Plan { gcode: w.gcode, commands: w.commands, print_s: w.time_s, heat_s, filament_mm: w.filament, height, results, prime, off })
+    Ok(Plan { gcode: w.gcode, commands: w.commands, print_s: w.time_s, heat_s, filament_mm: w.filament, height, results, prime, off, park })
 }
 
 /// Heats, homes (and levels), and purges the nozzle along the front edge (PrusaSlicer's intro line)
@@ -1023,12 +1480,23 @@ fn start(w: &mut Writer, hot_end: f64, max_flow: bool) -> [[f64; 2]; 2] {
     w.cmd("G90");
     w.cmd("M83");
     if m.volumetric {
-        // The E words are filament lengths
-        w.cmd("M200 S0");
+        match w.uses(Feature::Volumetric) {
+            // The E words are volumes: the filament of the tests turns them into lengths
+            true => w.cmd(format!("M200 S1 D{}", gcode_number(c.filament))),
+            // The E words are filament lengths
+            false => w.cmd("M200 S0"),
+        }
         if max_flow {
             // No flow limit: the test finds it
             w.cmd("M200 L0");
         }
+    }
+    // What the profile leaves out, off for the print
+    if m.pressure_advance && !w.uses(Feature::PressureAdvance) {
+        w.cmd("M900 K0");
+    }
+    if m.input_shaping && !w.uses(Feature::InputShaping) {
+        w.cmd("M593 F0");
     }
     w.cmd("M221 S100");
     w.cmd("G28");
@@ -1098,26 +1566,38 @@ fn end(w: &mut Writer, setup: &TestSetup, restore: &Restore, off: &[String]) {
     }
     w.cmd("M84");
     w.comment("restore");
-    match setup.kind {
-        TestKind::PressureAdvance => {
-            if let Some(k) = restore.pa_k {
-                w.cmd(format!("M900 K{}", gcode_number(k)));
-            }
-        }
-        TestKind::Retraction => {
-            if let Some([s, f, z]) = restore.retract {
-                w.cmd(format!("M207 S{} F{} Z{}", gcode_number(s), gcode_number(f * 60.0), gcode_number(z)));
-            }
-        }
-        _ => {}
+    if m.pressure_advance
+        && (setup.kind == TestKind::PressureAdvance || !w.uses(Feature::PressureAdvance))
+        && let Some(k) = restore.pa_k
+    {
+        w.cmd(format!("M900 K{}", gcode_number(k)));
     }
-    w.cmd("M221 S100");
-    if m.volumetric {
-        let on = restore.volumetric.unwrap_or(true);
-        match setup.kind {
-            TestKind::MaxFlow => w.cmd(format!("M200 S{} L{}", on as u8, gcode_number(restore.flow_limit.unwrap_or(0.0)))),
-            _ => w.cmd(format!("M200 S{}", on as u8)),
+    if m.input_shaping
+        && !w.uses(Feature::InputShaping)
+        && let Some(shapers) = restore.shapers
+    {
+        for (axis, s) in ["X", "Y"].into_iter().zip(shapers) {
+            w.cmd(format!("M593 {axis} F{} D{} T{}", gcode_number(s.frequency), gcode_number(s.damping), s.kind));
         }
+    }
+    if setup.kind == TestKind::Retraction
+        && w.uses(Feature::FirmwareRetraction)
+        && let Some([s, f, z]) = restore.retract
+    {
+        w.cmd(format!("M207 S{} F{} Z{}", gcode_number(s), gcode_number(f * 60.0), gcode_number(z)));
+    }
+    w.cmd(format!("M221 S{}", gcode_number(restore.flow.unwrap_or(100.0).round())));
+    if m.volumetric {
+        let mut command = format!("M200 S{}", restore.volumetric.unwrap_or(true) as u8);
+        if w.uses(Feature::Volumetric)
+            && let Some(d) = restore.filament.filter(|d| *d > 0.0)
+        {
+            command.push_str(&format!(" D{}", gcode_number(d)));
+        }
+        if setup.kind == TestKind::MaxFlow {
+            command.push_str(&format!(" L{}", gcode_number(restore.flow_limit.unwrap_or(0.0))));
+        }
+        w.cmd(command);
     }
 }
 
@@ -1232,6 +1712,9 @@ fn flow(w: &mut Writer, setup: &TestSetup, values: &[f64]) -> Result<Vec<TestRes
     Ok(results(values, &corners, size))
 }
 
+/// The stop at the tip of each chevron of the pressure advance test
+pub const PA_TIP_STOP: &str = "G4 P0";
+
 fn pressure_advance(w: &mut Writer, setup: &TestSetup, values: &[f64]) -> Result<Vec<TestResult>, String> {
     let c = w.c;
     // A V of legs `a` mm (a right angle), three nested lines
@@ -1253,6 +1736,11 @@ fn pressure_advance(w: &mut Writer, setup: &TestSetup, values: &[f64]) -> Result
                 let x = lo[0] + c.width * (0.5 + n as f64);
                 w.travel(x, lo[1]);
                 w.line(x + a, lo[1] + a, c.width, c.layer, speed, 1.0);
+                // A stop at the tip, where the speed changes: a dwell is a chain boundary (the
+                // moves around it are not chained), of no time (no ooze). The head decelerates to
+                // a stop and accelerates from it: the whole change of pressure, where the factor
+                // shows (a corner slows it only to its junction speed)
+                w.cmd(PA_TIP_STOP);
                 w.line(x, lo[1] + 2.0 * a, c.width, c.layer, speed, 1.0);
             }
         }
@@ -1266,7 +1754,12 @@ fn retraction(w: &mut Writer, setup: &TestSetup, values: &[f64], restore: &Resto
     let span = 20.0;
     let size = [2.0 * pillar + span, pillar];
     let corners = grid(w.m, values.len(), size, [8.0, 8.0])?;
-    let [length, speed, _] = restore.retract.unwrap_or([c.retract, c.retract_speed, 0.0]);
+    let firmware = w.uses(Feature::FirmwareRetraction);
+    // The one of the result held: the firmware's (the board's M207) or the test settings'
+    let [length, speed] = match firmware {
+        true => restore.retract.map_or([c.retract, c.retract_speed], |[s, f, _]| [s, f]),
+        false => [c.retract, c.retract_speed],
+    };
     for layer in 0..setup.layers {
         w.layer(layer, c.layer * (layer + 1) as f64);
         if layer == 0 {
@@ -1275,14 +1768,17 @@ fn retraction(w: &mut Writer, setup: &TestSetup, values: &[f64], restore: &Resto
         let print = if layer == 0 { c.first_layer_speed } else { c.speed };
         for (i, (lo, v)) in corners.iter().zip(values).enumerate() {
             let (s, f) = match setup.variable {
-                Variable::RetractSpeed => (length, *v),
-                _ => (*v, speed),
+                Variable::RetractSpeed => (setup.held.unwrap_or(length), *v),
+                _ => (*v, setup.held.unwrap_or(speed)),
             };
             w.comment(format!("result {}: {} {}", i + 1, setup.variable.label(), gcode_number(*v)));
-            // The retraction of the travel between its pillars (the strings to look at). A
-            // recover gives back what its retraction took, whatever M207 says by then
-            w.cmd(format!("M207 S{} F{}", gcode_number(s), gcode_number(f * 60.0)));
-            w.time_s += s / f.max(1.0);
+            // The retraction of the travel between its pillars (the strings to look at): the
+            // firmware's, whose recover gives back what its retraction took, whatever M207 says by
+            // then; or the E moves, as a slicer's
+            if firmware {
+                w.cmd(format!("M207 S{} F{}", gcode_number(s), gcode_number(f * 60.0)));
+            }
+            w.retraction = [s, f];
             for x in [lo[0], lo[0] + pillar + span] {
                 // Two walls: a pillar
                 for p in 0..2 {
@@ -1376,6 +1872,208 @@ fn bridging(w: &mut Writer, setup: &TestSetup, values: &[f64]) -> Result<Vec<Tes
     Ok(results(values, &corners, size))
 }
 
+/// Where a validation takes the value it prints from, when it is a setting of the firmware
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Source {
+    /// The board's settings (`M503`)
+    Board,
+    /// The configuration: the build defaults, the firmware of the next build
+    Configuration,
+}
+
+impl Source {
+    pub fn id(&self) -> &'static str {
+        match self {
+            Source::Board => "board",
+            Source::Configuration => "configuration",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Source> {
+        [Source::Board, Source::Configuration].into_iter().find(|s| s.id() == id)
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Source::Board => crate::t!("The board's (M503)"),
+            Source::Configuration => crate::t!("The configuration's"),
+        }
+    }
+}
+
+/// The value a validation prints, and where it comes from
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Current {
+    pub value: f64,
+    /// The other variable of the retraction ([TestSetup::held])
+    pub held: Option<f64>,
+    /// `None`: the test settings (not a setting of the firmware)
+    pub source: Option<Source>,
+}
+
+/// Where the value of the validation of a test can come from: the board, the configuration, both
+/// (the first one by default), or neither (the test settings: the temperature of the material, the
+/// retraction without the firmware's, the bridges)
+pub fn sources(m: &Machine, c: &Common, setup: &TestSetup) -> &'static [Source] {
+    const BOTH: &[Source] = &[Source::Board, Source::Configuration];
+    match setup.variable {
+        Variable::ZOffset | Variable::FlowPercent | Variable::PaK => BOTH,
+        Variable::RetractLength | Variable::RetractSpeed if m.uses(Feature::FirmwareRetraction, &c.profile) => BOTH,
+        // Not in the configuration: set on the board (`M200 L`, applied from the test's outcome)
+        Variable::VolumetricFlow => &[Source::Board],
+        _ => &[],
+    }
+}
+
+/// The current value of what a test calibrates, the one its validation prints: from `source` when
+/// it is a setting of the firmware ([sources]), the board's (`board`: [Restore::board], `None` when
+/// not read) or the configuration's (`config`: [Restore::of]); else from the test settings. An
+/// error when there is nothing to see in a single result (a factor or a length of 0) or the
+/// setting is not known
+pub fn current(m: &Machine, c: &Common, setup: &TestSetup, source: Source, config: &Restore, board: Option<&Restore>) -> Result<Current, String> {
+    let sources = sources(m, c, setup);
+    let source = match sources.contains(&source) {
+        true => Some(source),
+        false => sources.first().copied(),
+    };
+    let read_first = || crate::t!("Read the board's settings first (Test profile), or take the configuration's.");
+    let board_or_read = || board.ok_or_else(read_first);
+    // The settings of the source, `None`: the test settings
+    let settings = || -> Result<Option<&Restore>, String> {
+        match source {
+            Some(Source::Board) => board_or_read().map(Some),
+            Some(Source::Configuration) => Ok(Some(config)),
+            None => Ok(None),
+        }
+    };
+    let unknown = || crate::t!("The board does not report this setting: its firmware lacks the feature. Build and flash this configuration.");
+    let (value, held) = match setup.variable {
+        // The patch prints at the Z offset of the source over the board's: 0 for the board's own
+        Variable::ZOffset => match source {
+            Some(Source::Configuration) => {
+                let board = board_or_read()?;
+                let value = match m.probe {
+                    // `outcome`: the probe offset becomes the board's plus the value
+                    true => config.probe_z.ok_or_else(unknown)? - board.probe_z.ok_or_else(unknown)?,
+                    // `outcome`: the home offset becomes the board's minus the value
+                    false => board.home_z.ok_or_else(unknown)? - config.home_z.ok_or_else(unknown)?,
+                };
+                ((value * 1e4).round() / 1e4 + 0.0, None)
+            }
+            _ => (0.0, None),
+        },
+        Variable::Temperature => (c.hot_end, None),
+        Variable::FlowPercent => (settings()?.and_then(|s| s.flow).unwrap_or(100.0), None),
+        Variable::PaK => (settings()?.and_then(|s| s.pa_k).ok_or_else(unknown)?, None),
+        Variable::RetractLength | Variable::RetractSpeed => {
+            let [s, f] = match settings()? {
+                Some(r) => r.retract.map(|[s, f, _]| [s, f]).ok_or_else(unknown)?,
+                None => [c.retract, c.retract_speed],
+            };
+            match setup.variable {
+                Variable::RetractSpeed => (f, Some(s)),
+                _ => (s, Some(f)),
+            }
+        }
+        Variable::VolumetricFlow => (settings()?.and_then(|s| s.flow_limit).ok_or_else(unknown)?, None),
+        Variable::BridgeFlow | Variable::BridgeFan => (100.0, None),
+        Variable::BridgeSpeed => (setup.speed, None),
+    };
+    // Something to see in a single result
+    let length = match setup.variable {
+        Variable::RetractLength => Some(value),
+        Variable::RetractSpeed => held,
+        _ => None,
+    };
+    match setup.variable {
+        Variable::PaK if value <= 0.0 => Err(crate::t!("Pressure advance is off (K0): a single result would show nothing. Calibrate it (Print the calibration), or take the other source.")),
+        Variable::VolumetricFlow if value <= 0.0 => Err(crate::t!("The board has no flow limit (M200 L0): calibrate the maximum flow, apply the best result, then validate it.")),
+        _ if length.is_some_and(|l| l <= 0.0) => Err(crate::t!("No retraction (0 mm): a single result would show nothing. Set a retraction length first.")),
+        _ => Ok(Current { value, held, source }),
+    }
+}
+
+/// The machine and the test settings of a print on the board, from its settings (`board`:
+/// [Restore::board]): the features of the configuration the firmware of the board lacks are not
+/// used (no command of theirs is sent: the board would refuse it, and the print would stop there);
+/// the ones only the board has are left out, as the configuration lacks them: turned off for the
+/// print and restored after it (its volumetric E words would be read as filament lengths)
+pub fn on_board(m: &Machine, c: &Common, board: &Restore) -> (Machine, Common) {
+    let (mut m, mut c) = (m.clone(), c.clone());
+    for f in Feature::ALL {
+        let (configured, on_board) = (m.has(f), board.has(f));
+        if !configured && on_board {
+            c.profile.set(f, false);
+        }
+        match f {
+            Feature::PressureAdvance => m.pressure_advance = on_board,
+            Feature::Volumetric => m.volumetric = on_board,
+            Feature::FirmwareRetraction => m.firmware_retraction = on_board,
+            Feature::InputShaping => m.input_shaping = on_board,
+        }
+    }
+    (m, c)
+}
+
+/// What the board's firmware says about a print of a test (see [check_board])
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BoardCheck {
+    /// Why it is not printed: the firmware lacks a feature the test needs or the profile takes
+    pub errors: Vec<String>,
+    /// What does not print as the profile says (a feature off on the board), or differs from the
+    /// configuration
+    pub warnings: Vec<String>,
+}
+
+/// Checks the firmware of the board for a print of a test (its calibration, or its validation),
+/// from its settings (`board`: [Restore::board]): it must have the features the test needs and
+/// the profile takes, as the configuration (`m`) has them. What the profile takes but the board has
+/// off (a factor of 0...), or the board has but the configuration lacks, is a warning
+pub fn check_board(m: &Machine, c: &Common, kind: TestKind, validation: bool, board: &Restore) -> BoardCheck {
+    let mut check = BoardCheck::default();
+    let needs = match validation {
+        true => kind.validation_needs(),
+        false => kind.needs(),
+    };
+    for f in Feature::ALL {
+        let taken = m.uses(f, &c.profile) || needs == Some(f);
+        match (m.has(f), board.has(f)) {
+            (true, false) if taken => check.errors.push(crate::t!(
+                "The firmware of the board lacks {feature} (its M503 does not report {code}): build and flash this configuration, or leave it out of the test profile.",
+                feature = f.label(),
+                code = f.code()
+            )),
+            (false, true) => check.warnings.push(crate::t!(
+                "The board has {feature} ({setting}), the configuration does not: the tests leave it out, as the configuration.",
+                feature = f.label(),
+                setting = board.describe(f).unwrap_or_default()
+            )),
+            _ => {}
+        }
+    }
+    // Taken by the profile, but off on the board: the print goes without it
+    let taken = |f: Feature| m.uses(f, &c.profile) && board.has(f) && needs != Some(f);
+    if taken(Feature::PressureAdvance) && board.pa_k.is_some_and(|k| k <= 0.0) {
+        check.warnings.push(crate::t!("Pressure advance is taken in the test profile, but the board has K0: the tests print without it."));
+    }
+    if taken(Feature::InputShaping) && board.shapers.is_some_and(|s| !s.iter().any(Shaper::is_on)) {
+        check.warnings.push(crate::t!("Input shaping is taken in the test profile, but the board has it off (M593 F0): the tests print without it."));
+    }
+    if taken(Feature::FirmwareRetraction) && kind != TestKind::Retraction && board.retract.is_some_and(|[s, ..]| s <= 0.0) {
+        check.warnings.push(crate::t!("Firmware retraction is taken in the test profile, but the board retracts 0 mm (M207 S0): the tests print without retractions."));
+    }
+    if taken(Feature::Volumetric)
+        && let Some(d) = board.filament.filter(|d| (d - c.filament).abs() > 1e-3)
+    {
+        check.warnings.push(crate::t!(
+            "The board has a filament of {board} mm (M200 D): the print sets the one of the tests, {tests} mm, and restores it after.",
+            board = gcode_number(d),
+            tests = gcode_number(c.filament)
+        ));
+    }
+    check
+}
+
 /// What the best result of a test changes in the configuration
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConfigChange {
@@ -1437,6 +2135,17 @@ pub fn outcome(m: &Machine, c: &Common, setup: &TestSetup, value: f64, restore: 
             config: Some(ConfigChange::Scalar("DEFAULT_PRESSURE_ADVANCE_K", value)),
             slicer: crate::t!("Nothing in the slicer: printhor applies it (no M900 in the start G-code)."),
         },
+        // Without the firmware retraction: the slicer's
+        (TestKind::Retraction, Variable::RetractSpeed) if !m.uses(Feature::FirmwareRetraction, &c.profile) => Outcome {
+            commands: Vec::new(),
+            config: None,
+            slicer: crate::t!("Retraction speed {value} mm/s in the slicer (its printer settings, without firmware retraction).", value = v),
+        },
+        (TestKind::Retraction, _) if !m.uses(Feature::FirmwareRetraction, &c.profile) => Outcome {
+            commands: Vec::new(),
+            config: None,
+            slicer: crate::t!("Retraction length {value} mm in the slicer (its printer settings, without firmware retraction).", value = v),
+        },
         (TestKind::Retraction, Variable::RetractSpeed) => Outcome {
             commands: save(vec![format!("M207 F{}", gcode_number(value * 60.0))]),
             config: Some(ConfigChange::Scalar("DEFAULT_RETRACT_SPEED_PS", value)),
@@ -1447,14 +2156,26 @@ pub fn outcome(m: &Machine, c: &Common, setup: &TestSetup, value: f64, restore: 
             config: Some(ConfigChange::Scalar("DEFAULT_RETRACT_LENGTH_MM", value)),
             slicer: crate::t!("In the slicer: use firmware retraction (G10/G11), the retraction is printhor's."),
         },
-        (TestKind::MaxFlow, _) => Outcome {
-            commands: match m.volumetric {
-                true => save(vec![format!("M200 L{v}")]),
-                false => Vec::new(),
-            },
-            config: None,
-            slicer: crate::t!("Maximum volumetric speed {value} mm\u{b3}/s in the filament settings of the slicer.", value = gcode_number((value * 0.9 * 10.0).round() / 10.0)),
-        },
+        (TestKind::MaxFlow, _) => {
+            let slicer = crate::t!("Maximum volumetric speed {value} mm\u{b3}/s in the filament settings of the slicer.", value = gcode_number((value * 0.9 * 10.0).round() / 10.0));
+            match (m.volumetric, value <= m.flow_limit_max) {
+                (false, _) => Outcome { commands: Vec::new(), config: None, slicer },
+                (true, true) => Outcome { commands: save(vec![format!("M200 L{v}")]), config: None, slicer },
+                // The firmware refuses an L above its maximum: the maximum raised in the
+                // configuration, the limit applied once the board runs that build
+                (true, false) => Outcome {
+                    commands: Vec::new(),
+                    config: Some(ConfigChange::Scalar("VOLUMETRIC_EXTRUDER_LIMIT_MAX", value.ceil())),
+                    slicer: format!(
+                        "{slicer} {}",
+                        crate::t!(
+                            "The firmware takes M200 L up to {max} mm\u{b3}/s: raise that maximum in the configuration, build and flash, and apply the limit then.",
+                            max = gcode_number(m.flow_limit_max)
+                        )
+                    ),
+                },
+            }
+        }
         (TestKind::Bridging, Variable::BridgeSpeed) => Outcome {
             commands: Vec::new(),
             config: None,
@@ -1487,15 +2208,28 @@ mod tests {
             chamber: false,
             extruders: 1,
             volumetric: true,
+            flow_limit_max: 20.0,
             firmware_retraction: true,
             pressure_advance: true,
+            input_shaping: true,
             mesh: false,
             probe: true,
+            limits: Limits::DEFAULT,
         }
     }
 
     fn restore() -> Restore {
-        Restore { pa_k: Some(0.05), retract: Some([0.8, 35.0, 0.0]), volumetric: Some(true), flow_limit: Some(12.0), probe_z: Some(-1.5), home_z: Some(0.0) }
+        Restore {
+            pa_k: Some(0.05),
+            retract: Some([0.8, 35.0, 0.0]),
+            volumetric: Some(true),
+            filament: Some(1.75),
+            flow_limit: Some(12.0),
+            shapers: Some([Shaper { frequency: 40.01, damping: 0.15, kind: 3 }, Shaper { frequency: 55.5, damping: 0.1, kind: 2 }]),
+            flow: Some(100.0),
+            probe_z: Some(-1.5),
+            home_z: Some(0.0),
+        }
     }
 
     /// The moves of a G-code: (X, Y, Z) after each command that moves
@@ -1544,8 +2278,9 @@ mod tests {
                             assert!((0.0..=220.0).contains(&x) && (0.0..=220.0).contains(&y) && (0.0..=220.0).contains(&z), "{kind:?}: X{x} Y{y} Z{z}");
                         }
                         assert!(p.gcode.contains("G28") && p.gcode.contains("M104 S0") && p.gcode.contains("M140 S0"), "{kind:?}");
-                        // E in filament lengths, the volumetric extrusion back as it was
-                        assert!(p.gcode.contains("M200 S0\n") && p.gcode.ends_with("M200 S1\n") || p.gcode.ends_with("M200 S1 L12\n"), "{kind:?}");
+                        // E in volumes with the filament of the tests (the default profile), the
+                        // volumetric extrusion back as it was
+                        assert!(p.gcode.contains("M200 S1 D1.75\n") && (p.gcode.ends_with("M200 S1 D1.75\n") || p.gcode.ends_with("M200 S1 D1.75 L12\n")), "{kind:?}");
                         assert!(p.filament_mm > 0.0 && p.commands > 50);
                     }
                 }
@@ -1572,23 +2307,33 @@ mod tests {
     }
 
     /// Every test purges as PrusaSlicer's intro line: at Z0.2, along the front edge, 60 mm with 9 mm
-    /// of 1.75 mm filament then 40 mm with 12.5 mm (the same plastic with another filament)
+    /// of 1.75 mm filament then 40 mm with 12.5 mm (the same plastic with another filament, the
+    /// same volume in the E words of the volumetric extrusion)
     #[test]
     fn every_test_purges_as_prusaslicer() {
         let m = machine();
-        for filament in [1.75, 2.85] {
-            let c = Common { filament, ..Common::default() };
-            for kind in TestKind::ALL {
-                let p = plan(&m, &c, &kind.default_setup(&c), &restore()).unwrap();
-                let purge: Vec<&str> = p.gcode.lines().skip_while(|l| !l.contains("purge (intro line)")).filter(|l| l.starts_with("G1 X")).take(2).collect();
-                assert!(p.gcode.contains("G0 Z0.2"), "{kind:?}");
-                let words = |l: &str, k: char| l.split_whitespace().find_map(|w| w.strip_prefix(k)).and_then(|v| v.parse::<f64>().ok()).unwrap();
-                let scale = (1.75 / filament) * (1.75 / filament);
-                for (line, (x, e)) in purge.iter().zip([(70.0, 9.0), (110.0, 12.5)]) {
-                    assert!((words(line, 'X') - x).abs() < 1e-6 && words(line, 'Y') == 4.0, "{kind:?}: {line}");
-                    assert!((words(line, 'E') - e * scale).abs() < 0.01, "{kind:?} {filament}: {line}");
+        for volumetric in [false, true] {
+            for filament in [1.75, 2.85] {
+                let mut c = Common { filament, ..Common::default() };
+                c.profile.volumetric = volumetric;
+                for kind in TestKind::ALL {
+                    let p = plan(&m, &c, &kind.default_setup(&c), &restore()).unwrap();
+                    let purge: Vec<&str> = p.gcode.lines().skip_while(|l| !l.contains("purge (intro line)")).filter(|l| l.starts_with("G1 X")).take(2).collect();
+                    assert!(p.gcode.contains("G0 Z0.2"), "{kind:?}");
+                    let words = |l: &str, k: char| l.split_whitespace().find_map(|w| w.strip_prefix(k)).and_then(|v| v.parse::<f64>().ok()).unwrap();
+                    let scale = match volumetric {
+                        true => PI * 1.75 * 1.75 / 4.0,
+                        false => (1.75 / filament) * (1.75 / filament),
+                    };
+                    for (line, (x, e)) in purge.iter().zip([(70.0, 9.0), (110.0, 12.5)]) {
+                        assert!((words(line, 'X') - x).abs() < 1e-6 && words(line, 'Y') == 4.0, "{kind:?}: {line}");
+                        assert!((words(line, 'E') - e * scale).abs() < 0.01, "{kind:?} {filament} {volumetric}: {line}");
+                    }
+                    assert_eq!(p.prime[0][0], 10.0);
+                    // The filament used, in mm whatever the E words
+                    let lengths = (1.75 / filament) * (1.75 / filament);
+                    assert!(p.filament_mm > (9.0 + 12.5) * lengths, "{kind:?} {filament} {volumetric}: {}", p.filament_mm);
                 }
-                assert_eq!(p.prime[0][0], 10.0);
             }
         }
     }
@@ -1601,8 +2346,15 @@ mod tests {
         for k in setup.series.values() {
             assert!(p.gcode.contains(&format!("M900 K{}\n", gcode_number(k))), "K{k}");
         }
-        assert!(p.gcode.ends_with("M221 S100\nM200 S1\n") && p.gcode.contains("M900 K0.05\nM221"), "{}", &p.gcode[p.gcode.len() - 200..]);
-        assert_eq!(p.cancel_commands(), ["M410", "M104 S0", "M140 S0", "M107", "M900 K0.05", "M221 S100", "M200 S1"]);
+        // A stop at the tip of every chevron (three lines each), between its two legs
+        let lines: Vec<&str> = p.gcode.lines().collect();
+        let stops: Vec<usize> = (0..lines.len()).filter(|i| lines[*i] == PA_TIP_STOP).collect();
+        assert_eq!(stops.len(), 3 * setup.series.values().len() * setup.layers);
+        assert!(stops.iter().all(|i| lines[i - 1].starts_with("G1 X") && lines[i + 1].starts_with("G1 X")), "{stops:?}");
+        assert!(p.gcode.ends_with("M221 S100\nM200 S1 D1.75\n") && p.gcode.contains("M900 K0.05\nM221"), "{}", &p.gcode[p.gcode.len() - 200..]);
+        // The cancel: the motion stopped, the probe stowed, Z raised, the bed presented (X min,
+        // Y max), everything off and restored
+        assert_eq!(p.cancel_commands(), ["M410", "M402", "G91", "G0 Z10 F600", "G90", "G0 X10 Y210 F7200", "M104 S0", "M140 S0", "M107", "M900 K0.05", "M221 S100", "M200 S1 D1.75"]);
         // The retraction test: a firmware retraction per result, restored after
         let setup = TestKind::Retraction.default_setup(&c);
         let p = plan(&m, &c, &setup, &restore()).unwrap();
@@ -1615,11 +2367,25 @@ mod tests {
         // The flow limit off for the maximum flow, restored after
         let setup = TestKind::MaxFlow.default_setup(&c);
         let p = plan(&m, &c, &setup, &restore()).unwrap();
-        assert!(p.gcode.contains("M200 L0\n") && p.gcode.ends_with("M200 S1 L12\n"));
+        assert!(p.gcode.contains("M200 L0\n") && p.gcode.ends_with("M200 S1 D1.75 L12\n"));
         // The temperature tower waits for each segment, heating or cooling
         let setup = TestKind::Temperature.default_setup(&c);
         let p = plan(&m, &c, &setup, &restore()).unwrap();
         assert!(p.gcode.contains("M109 S220\n") && p.gcode.contains("M109 R215\n") && p.gcode.contains("M109 R200\n"));
+    }
+
+    /// The cancel without a probe: no M402; near the top of the travel, Z raised what is left
+    #[test]
+    fn the_cancel_raises_z_within_the_travel() {
+        let c = Common::default();
+        let m = Machine { probe: false, ..machine() };
+        let setup = TestKind::Flow.default_setup(&c);
+        let p = plan(&m, &c, &setup, &restore()).unwrap();
+        assert_eq!(&p.cancel_commands()[..5], ["M410", "G91", "G0 Z10 F600", "G90", "G0 X10 Y210 F7200"]);
+        let low = Machine { max: [220.0, 220.0, p.height + 4.0], ..m.clone() };
+        let p = plan(&low, &c, &setup, &restore()).unwrap();
+        let lift: f64 = p.cancel_commands()[2].strip_prefix("G0 Z").and_then(|r| r.split(' ').next()).unwrap().parse().unwrap();
+        assert!((lift - 4.0).abs() < 1e-9, "{:?}", p.cancel_commands());
     }
 
     #[test]
@@ -1628,7 +2394,8 @@ mod tests {
         let mut m = machine();
         m.firmware_retraction = false;
         m.pressure_advance = false;
-        assert!(plan(&m, &c, &TestKind::Retraction.default_setup(&c), &restore()).is_err());
+        // The retraction test does without the firmware's (E moves), not the pressure advance's
+        assert!(plan(&m, &c, &TestKind::Retraction.default_setup(&c), &restore()).is_ok());
         assert!(plan(&m, &c, &TestKind::PressureAdvance.default_setup(&c), &restore()).is_err());
         // Without the firmware retraction, the retractions are E moves; without the volumetric
         // extrusion, no M200
@@ -1643,7 +2410,7 @@ mod tests {
         let commands = p.commands();
         assert!(!commands.iter().any(|l| l.starts_with("M140") || l.starts_with("M190") || l.starts_with("M106") || l.starts_with("M107")), "{commands:?}");
         assert!(commands.contains(&"M104 S0".to_string()));
-        assert_eq!(p.cancel_commands(), ["M410", "M104 S0", "M221 S100"]);
+        assert_eq!(p.cancel_commands(), ["M410", "M402", "G91", "G0 Z10 F600", "G90", "G0 X10 Y210 F7200", "M104 S0", "M221 S100"]);
         // Too many results for a small bed
         m.max = [100.0, 60.0, 100.0];
         let mut setup = TestKind::Flow.default_setup(&c);
@@ -1667,7 +2434,7 @@ mod tests {
         let at = |command: &str| commands.iter().position(|l| l == command).unwrap_or_else(|| panic!("{command}: {commands:?}"));
         assert!(at("M141 S40") < at("T1") && at("T1") < at("M104 S150") && at("M190 S100") < at("M191 S40") && at("M191 S40") < at("M109 S250"));
         assert!(at("M104 T1 S0") > at("M109 S250") && at("M141 S0") > at("M191 S40"));
-        assert_eq!(&p.cancel_commands()[..5], ["M410", "M104 T1 S0", "M140 S0", "M141 S0", "M107"]);
+        assert_eq!(&p.cancel_commands()[6..10], ["M104 T1 S0", "M140 S0", "M141 S0", "M107"]);
         // The air takes longer than the bed
         let without = plan(&machine(), &Common { extruder: 0, ..c.clone() }, &setup, &restore()).unwrap();
         assert!(p.heat_s > without.heat_s + 60.0, "{} {}", p.heat_s, without.heat_s);
@@ -1681,6 +2448,112 @@ mod tests {
         let c = Common::for_material(Material::Pla);
         let p = plan(&machine(), &c, &setup, &restore()).unwrap();
         assert!(!p.commands().iter().any(|l| l.starts_with("M141") || l.starts_with("M191") || l.starts_with('T')));
+    }
+
+    #[test]
+    fn the_layer_fan_can_be_left_out() {
+        let m = machine();
+        let fan_lines = |p: &Plan| p.commands().iter().filter(|l| l.starts_with("M106") || l.starts_with("M107")).cloned().collect::<Vec<_>>();
+        // Taken: the fan of the test settings from the second layer, full over the bridges
+        let c = Common::default();
+        let setup = TestKind::Bridging.default_setup(&c);
+        let p = plan(&m, &c, &setup, &restore()).unwrap();
+        let lines = fan_lines(&p);
+        assert!(lines.contains(&"M106 S255".to_string()) && lines.contains(&format!("M106 S{}", (c.fan * 2.55).round())), "{lines:?}");
+        assert!(p.gcode.contains("Layer fan") && !p.gcode.contains("Left out: Layer fan"), "{}", &p.gcode[..400]);
+        // Left out: only turned off, in every test and its validation
+        let off = Common { profile: Profile { layer_fan: false, ..Profile::default() }, ..c.clone() };
+        for kind in TestKind::ALL {
+            let setup = kind.default_setup(&off);
+            let p = plan(&m, &off, &setup, &restore()).unwrap();
+            assert!(fan_lines(&p).iter().all(|l| l == "M107"), "{kind:?}: {:?}", fan_lines(&p));
+            assert!(p.gcode.lines().any(|l| l.contains("Left out:") && l.contains("Layer fan")), "{kind:?}");
+        }
+        let current = Current { value: 100.0, held: None, source: None };
+        let v = validation_plan(&m, &off, &TestKind::Bridging.default_setup(&off), &current, &restore()).unwrap();
+        assert!(fan_lines(&v).iter().all(|l| l == "M107"), "{:?}", fan_lines(&v));
+        // The bridges at different fan speeds need the fan: in the profile, and in the build
+        let mut fan_setup = TestKind::Bridging.default_setup(&c);
+        fan_setup.variable = Variable::BridgeFan;
+        fan_setup.series = Variable::BridgeFan.default_series(&c);
+        assert!(plan(&m, &c, &fan_setup, &restore()).is_ok());
+        let e = plan(&m, &off, &fan_setup, &restore()).unwrap_err();
+        assert!(e.contains("leaves the layer fan out"), "{e}");
+        let e = plan(&Machine { fan: false, ..m.clone() }, &c, &fan_setup, &restore()).unwrap_err();
+        assert!(e.contains("with-fan-layer"), "{e}");
+        // Without a fan in the build: no fan command at all, whatever the profile says
+        let p = plan(&Machine { fan: false, ..m }, &c, &setup, &restore()).unwrap();
+        assert!(fan_lines(&p).is_empty(), "{:?}", fan_lines(&p));
+    }
+
+    #[test]
+    fn the_max_flow_limit_stays_within_what_the_firmware_takes() {
+        let (m, c) = (machine(), Common::default());
+        let setup = TestKind::MaxFlow.default_setup(&c);
+        // Up to the maximum (20 mm³/s by default): applied and stored
+        assert_eq!(outcome(&m, &c, &setup, 20.0, &restore()).commands, ["M200 L20", "M500"]);
+        let o = outcome(&m, &c, &setup, 14.0, &restore());
+        assert_eq!((o.commands, o.config), (vec!["M200 L14".to_string(), "M500".to_string()], None));
+        // Above it the firmware refuses the L (`?L value out of range`): nothing sent, the maximum
+        // raised in the configuration instead
+        let o = outcome(&m, &c, &setup, 22.5, &restore());
+        assert!(o.commands.is_empty(), "{:?}", o.commands);
+        assert_eq!(o.config, Some(ConfigChange::Scalar("VOLUMETRIC_EXTRUDER_LIMIT_MAX", 23.0)));
+        assert!(o.slicer.contains("20 mm\u{b3}/s"), "{}", o.slicer);
+        // A build with that maximum takes it
+        let raised = Machine { flow_limit_max: 23.0, ..m.clone() };
+        assert_eq!(outcome(&raised, &c, &setup, 22.5, &restore()).commands, ["M200 L22.5", "M500"]);
+        // Without volumetric extrusion, no M200 at all
+        let o = outcome(&Machine { volumetric: false, ..m }, &c, &setup, 22.5, &restore());
+        assert_eq!((o.commands.is_empty(), o.config), (true, None));
+    }
+
+    #[test]
+    fn the_machine_reads_the_flow_limit_maximum_of_the_build() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../catalog/catalog.json");
+        let catalog = crate::Catalog::from_json(&std::fs::read_to_string(path).expect("catalog.json")).expect("a valid catalog");
+        let mut spec = crate::spec::BuildSpec::new("skr_pico_v1", "skr_pico_v1_fdm");
+        let max = |spec: &crate::spec::BuildSpec| Machine::of(&spec.resolve(&catalog).expect("resolves")).flow_limit_max;
+        assert_eq!(max(&spec), 20.0);
+        spec.overrides.insert("VOLUMETRIC_EXTRUDER_LIMIT_MAX".into(), crate::catalog::ParamValue::Scalar("35".into()));
+        assert_eq!(max(&spec), 35.0);
+    }
+
+    /// The tests set no temperature printhor would refuse: the max temperature of each heater in
+    /// the build (a build-time parameter, the board's default) less 15 °C
+    #[test]
+    fn the_temperatures_follow_the_max_temperatures_of_the_build() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../catalog/catalog.json");
+        let catalog = crate::Catalog::from_json(&std::fs::read_to_string(path).expect("catalog.json")).expect("a valid catalog");
+        let mut spec = crate::spec::BuildSpec::new("skr_pico_v1", "skr_pico_v1_fdm");
+        let machine = |spec: &crate::spec::BuildSpec| Machine::of(&spec.resolve(&catalog).expect("resolves"));
+        assert_eq!(machine(&spec).limits, Limits { hot_end: 295.0, bed: 135.0, chamber: 65.0 });
+        // The bed of the Sapphire Pro (MKS Robin Nano V1.2): 130 °C
+        let mks = crate::spec::BuildSpec::new("mks_robin_nano_v1_2", "mks_robin_nano_v1_2_fdm");
+        assert_eq!(machine(&mks).limits.bed, 115.0);
+        // A temperature tower up to 290 °C: accepted up to 305 °C, refused below
+        let c = Common::default();
+        let mut setup = TestKind::Temperature.default_setup(&c);
+        setup.series = Series { start: 290.0, step: -10.0, count: 5 };
+        assert!(plan(&machine(&spec), &c, &setup, &restore()).is_ok());
+        spec.overrides.insert("HOT_END_MAX_TEMP".into(), crate::catalog::ParamValue::Scalar("300".into()));
+        let m = machine(&spec);
+        assert_eq!(m.limits.hot_end, 285.0);
+        let error = plan(&m, &c, &setup, &restore()).unwrap_err();
+        assert!(error.contains("285") && error.contains("300"), "{error}");
+        spec.overrides.insert("HOT_END_MAX_TEMP".into(), crate::catalog::ParamValue::Scalar("305".into()));
+        assert!(plan(&machine(&spec), &c, &setup, &restore()).is_ok());
+        // The settings of every test too: a hot-end of 260 °C on a hot-end of 265 °C (PTFE)
+        spec.overrides.insert("HOT_END_MAX_TEMP".into(), crate::catalog::ParamValue::Scalar("265".into()));
+        let hot = Common { hot_end: 260.0, ..Common::default() };
+        let m = machine(&spec);
+        assert!(plan(&m, &hot, &TestKind::Flow.default_setup(&hot), &restore()).is_err());
+        assert!(plan(&m, &Common { hot_end: 250.0, ..hot.clone() }, &TestKind::Flow.default_setup(&hot), &restore()).is_ok());
+        // The bed up to its own
+        spec.overrides.insert("HOT_BED_MAX_TEMP".into(), crate::catalog::ParamValue::Scalar("100".into()));
+        let m = machine(&spec);
+        assert!(plan(&m, &Common { bed: 90.0, ..Common::default() }, &TestKind::Flow.default_setup(&c), &restore()).is_err());
+        assert!(plan(&m, &Common { bed: 85.0, ..Common::default() }, &TestKind::Flow.default_setup(&c), &restore()).is_ok());
     }
 
     #[test]
@@ -1712,5 +2585,282 @@ mod tests {
         let r = Restore::default().with_report(&report);
         assert_eq!(r.retract, Some([2.5, 30.0, 0.2]));
         assert_eq!((r.pa_k, r.volumetric, r.flow_limit, r.probe_z), (Some(0.04), Some(false), Some(15.0), Some(-1.2)));
+        // The shaper of each axis (a line each), the filament, the flow; what is not reported is
+        // not there
+        let report = crate::console::parse_report(&[
+            "echo:; Filament settings (Disabled):",
+            "echo:  M200 S0 D2.85 L0.00",
+            "echo:  M220 S100 ; M221 S95",
+            "echo:; Input Shaping:",
+            "echo:  M593 X F40.01 D0.15 T3",
+            "echo:  M593 Y F55.50 D0.100 T2",
+        ]);
+        let r = Restore::board(&report);
+        assert_eq!(r.shapers, Some([Shaper { frequency: 40.01, damping: 0.15, kind: 3 }, Shaper { frequency: 55.5, damping: 0.1, kind: 2 }]));
+        assert_eq!((r.filament, r.flow, r.pa_k, r.retract), (Some(2.85), Some(95.0), None, None));
+        assert!(r.has(Feature::Volumetric) && r.has(Feature::InputShaping) && !r.has(Feature::PressureAdvance) && !r.has(Feature::FirmwareRetraction));
+        assert_eq!(r.describe(Feature::Volumetric).as_deref(), Some("M200 S0 D2.85 L0"));
+        assert_eq!(r.describe(Feature::InputShaping).as_deref(), Some("M593 X F40.01 D0.15 T3 (ZVD) · M593 Y F55.5 D0.1 T2 (MZV)"));
+        assert_eq!(r.describe(Feature::PressureAdvance), None);
+    }
+
+    /// The commands of a G-code before its `; restore` comment, and after it
+    fn split_restore(p: &Plan) -> (Vec<String>, Vec<String>) {
+        let (print, restore) = p.gcode.split_once("; restore\n").unwrap();
+        (command_lines(print), command_lines(restore))
+    }
+
+    /// Checks the retractions of a print made of E moves: each one given back as it was before the
+    /// next extruded line (the last one, at the end, left)
+    fn e_move_retractions(commands: &[String]) -> Vec<(f64, f64)> {
+        let mut pending: Option<String> = None;
+        let mut out = Vec::new();
+        for line in commands {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            if words[0] != "G1" {
+                continue;
+            }
+            let e = words.iter().find_map(|w| w.strip_prefix('E'));
+            let xy = words.iter().any(|w| w.starts_with('X') || w.starts_with('Y'));
+            match (e, xy) {
+                (Some(e), false) if e.starts_with('-') => {
+                    assert!(pending.is_none(), "retracted twice: {line}");
+                    let f: f64 = words.iter().find_map(|w| w.strip_prefix('F')).unwrap().parse().unwrap();
+                    out.push((e[1..].parse().unwrap(), f / 60.0));
+                    pending = Some(e[1..].to_string());
+                }
+                (Some(e), false) => assert_eq!(pending.take().as_deref(), Some(e), "recovered what was not retracted: {line}"),
+                (Some(_), true) => assert!(pending.is_none(), "extruded while retracted: {line}"),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Every profile (the 16 of them), every test and variable: printed within the bed, what the
+    /// profile leaves out off for the print and restored after it, what it takes as the board has it
+    #[test]
+    fn every_profile_prints_every_test() {
+        let m = machine();
+        let r = restore();
+        for bits in 0..32u8 {
+            let profile = Profile {
+                pressure_advance: bits & 1 != 0,
+                volumetric: bits & 2 != 0,
+                firmware_retraction: bits & 4 != 0,
+                input_shaping: bits & 8 != 0,
+                layer_fan: bits & 16 != 0,
+            };
+            let c = Common { profile, ..Common::default() };
+            for kind in TestKind::ALL {
+                for variable in kind.variables() {
+                    let mut setup = kind.default_setup(&c);
+                    setup.variable = *variable;
+                    setup.series = variable.default_series(&c);
+                    let p = match plan(&m, &c, &setup, &r) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            // Only the pressure advance test needs its feature in the profile, and
+                            // the bridges at different fan speeds the fan
+                            assert!(
+                                (kind == TestKind::PressureAdvance && !profile.pressure_advance)
+                                    || (*variable == Variable::BridgeFan && !profile.layer_fan),
+                                "{profile:?} {kind:?} {variable:?}: {e}"
+                            );
+                            continue;
+                        }
+                    };
+                    let what = format!("{profile:?} {kind:?} {variable:?}");
+                    let minutes = p.print_s / 60.0;
+                    assert!((1.5..=8.0).contains(&minutes), "{what}: {minutes:.1} min");
+                    for [x, y, z] in positions(&p.gcode) {
+                        assert!((0.0..=220.0).contains(&x) && (0.0..=220.0).contains(&y) && (0.0..=220.0).contains(&z), "{what}: X{x} Y{y} Z{z}");
+                    }
+                    let (print, back) = split_restore(&p);
+                    let has = |lines: &[String], l: &str| lines.iter().any(|x| x == l);
+                    let before_homing: Vec<String> = print.iter().take_while(|l| *l != "G28").cloned().collect();
+                    // Pressure advance: K0 for the print when left out, the board's after it
+                    assert_eq!(has(&before_homing, "M900 K0"), !profile.pressure_advance, "{what}");
+                    assert_eq!(has(&back, "M900 K0.05"), !profile.pressure_advance || kind == TestKind::PressureAdvance, "{what}");
+                    // Input shaping: off for the print when left out, each axis back after it
+                    assert_eq!(has(&print, "M593 F0"), !profile.input_shaping, "{what}");
+                    assert_eq!(has(&back, "M593 X F40.01 D0.15 T3") && has(&back, "M593 Y F55.5 D0.1 T2"), !profile.input_shaping, "{what}");
+                    // Volumetric E words with the filament of the tests, or filament lengths
+                    let mode = if profile.volumetric { "M200 S1 D1.75" } else { "M200 S0" };
+                    assert!(has(&print, mode), "{what}");
+                    assert!(back.last().is_some_and(|l| l.starts_with("M200 S1")), "{what}: {back:?}");
+                    // Retractions: the firmware's, or E moves recovered as they were
+                    let retractions = e_move_retractions(&print);
+                    match profile.firmware_retraction {
+                        true => assert!(has(&print, "G10") && retractions.is_empty(), "{what}"),
+                        false => assert!(!has(&print, "G10") && !retractions.is_empty() && !print.iter().any(|l| l.starts_with("M207")), "{what}"),
+                    }
+                    // The layer fan: never on when left out (only turned off); on over the bridges
+                    let fan_on = print.iter().any(|l| l.starts_with("M106"));
+                    assert!(has(&print, "M107"), "{what}");
+                    match profile.layer_fan {
+                        false => assert!(!fan_on, "{what}"),
+                        true => assert_eq!(fan_on, kind != TestKind::FirstLayer, "{what}"),
+                    }
+                    // A cancel restores the same
+                    assert!(back.iter().all(|l| p.cancel_commands().contains(l)), "{what}");
+                }
+            }
+        }
+    }
+
+    /// The retraction test without the firmware retraction: each pair of pillars retracts with E
+    /// moves of its length (a volume with the volumetric extrusion) or speed, and its outcome goes
+    /// to the slicer
+    #[test]
+    fn the_retraction_test_without_firmware_retraction() {
+        let m = machine();
+        for (volumetric, firmware_built) in [(false, true), (true, true), (false, false)] {
+            let mut m = m.clone();
+            m.firmware_retraction = firmware_built;
+            let mut c = Common::default();
+            c.profile.firmware_retraction = false;
+            c.profile.volumetric = volumetric;
+            let area = if volumetric { PI * 1.75 * 1.75 / 4.0 } else { 1.0 };
+            let setup = TestKind::Retraction.default_setup(&c);
+            let p = plan(&m, &c, &setup, &restore()).unwrap();
+            let retractions = e_move_retractions(&p.commands());
+            for length in setup.series.values() {
+                let e = (length * area * 1e4).round() / 1e4;
+                assert!(retractions.iter().any(|(r, f)| (r - e).abs() < 1e-9 && (f - c.retract_speed).abs() < 1e-9), "{volumetric} {length}: {retractions:?}");
+            }
+            assert!(!p.gcode.contains("M207") && !p.gcode.contains("G10"));
+            let o = outcome(&m, &c, &setup, 1.2, &restore());
+            assert!(o.commands.is_empty() && o.config.is_none() && o.slicer.contains("1.2 mm"), "{o:?}");
+            // Its speed: the length held, the one of the test settings
+            let mut setup = setup.clone();
+            setup.variable = Variable::RetractSpeed;
+            setup.series = Variable::RetractSpeed.default_series(&c);
+            let p = plan(&m, &c, &setup, &restore()).unwrap();
+            let retractions = e_move_retractions(&p.commands());
+            for speed in setup.series.values() {
+                assert!(retractions.iter().any(|(r, f)| (r - c.retract * area).abs() < 1e-3 && (f - speed).abs() < 1e-9), "{volumetric} {speed}: {retractions:?}");
+            }
+        }
+        // With the firmware's: M207 per pair, its outcome to the board
+        let c = Common::default();
+        let setup = TestKind::Retraction.default_setup(&c);
+        assert_eq!(outcome(&m, &c, &setup, 1.2, &restore()).commands, ["M207 S1.2", "M500"]);
+    }
+
+    /// A validation prints a single result at the current value: the board's, the configuration's
+    /// or the test settings'; it restores the board's after it
+    #[test]
+    fn validations_print_one_result_at_the_current_value() {
+        let m = machine();
+        let c = Common::default();
+        let board = Restore { pa_k: Some(0.04), retract: Some([0.6, 40.0, 0.0]), ..restore() };
+        let config = restore();
+        let validate = |kind: TestKind, source: Source, board: &Restore| -> Result<(Current, Plan), String> {
+            let setup = kind.default_setup(&c);
+            let current = current(&m, &c, &setup, source, &config, Some(board))?;
+            let p = validation_plan(&m, &c, &setup, &current, board)?;
+            assert_eq!(p.results.len(), 1, "{kind:?}");
+            assert!(p.gcode.starts_with("; Printhor Studio validation"), "{kind:?}");
+            Ok((current, p))
+        };
+        // Pressure advance: the board's K, or the configuration's for the print; the board's after
+        let (cur, p) = validate(TestKind::PressureAdvance, Source::Board, &board).unwrap();
+        assert_eq!((cur.value, cur.source), (0.04, Some(Source::Board)));
+        assert!(p.gcode.contains("M900 K0.04\n") && p.gcode.ends_with("M900 K0.04\nM221 S100\nM200 S1 D1.75\n"), "{}", p.gcode);
+        let (cur, p) = validate(TestKind::PressureAdvance, Source::Configuration, &board).unwrap();
+        assert_eq!(cur.value, 0.05);
+        assert!(p.gcode.contains("M900 K0.05\n") && split_restore(&p).1.contains(&"M900 K0.04".to_string()));
+        // K0: nothing to see
+        assert!(validate(TestKind::PressureAdvance, Source::Board, &Restore { pa_k: Some(0.0), ..board.clone() }).is_err());
+        // The firmware retraction: the length and the speed of the source
+        let (cur, p) = validate(TestKind::Retraction, Source::Board, &board).unwrap();
+        assert_eq!((cur.value, cur.held), (0.6, Some(40.0)));
+        assert!(p.gcode.contains("M207 S0.6 F2400\n") && p.gcode.contains("M207 S0.6 F2400 Z0\n"));
+        let (_, p) = validate(TestKind::Retraction, Source::Configuration, &board).unwrap();
+        assert!(p.gcode.contains("M207 S0.8 F2100\n") && p.gcode.contains("M207 S0.6 F2400 Z0\n"));
+        // Without it: the test settings' E moves, whatever the source asked
+        let c2 = Common { profile: Profile { firmware_retraction: false, ..Profile::default() }, ..c.clone() };
+        let setup = TestKind::Retraction.default_setup(&c2);
+        assert!(sources(&m, &c2, &setup).is_empty());
+        let cur = current(&m, &c2, &setup, Source::Board, &config, None).unwrap();
+        assert_eq!((cur.value, cur.held, cur.source), (1.0, Some(35.0), None));
+        let p = validation_plan(&m, &c2, &setup, &cur, &board).unwrap();
+        assert!(e_move_retractions(&p.commands()).iter().all(|(r, f)| (r - 2.4053).abs() < 1e-3 && *f == 35.0));
+        // The maximum flow: the board's limit (not in the configuration), none is nothing to see
+        let (cur, p) = validate(TestKind::MaxFlow, Source::Configuration, &board).unwrap();
+        assert_eq!((cur.value, cur.source), (12.0, Some(Source::Board)));
+        assert!(p.gcode.contains("result 1: 12 mm3/s") && p.gcode.ends_with("M200 S1 D1.75 L12\n"));
+        assert!(validate(TestKind::MaxFlow, Source::Board, &Restore { flow_limit: Some(0.0), ..board.clone() }).is_err());
+        // The first layer: the board's offset (0), or the configuration's over it
+        let (cur, _) = validate(TestKind::FirstLayer, Source::Board, &board).unwrap();
+        assert_eq!(cur.value, 0.0);
+        let (cur, p) = validate(TestKind::FirstLayer, Source::Configuration, &Restore { probe_z: Some(-1.55), ..board.clone() }).unwrap();
+        assert_eq!(cur.value, 0.05);
+        assert!(p.gcode.contains("G0 Z0.25"), "{}", p.gcode);
+        // The test settings: the temperature of the material, the bridges
+        let (cur, p) = validate(TestKind::Temperature, Source::Board, &board).unwrap();
+        assert_eq!((cur.value, cur.source), (210.0, None));
+        assert!(p.gcode.contains("M109 S210\n") && !p.gcode.contains("M109 R"));
+        let (cur, _) = validate(TestKind::Bridging, Source::Board, &board).unwrap();
+        assert_eq!(cur.value, 100.0);
+        // The board's flow (M221), 100% in the configuration
+        let (cur, p) = validate(TestKind::Flow, Source::Board, &Restore { flow: Some(95.0), ..board.clone() }).unwrap();
+        assert_eq!(cur.value, 95.0);
+        assert!(p.gcode.contains("M221 S95\n") && p.gcode.contains("M221 S95\nM200"));
+        // The board not read: its values are not known (but its own Z offset)
+        let setup = TestKind::PressureAdvance.default_setup(&c);
+        assert!(current(&m, &c, &setup, Source::Board, &config, None).is_err());
+        assert!(current(&m, &c, &setup, Source::Configuration, &config, None).is_ok());
+        assert!(current(&m, &c, &TestKind::FirstLayer.default_setup(&c), Source::Board, &config, None).is_ok());
+        // What the build or the profile lacks
+        let c3 = Common { profile: Profile { pressure_advance: false, ..Profile::default() }, ..c.clone() };
+        let cur = Current { value: 0.05, held: None, source: Some(Source::Board) };
+        assert!(validation_plan(&m, &c3, &TestKind::PressureAdvance.default_setup(&c3), &cur, &board).is_err());
+        let m2 = Machine { volumetric: false, ..m.clone() };
+        assert!(validation_plan(&m2, &c, &TestKind::MaxFlow.default_setup(&c), &Current { value: 12.0, ..cur }, &board).is_err());
+    }
+
+    /// The board must have what the test needs and the profile takes; what it lacks and the
+    /// profile leaves out is not sent
+    #[test]
+    fn the_board_must_have_what_the_test_takes() {
+        let m = machine();
+        let c = Common::default();
+        let mut board = restore();
+        assert_eq!(check_board(&m, &c, TestKind::Flow, false, &board), BoardCheck::default());
+        // A firmware without pressure advance: the profile takes it
+        board.pa_k = None;
+        let check = check_board(&m, &c, TestKind::Flow, false, &board);
+        assert!(check.errors.len() == 1 && check.errors[0].contains("M900"), "{check:?}");
+        // Left out: no M900 at all (the board would refuse it)
+        let c2 = Common { profile: Profile { pressure_advance: false, ..Profile::default() }, ..c.clone() };
+        assert!(check_board(&m, &c2, TestKind::Flow, false, &board).errors.is_empty());
+        let (m2, c2) = on_board(&m, &c2, &board);
+        let p = plan(&m2, &c2, &TestKind::Flow.default_setup(&c2), &board).unwrap();
+        assert!(!p.gcode.contains("M900"));
+        // The maximum flow validates M200 L: a firmware without volumetric extrusion cannot, its
+        // calibration can (E words as filament lengths)
+        let board = Restore { volumetric: None, filament: None, flow_limit: None, ..restore() };
+        let c3 = Common { profile: Profile { volumetric: false, ..Profile::default() }, ..c.clone() };
+        assert!(check_board(&m, &c3, TestKind::MaxFlow, false, &board).errors.is_empty());
+        assert!(!check_board(&m, &c3, TestKind::MaxFlow, true, &board).errors.is_empty());
+        // Off on the board: warnings
+        let board = Restore { pa_k: Some(0.0), shapers: Some([Shaper { frequency: 0.0, damping: 0.1, kind: 0 }; 2]), filament: Some(2.85), ..restore() };
+        let check = check_board(&m, &c, TestKind::Flow, false, &board);
+        assert!(check.errors.is_empty() && check.warnings.len() == 3, "{check:?}");
+        assert!(check_board(&m, &c, TestKind::PressureAdvance, false, &board).warnings.len() == 2);
+        // On the board, not in the configuration: a warning, left out of the print as the
+        // configuration lacks it (turned off and restored)
+        let m4 = Machine { input_shaping: false, volumetric: false, ..m.clone() };
+        let check = check_board(&m4, &c, TestKind::Flow, false, &restore());
+        assert!(check.errors.is_empty() && check.warnings.len() == 2 && check.warnings[1].contains("M593 X F40.01"), "{check:?}");
+        let (m5, c5) = on_board(&m4, &c, &restore());
+        assert!(m5.input_shaping && m5.volumetric && !c5.profile.input_shaping && !c5.profile.volumetric && c5.profile.pressure_advance);
+        let p = plan(&m5, &c5, &TestKind::MaxFlow.default_setup(&c5), &restore()).unwrap();
+        let (print, back) = split_restore(&p);
+        // The board's volumetric E words off (the E words are filament lengths), its flow limit off
+        assert!(["M200 S0", "M200 L0", "M593 F0"].iter().all(|l| print.contains(&l.to_string())), "{print:?}");
+        assert!(back.contains(&"M200 S1 L12".to_string()) && back.contains(&"M593 Y F55.5 D0.1 T2".to_string()), "{back:?}");
     }
 }
