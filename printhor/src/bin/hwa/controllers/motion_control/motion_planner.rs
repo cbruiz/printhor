@@ -21,6 +21,9 @@ pub struct BuiltMove {
     segment: motion_control::Segment,
     mnemonic: &'static str,
     action: hwa::DeferAction,
+    /// The aborts counted when its command began: a stop (M410, M112) since then discards it, even
+    /// when queued once its host began the next command (see `task_stepper::command_aborts`)
+    begun: u32,
 }
 use hwa::{EventFlags, EventStatus, PersistentState};
 use math::Real;
@@ -710,10 +713,23 @@ impl MotionQueue {
         hwa::debug!("schedule_raw_move() BEGIN");
         // A move built ahead advanced the last planned position already (see `build_move`)
         let position_committed = matches!(move_type, ScheduledMove::BuiltMove(..));
+        // The aborts so far: a stop while it waits for a slot discards it. A move built ahead: those
+        // when its command began, a stop since then discards it (it was built, and answered, before)
+        let begun = match &move_type {
+            ScheduledMove::BuiltMove(_, _, begun) => *begun,
+            _ => crate::tasks::task_stepper::aborts(),
+        };
         loop {
             self.available.wait().await;
             {
                 let mut rb = self.ring_buffer.lock().await;
+                // A stop (M410, M112) while it waited for a slot (which the stop freed), or since
+                // the command of its host began: the move is discarded, not queued. It was built
+                // from the planned position before the stop, which sets it where the motion stopped
+                if crate::tasks::task_stepper::moves_aborted(channel, begun) {
+                    hwa::debug!("schedule_raw_move() discarded: the motion was aborted");
+                    return Ok(processing::CodeExecutionSuccess::OK);
+                }
                 // Metrics: time with the ring buffer locked (the stepper can not take a segment)
                 let _t_plan = super::motion_metrics::now_us();
                 #[allow(unused_mut)]
@@ -741,7 +757,7 @@ impl MotionQueue {
 
                     let (curr_planned_entry, event) = match move_type {
                         ScheduledMove::Move(curr_segment_in, _order_num)
-                        | ScheduledMove::BuiltMove(curr_segment_in, _order_num) => {
+                        | ScheduledMove::BuiltMove(curr_segment_in, _order_num, ..) => {
                             // Created at rest with zero boundary accelerations: the chaining
                             // (closed-form model) needs nothing else from it
                             #[allow(unused_mut)]
@@ -879,7 +895,7 @@ impl MotionQueue {
                                     is_defer,
                                     _order_num,
                                 ),
-                                hwa::EventStatus::containing(EventFlags::NOTHING),
+                                hwa::EventStatus::containing(EventFlags::empty()),
                             )
                         }
                         #[cfg(feature = "with-homing")]
@@ -916,7 +932,7 @@ impl MotionQueue {
                                 .update_last_planned_position(_order_num, &position);
                             (
                                 PlanEntry::SetPosition(channel, position, is_defer, _order_num),
-                                hwa::EventStatus::containing(EventFlags::NOTHING),
+                                hwa::EventStatus::containing(EventFlags::empty()),
                             )
                         }
                     };
@@ -1430,7 +1446,13 @@ impl MotionQueue {
         let end = end.selecting(hwa::CoordSel::motion_relevant_axis());
         let mut result = Ok(processing::CodeExecutionSuccess::OK);
         let mut done = math::ZERO;
+        let begun = crate::tasks::task_stepper::aborts();
         for t in splits.iter().copied().chain(core::iter::once(math::ONE)) {
+            // A stop (M410, M112) meanwhile: the rest of the move is discarded (its pieces are
+            // queued as `Internal`'s: see `task_stepper::moves_aborted`)
+            if crate::tasks::task_stepper::moves_aborted(channel, begun) {
+                break;
+            }
             let last = t >= math::ONE;
             let target = match last {
                 true => end,
@@ -1473,8 +1495,10 @@ impl MotionQueue {
     /// [Self::schedule_built_move] queues it.
     pub fn build_move(
         &self,
+        channel: hwa::CommChannel,
         gc: &processing::GCodeCmd,
     ) -> Result<Option<BuiltMove>, processing::CodeExecutionFailure> {
+        let begun = crate::tasks::task_stepper::command_aborts(channel);
         let (mnemonic, action, p1_wu, f_wu_min): (&'static str, hwa::DeferAction, TVector<Real>, Option<Real>) =
             match &gc.value {
                 processing::GCodeValue::G0(t) => ("G0", hwa::DeferAction::RapidMove, t.into(), t.f),
@@ -1494,7 +1518,7 @@ impl MotionQueue {
                     gc.order_num,
                     &hwa::controllers::Position::new_from(segment.dest_world_pos, segment.dest_pos),
                 );
-                Ok(Some(BuiltMove { segment, mnemonic, action }))
+                Ok(Some(BuiltMove { segment, mnemonic, action, begun }))
             }
         }
     }
@@ -1514,7 +1538,7 @@ impl MotionQueue {
             built.mnemonic,
             channel,
             built.action,
-            ScheduledMove::BuiltMove(built.segment, order_num),
+            ScheduledMove::BuiltMove(built.segment, order_num, built.begun),
             blocking,
             event_bus,
             order_num,
@@ -1722,7 +1746,13 @@ impl MotionQueue {
 
         let n = Real::from_lit(num_segments, 0);
         let mut result = Ok(processing::CodeExecutionSuccess::OK);
+        let begun = crate::tasks::task_stepper::aborts();
         for segment in 1..=num_segments {
+            // A stop (M410, M112) meanwhile: the rest of the arc is discarded (its segments are
+            // queued as `Internal`'s: see `task_stepper::moves_aborted`)
+            if crate::tasks::task_stepper::moves_aborted(channel, begun) {
+                break;
+            }
             let last = segment == num_segments;
             let fraction = Real::from_lit(segment, 0) / n;
             let (a, b) = if last { p1 } else { geometry.point(fraction) };
@@ -1855,7 +1885,13 @@ impl MotionQueue {
 
         let n = Real::from_lit(num_segments, 0);
         let mut result = Ok(processing::CodeExecutionSuccess::OK);
+        let begun = crate::tasks::task_stepper::aborts();
         for segment in 1..=num_segments {
+            // A stop (M410, M112) meanwhile: the rest of the curve is discarded (its segments are
+            // queued as `Internal`'s: see `task_stepper::moves_aborted`)
+            if crate::tasks::task_stepper::moves_aborted(channel, begun) {
+                break;
+            }
             let last = segment == num_segments;
             let t = Real::from_lit(segment, 0) / n;
             let (x, y) = if last {

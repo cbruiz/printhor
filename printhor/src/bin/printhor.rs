@@ -51,18 +51,12 @@ pub async fn printhor_main(spawner: embassy_executor::Spawner, keep_feeding: boo
         hwa::Contract::FIRMWARE_VERSION
     );
 
-    let wdt = match sys_start(spawner).await {
-        Ok(wdt) => wdt,
-        Err(_) => {
-            // Never panics: the main task stays parked (on boards with an independent watchdog,
-            // not feeding it resets the board)
-            hwa::error!("Error starting system. Halted");
-            core::future::pending::<()>().await;
-            return;
-        }
-    };
+    let wdt = sys_start(spawner).await;
 
-    // The core of the main function is just to periodically feed watchdog
+    // The core of the main function is just to periodically feed watchdog: a wake-up every two
+    // seconds, the executor asleep meanwhile. Also after an unrecoverable failure of the start-up
+    // (see [sys_start]), where the firmware stays halted, refusing every command: a reset by the
+    // watchdog would only repeat the failure (and lose its alert)
     if keep_feeding {
         let mut ticker = embassy_time::Ticker::every(embassy_time::Duration::from_secs(2));
         loop {
@@ -74,9 +68,12 @@ pub async fn printhor_main(spawner: embassy_executor::Spawner, keep_feeding: boo
     }
 }
 
-async fn sys_start(
-    spawner: embassy_executor::Spawner,
-) -> Result<hwa::types::WatchDogController, ()> {
+/// Sets up the board and the machine and spawns its tasks. Never fails: what cannot be set up is
+/// an unrecoverable failure of the start-up (see [hwa::raise_init_failure]), which the rest of the
+/// start-up goes on without. At its end, such a failure is published
+/// ([hwa::EventFlags::SYS_BOOT_FAILURE]) and shown on the display (`M117`), and the control task
+/// refuses every command
+async fn sys_start(spawner: embassy_executor::Spawner) -> hwa::types::WatchDogController {
     //#region "Init contract"
 
     let context = hwa::Contract::init(spawner).await;
@@ -165,7 +162,7 @@ async fn sys_start(
 
     //#region "Init controllers and spawn Tasks"
 
-    if init_controllers_and_spawn_tasks(
+    let processor = init_controllers_and_spawn_tasks(
         spawner,
         event_bus.clone(),
         #[cfg(any(
@@ -179,42 +176,71 @@ async fn sys_start(
         context,
         sys_watch_dog.clone(),
     )
-    .await
-    .is_ok()
-    {
-        event_bus
-            .publish_event(hwa::EventStatus::not_containing(
-                hwa::EventFlags::SYS_BOOTING,
-            ))
-            .await;
+    .await;
 
-        cfg_if::cfg_if! {
-            if #[cfg(feature = "with-motion")] {
-                // An alarm raised meanwhile (e.g. a heater fault at startup) does not stop the boot:
-                // the system starts in alarm mode, recoverable with M999
-                helpers::wait_for_flags(&event_bus, hwa::EventFlags::MOV_QUEUE_EMPTY, true).await;
-            }
+    event_bus
+        .publish_event(hwa::EventStatus::not_containing(hwa::EventFlags::SYS_BOOTING))
+        .await;
+
+    // The stepper task started (it empties the queue of moves). An alarm raised meanwhile (e.g. a
+    // heater fault at startup) does not stop the boot: the system starts in alarm mode,
+    // recoverable with M999. Not waited for after a failure (the stepper may be the task that
+    // could not be spawned), and bounded: a stepper that never starts is a failure too
+    #[cfg(feature = "with-motion")]
+    if !hwa::init_failed() {
+        let started = helpers::wait_for_flags(&event_bus, hwa::EventFlags::MOV_QUEUE_EMPTY, true);
+        if embassy_time::with_timeout(embassy_time::Duration::from_secs(10), started).await.is_err() {
+            hwa::raise_init_failure("motion (the stepper did not start)");
         }
-
-        hwa::info!(
-            "Tasks spawned. Allocated {} bytes for shared state. Firing SYS_READY.",
-            hwa::Contract::stack_reservation_current_size(),
-        );
-        event_bus
-            .publish_event(hwa::EventStatus::containing(hwa::EventFlags::SYS_READY))
-            .await;
-        Ok(sys_watch_dog)
-    } else {
-        event_bus
-            .publish_event(hwa::EventStatus::containing(
-                hwa::EventFlags::SYS_BOOT_FAILURE,
-            ))
-            .await;
-        hwa::error!("Unable start. Any task launch failed");
-        Err(())
     }
 
+    match hwa::init_failure() {
+        None => hwa::info!(
+            "Tasks spawned. Allocated {} bytes for shared state. Firing SYS_READY.",
+            hwa::Contract::stack_reservation_current_size(),
+        ),
+        // Before SYS_READY, which the control task waits for: it refuses every command from the
+        // first one. The other tasks run (e.g. the thermal protection), idle
+        Some(what) => report_init_failure(&event_bus, &processor, what).await,
+    }
+    event_bus
+        .publish_event(hwa::EventStatus::containing(hwa::EventFlags::SYS_READY))
+        .await;
+    sys_watch_dog
+
     //#endregion
+}
+
+/// Reports an unrecoverable failure of the start-up (`what` failed, see [hwa::raise_init_failure]):
+/// published on the event bus ([hwa::EventFlags::SYS_BOOT_FAILURE], never cleared) and shown on the
+/// display (`M117`). The commands are refused by the control task, but the reset (`M79`)
+pub(crate) async fn report_init_failure(
+    event_bus: &hwa::types::EventBus,
+    processor: &processing::GCodeProcessor,
+    what: &str,
+) {
+    event_bus
+        .publish_event(hwa::EventStatus::containing(hwa::EventFlags::SYS_BOOT_FAILURE))
+        .await;
+    hwa::error!("Unable to start ({} failed): halted, every command is refused", what);
+    // Bounded: the display may be on the port that failed (e.g. the USB, its task not spawned),
+    // whose writes would wait forever
+    let alert = ["Init failed: ", what, ". Halted"];
+    let _ = embassy_time::with_timeout(embassy_time::Duration::from_secs(1), processor.display_message(&alert)).await;
+}
+
+/// Spawns a task of the start-up. One that cannot be spawned is an unrecoverable failure of the
+/// start-up (see [hwa::raise_init_failure]): the others are spawned all the same (the control task
+/// too, which then answers every command with that error)
+fn spawn_task<S>(
+    spawner: embassy_executor::Spawner,
+    what: &'static str,
+    task: Result<embassy_executor::SpawnToken<S>, embassy_executor::SpawnError>,
+) {
+    match task {
+        Ok(token) => spawner.spawn(token),
+        Err(_) => hwa::raise_init_failure(what),
+    }
 }
 
 async fn init_controllers_and_spawn_tasks(
@@ -230,7 +256,7 @@ async fn init_controllers_and_spawn_tasks(
     _motion_broadcast_channel: hwa::types::MotionBroadcastChannel,
     _context: hwa::HwiContext<hwa::Contract>,
     _wd: hwa::types::WatchDogController,
-) -> Result<(), ()> {
+) -> processing::GCodeProcessor {
     //#region "Init printer controller (if with-print-job is set)"
 
     cfg_if::cfg_if! {
@@ -745,13 +771,11 @@ async fn init_controllers_and_spawn_tasks(
 
     cfg_if::cfg_if! {
         if #[cfg(feature = "with-print-job")] {
-            spawner.spawn(
-                tasks::task_print_job::task_print_job(
-                    processor.clone(),
-                    printer_controller.clone(),
-                    sd_card_controller.clone(),
-                ).map_err(|_| ())?
-            );
+            spawn_task(spawner, "print job task", tasks::task_print_job::task_print_job(
+                processor.clone(),
+                printer_controller.clone(),
+                sd_card_controller.clone(),
+            ));
         }
     }
 
@@ -762,13 +786,11 @@ async fn init_controllers_and_spawn_tasks(
     cfg_if::cfg_if! {
         if #[cfg(feature = "with-motion")] {
             #[cfg(not(feature = "with-motion-core"))]
-            spawner.spawn(
-                tasks::task_stepper::task_stepper(
-                    event_bus.clone(),
-                    processor.motion_planner.clone(),
-                    _wd,
-                ).map_err(|_| ())?
-            );
+            spawn_task(spawner, "stepper task", tasks::task_stepper::task_stepper(
+                event_bus.clone(),
+                processor.motion_planner.clone(),
+                _wd,
+            ));
 
             // The stepper task and the motion commands (planning) on the motion core, with the
             // step ticker: the rest stays on this core (see tasks::task_motion_core)
@@ -778,27 +800,29 @@ async fn init_controllers_and_spawn_tasks(
                 let stepper_motion_planner = processor.motion_planner.clone();
                 let motion_processor = processor.clone();
                 hwa::Contract::launch_motion_core(_context.motion_core, move |core_spawner| {
-                    match tasks::task_stepper::task_stepper(stepper_event_bus, stepper_motion_planner, _wd) {
-                        Ok(token) => core_spawner.spawn(token),
-                        Err(_) => hwa::error!("Unable to spawn the stepper task on the motion core"),
-                    }
-                    match tasks::task_motion_core::task_motion_core(motion_processor) {
-                        Ok(token) => core_spawner.spawn(token),
-                        Err(_) => hwa::error!("Unable to spawn the motion commands task on the motion core"),
-                    }
+                    // Before the executor polls any task: before the stepper empties the queue
+                    // (MOV_QUEUE_EMPTY, waited for by the start-up)
+                    spawn_task(core_spawner, "stepper task (motion core)",
+                        tasks::task_stepper::task_stepper(stepper_event_bus, stepper_motion_planner, _wd));
+                    spawn_task(core_spawner, "motion commands task (motion core)",
+                        tasks::task_motion_core::task_motion_core(motion_processor));
                 });
             }
 
             cfg_if::cfg_if! {
                 if #[cfg(feature = "with-motion-broadcast")] {
-                    hwa::Contract::launch_high_priotity(
-                        _context.high_priority_core,
-                        tasks::task_motion_broadcast::task_motion_broadcast(
-                            _motion_broadcast_channel,
-                            motion_config,
-                            _context.motion_sender
-                        ).map_err(|_| ())?
-                    ).map_err(|_| ())?;
+                    match tasks::task_motion_broadcast::task_motion_broadcast(
+                        _motion_broadcast_channel,
+                        motion_config,
+                        _context.motion_sender
+                    ) {
+                        Ok(token) => {
+                            if hwa::Contract::launch_high_priotity(_context.high_priority_core, token).is_err() {
+                                hwa::raise_init_failure("motion broadcast (its core)");
+                            }
+                        }
+                        Err(_) => hwa::raise_init_failure("motion broadcast task"),
+                    }
                 }
             }
         }
@@ -809,7 +833,7 @@ async fn init_controllers_and_spawn_tasks(
     //#region "Spawn the Trinamic drivers task (if with-motion and with-trinamic are set)"
 
     #[cfg(all(feature = "with-motion", feature = "with-trinamic"))]
-    spawner.spawn(tasks::task_trinamic::task_trinamic(processor.clone()).map_err(|_| ())?);
+    spawn_task(spawner, "Trinamic task", tasks::task_trinamic::task_trinamic(processor.clone()));
 
     //#endregion
 
@@ -817,11 +841,7 @@ async fn init_controllers_and_spawn_tasks(
 
     cfg_if::cfg_if! {
         if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
-            spawner.spawn(
-                tasks::task_temperature::task_temperature(
-                    processor.clone(),
-                ).map_err(|_| ())?
-            );
+            spawn_task(spawner, "temperature task", tasks::task_temperature::task_temperature(processor.clone()));
         }
     }
 
@@ -833,9 +853,7 @@ async fn init_controllers_and_spawn_tasks(
         if #[cfg(any(
             feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"
         ))] {
-            spawner.spawn(
-                tasks::task_defer::task_defer(processor.clone(), _defer_channel).map_err(|_| ())?
-            );
+            spawn_task(spawner, "defer task", tasks::task_defer::task_defer(processor.clone(), _defer_channel));
         }
     }
 
@@ -843,8 +861,7 @@ async fn init_controllers_and_spawn_tasks(
 
     //#region "Spawn control task"
 
-    spawner
-        .spawn(tasks::task_control::task_control(
+    spawn_task(spawner, "control task", tasks::task_control::task_control(
             processor.clone(),
             processing::GCodeMultiplexedInputStream::new(
                 #[cfg(feature = "with-serial-usb")]
@@ -858,7 +875,7 @@ async fn init_controllers_and_spawn_tasks(
             printer_controller.clone(),
             #[cfg(feature = "with-sd-card")]
             sd_card_controller.clone(),
-        ).map_err(|_| ())?);
+        ));
 
     //#endregion
 
@@ -866,21 +883,19 @@ async fn init_controllers_and_spawn_tasks(
 
     cfg_if::cfg_if! {
         if #[cfg(any(test, feature = "integration-test"))] {
-            spawner.spawn(
-                tasks::task_integration::task_integration(
-                    processor.clone(),
-                    #[cfg(feature = "with-sd-card")]
-                    sd_card_controller.clone(),
-                    #[cfg(feature = "with-print-job")]
-                    printer_controller.clone()
-                ).map_err(|_| ())?
-            );
+            spawn_task(spawner, "integration task", tasks::task_integration::task_integration(
+                processor.clone(),
+                #[cfg(feature = "with-sd-card")]
+                sd_card_controller.clone(),
+                #[cfg(feature = "with-print-job")]
+                printer_controller.clone()
+            ));
         }
     }
 
     //#endregion
 
-    Ok(())
+    processor
 }
 
 //#region "Panic handling"

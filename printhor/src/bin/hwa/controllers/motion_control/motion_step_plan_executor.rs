@@ -405,8 +405,9 @@ impl StepPlanExecutor {
                 return false;
             }
             // Nor does the step ticker run the others: it stops before them, and hands them back
-            // to the step engine (see `do_tick`)
-            #[cfg(feature = "step-engine-dma")]
+            // to the step engine (see `do_tick`). Also in the tests, where only the step engine's
+            // hand-over sets that mode (the integration scenarios step without it)
+            #[cfg(any(feature = "step-engine-dma", test))]
             if !self.rendering && self.mode == StepMode::Tick && next.watch.is_none() && !marker {
                 return false;
             }

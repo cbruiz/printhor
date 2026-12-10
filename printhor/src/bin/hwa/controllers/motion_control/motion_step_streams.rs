@@ -24,7 +24,11 @@
 //!   ([StreamHw::GUARD]). A motor that runs dry loads it and waits; the next interrupt parks it (its
 //!   pin forced to its level, its stream off), and a batch for a parked motor writes its first time
 //!   straight into its compare and unparks it. A batch for a motor that ran dry while it was
-//!   written (the guard loaded meanwhile) fixes its compare the same way.
+//!   written (the guard loaded meanwhile) fixes its compare the same way. A time written into a
+//!   compare is [ARM_COUNTS] ahead of the counter, checked in the critical section of the write
+//!   (the batch goes later otherwise): one already past would match a whole turn of the counter
+//!   later. A compare found behind the counter all the same is armed again (the safety net:
+//!   [EngineStats::rearms]), and no output goes before a step not played yet.
 //! - **Ahead of the hardware.** A batch is short ([BATCH_ENTRIES], [BATCH_TICKS]) and starts
 //!   [MARGIN_TICKS] ahead of the counter at least: the time it takes is far shorter, so the hardware
 //!   never reaches a time not written yet. Behind that (the interrupt held off longer than the
@@ -63,6 +67,23 @@ const START_TICKS: u32 = 6;
 /// A batch starts this far ahead of the counter at least (ticks): it is written well within it.
 /// Closer (the interrupt held off), the time line shifts later (an underrun)
 const MARGIN_TICKS: u32 = 3;
+
+/// A time written straight into a compare (a parked motor's first, or that of one that ran dry)
+/// is this far ahead of the counter at least (counts), checked once its batch is written, in the
+/// critical section of the write. A batch is not that far short of [MARGIN_TICKS] on every CPU
+/// (on the SKR's Cortex-M0+, from flash, 16 entries take about as long): closer, the batch goes
+/// later. A time already past would match a whole turn of the counter later: 20 ms on a 16-bit
+/// timer, 22 minutes on a 32-bit one (the motor waits, the window with it, the motion queue fills)
+const ARM_COUNTS: u32 = COUNTS_PER_TICK;
+
+/// A compare of a motor streaming this far behind the counter (counts) matched no time: it would
+/// wait a whole turn of the counter (no cause known left: a safety net). Far longer than a DMA
+/// stream, or Z's interrupt (the highest level), take to load the next time after a match
+const MISSED_COUNTS: u32 = COUNTS_PER_TICK / 4;
+
+/// The checks of [ARM_COUNTS] before a compare is written anyway (the later ones allow for the time
+/// the times take to delay)
+const ARM_TRIES: u32 = 4;
 
 /// The entries an interrupt writes at most (its time at the highest level); it comes back at once
 /// for the rest
@@ -166,14 +187,20 @@ pub struct EngineStats {
     /// The counts the interrupt took past its start (2⁻⁶ of a tick): with [Self::ticks] and
     /// [Self::entries], its cycles per step
     pub produce_counts: u32,
-    /// The interrupts served
-    #[cfg(feature = "motion-metrics")]
+    /// Batches whose first time, written straight into the compare, would have been past by then:
+    /// written later instead (an underrun too, see [ARM_COUNTS])
+    pub late_arms: u32,
+    /// Compares found behind the counter (a time missed, see [MISSED_COUNTS]): re-armed ahead,
+    /// with what the motor had queued
+    pub rearms: u32,
+    /// The interrupts served (measured on the board: not in the tests, which never read them)
+    #[cfg(all(feature = "motion-metrics", not(test)))]
     pub irqs: u32,
     /// Their time, µs
-    #[cfg(feature = "motion-metrics")]
+    #[cfg(all(feature = "motion-metrics", not(test)))]
     pub irq_us: u32,
     /// The longest one, µs
-    #[cfg(feature = "motion-metrics")]
+    #[cfg(all(feature = "motion-metrics", not(test)))]
     pub irq_max_us: u32,
 }
 
@@ -350,6 +377,17 @@ fn prime(lane: &mut Lane, carry: u32) -> Option<u32> {
     None
 }
 
+/// `n` slots of `ring` from `start` on (wrapping), `by` counts later
+#[inline(always)]
+fn delay<W: Slot>(ring: &mut [W], start: u32, n: u32, by: u32) {
+    let mask = (ring.len() as u32).wrapping_sub(1);
+    for k in 0..n {
+        if let Some(entry) = ring.get_mut((start.wrapping_add(k) & mask) as usize) {
+            *entry = W::of(entry.time().wrapping_add(by));
+        }
+    }
+}
+
 /// The engine and the board's hardware (see the module)
 pub struct StreamEngine<H: StreamHw> {
     pub(crate) hw: H,
@@ -444,11 +482,13 @@ impl<H: StreamHw> StreamEngine<H> {
                 parks: 0,
                 ticks: 0,
                 produce_counts: 0,
-                #[cfg(feature = "motion-metrics")]
+                late_arms: 0,
+                rearms: 0,
+                #[cfg(all(feature = "motion-metrics", not(test)))]
                 irqs: 0,
-                #[cfg(feature = "motion-metrics")]
+                #[cfg(all(feature = "motion-metrics", not(test)))]
                 irq_us: 0,
-                #[cfg(feature = "motion-metrics")]
+                #[cfg(all(feature = "motion-metrics", not(test)))]
                 irq_max_us: 0,
             },
             #[cfg(test)]
@@ -480,15 +520,18 @@ impl<H: StreamHw> StreamEngine<H> {
             return;
         }
         let begin = self.hw.now();
-        self.apply_due(timer, begin);
+        self.park_dry();
+        let mut hold = self.apply_due(timer, begin);
         let mut budget = REFILL_ENTRIES;
         let mut cut = false;
-        for _ in 0..SERVE_ROUNDS {
-            self.park_dry();
+        for round in 0..SERVE_ROUNDS {
+            if round > 0 {
+                self.park_dry();
+            }
             cut = self.produce(timer, &mut budget);
             // The outputs due meanwhile: the steps that waited for them go on
             let applied = self.applied;
-            self.apply_due(timer, self.hw.now());
+            hold = self.apply_due(timer, self.hw.now());
             if cut || self.applied == applied {
                 break;
             }
@@ -509,6 +552,13 @@ impl<H: StreamHw> StreamEngine<H> {
         if self.exhausted && !self.open && before(self.cursor, next) {
             // The plans ran out: the motion stops when the last window ends, unless one comes
             next = later(self.cursor, now);
+        }
+        if let Some(hold) = hold {
+            // An output due, held by a step not played yet: when it played, or is surely missed
+            next = later(next, hold);
+            if before(refill, next) {
+                next = refill;
+            }
         }
         self.hw.set_event(Some(next));
     }
@@ -627,9 +677,11 @@ impl<H: StreamHw> StreamEngine<H> {
         self.fence.get(motor).is_some_and(|fence| (self.applied.wrapping_sub(*fence) as i32) < 0)
     }
 
-    /// The motors that ran out of steps (their guard loaded) are parked
+    /// The motors that ran out of steps (their guard loaded) are parked; those whose compare matched
+    /// no time are armed again ([Self::rearm_missed])
     #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
     fn park_dry(&mut self) {
+        let now = self.hw.now();
         for m in 0..MOTORS {
             let Some(stream) = self.streams.get(m).copied() else {
                 continue;
@@ -645,8 +697,118 @@ impl<H: StreamHw> StreamEngine<H> {
                     stream.streaming = false;
                 }
                 self.stats.parks = self.stats.parks.wrapping_add(1);
+            } else if self.behind(m, now).is_some_and(|behind| behind > MISSED_COUNTS) {
+                self.rearm_missed(m, read, stream);
             }
         }
+    }
+
+    /// How far behind the counter (`now`) the compare of `motor` is, when it is not ahead of it.
+    /// A time of a ring is never half the counter's range ahead, nor its guard (loaded, the motor
+    /// parks at the next interrupt)
+    #[inline(always)]
+    fn behind(&self, motor: usize, now: u32) -> Option<u32> {
+        let compare = self.hw.compare(motor);
+        let (behind, half) = match H::WIDTH[motor] {
+            Width::Half => (now.wrapping_sub(compare) & 0xFFFF, 1u32 << 15),
+            Width::Word => (now.wrapping_sub(compare), 1u32 << 31),
+        };
+        (behind < half).then_some(behind)
+    }
+
+    /// The earliest time a motor streaming has not played at `now`: its compare, not ahead of the
+    /// counter (it matched no time, or its stream is loading the next one)
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
+    fn unplayed(&self, now: u32) -> Option<u32> {
+        let mut earliest = None::<u32>;
+        for (m, stream) in self.streams.iter().enumerate() {
+            if !stream.streaming {
+                continue;
+            }
+            if let Some(behind) = self.behind(m, now) {
+                let t = now.wrapping_sub(behind);
+                earliest = Some(earliest.map_or(t, |e| if before(t, e) { t } else { e }));
+            }
+        }
+        earliest
+    }
+
+    /// A motor still streaming whose compare is [MISSED_COUNTS] behind the counter matched no time:
+    /// it would wait a whole turn of the counter. Its compare goes [ARM_COUNTS] ahead, and what it
+    /// has queued (`read` on, its guard's included) later by as much, the time line of the window
+    /// and the outputs queued with it. Its steps are late, none lost. Behind a compare the stream
+    /// does not load: nothing plays meanwhile
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
+    fn rearm_missed(&mut self, m: usize, read: u32, stream: Stream) {
+        let now = self.hw.now();
+        let Some(behind) = self.behind(m, now) else {
+            return;
+        };
+        // The time missed (the compare of a 16-bit timer, its low half)
+        let missed = now.wrapping_sub(behind);
+        let shift = self.arm(m, read, stream.w.wrapping_sub(read).wrapping_add(1), missed, false);
+        if let Some(stream) = self.streams.get_mut(m) {
+            stream.last = stream.last.wrapping_add(shift);
+        }
+        match self.open {
+            true => self.window.base = self.window.base.wrapping_add(shift),
+            false => self.cursor = self.cursor.wrapping_add(shift),
+        }
+        // The outputs queued, as much later: none before the steps it delayed (a driver change after
+        // them would play them the other way round). The steps after an output wait for it
+        for k in 0..self.fifo_len as usize {
+            if let Some(entry) = self.fifo.get_mut((self.fifo_head as usize + k) % OUTPUT_SLOTS) {
+                entry.0 = entry.0.wrapping_add(shift);
+            }
+        }
+        if self.fifo_len > 0 {
+            self.t_out = self.t_out.wrapping_add(shift);
+        }
+        self.stats.rearms += 1;
+        self.stats.stretched_clocks = self.stats.stretched_clocks.wrapping_add(shift);
+        #[cfg(test)]
+        self.shifts.push((missed.wrapping_add(shift), shift));
+    }
+
+    /// Writes `first` into the compare of `motor` (and unparks it, with `unpark`), [ARM_COUNTS]
+    /// ahead of the counter at least: when it is not, it goes later, and the `n` slots of the ring
+    /// from `start` on (the times after it, its guard's included) with it. Returns how much later.
+    /// The check of the counter and the write with nothing in between (a critical section): an
+    /// interrupt of a higher level (Z's) between them would leave the time past, and the stream
+    /// waiting a whole turn of the counter
+    #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
+    fn arm(&mut self, motor: usize, start: u32, n: u32, first: u32, unpark: bool) -> u32 {
+        let mut shift = 0u32;
+        // What delaying the slots took the last time (counts): the next time, about as long
+        let mut writing = 0u32;
+        for tries in (0..ARM_TRIES).rev() {
+            let at = first.wrapping_add(shift);
+            let hw = &mut self.hw;
+            let late = critical_section::with(|_| {
+                let soon = hw.now().wrapping_add(ARM_COUNTS);
+                // Out of tries, written anyway: the interrupt arms it again if it matches no time
+                if tries > 0 && before(at, soon) {
+                    return Some(soon);
+                }
+                hw.set_compare(motor, at);
+                if unpark {
+                    hw.unpark(motor);
+                }
+                None
+            });
+            let Some(soon) = late else {
+                break;
+            };
+            let by = soon.wrapping_add(writing).wrapping_sub(at);
+            let begin = self.hw.now();
+            match self.hw.ring(motor) {
+                Ring::Half(ring) => delay(ring, start, n, by),
+                Ring::Word(ring) => delay(ring, start, n, by),
+            }
+            writing = self.hw.now().wrapping_sub(begin);
+            shift = shift.wrapping_add(by);
+        }
+        shift
     }
 
     /// Writes the rings up to the horizon: the windows of the executor, one after another, with
@@ -875,14 +1037,26 @@ impl<H: StreamHw> StreamEngine<H> {
         if written == 0 {
             return (0, ticks);
         }
-        if !stream.streaming {
-            self.hw.set_compare(m, first);
-            self.hw.unpark(m);
-        } else if self.read_abs(m, stream.w) == stream.w.wrapping_add(1)
-            && self.hw.compare(m) != compared(H::WIDTH[m], first)
-        {
-            // It loaded the old guard: it ran dry while the batch was written
-            self.hw.set_compare(m, first);
+        // The first time straight into the compare: a motor parked, or one that loaded the old
+        // guard (it ran dry while the batch was written)
+        let arm = !stream.streaming
+            || (self.read_abs(m, stream.w) == stream.w.wrapping_add(1)
+                && self.hw.compare(m) != compared(H::WIDTH[m], first));
+        let mut last = last;
+        if arm {
+            // Ahead of the counter now that the batch is written, or the batch goes later (and the
+            // time line of the window with it): nothing plays it meanwhile, the stream waits for
+            // this compare
+            let shift = self.arm(m, start, written + 1, first, !stream.streaming);
+            if shift != 0 {
+                last = last.wrapping_add(shift);
+                self.window.base = self.window.base.wrapping_add(shift);
+                self.stats.late_arms += 1;
+                self.stats.underruns += 1;
+                self.stats.stretched_clocks = self.stats.stretched_clocks.wrapping_add(shift);
+                #[cfg(test)]
+                self.shifts.push((first.wrapping_add(shift), shift));
+            }
         }
         if let Some(stream) = self.streams.get_mut(m) {
             stream.w = start.wrapping_add(written);
@@ -965,19 +1139,35 @@ impl<H: StreamHw> StreamEngine<H> {
         }
     }
 
-    /// Writes the outputs due at `now`, in one critical section
+    /// Writes the outputs due at `now`, in one critical section. Returns when the interrupt comes
+    /// back for those held by a step not played yet, if any
     #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
-    fn apply_due(&mut self, timer: &SoftTimer, now: u32) {
+    fn apply_due(&mut self, timer: &SoftTimer, now: u32) -> Option<u32> {
         let mut due = 0usize;
+        // A step not played yet, before its time: the outputs from it on wait (a driver changed
+        // before the step before it would play it the other way round). Its stream loads the next
+        // time within a count, or it matched no time: armed again once it is MISSED_COUNTS past
+        let mut unplayed = None;
+        let mut hold = None;
         while due < self.fifo_len as usize {
             let slot = (self.fifo_head as usize + due) % OUTPUT_SLOTS;
-            if self.fifo.get(slot).is_none_or(|(at, _)| before(now, *at)) {
+            let Some(&(at, _)) = self.fifo.get(slot) else {
+                break;
+            };
+            if before(now, at) {
+                break;
+            }
+            let first = *unplayed.get_or_insert_with(|| self.unplayed(now));
+            if let Some(step) = first
+                && !before(at, step)
+            {
+                hold = Some(step.wrapping_add(MISSED_COUNTS + 1));
                 break;
             }
             due += 1;
         }
         if due == 0 {
-            return;
+            return hold;
         }
         let (fifo, head) = (&self.fifo, self.fifo_head as usize);
         #[cfg(test)]
@@ -996,6 +1186,7 @@ impl<H: StreamHw> StreamEngine<H> {
         self.fifo_head = ((head + due) % OUTPUT_SLOTS) as u8;
         self.fifo_len -= due as u8;
         self.applied = self.applied.wrapping_add(due as u32);
+        hold
     }
 }
 

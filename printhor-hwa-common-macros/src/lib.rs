@@ -74,22 +74,12 @@ pub fn make_static_ref(input: TokenStream) -> TokenStream {
             #[cfg_attr(not(target_arch = "aarch64"), unsafe(link_section = ".bss"))]
             #[link_name = #instance_name]
             static CELL_INSTANCE: printhor_hwa_utils::StaticCell<#var_type> = printhor_hwa_utils::StaticCell::new();
-            match printhor_hwa_utils::stack_allocation_increment(core::mem::size_of::<printhor_hwa_utils::StaticCell<#var_type>>()) {
-                Ok(_num_bytes) => {
-                    printhor_hwa_utils::debug!("Statically allocated {} bytes for {}", _num_bytes, #instance_name);
-                    CELL_INSTANCE.init(#owned_instance)
-                }
-                Err(_num_bytes) => {
-                    printhor_hwa_utils::error!("Unable to allocated {} bytes for {} (actual: {})",
-                        _num_bytes, #instance_name,
-                        printhor_hwa_utils::stack_allocation_get(),
-                    );
-                    panic!("Unable to allocated {} bytes for {} (actual: {})",
-                        _num_bytes, #instance_name,
-                        printhor_hwa_utils::stack_allocation_get(),
-                    )
-                }
-            }
+            let _num_bytes = printhor_hwa_utils::stack_allocation_increment(core::mem::size_of::<printhor_hwa_utils::StaticCell<#var_type>>());
+            printhor_hwa_utils::debug!("Statically allocated {} bytes for {}", _num_bytes, #instance_name);
+            // UNAVOIDABLE-PANIC: StaticCell::init panics when this expansion is evaluated twice. The
+            // `&'static mut` it returns cannot exist twice, and there is nothing else to return:
+            // each expansion runs once, while the board and the machine are set up at boot
+            CELL_INSTANCE.init(#owned_instance)
 
         }
     })
@@ -175,29 +165,19 @@ pub fn make_static_sync_controller(input: TokenStream) -> TokenStream {
             #[link_name = #instance_name]
             static CELL_INSTANCE: printhor_hwa_utils::StaticCell<printhor_hwa_utils::SyncMutex<M, D>> = printhor_hwa_utils::StaticCell::new();
 
-            match printhor_hwa_utils::stack_allocation_increment(core::mem::size_of::<printhor_hwa_utils::StaticCell<printhor_hwa_utils::SyncMutex<M, D>>>()) {
-                Ok(_num_bytes) => {
-                    printhor_hwa_utils::debug!("Statically allocated {} bytes for {}", _num_bytes, #instance_name);
-                    let controller: printhor_hwa_utils::StaticSyncController<#mutex_strategy_type> = printhor_hwa_utils::StaticSyncController::new(
-                        <#mutex_strategy_type> :: new(
-                            CELL_INSTANCE.init(
-                                printhor_hwa_utils::SyncMutex::new(core::cell::RefCell::new(#owned_instance))
-                            )
-                        )
-                    );
-                    controller
-                }
-                Err(_num_bytes) => {
-                    printhor_hwa_utils::error!("Unable to allocated {} bytes for {} (actual: {})",
-                        _num_bytes, #instance_name,
-                        printhor_hwa_utils::stack_allocation_get(),
-                    );
-                    panic!("Unable to allocated {} bytes for {} (actual: {})",
-                        _num_bytes, #instance_name,
-                        printhor_hwa_utils::stack_allocation_get(),
+            let _num_bytes = printhor_hwa_utils::stack_allocation_increment(core::mem::size_of::<printhor_hwa_utils::StaticCell<printhor_hwa_utils::SyncMutex<M, D>>>());
+            printhor_hwa_utils::debug!("Statically allocated {} bytes for {}", _num_bytes, #instance_name);
+            // UNAVOIDABLE-PANIC: StaticCell::init panics when this expansion is evaluated twice. The
+            // `&'static mut` it returns cannot exist twice, and there is nothing else to return:
+            // each expansion runs once, while the board and the machine are set up at boot
+            let controller: printhor_hwa_utils::StaticSyncController<#mutex_strategy_type> = printhor_hwa_utils::StaticSyncController::new(
+                <#mutex_strategy_type> :: new(
+                    CELL_INSTANCE.init(
+                        printhor_hwa_utils::SyncMutex::new(core::cell::RefCell::new(#owned_instance))
                     )
-                }
-            }
+                )
+            );
+            controller
         }
     };
     TokenStream::from(expanded)
@@ -283,29 +263,19 @@ pub fn make_static_async_controller(input: TokenStream) -> TokenStream {
             #[link_name = #instance_name]
             static CELL_INSTANCE: printhor_hwa_utils::StaticCell<printhor_hwa_utils::AsyncMutex<M, D>> = printhor_hwa_utils::StaticCell::new();
 
-            match printhor_hwa_utils::stack_allocation_increment(core::mem::size_of::<printhor_hwa_utils::StaticCell<printhor_hwa_utils::AsyncMutex<M, D>>>()) {
-                Ok(_num_bytes) => {
-                    printhor_hwa_utils::debug!("Statically allocated {} bytes for {}", _num_bytes, #instance_name);
-                    let controller: printhor_hwa_utils::StaticAsyncController<#mutex_strategy_type> = printhor_hwa_utils::StaticAsyncController::new(
-                        <#mutex_strategy_type> :: new(
-                            CELL_INSTANCE.init(
-                                printhor_hwa_utils::AsyncMutex::new(#owned_instance)
-                            )
-                        )
-                    );
-                    controller
-                }
-                Err(_num_bytes) => {
-                    printhor_hwa_utils::error!("Unable to allocated {} bytes for {} (actual: {})",
-                        _num_bytes, #instance_name,
-                        printhor_hwa_utils::stack_allocation_get(),
-                    );
-                    panic!("Unable to allocated {} bytes for {} (actual: {})",
-                        _num_bytes, #instance_name,
-                        printhor_hwa_utils::stack_allocation_get(),
+            let _num_bytes = printhor_hwa_utils::stack_allocation_increment(core::mem::size_of::<printhor_hwa_utils::StaticCell<printhor_hwa_utils::AsyncMutex<M, D>>>());
+            printhor_hwa_utils::debug!("Statically allocated {} bytes for {}", _num_bytes, #instance_name);
+            // UNAVOIDABLE-PANIC: StaticCell::init panics when this expansion is evaluated twice. The
+            // `&'static mut` it returns cannot exist twice, and there is nothing else to return:
+            // each expansion runs once, while the board and the machine are set up at boot
+            let controller: printhor_hwa_utils::StaticAsyncController<#mutex_strategy_type> = printhor_hwa_utils::StaticAsyncController::new(
+                <#mutex_strategy_type> :: new(
+                    CELL_INSTANCE.init(
+                        printhor_hwa_utils::AsyncMutex::new(#owned_instance)
                     )
-                }
-            }
+                )
+            );
+            controller
         }
     };
     TokenStream::from(expanded)

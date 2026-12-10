@@ -27,36 +27,10 @@ pub type EventBusSubscriberType<'a, M> =
 //#region "Event Flags"
 
 bitflags::bitflags! {
-    /// Structure representing a collection of event flags.
-    ///
-    /// `EventFlags` is a bitflags structure used to define different states and conditions
-    /// within the system. Each event flag represents a specific state or condition, and
-    /// multiple flags can be combined using bitwise operations to track composite states.
-    ///
-    /// # Variants
-    ///
-    /// - `NOTHING`: Special flag meaning no expectations.
-    /// - `SYS_ALARM`: System alarm flag.
-    /// - `SYS_BOOTING`: System is booting.
-    /// - `SYS_BOOT_FAILURE`: System boot failure.
-    /// - `SYS_READY`: System is ready.
-    /// - `ATX_ON`: ATX power is on.
-    /// - `TMC_OK`: The Trinamic drivers are configured (always set without `with-trinamic`).
-    /// - `HOMING`: Homing operation in progress.
-    /// - `MOVING`: System is moving.
-    /// - `MOV_QUEUE_EMPTY`: Movement queue is empty.
-    /// - `MOV_QUEUE_FULL`: Movement queue is full.
-    /// - `JOB_PRINTING`: Job printing in progress.
-    /// - `JOB_PAUSED`: Job is paused.
-    /// - `JOB_COMPLETED`: Job completed.
-    /// - `DRY_RUN`: Do nothing. Just interpret.
-    /// - `HOT_BED_TEMP_OK`: HotBed temperature is okay.
-    /// - `CHAMBER_TEMP_OK`: The chamber temperature is okay.
-    /// - `HOT_END_TEMP_OK`: HotEnd temperature is okay.
+    /// The state of the system, as published on the event bus: one bit per state, each of its own
+    /// (checked at build time). `EventFlags::empty()` stands for no state (no expectation).
     ///
     /// # Examples
-    ///
-    /// Basic usage:
     ///
     /// ```rust
     /// use printhor_hwa_common as hwa;
@@ -77,46 +51,46 @@ bitflags::bitflags! {
     /// ```
     #[derive(Clone, Copy, PartialEq)]
     pub struct EventFlags: u32 {
-        /// Special flag meaning no expectations
-        const NOTHING          =  0b0000000000000000;
-        /// The chamber temperature is okay
-        const CHAMBER_TEMP_OK  =  0b1_0000000000000000;
-        /// System alarm flag
-        const SYS_ALARM        =  0b1000000000000000;
-        /// System is booting
-        const SYS_BOOTING      =  0b0100000000000000;
-        /// System boot failure
-        const SYS_BOOT_FAILURE =  0b0010000000000000;
-        /// System is ready
-        const SYS_READY        =  0b0001000000000000;
-        /// ATX power is on
-        const ATX_ON           =  0b0000100000000000;
+        /// The temperature of the hot-end (of the first extruder) is within its window
+        const HOT_END_TEMP_OK   = 1 << 0;
+        /// The temperature of the hot-bed is within its window
+        const HOT_BED_TEMP_OK   = 1 << 1;
+        /// Dry run (M37): the commands are interpreted, nothing is driven
+        const DRY_RUN           = 1 << 2;
+        /// The print job ended (its whole file)
+        const JOB_COMPLETED     = 1 << 3;
+        /// The print job is paused
+        const JOB_PAUSED        = 1 << 4;
+        /// A print job is running
+        const JOB_PRINTING      = 1 << 5;
+        /// The queue of moves is full
+        const MOV_QUEUE_FULL    = 1 << 6;
+        /// The queue of moves is empty
+        const MOV_QUEUE_EMPTY   = 1 << 7;
+        /// A move is running (cleared between two moves)
+        const MOVING            = 1 << 8;
+        /// A homing is running
+        const HOMING            = 1 << 9;
         /// The TMC drivers are configured and healthy. Set from the start without `with-trinamic`
         /// (see [EventFlags::INITIAL]): the motion waits for it, so it must never be missing
         /// when nobody manages it
-        const TMC_OK           =  0b0000010000000000;
-        /// Homing operation in progress
-        const HOMING          =   0b0000001000000000;
-        /// System is moving
-        const MOVING           =  0b0000000100000000;
-        /// Movement queue is empty
-        const MOV_QUEUE_EMPTY  =  0b0000000010000000;
-        /// Movement queue is full
-        const MOV_QUEUE_FULL   =  0b0000000001000000;
-        /// Job printing in progress
-        const JOB_PRINTING     =  0b0000000000100000;
-        /// Job is paused
-        const JOB_PAUSED       =  0b0000000000010000;
-        /// Job completed
-        const JOB_COMPLETED    =  0b0000000000001000;
-        /// Dry Run (do nothing. Just interpret)
-        const DRY_RUN          =  0b0000000000000100;
-        /// HotBed temperature is okay
-        const HOT_BED_TEMP_OK   = 0b0000000000000010;
-        /// HotEnd temperature is okay
-        const HOT_END_TEMP_OK   = 0b0000000000000001;
-        /// The temperature of the hot-end of each extra extruder is okay (`NUM_EXTRUDERS` > 1):
-        /// see [EventFlags::hot_end_temp_ok]
+        const TMC_OK            = 1 << 10;
+        /// The ATX power supply is on
+        const ATX_ON            = 1 << 11;
+        /// The start-up ended: the tasks run (see [EventFlags::SYS_BOOT_FAILURE] for whether it
+        /// failed)
+        const SYS_READY         = 1 << 12;
+        /// The start-up failed and the firmware cannot recover from it (see [raise_init_failure]):
+        /// every command is refused. Never cleared (not by `M999`): only a restart retries it
+        const SYS_BOOT_FAILURE  = 1 << 13;
+        /// The start-up is running
+        const SYS_BOOTING       = 1 << 14;
+        /// Alarm mode (`M112`, a fault): halted until `M999`
+        const SYS_ALARM         = 1 << 15;
+        /// The temperature of the chamber is within its window
+        const CHAMBER_TEMP_OK   = 1 << 16;
+        /// The temperature of the hot-end of each extra extruder is within its window
+        /// (`NUM_EXTRUDERS` > 1): see [EventFlags::hot_end_temp_ok]
         #[cfg(multi_extruder)]
         const HOT_END_1_TEMP_OK = 1 << 17;
         #[cfg(multi_extruder)]
@@ -134,13 +108,28 @@ bitflags::bitflags! {
     }
 }
 
+// Every flag of [EventFlags] has a bit of its own: one bit, not shared with another flag. At build
+// time (no cost on the machine)
+const _: () = {
+    let flags = <EventFlags as bitflags::Flags>::FLAGS;
+    let mut seen = 0u32;
+    let mut i = 0;
+    while i < flags.len() {
+        let bits = flags[i].value().bits();
+        assert!(bits.is_power_of_two(), "EventFlags: a flag without exactly one bit");
+        assert!(seen & bits == 0, "EventFlags: two flags share a bit");
+        seen |= bits;
+        i += 1;
+    }
+};
+
 impl EventFlags {
     /// The flag of the temperature of the hot-end of the extruder `index` (0: [EventFlags::HOT_END_TEMP_OK])
     #[cfg(multi_extruder)]
     pub const fn hot_end_temp_ok(index: usize) -> EventFlags {
         match index {
             0 => EventFlags::HOT_END_TEMP_OK,
-            i => EventFlags::from_bits_retain(1 << (16 + i)),
+            i => EventFlags::from_bits_retain(EventFlags::HOT_END_1_TEMP_OK.bits() << (i - 1)),
         }
     }
 
@@ -158,6 +147,51 @@ impl EventFlags {
         }
     };
 }
+
+//#region "Unrecoverable start-up failures"
+
+/// A failure raised (see [raise_init_failure]): a single load to check it, for every command
+static INIT_FAILED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The first failure raised: what could not be set up. `None` until then (zero-initialized: `.bss`)
+static INIT_FAILURE: embassy_sync::blocking_mutex::Mutex<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    core::cell::Cell<Option<&'static str>>,
+> = embassy_sync::blocking_mutex::Mutex::const_new(
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex::new(),
+    core::cell::Cell::new(None),
+);
+
+/// Records a failure of the start-up the firmware cannot recover from: something it could not set
+/// up (`what`: e.g. "USB task", a task that could not be spawned). It is logged here; the caller
+/// goes on without it, as if it were not there. From anywhere, also before the event bus exists
+/// (the boards are set up first): once its start-up ends, the firmware publishes it as
+/// [EventFlags::SYS_BOOT_FAILURE], alerts the display (`M117`) and refuses every command. The
+/// first failure is the one reported. Never panics nor waits
+pub fn raise_init_failure(what: &'static str) {
+    hwa::error!("Unrecoverable initialization failure: {}", what);
+    INIT_FAILURE.lock(|failure| {
+        if failure.get().is_none() {
+            failure.set(Some(what));
+        }
+    });
+    INIT_FAILED.store(true, core::sync::atomic::Ordering::Release);
+}
+
+/// Whether a failure of the start-up was raised (see [raise_init_failure]). A single load
+#[inline]
+pub fn init_failed() -> bool {
+    INIT_FAILED.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// The first failure of the start-up raised (see [raise_init_failure]), if any
+pub fn init_failure() -> Option<&'static str> {
+    match init_failed() {
+        true => INIT_FAILURE.lock(|failure| failure.get()),
+        false => None,
+    }
+}
+
+//#endregion
 
 #[cfg(feature = "with-defmt")]
 impl defmt::Format for EventFlags {

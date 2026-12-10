@@ -149,16 +149,27 @@ jobs:
           # robot run must go without them: the arcs exclude its I/J axes)
           fw_coverage lcov.fw-cartessian-cnc.info --profile dev --workspace --features cartessian-cnc,perf-bench,with-coolant,with-arcs,with-beziers
           # The only one with the motion execution metrics (M800), the pressure advance (M900), the
-          # input shaping (M593) and the (simulated) Trinamic drivers
-          fw_coverage lcov.fw-cartessian-fdm.info --profile dev --workspace --features cartessian-fdm,perf-bench,motion-metrics,with-pressure-advance,with-input-shaping,with-trinamic
-          # The only one with the Marlin host protocol (marlin-compat), the GRBL compatibility and,
-          # as an FDM machine, the coolant outputs next to the extruder and the fans
-          fw_coverage lcov.fw-core-xy-fdm.info --profile dev --workspace --features core-xy-fdm,perf-bench,marlin-compat,grbl-compat,with-coolant
-          # X and Y end-stops at the maximum (as a Voron): the homing scenarios run towards it. Read
-          # by const_env at build time, which cargo does not track: hwa-common is touched so that it
-          # is rebuilt with them, and again afterwards so that no later build reuses it
+          # input shaping (M593) and the (simulated) Trinamic drivers. Also the arcs and Bézier
+          # curves of an FDM machine (the arc-fitted extrusion, T40/T44), segmented with the chordal
+          # tolerance of the SKR Mini E3 V3 (ARC_CHORD_TOLERANCE_STEPS=1.0, as its firmware): T29
+          # checks its path bound. Read by const_env at build time, which cargo does not track:
+          # hwa-common is touched so that it is rebuilt with it, and again afterwards so that no
+          # later build reuses it. (As run_all_tests.sh: keep both in step)
           touch printhor-hwa-common/src/contract.rs
-          X_HOME_TO_MAX=true Y_HOME_TO_MAX=true fw_coverage lcov.fw-core-xy-fdm-home-max.info --profile dev --bin printhor --features core-xy-fdm,perf-bench
+          ARC_CHORD_TOLERANCE_STEPS=1.0 fw_coverage lcov.fw-cartessian-fdm.info --profile dev --workspace --features cartessian-fdm,perf-bench,motion-metrics,with-pressure-advance,with-input-shaping,with-trinamic,with-arcs,with-beziers
+          touch printhor-hwa-common/src/contract.rs
+          # The only one with the Marlin host protocol (marlin-compat), the GRBL compatibility and,
+          # as an FDM machine, the coolant outputs next to the extruder and the fans, with the mesh
+          # bed leveling (G29, M420: T45) and the heated chamber (M141/M191: T46)
+          fw_coverage lcov.fw-core-xy-fdm.info --profile dev --workspace --features core-xy-fdm,perf-bench,marlin-compat,grbl-compat,with-coolant,with-mesh-leveling,with-chamber
+          # X and Y end-stops at the maximum (as a Voron): the homing scenarios run towards it, with
+          # two extruders (NUM_EXTRUDERS=2: T<n>, T47) and the motion core (with-motion-core, as the
+          # SKR Pico V1: a thread with its own executor in the simulator; T24b-T24g, T28). The
+          # end-stops are read by const_env at build time, which cargo does not track: hwa-common is
+          # touched so that it is rebuilt with them, and again afterwards so that no later build
+          # reuses it
+          touch printhor-hwa-common/src/contract.rs
+          NUM_EXTRUDERS=2 X_HOME_TO_MAX=true Y_HOME_TO_MAX=true fw_coverage lcov.fw-core-xy-fdm-home-max.info --profile dev --bin printhor --features core-xy-fdm,perf-bench,with-motion-core
           touch printhor-hwa-common/src/contract.rs
           fw_coverage lcov.fw-anthropomorphic-quad-robot.info --profile dev --workspace --features anthropomorphic-quad-robot,perf-bench
       # The plotting tools: their unit tests and their whole job, as they are used (a measured run of

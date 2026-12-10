@@ -13,8 +13,8 @@ pub struct RawConnectionManager {
     /// Accepts are serialized by the `reader` lock (only the Rx side accepts connections)
     /// None when the socket could not be bound: the port never gets a connection
     listener: Option<&'static UnixListener>,
-    reader: &'static hwa::AsyncMutex<hwa::AsyncNoopMutexType, Option<UnixStream>>,
-    writer: &'static hwa::AsyncMutex<hwa::AsyncNoopMutexType, Option<UnixStream>>,
+    reader: &'static hwa::AsyncMutex<crate::board::types::AsyncSharedMutexType, Option<UnixStream>>,
+    writer: &'static hwa::AsyncMutex<crate::board::types::AsyncSharedMutexType, Option<UnixStream>>,
 }
 
 pub struct MockedUartUnixSocket {
@@ -62,12 +62,12 @@ impl MockedUartUnixSocket {
                     listener,
                     reader: hwa::make_static_ref! {
                         "UnixSocketReader",
-                        hwa::AsyncMutex<hwa::AsyncNoopMutexType, Option<UnixStream>>,
+                        hwa::AsyncMutex<crate::board::types::AsyncSharedMutexType, Option<UnixStream>>,
                         hwa::AsyncMutex::new(None),
                     },
                     writer: hwa::make_static_ref! {
                         "UnixSocketWriter",
-                        hwa::AsyncMutex<hwa::AsyncNoopMutexType, Option<UnixStream>>,
+                        hwa::AsyncMutex<crate::board::types::AsyncSharedMutexType, Option<UnixStream>>,
                         hwa::AsyncMutex::new(None),
                     }
                 }

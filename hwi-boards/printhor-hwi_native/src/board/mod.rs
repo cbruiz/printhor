@@ -873,6 +873,8 @@ impl hwa::HwiContract for Contract {
             ),
             #[cfg(feature = "with-motion-broadcast")]
             high_priority_core: hwa::NoDevice,
+            #[cfg(feature = "with-motion-core")]
+            motion_core: (),
         }
     }
 
@@ -932,7 +934,7 @@ impl hwa::HwiContract for Contract {
                                 next_frame = std::time::Instant::now();
                             }
                         }
-                    }).map_err(|_e| hwa::error!("[task_stepper_ticker] Unable to start the ticker thread: {:?}", _e));
+                    }).map_err(|_e| hwa::raise_init_failure("step ticker (its thread)"));
             }
 
             /// Also from the step ticker itself (see [Self::TICKER_STOPS_WHEN_IDLE]): no logging
@@ -953,6 +955,29 @@ impl hwa::HwiContract for Contract {
         }
     }
 
+    /// No core to hand over: a thread plays it
+    #[cfg(feature = "with-motion-core")]
+    type MotionCore = ();
+
+    /// The motion core of the dual core boards (RP2040's core 1): a thread with its own executor,
+    /// so that the motion tasks run concurrently with the rest, as on the board. The step ticker
+    /// (its own thread) reaches the executor through critical sections, from either
+    #[cfg(feature = "with-motion-core")]
+    fn launch_motion_core<F>(_core: Self::MotionCore, init: F)
+    where
+        F: FnOnce(embassy_executor::Spawner) + Send + 'static,
+    {
+        let launched = std::thread::Builder::new().name("MotionCore".into()).spawn(move || {
+            let executor: &'static mut embassy_executor::Executor =
+                std::boxed::Box::leak(std::boxed::Box::new(embassy_executor::Executor::new()));
+            executor.run(init)
+        });
+        match launched {
+            Ok(_) => hwa::info!("Motion core (a thread) started"),
+            Err(_e) => hwa::raise_init_failure("motion core (its thread)"),
+        }
+    }
+
     cfg_if::cfg_if! {
         if #[cfg(feature = "with-motion-broadcast")] {
 
@@ -964,7 +989,7 @@ impl hwa::HwiContract for Contract {
 
                 let tk = Arc::new(Mutex::new(Some(SendWrapper::new(token))));
 
-                let _ = thread_priority::ThreadBuilder::default()
+                thread_priority::ThreadBuilder::default()
                     .name("Broadcaster")
                     .priority(thread_priority::ThreadPriority::Max)
                     .spawn(move |_result| {
@@ -980,11 +1005,13 @@ impl hwa::HwiContract for Contract {
                             let mut mg = tk.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                             match mg.deref_mut().take() {
                                 Some(t) => spawner.spawn(t.inner),
-                                None => hwa::error!("[Broadcaster] No task to spawn"),
+                                None => hwa::raise_init_failure("motion broadcast task (no task to spawn)"),
                             }
                         });
-                    }).map_err(|_e| hwa::error!("[Broadcaster] Unable to start the thread: {:?}", _e));
-                Ok(())
+                    })
+                    .map(|_| ())
+                    // Reported by the caller as an unrecoverable failure of the start-up
+                    .map_err(|_e| ())
             }
         }
     }

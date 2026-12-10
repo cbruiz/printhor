@@ -1075,6 +1075,9 @@ pub async fn task_stepper(
                 release_pressure(&mut pressure_advance, &event_bus, _order_num, steppers_off).await;
 
                 let mut homing_failed = false;
+                // A homing discarded by a stop (M410) before it moved: the machine is where the
+                // moves before it left it, its position known as it was
+                let mut position_kept = false;
                 // Where the homing ended (native, its known coordinates): the expected point unless
                 // it ran (dry run and debug skip leave the machine where it is assumed to be)
                 #[allow(unused_mut)]
@@ -1082,6 +1085,7 @@ pub async fn task_stepper(
                 if motion_aborted() {
                     hwa::warn!("[task_stepper] Homing discarded (motion aborted)");
                     homing_failed = true;
+                    position_kept = true;
                 } else if !wait_motion_ready(&mut _s, &event_bus, &motion_planner).await {
                     hwa::warn!("[task_stepper] Homing discarded (not ready)");
                     homing_failed = true;
@@ -1119,10 +1123,13 @@ pub async fn task_stepper(
                     hwa::debug!("dry_run: Skipping homing");
                 }
                 if homing_failed {
-                    // The position is unknown
                     park(&motion_planner).await;
                     steppers_off = true;
-                    motion_planner.motion_status().invalidate_position();
+                    // The position is unknown: the homing moved the axes (stopped, or its end-stop
+                    // never found), or it never could (not ready)
+                    if !position_kept {
+                        motion_planner.motion_status().invalidate_position();
+                    }
                 } else {
                     // Right after homing, the logical position is where the homing ended (the safe
                     // homing point, Z at the clearance above the bed plane, or the end-stops of the
@@ -1417,7 +1424,6 @@ static MOTION_ABORT: core::sync::atomic::AtomicBool = core::sync::atomic::Atomic
 /// position is kept consistent with the steps actually performed) and every queued plan is
 /// discarded without being executed.
 pub fn abort_motion(abort: bool) {
-    #[cfg(feature = "with-homing")]
     if abort {
         // A load and a store: no read-modify-write atomics on the Cortex-M0+ (only the aborts,
         // in turn, write it)
@@ -1429,11 +1435,9 @@ pub fn abort_motion(abort: bool) {
 
 /// The motion aborts so far (M410/M112). The abort request only lasts while the motion stops: a
 /// command made of several motions (G29, G30) compares this count to know it was aborted meanwhile
-#[cfg(feature = "with-homing")]
 static ABORTS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// The motion aborts so far (see [ABORTS])
-#[cfg(feature = "with-homing")]
 pub fn aborts() -> u32 {
     ABORTS.load(core::sync::atomic::Ordering::Acquire)
 }
@@ -1441,9 +1445,54 @@ pub fn aborts() -> u32 {
 /// Whether the motion was aborted since `aborts` (a count of [aborts()]) or an abort is in
 /// progress: what a sequence of moves checks, as the request is cleared once the motion stopped
 /// (a move suspended meanwhile, e.g. the probing of G29 while the stop runs, does not see it)
-#[cfg(feature = "with-homing")]
 pub fn aborted_since(aborts: u32) -> bool {
     motion_aborted() || self::aborts() != aborts
+}
+
+/// The host channels: the first ones of [hwa::CommChannel], all but `Internal` and `Sink`
+const HOST_CHANNELS: usize = <hwa::CommChannel as strum::EnumCount>::COUNT - 2;
+const _: () = assert!(hwa::CommChannel::Internal as usize == HOST_CHANNELS);
+
+/// The aborts counted when the command of each host channel began ([command_begins])
+static COMMAND_ABORTS: [core::sync::atomic::AtomicU32; HOST_CHANNELS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; HOST_CHANNELS];
+
+/// The command of a host `channel` begins (each channel runs one at a time): its moves not queued
+/// yet when the motion is aborted (M410, M112: a move waiting for a slot of a full queue, the
+/// segments of an arc) are discarded, as Marlin's, instead of moving once the stop ends. Only the
+/// host channels: the others are not only the commands' (the pieces of an arc, of a move split by
+/// the bed mesh, are queued as `Internal`'s), see [moves_aborted]
+pub fn command_begins(channel: hwa::CommChannel) {
+    if let Some(begun) = COMMAND_ABORTS.get(channel as usize) {
+        begun.store(aborts(), core::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The aborts counted when the command of a host `channel` began ([command_begins]); the current
+/// count for the other channels. What a move built ahead keeps (`with-motion-core`): queued later
+/// by the motion core, when the host may have begun its next command, it is discarded by an abort
+/// since its own command began (see [moves_aborted])
+pub fn command_aborts(channel: hwa::CommChannel) -> u32 {
+    match COMMAND_ABORTS.get(channel as usize) {
+        Some(begun) => begun.load(core::sync::atomic::Ordering::Acquire),
+        None => aborts(),
+    }
+}
+
+/// Whether the motion was aborted since the command of a host `channel` began, or an abort is in
+/// progress (the other channels: only the latter)
+pub fn command_aborted(channel: hwa::CommChannel) -> bool {
+    match COMMAND_ABORTS.get(channel as usize) {
+        Some(begun) => aborted_since(begun.load(core::sync::atomic::Ordering::Acquire)),
+        None => motion_aborted(),
+    }
+}
+
+/// Whether the moves of `channel` that began at `begun` (a count of [aborts()]: a move waiting for
+/// a slot, the pieces of an arc) are discarded: the motion was aborted since, or since the command
+/// of its host began
+pub fn moves_aborted(channel: hwa::CommChannel, begun: u32) -> bool {
+    aborted_since(begun) || command_aborted(channel)
 }
 
 /// Whether a motion abort (M410/M112) is in progress

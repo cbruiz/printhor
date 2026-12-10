@@ -565,6 +565,21 @@ pub async fn task_integration(
             "the drivers are configured again after M999"
         );
         test_hooks::trinamic_clear_injections();
+
+        // M122: the micro-step counter (MSCNT) of every driver, read over the UART (where each
+        // motor stands within its electrical cycle: a step lost shows there), with its `ok`
+        #[cfg(feature = "with-motion")]
+        {
+            let out = serial_exchange("M122\n").await;
+            let report = out.lines().find(|l| l.starts_with("echo:M122 MSCNT")).unwrap_or("");
+            ensure!(
+                out.lines().filter(|l| l.starts_with("ok")).count() == 1
+                    && hwa::controllers::TrinamicController::axes()
+                        .iter()
+                        .all(|axis| report.contains(&alloc::format!(" {}0", axis.name()))),
+                alloc::format!("M122 reports the MSCNT of each driver: {:?}", out)
+            );
+        }
         end_test(test_name);
     }
 
@@ -2430,6 +2445,157 @@ pub async fn task_integration(
         end_test(test_name);
     }
 
+    // The job events queued while the print job task does not consume them (held at its gate; on
+    // the machine: while it opens a file, or waits for an alarm to clear). Each one is taken for
+    // the file selection it belongs to, not for the status the later ones left:
+    // 1. The file of M23 gone (the card taken out) before the task opened it, and M24 accepted
+    //    meanwhile: the error is reported, the M24 finds no file and starts nothing, and the machine
+    //    is back to Ready (a M24 is rejected).
+    // 2. M24, M524, M23 of another file and M24: the aborted file (still open) is not resumed, the
+    //    new one is printed, and no entry is left open on the card.
+    // 3. M23, M524 and M23 of another file, the first one gone when it is opened: its error does
+    //    not clear the second selection, which M24 then prints.
+    #[cfg(all(
+        test,
+        feature = "native",
+        feature = "with-serial-port-1",
+        feature = "with-print-job",
+        feature = "with-motion",
+        not(feature = "with-motion-anthropomorphic-kinematics")
+    ))]
+    {
+        let test_name = "T21b [Job events queued: each for its own file selection]";
+        begin_test(test_name);
+        use crate::tasks::task_print_job::event_gate;
+        use embassy_time::{Duration, Instant, Timer};
+        use printhor_hwi_native::test_hooks::{self, sd_card_set_inserted};
+        macro_rules! ensure {
+            ($cond:expr, $what:expr, $out:expr) => {
+                if !$cond {
+                    hwa::error!("{}: {}: {:?}", test_name, $what, $out);
+                    event_gate::allow(-1);
+                    sd_card_set_inserted(true);
+                    let _ = serial_until("M27 S0\n", "ok", Duration::from_secs(5)).await;
+                    finish_task(Err(test_name));
+                    return;
+                }
+            };
+        }
+        // Closes the gate, until the task waits there (after its idle period: a second with M27 S1,
+        // the first time up to the ten seconds it was already waiting for)
+        macro_rules! hold {
+            () => {{
+                event_gate::allow(0);
+                let t0 = Instant::now();
+                while !event_gate::held() && t0.elapsed() < Duration::from_secs(15) {
+                    Timer::after(Duration::from_millis(5)).await;
+                }
+                ensure!(event_gate::held(), "the print job task did not reach the gate", "");
+            }};
+        }
+        // A job command, answered at once (it only queues its event)
+        macro_rules! sent {
+            ($line:expr, $must:expr) => {{
+                let out = serial_until($line, "ok", Duration::from_secs(10)).await;
+                ensure!(
+                    out.lines().any(|l| l.starts_with("ok")) && out.contains($must) && !out.contains(ERR),
+                    alloc::format!("{:?} not accepted", $line),
+                    out
+                );
+            }};
+        }
+        // What port 1 receives once the gate lets `events` through (negative: all of them), until
+        // `needle` (or a timeout)
+        macro_rules! released {
+            ($events:expr, $needle:expr) => {{
+                test_hooks::serial_port_1_capture_start();
+                event_gate::allow($events);
+                let t0 = Instant::now();
+                while !test_hooks::serial_port_1_captured().contains($needle) && t0.elapsed() < Duration::from_secs(10) {
+                    Timer::after(Duration::from_millis(5)).await;
+                }
+                Timer::after(RESPONSE_GRACE).await;
+                test_hooks::serial_port_1_capture_stop()
+            }};
+        }
+        #[cfg(feature = "with-ps-on")]
+        let _ = serial_until("M80\n", "ok", Duration::from_secs(5)).await;
+        // The idle period of the task: a second (it reaches the gate within it)
+        let _ = serial_until("M27 S1\n", "ok", Duration::from_secs(5)).await;
+
+        // 1. The file gone before its opening, M24 accepted meanwhile
+        hold!();
+        sent!("M23 TESTS/M2.G\n", "Now fresh file");
+        sd_card_set_inserted(false);
+        sent!("M24\n", "Print job resumed");
+        expect_err("the file of M23 is gone (the card out) when the print job task opens it");
+        let out = released!(-1, "error; SetFile");
+        ensure!(
+            out.contains("error; SetFile") && !out.contains("File opened") && !out.contains("Print job terminated"),
+            "the file gone before its opening was not reported, or a job started",
+            out
+        );
+        Timer::after(Duration::from_millis(100)).await;
+        let flags = event_bus.get_status().await;
+        ensure!(
+            !flags.intersects(EventFlags::JOB_PRINTING | EventFlags::JOB_PAUSED),
+            "a job is still selected or running",
+            alloc::format!("{:?}", flags)
+        );
+        sd_card_set_inserted(true);
+        expect_err("M24 with no file selected");
+        let out = serial_until("M24\n", "ok", Duration::from_secs(10)).await;
+        ensure!(out.contains("NoFileSelected"), "the machine is not back to Ready", out);
+
+        // 2. A M24 of the file aborted after it (M524), then another file selected and started. Had
+        // the aborted one (LONG.G) been resumed, it would fail at its first move (no homing:
+        // `Job aborted (error at line`) or run for long (M2.G not printed meanwhile)
+        let out = serial_until("M23 TESTS/LONG.G\n", "File selected", Duration::from_secs(10)).await;
+        ensure!(out.contains("File opened: TESTS/LONG.G"), "M23 TESTS/LONG.G", out);
+        hold!();
+        sent!("M24\n", "Print job resumed");
+        sent!("M524\n", "Print job aborted");
+        sent!("M23 TESTS/M2.G\n", "Now fresh file");
+        sent!("M24\n", "Print job resumed");
+        let out = released!(-1, "Print job terminated");
+        ensure!(
+            out.contains("Job aborted")
+                && out.contains("File opened: TESTS/M2.G")
+                && out.contains("Print job terminated")
+                && !out.contains("Job aborted (error"),
+            "the aborted file was resumed, or the new one not printed",
+            out
+        );
+        let opened = card_controller.opened_entries_count().await;
+        ensure!(opened == 0, "entries left open on the card", alloc::format!("{} entries", opened));
+
+        // 3. The first file of two selections gone when it is opened: the second one is kept
+        hold!();
+        sent!("M23 TESTS/LONG.G\n", "Now fresh file");
+        sent!("M524\n", "Print job aborted");
+        sent!("M23 TESTS/M2.G\n", "Now fresh file");
+        sd_card_set_inserted(false);
+        expect_err("the first file selected is gone (the card out) when the print job task opens it");
+        let out = released!(1, "error; SetFile");
+        ensure!(out.contains("error; SetFile"), "the first file gone was not reported", out);
+        let t0 = Instant::now();
+        while !event_gate::held() && t0.elapsed() < Duration::from_secs(5) {
+            Timer::after(Duration::from_millis(5)).await;
+        }
+        sd_card_set_inserted(true);
+        let out = released!(-1, "File selected");
+        ensure!(out.contains("File opened: TESTS/M2.G"), "the second file was not opened", out);
+        let out = serial_until("M24\n", "Print job terminated", Duration::from_secs(10)).await;
+        ensure!(
+            out.contains("Print job resumed") && out.contains("Print job terminated"),
+            "the second selection was lost to the error of the first one",
+            out
+        );
+
+        let _ = serial_until("M27 S0\n", "ok", Duration::from_secs(5)).await;
+        end_test(test_name);
+    }
+
     // Arcs (G2/G3) and extrusion modes from a host: the planned end position and the logical E
     // are checked after every command, and invalid arcs must be rejected without moving. Only with
     // the arcs (`with-arcs`): without them G2/G3 are not implemented
@@ -2948,8 +3114,9 @@ pub async fn task_integration(
         end_test(test_name);
     }
 
-    // Stepper error paths: an abort (M410) with queued moves, a dwell and a homing. (A homing whose
-    // end-stops never trigger is ignored by design in the native simulator, see motion_driver.rs.)
+    // Stepper error paths: an abort (M410) with queued moves, a dwell and a homing: the homing
+    // discarded before it moved keeps the position. (A homing stopped while it runs, or whose
+    // end-stops never trigger: T24g.)
     #[cfg(all(
         test,
         feature = "native",
@@ -3011,6 +3178,676 @@ pub async fn task_integration(
             fail!("the machine does not move after M410", out);
         }
 
+        end_test(test_name);
+    }
+
+    // A stop (M410) of a host while the control task waits for a slot of a full motion queue (a
+    // host that does not wait for the `ok`, the segments of an arc): it acts at once (it is read
+    // while the command waits), and the move that waited is discarded instead of moving once the
+    // stop freed the queue (as Marlin). The line read meanwhile runs after it. (2026-12-10: the
+    // control task waited for a slot for 22 minutes, M410 unread, the laser on)
+    #[cfg(all(
+        test,
+        feature = "native",
+        feature = "with-serial-usb",
+        feature = "with-serial-port-1",
+        feature = "with-motion",
+        feature = "with-x-axis",
+        not(feature = "with-motion-anthropomorphic-kinematics")
+    ))]
+    {
+        let test_name = "T24b [M410 while waiting for a slot]";
+        begin_test(test_name);
+        use embassy_time::{Duration, Instant, Timer};
+        use printhor_hwi_native::test_hooks::{self, UsbHostClient};
+        macro_rules! fail {
+            ($what:expr, $out:expr) => {{
+                hwa::error!("{}: {}: {:?}", test_name, $what, $out);
+                finish_task(Err(test_name));
+                return;
+            }};
+        }
+        let status = processor.motion_planner.motion_status().clone();
+        let x_of = |p: hwa::controllers::Position| {
+            p.world_pos.get_coord(hwa::CoordSel::X).map(|v| v.to_f64()).unwrap_or(f64::NAN)
+        };
+        #[cfg(feature = "with-ps-on")]
+        let _ = serial_until("M80\n", "ok", Duration::from_secs(5)).await;
+        let out = serial_until("G28\n", "ok", Duration::from_secs(30)).await;
+        if !out.lines().any(|l| l.starts_with("ok")) {
+            fail!("G28 failed", out);
+        }
+        // The queue filled with long moves (10 s each), one more that waits for a slot (to X77),
+        // and a line read while it waits (to X50, quick)
+        let size = <hwa::Contract as hwa::HwiContract>::SEGMENT_QUEUE_SIZE as usize;
+        let mut lines = alloc::string::String::from("G1 X100 F600\n");
+        for k in 1..size {
+            lines.push_str(if k % 2 == 1 { "G1 X0\n" } else { "G1 X100\n" });
+        }
+        lines.push_str("G1 X77\nG1 X50 F3000\n");
+        test_hooks::serial_port_1_capture_start();
+        test_hooks::serial_port_1_input(lines.as_bytes()).await;
+        Timer::after(Duration::from_millis(1500)).await;
+        let mut host = match UsbHostClient::connect().await {
+            Ok(host) => host,
+            Err(_e) => fail!("unable to connect to the USB socket", alloc::format!("{:?}", _e)),
+        };
+        expect_err("M410 aborts the queued motion and discards the move waiting for a slot");
+        let asked = Instant::now();
+        let out = host.exchange("M410\n", "ok", Duration::from_secs(3)).await;
+        if !out.lines().any(|l| l.starts_with("ok")) {
+            fail!("M410 not answered while a move waits for a slot", out);
+        }
+        hwa::info!("{}: M410 answered in {} ms", test_name, asked.elapsed().as_millis());
+        // The head stops, then goes to X50 (the line read meanwhile), never to X77 (the move that
+        // waited): x never beyond 50
+        let mut x_max = f64::MIN;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            x_max = x_max.max(x_of(status.get_current_position()));
+            Timer::after(Duration::from_millis(20)).await;
+        }
+        let x_end = x_of(status.get_current_position());
+        let port1 = test_hooks::serial_port_1_capture_stop();
+        host.close();
+        // With the motion core the line read meanwhile was already built and answered (the inbox of
+        // the motion core: one move more in flight), so the stop discards it as a queued one: the
+        // head stays where it stopped, never at X77 nor X50
+        #[cfg(not(feature = "with-motion-core"))]
+        let discarded = x_max <= 50.0 + 1e-3 && (x_end - 50.0).abs() <= 1e-3;
+        #[cfg(feature = "with-motion-core")]
+        let discarded = (x_max - x_end).abs() <= 1e-3 && x_end < 50.0;
+        if !discarded || event_bus.has_flags(EventFlags::MOVING).await {
+            fail!("the move that waited for a slot was not discarded", alloc::format!("x max {} end {}: {}", x_max, x_end, port1));
+        }
+        // Every line of port 1 answered: the moves queued, the one discarded, the one read meanwhile
+        let oks = port1.lines().filter(|l| l.starts_with("ok")).count();
+        if oks != size + 2 {
+            fail!(alloc::format!("{} answers for {} lines", oks, size + 2), port1);
+        }
+        end_test(test_name);
+    }
+
+    // The emergency stop (M112) of a host while the control task waits for a slot of a full queue:
+    // it acts at once, as M410 (T24b), and halts. The move that waited is discarded, the line read
+    // meanwhile refused (the position is lost), until M999 and a homing
+    #[cfg(all(
+        test,
+        feature = "native",
+        feature = "with-serial-usb",
+        feature = "with-serial-port-1",
+        feature = "with-motion",
+        feature = "with-x-axis",
+        not(feature = "with-motion-anthropomorphic-kinematics")
+    ))]
+    {
+        let test_name = "T24c [M112 while waiting for a slot]";
+        begin_test(test_name);
+        use embassy_time::{Duration, Instant, Timer};
+        use printhor_hwi_native::test_hooks::{self, UsbHostClient};
+        macro_rules! fail {
+            ($what:expr, $out:expr) => {{
+                hwa::error!("{}: {}: {:?}", test_name, $what, $out);
+                finish_task(Err(test_name));
+                return;
+            }};
+        }
+        let status = processor.motion_planner.motion_status().clone();
+        let x_of = |p: hwa::controllers::Position| {
+            p.world_pos.get_coord(hwa::CoordSel::X).map(|v| v.to_f64()).unwrap_or(f64::NAN)
+        };
+        #[cfg(feature = "with-ps-on")]
+        let _ = serial_until("M80\n", "ok", Duration::from_secs(5)).await;
+        let out = serial_until("G28\n", "ok", Duration::from_secs(30)).await;
+        if !out.lines().any(|l| l.starts_with("ok")) {
+            fail!("G28 failed", out);
+        }
+        // As T24b: the queue full of long moves, one more that waits (to X77), one read meanwhile
+        let size = <hwa::Contract as hwa::HwiContract>::SEGMENT_QUEUE_SIZE as usize;
+        let mut lines = alloc::string::String::from("G1 X100 F600\n");
+        for k in 1..size {
+            lines.push_str(if k % 2 == 1 { "G1 X0\n" } else { "G1 X100\n" });
+        }
+        lines.push_str("G1 X77\nG1 X50 F3000\n");
+        test_hooks::serial_port_1_capture_start();
+        test_hooks::serial_port_1_input(lines.as_bytes()).await;
+        Timer::after(Duration::from_millis(1500)).await;
+        let mut host = match UsbHostClient::connect().await {
+            Ok(host) => host,
+            Err(_e) => fail!("unable to connect to the USB socket", alloc::format!("{:?}", _e)),
+        };
+        expect_err("M112 halts the machine while a move waits for a slot; the line read meanwhile is refused");
+        let asked = Instant::now();
+        let out = host.exchange("M112\n", "ok", Duration::from_secs(3)).await;
+        if !out.lines().any(|l| l.starts_with("ok")) {
+            fail!("M112 not answered while a move waits for a slot", out);
+        }
+        hwa::info!("{}: M112 answered in {} ms", test_name, asked.elapsed().as_millis());
+        if !event_bus.has_flags(EventFlags::SYS_ALARM).await {
+            fail!("M112 did not raise SYS_ALARM", out);
+        }
+        // The head stops for good: neither the move that waited nor the line read meanwhile move it
+        Timer::after(Duration::from_millis(300)).await;
+        let x_stop = x_of(status.get_current_position());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut x_drift = 0.0f64;
+        while Instant::now() < deadline {
+            x_drift = x_drift.max((x_of(status.get_current_position()) - x_stop).abs());
+            Timer::after(Duration::from_millis(20)).await;
+        }
+        let port1 = test_hooks::serial_port_1_capture_stop();
+        if x_drift > 1e-3 || event_bus.has_flags(EventFlags::MOVING).await {
+            fail!("the head moved after M112", alloc::format!("x {} drift {}: {}", x_stop, x_drift, port1));
+        }
+        // Every line of port 1 answered: the line read meanwhile refused (the machine is halted)
+        let oks = port1.lines().filter(|l| l.starts_with("ok")).count();
+        if oks != size + 2 || !port1.contains("halted") {
+            fail!(alloc::format!("{} answers for {} lines, the last one refused", oks, size + 2), port1);
+        }
+        // M999 and a homing: the machine moves again
+        let out = host.exchange("M999\n", "ok", Duration::from_secs(3)).await;
+        host.close();
+        if !out.lines().any(|l| l.starts_with("ok")) || event_bus.has_flags(EventFlags::SYS_ALARM).await {
+            fail!("M999 did not clear the alarm", out);
+        }
+        let out = serial_until("G28\n", "ok", Duration::from_secs(30)).await;
+        if !out.lines().any(|l| l.starts_with("ok")) {
+            fail!("G28 failed after M999", out);
+        }
+        let out = serial_oks("G1 X10 F3000\nM400\n", 2, Duration::from_secs(10)).await;
+        if (x_of(status.get_current_position()) - 10.0).abs() > 1e-3 {
+            fail!("the machine does not move after M999", out);
+        }
+        end_test(test_name);
+    }
+
+    // A stop (M410) of a host with a wait for the motion pending (M400, a deferred wait: the control
+    // task reads on, the moves after it are queued): the wait is answered with the stop, at once,
+    // not when the move it waited for would have ended, and the moves queued after it are discarded
+    // with the rest (as Marlin). The machine moves again afterwards
+    #[cfg(all(
+        test,
+        feature = "native",
+        feature = "with-serial-usb",
+        feature = "with-serial-port-1",
+        feature = "with-motion",
+        feature = "with-x-axis",
+        not(feature = "with-motion-anthropomorphic-kinematics")
+    ))]
+    {
+        let test_name = "T24d [M410 with a wait for the motion pending]";
+        begin_test(test_name);
+        use embassy_time::{Duration, Instant, Timer};
+        use printhor_hwi_native::test_hooks::{self, UsbHostClient};
+        macro_rules! fail {
+            ($what:expr, $out:expr) => {{
+                hwa::error!("{}: {}: {:?}", test_name, $what, $out);
+                finish_task(Err(test_name));
+                return;
+            }};
+        }
+        let status = processor.motion_planner.motion_status().clone();
+        let x_of = |p: hwa::controllers::Position| {
+            p.world_pos.get_coord(hwa::CoordSel::X).map(|v| v.to_f64()).unwrap_or(f64::NAN)
+        };
+        #[cfg(feature = "with-ps-on")]
+        let _ = serial_until("M80\n", "ok", Duration::from_secs(5)).await;
+        let out = serial_until("G28\n", "ok", Duration::from_secs(30)).await;
+        if !out.lines().any(|l| l.starts_with("ok")) {
+            fail!("G28 failed", out);
+        }
+        // A long move (10 s), the wait for it, and a move queued after it
+        test_hooks::serial_port_1_capture_start();
+        test_hooks::serial_port_1_input(b"G1 X100 F600\nM400\nG1 X20 F3000\n").await;
+        Timer::after(Duration::from_millis(1500)).await;
+        let mut host = match UsbHostClient::connect().await {
+            Ok(host) => host,
+            Err(_e) => fail!("unable to connect to the USB socket", alloc::format!("{:?}", _e)),
+        };
+        expect_err("M410 aborts the move that M400 waits for and the move queued after it");
+        let asked = Instant::now();
+        let out = host.exchange("M410\n", "ok", Duration::from_secs(3)).await;
+        host.close();
+        if !out.lines().any(|l| l.starts_with("ok")) {
+            fail!("M410 not answered with a wait pending", out);
+        }
+        // Every line of port 1 answered (M400 the last one, once the motion stopped), far before
+        // the move would have ended (~8 s later)
+        let oks = || test_hooks::serial_port_1_captured().lines().filter(|l| l.starts_with("ok")).count();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while oks() < 3 && Instant::now() < deadline {
+            Timer::after(Duration::from_millis(5)).await;
+        }
+        if oks() < 3 {
+            fail!("M400 still waits after M410", test_hooks::serial_port_1_capture_stop());
+        }
+        hwa::info!("{}: M400 answered {} ms after M410", test_name, asked.elapsed().as_millis());
+        // The head stays where it stopped: the move queued after M400 was discarded with the rest
+        let x_stop = x_of(status.get_current_position());
+        let mut x_drift = 0.0f64;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            x_drift = x_drift.max((x_of(status.get_current_position()) - x_stop).abs());
+            Timer::after(Duration::from_millis(20)).await;
+        }
+        let port1 = test_hooks::serial_port_1_capture_stop();
+        if x_drift > 1e-3 || !(x_stop > 0.0 && x_stop < 100.0) || event_bus.has_flags(EventFlags::MOVING).await {
+            fail!("a move queued before M410 ran", alloc::format!("x {} drift {}: {}", x_stop, x_drift, port1));
+        }
+        // The machine moves again
+        let out = serial_oks("G1 X20 F3000\nM400\n", 2, Duration::from_secs(10)).await;
+        if (x_of(status.get_current_position()) - 20.0).abs() > 1e-3 {
+            fail!("the machine does not move after M410", out);
+        }
+        end_test(test_name);
+    }
+
+    // The line of another host while the control task waits for a slot: it waits for its turn (it
+    // is neither lost nor run in the middle of the command), and its channel is read again
+    // afterwards
+    #[cfg(all(
+        test,
+        feature = "native",
+        feature = "with-serial-usb",
+        feature = "with-serial-port-1",
+        feature = "with-motion",
+        feature = "with-x-axis",
+        not(feature = "with-motion-anthropomorphic-kinematics")
+    ))]
+    {
+        let test_name = "T24e [A host's line while another waits for a slot]";
+        begin_test(test_name);
+        use embassy_time::{Duration, Instant, Timer};
+        use printhor_hwi_native::test_hooks::{self, UsbHostClient};
+        macro_rules! fail {
+            ($what:expr, $out:expr) => {{
+                hwa::error!("{}: {}: {:?}", test_name, $what, $out);
+                finish_task(Err(test_name));
+                return;
+            }};
+        }
+        let status = processor.motion_planner.motion_status().clone();
+        let x_of = |p: hwa::controllers::Position| {
+            p.world_pos.get_coord(hwa::CoordSel::X).map(|v| v.to_f64()).unwrap_or(f64::NAN)
+        };
+        #[cfg(feature = "with-ps-on")]
+        let _ = serial_until("M80\n", "ok", Duration::from_secs(5)).await;
+        let out = serial_until("G28\n", "ok", Duration::from_secs(30)).await;
+        if !out.lines().any(|l| l.starts_with("ok")) {
+            fail!("G28 failed", out);
+        }
+        // The queue full: a move of ~2 s, then short ones; one more waits for the first to end
+        let size = <hwa::Contract as hwa::HwiContract>::SEGMENT_QUEUE_SIZE as usize;
+        let mut lines = alloc::string::String::from("G1 X60 F1800\n");
+        for k in 1..size {
+            lines.push_str(if k % 2 == 1 { "G1 X59\n" } else { "G1 X60\n" });
+        }
+        lines.push_str("G1 X30\n");
+        test_hooks::serial_port_1_capture_start();
+        test_hooks::serial_port_1_input(lines.as_bytes()).await;
+        Timer::after(Duration::from_millis(500)).await;
+        let mut host = match UsbHostClient::connect().await {
+            Ok(host) => host,
+            Err(_e) => fail!("unable to connect to the USB socket", alloc::format!("{:?}", _e)),
+        };
+        // A line that does not parse (an input event that is not a command) waits too: answered,
+        // its error, in its turn
+        expect_err("a line that does not parse, read while the command of another host waits");
+        let out = host.exchange("G1 X1.2.3\n", "ok", Duration::from_secs(10)).await;
+        if !out.contains("ParserError") || !out.lines().any(|l| l.starts_with("ok")) {
+            fail!("the line that does not parse was lost while a move waited for a slot", out);
+        }
+        // Answered once the command of port 1 got its slot, not lost
+        let asked = Instant::now();
+        let out = host.exchange("M114\n", "ok", Duration::from_secs(10)).await;
+        if !out.lines().any(|l| l.starts_with("ok")) || !out.contains("X:") {
+            fail!("the line of another host was lost while a move waited for a slot", out);
+        }
+        hwa::info!("{}: M114 answered in {} ms", test_name, asked.elapsed().as_millis());
+        // Every line of port 1 answered (meanwhile a line of the host waits for its turn again
+        // whenever a line of port 1 waits for a slot)...
+        let oks = || test_hooks::serial_port_1_captured().lines().filter(|l| l.starts_with("ok")).count();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while oks() < size + 1 && Instant::now() < deadline {
+            Timer::after(Duration::from_millis(5)).await;
+        }
+        // ... the channel of the host is read again: its next line answered at once
+        let asked = Instant::now();
+        let out = host.exchange("M114\n", "ok", Duration::from_secs(2)).await;
+        if !out.lines().any(|l| l.starts_with("ok")) || asked.elapsed().as_millis() > 1000 {
+            host.close();
+            fail!("the channel of the host was not read again", out);
+        }
+        // The head where the last line of port 1 goes, once every queued move ran: M400, as a host
+        // waits (the MOVING flag drops between two moves, where a slow build can be seen; with the
+        // motion core, an answered move may not even be planned yet)
+        let out = host.exchange("M400\n", "ok", Duration::from_secs(20)).await;
+        host.close();
+        if !out.lines().any(|l| l.starts_with("ok")) {
+            fail!("M400 not answered", out);
+        }
+        let port1 = test_hooks::serial_port_1_capture_stop();
+        let x_end = x_of(status.get_current_position());
+        if (x_end - 30.0).abs() > 1e-3 || port1.lines().filter(|l| l.starts_with("ok")).count() != size + 1 {
+            fail!("the lines of port 1 did not all run", alloc::format!("x {}: {}", x_end, port1));
+        }
+        end_test(test_name);
+    }
+
+    // A stop (M410) while an arc waits for a slot: the arc is a single command of many moves, every
+    // one of them not queued yet is discarded (not only the one that waited). The line read
+    // meanwhile runs after it
+    #[cfg(all(
+        test,
+        feature = "native",
+        feature = "with-serial-usb",
+        feature = "with-serial-port-1",
+        feature = "with-motion",
+        feature = "with-arcs",
+        feature = "with-x-axis",
+        feature = "with-y-axis",
+        not(feature = "with-motion-anthropomorphic-kinematics")
+    ))]
+    {
+        let test_name = "T24f [M410 discards the rest of an arc]";
+        begin_test(test_name);
+        use embassy_time::{Duration, Instant, Timer};
+        use printhor_hwi_native::test_hooks::{self, UsbHostClient};
+        macro_rules! fail {
+            ($what:expr, $out:expr) => {{
+                hwa::error!("{}: {}: {:?}", test_name, $what, $out);
+                finish_task(Err(test_name));
+                return;
+            }};
+        }
+        let status = processor.motion_planner.motion_status().clone();
+        let coord_of = |p: hwa::controllers::Position, c: hwa::CoordSel| {
+            p.world_pos.get_coord(c).map(|v| v.to_f64()).unwrap_or(f64::NAN)
+        };
+        #[cfg(feature = "with-ps-on")]
+        let _ = serial_until("M80\n", "ok", Duration::from_secs(5)).await;
+        let out = serial_until("G28\n", "ok", Duration::from_secs(30)).await;
+        if !out.lines().any(|l| l.starts_with("ok")) {
+            fail!("G28 failed", out);
+        }
+        let out = serial_oks("G1 Y40 F3000\nM400\n", 2, Duration::from_secs(10)).await;
+        let y0 = coord_of(status.get_current_position(), hwa::CoordSel::Y);
+        if (y0 - 40.0).abs() > 1e-3 {
+            fail!("the head is not at Y40", out);
+        }
+        // The queue full of long moves along X, then a whole circle (its moves along Y too) that
+        // waits for a slot, and a line read meanwhile
+        let size = <hwa::Contract as hwa::HwiContract>::SEGMENT_QUEUE_SIZE as usize;
+        let mut lines = alloc::string::String::from("G1 X100 F600\n");
+        for k in 1..size {
+            lines.push_str(if k % 2 == 1 { "G1 X0\n" } else { "G1 X100\n" });
+        }
+        // Its center towards the middle of the bed, from the end of the last move (X0 or X100)
+        let i = if size % 2 == 0 { 20 } else { -20 };
+        lines.push_str(&alloc::format!("G2 I{} J0\nG1 X50 F3000\n", i));
+        test_hooks::serial_port_1_capture_start();
+        test_hooks::serial_port_1_input(lines.as_bytes()).await;
+        Timer::after(Duration::from_millis(1500)).await;
+        let mut host = match UsbHostClient::connect().await {
+            Ok(host) => host,
+            Err(_e) => fail!("unable to connect to the USB socket", alloc::format!("{:?}", _e)),
+        };
+        expect_err("M410 aborts the queued motion and discards the arc waiting for a slot");
+        let out = host.exchange("M410\n", "ok", Duration::from_secs(3)).await;
+        host.close();
+        if !out.lines().any(|l| l.starts_with("ok")) {
+            fail!("M410 not answered while an arc waits for a slot", out);
+        }
+        // Y never leaves 40: no move of the arc ran. The head ends at X50
+        let mut y_drift = 0.0f64;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            let y = coord_of(status.get_current_position(), hwa::CoordSel::Y);
+            y_drift = y_drift.max((y - y0).abs());
+            Timer::after(Duration::from_millis(20)).await;
+        }
+        let port1 = test_hooks::serial_port_1_capture_stop();
+        let x_end = coord_of(status.get_current_position(), hwa::CoordSel::X);
+        if y_drift > 1e-3 || (x_end - 50.0).abs() > 1e-3 || event_bus.has_flags(EventFlags::MOVING).await {
+            fail!("a move of the arc ran after M410", alloc::format!("y drift {} x {}: {}", y_drift, x_end, port1));
+        }
+        let oks = port1.lines().filter(|l| l.starts_with("ok")).count();
+        if oks != size + 2 {
+            fail!(alloc::format!("{} answers for {} lines", oks, size + 2), port1);
+        }
+        // An arc after the stop is an arc: its segments are queued as the internal channel's,
+        // whose moves were discarded from then on (regression: every arc, Bézier curve or move
+        // split by the bed mesh after a stop went straight to its end)
+        test_hooks::serial_port_1_capture_start();
+        test_hooks::serial_port_1_input(b"G2 I10 J0 F3000\nM400\n").await;
+        let (mut y_min, mut y_max) = (y0, y0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let y = coord_of(status.get_current_position(), hwa::CoordSel::Y);
+            (y_min, y_max) = (y_min.min(y), y_max.max(y));
+            if test_hooks::serial_port_1_captured().lines().filter(|l| l.starts_with("ok")).count() >= 2 {
+                break;
+            }
+            Timer::after(Duration::from_millis(5)).await;
+        }
+        let port1 = test_hooks::serial_port_1_capture_stop();
+        let end = status.get_current_position();
+        let (x, y) = (coord_of(end, hwa::CoordSel::X), coord_of(end, hwa::CoordSel::Y));
+        if y_max - y0 < 9.0 || y0 - y_min < 9.0 || (x - 50.0).abs() > 1e-3 || (y - y0).abs() > 1e-3 {
+            fail!("the circle after the stop is not a circle", alloc::format!("y {}..{} end ({}, {}): {}", y_min, y_max, x, y, port1));
+        }
+        end_test(test_name);
+    }
+
+    // The homing interrupted: by a stop of its host (M410, the same port) the head stops where it is,
+    // with no alarm, the position lost (a move is refused until G28); by an emergency stop of another
+    // host (M112) it stops and halts, until M999. A homing that never finds the end-stop (within the
+    // travel of the axis) raises the alarm. The machine homes and moves again afterwards each time
+    #[cfg(all(
+        test,
+        feature = "native",
+        feature = "with-serial-usb",
+        feature = "with-serial-port-1",
+        feature = "with-motion",
+        feature = "with-x-axis",
+        feature = "with-y-axis",
+        not(feature = "with-motion-anthropomorphic-kinematics")
+    ))]
+    {
+        let test_name = "T24g [The homing stopped (M410, M112) or failed]";
+        begin_test(test_name);
+        use embassy_time::{Duration, Instant, Timer};
+        use printhor_hwi_native::simulation;
+        use printhor_hwi_native::test_hooks::{self, UsbHostClient};
+        macro_rules! fail {
+            ($what:expr, $out:expr) => {{
+                hwa::error!("{}: {}: {:?}", test_name, $what, $out);
+                simulation::configure_travel(None);
+                finish_task(Err(test_name));
+                return;
+            }};
+        }
+        let status = processor.motion_planner.motion_status().clone();
+        let x_of = |p: hwa::controllers::Position| {
+            p.world_pos.get_coord(hwa::CoordSel::X).map(|v| v.to_f64()).unwrap_or(f64::NAN)
+        };
+        // The steps the head moved on X and Y from `from`
+        let moved = |from: [i64; 3]| {
+            let h = simulation::head_position();
+            (h[0] - from[0]).abs() + (h[1] - from[1]).abs()
+        };
+        // Homes, from the middle of the bed: a homing long enough to be stopped in the middle
+        macro_rules! home_from_the_middle {
+            () => {{
+                let out = serial_until("G28\n", "ok", Duration::from_secs(30)).await;
+                if !out.lines().any(|l| l.starts_with("ok")) {
+                    fail!("G28 failed", out);
+                }
+                let out = serial_oks("G1 X110 Y110 F6000\nM400\n", 2, Duration::from_secs(20)).await;
+                if (x_of(status.get_current_position()) - 110.0).abs() > 1e-3 {
+                    fail!("the head did not reach the middle", out);
+                }
+            }};
+        }
+        // The head still, for good, and where it stopped
+        macro_rules! stands_still {
+            ($what:expr, $out:expr) => {{
+                Timer::after(Duration::from_millis(300)).await;
+                let stop = simulation::head_position();
+                Timer::after(Duration::from_millis(1000)).await;
+                if moved(stop) != 0 || event_bus.has_flags(EventFlags::MOVING).await {
+                    fail!(alloc::format!("{}: the head moves after the stop", $what), $out);
+                }
+            }};
+        }
+        // G28 sent, until the head moved `steps` on its way to the end-stops
+        macro_rules! homing_under_way {
+            ($steps:expr) => {{
+                let from = simulation::head_position();
+                test_hooks::serial_port_1_capture_start();
+                test_hooks::serial_port_1_input(b"G28\n").await;
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while moved(from) < $steps && Instant::now() < deadline {
+                    Timer::after(Duration::from_millis(1)).await;
+                }
+                if moved(from) < $steps {
+                    let out = test_hooks::serial_port_1_capture_stop();
+                    fail!("the homing did not move the head", out);
+                }
+            }};
+        }
+        #[cfg(feature = "with-ps-on")]
+        let _ = serial_until("M80\n", "ok", Duration::from_secs(5)).await;
+
+        // 1. M410 of its host, in the middle of the homing
+        home_from_the_middle!();
+        homing_under_way!(80);
+        expect_err("M410 stops the homing: aborted, the position lost");
+        test_hooks::serial_port_1_input(b"M410\n").await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while test_hooks::serial_port_1_captured().lines().filter(|l| l.starts_with("ok")).count() < 2
+            && Instant::now() < deadline
+        {
+            Timer::after(Duration::from_millis(5)).await;
+        }
+        Timer::after(RESPONSE_GRACE).await;
+        let out = test_hooks::serial_port_1_capture_stop();
+        if out.lines().filter(|l| l.starts_with("ok")).count() != 2 {
+            fail!("G28 and M410 not both answered", out);
+        }
+        stands_still!("M410", out);
+        if event_bus.has_flags(EventFlags::SYS_ALARM).await {
+            fail!("M410 during the homing raised the alarm (taken as an end-stop failure)", out);
+        }
+        expect_err("a move after the homing stopped: homing required");
+        let out = serial_exchange("G1 X10 F3000\n").await;
+        if !out.contains("HomingRequired") {
+            fail!("a move was accepted after the homing stopped", out);
+        }
+
+        // 2. M112 of another host, in the middle of the homing: halted until M999
+        home_from_the_middle!();
+        homing_under_way!(80);
+        let mut host = match UsbHostClient::connect().await {
+            Ok(host) => host,
+            Err(_e) => fail!("unable to connect to the USB socket", alloc::format!("{:?}", _e)),
+        };
+        expect_err("M112 stops the homing and halts");
+        let out = host.exchange("M112\n", "ok", Duration::from_secs(3)).await;
+        if !out.lines().any(|l| l.starts_with("ok")) {
+            fail!("M112 not answered during the homing", out);
+        }
+        stands_still!("M112", out);
+        let port1 = test_hooks::serial_port_1_capture_stop();
+        if !event_bus.has_flags(EventFlags::SYS_ALARM).await {
+            fail!("M112 did not raise SYS_ALARM", port1);
+        }
+        if port1.lines().filter(|l| l.starts_with("ok")).count() != 1 {
+            fail!("G28 not answered", port1);
+        }
+        let out = host.exchange("M999\n", "ok", Duration::from_secs(3)).await;
+        host.close();
+        if !out.lines().any(|l| l.starts_with("ok")) || event_bus.has_flags(EventFlags::SYS_ALARM).await {
+            fail!("M999 did not clear the alarm", out);
+        }
+
+        // 3. The end-stops out of reach (a frame far larger than the travel of the axes): the
+        // homing gives up after the travel of the axis, and raises the alarm
+        home_from_the_middle!();
+        const FAR: i64 = 1 << 40;
+        simulation::configure_travel(Some([2 * FAR, 2 * FAR, 2 * FAR]));
+        simulation::configure_head([FAR, FAR, simulation::DEFAULT_HEAD_POSITION_STEPS[2]]);
+        expect_err("the end-stops out of reach: the homing fails and raises the alarm");
+        test_hooks::serial_port_1_capture_start();
+        test_hooks::serial_port_1_input(b"G28\n").await;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !event_bus.has_flags(EventFlags::SYS_ALARM).await && Instant::now() < deadline {
+            Timer::after(Duration::from_millis(20)).await;
+        }
+        let out = test_hooks::serial_port_1_capture_stop();
+        if !event_bus.has_flags(EventFlags::SYS_ALARM).await {
+            fail!("a homing that never found its end-stop did not raise the alarm", out);
+        }
+        // The travel of an axis and its approach at most: far from the end-stop
+        let h = simulation::head_position();
+        if h[0].min(h[1]) < FAR / 2 {
+            fail!("the homing went on past the travel of the axis", h);
+        }
+        simulation::configure_travel(None);
+        simulation::configure_head(simulation::DEFAULT_HEAD_POSITION_STEPS);
+        let out = serial_until("M999\n", "ok", Duration::from_secs(5)).await;
+        if !out.lines().any(|l| l.starts_with("ok")) || event_bus.has_flags(EventFlags::SYS_ALARM).await {
+            fail!("M999 did not clear the alarm of the homing", out);
+        }
+        let out = serial_until("G28\n", "ok", Duration::from_secs(30)).await;
+        if !out.lines().any(|l| l.starts_with("ok")) {
+            fail!("G28 failed once the end-stops are back", out);
+        }
+        let out = serial_oks("G1 X10 F3000\nM400\n", 2, Duration::from_secs(10)).await;
+        if (x_of(status.get_current_position()) - 10.0).abs() > 1e-3 {
+            fail!("the machine does not move after the failed homing", out);
+        }
+        end_test(test_name);
+    }
+
+    // A host that stops in the middle of a line (unplugged, crashed): once the control task times
+    // out (30 s without input) the part read is dropped and reported (`err`), not executed, and the
+    // next line starts clean instead of being glued to it
+    #[cfg(all(
+        test,
+        feature = "native",
+        feature = "with-serial-port-1",
+        feature = "with-motion",
+        not(feature = "with-motion-anthropomorphic-kinematics")
+    ))]
+    {
+        let test_name = "T24h [A line cut off by its host]";
+        begin_test(test_name);
+        use embassy_time::{Duration, Instant, Timer};
+        use printhor_hwi_native::test_hooks;
+        macro_rules! fail {
+            ($what:expr, $out:expr) => {{
+                hwa::error!("{}: {}: {:?}", test_name, $what, $out);
+                finish_task(Err(test_name));
+                return;
+            }};
+        }
+        expect_err("a line cut off by its host: dropped at the control timeout");
+        test_hooks::serial_port_1_capture_start();
+        test_hooks::serial_port_1_input(b"G4 P1").await;
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while !test_hooks::serial_port_1_captured().contains("err") && Instant::now() < deadline {
+            Timer::after(Duration::from_millis(100)).await;
+        }
+        Timer::after(RESPONSE_GRACE).await;
+        let out = test_hooks::serial_port_1_capture_stop();
+        if !out.contains("err") || out.lines().any(|l| l.starts_with("ok")) {
+            fail!("the line cut off was not dropped at the timeout", out);
+        }
+        let out = serial_until("M115\n", "ok", Duration::from_secs(5)).await;
+        if !out.contains("FIRMWARE_NAME") || out.contains(ERR) || out.lines().filter(|l| l.starts_with("ok")).count() != 1 {
+            fail!("the line after the one cut off was not read alone", out);
+        }
         end_test(test_name);
     }
 
@@ -6758,8 +7595,9 @@ pub async fn task_integration(
         let back = e();
         ensure!(back[0] < last[0] && back[1] == last[1], "G1 E-1 with T0 again", (last, back));
         expect!("M302 P0\n", "ok", ["ok"]);
-        // An extruder the machine does not have
-        let missing = alloc::format!("T{}\n", hwa::NUM_EXTRUDERS);
+        // A tool the machine does not have: the one after the extruders is the laser/spindle (see
+        // T48) when the machine has one
+        let missing = alloc::format!("T{}\n", hwa::NUM_EXTRUDERS + usize::from(cfg!(laser_spindle_tool)));
         expect!(missing.as_str(), "\n", [ERR, "Invalid extruder"]);
         expect!("M104 T9 S100\n", "\n", [ERR, "Invalid extruder"]);
         // M104 T1: the hot-end of the second extruder only
@@ -6976,6 +7814,73 @@ pub async fn task_integration(
         }
         expect!("M218\n", "ok", ["X0", "Y0", "Z0"]);
         expect!("T0\n", "ok", ["ok"]);
+        end_test(test_name);
+    }
+
+    // Separator
+    hwa::info!("##");
+
+    // An unrecoverable failure of the start-up (e.g. a task that could not be spawned): raised as
+    // the start-up does, then reported as at its end. Published (SYS_BOOT_FAILURE, which M999 does
+    // not clear), and every command refused with its cause, also those of the alarm mode, but the
+    // reset (M79). The last scenario: the failure is final
+    // Not in the plot binaries (s-plot-bin): their start-up is their own (no report of a failure)
+    #[cfg(all(
+        test,
+        feature = "native",
+        feature = "with-serial-port-1",
+        feature = "with-motion",
+        not(feature = "with-motion-anthropomorphic-kinematics"),
+        not(feature = "s-plot-bin")
+    ))]
+    {
+        let test_name = "T99 [An unrecoverable failure of the start-up]";
+        begin_test(test_name);
+        use embassy_time::Duration;
+        macro_rules! fail {
+            ($what:expr, $out:expr) => {{
+                hwa::error!("{}: {}: {:?}", test_name, $what, $out);
+                finish_task(Err(test_name));
+                return;
+            }};
+        }
+        if hwa::init_failed() || event_bus.has_flags(EventFlags::SYS_BOOT_FAILURE).await {
+            fail!("a failure before it was raised", hwa::init_failure());
+        }
+        expect_err("the start-up fails: every command is refused from then on");
+        hwa::raise_init_failure("integration test");
+        // The first failure is the one reported
+        hwa::raise_init_failure("integration test (second)");
+        if hwa::init_failure() != Some("integration test") {
+            fail!("not the first failure", hwa::init_failure());
+        }
+        crate::report_init_failure(&event_bus, &processor, "integration test").await;
+        if !event_bus.has_flags(EventFlags::SYS_BOOT_FAILURE).await {
+            fail!("SYS_BOOT_FAILURE not published", "");
+        }
+        // M79 runs (a reset, to restart without a power cycle). Not sent: on the simulator, it ends
+        // the process
+        if !crate::tasks::task_control::allowed_after_init_failure(&crate::processing::GCodeValue::M79)
+            || crate::tasks::task_control::allowed_after_init_failure(&crate::processing::GCodeValue::M999)
+        {
+            fail!("the commands allowed after the failure: not the reset (M79) alone", "");
+        }
+        let mut lines = alloc::vec!["M105\n", "M115\n", "M117 hello\n", "M999\n", "G28\n", "G1 X1\n", "M114\n"];
+        #[cfg(feature = "with-print-job")]
+        lines.extend(["M23 TESTS/M2.G\n", "M24\n"]);
+        for line in lines {
+            let out = serial_until(line, "ok", Duration::from_secs(5)).await;
+            if !out.contains("Printer halted: integration test failed at start-up")
+                || !out.contains("(InitFailure)")
+                || !out.lines().any(|l| l.starts_with("ok"))
+            {
+                fail!(alloc::format!("{:?} not refused", line), out);
+            }
+        }
+        // Not cleared (M999 included)
+        if !event_bus.has_flags(EventFlags::SYS_BOOT_FAILURE).await {
+            fail!("SYS_BOOT_FAILURE cleared", "");
+        }
         end_test(test_name);
     }
 

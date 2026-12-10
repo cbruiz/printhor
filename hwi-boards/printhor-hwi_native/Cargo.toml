@@ -44,6 +44,8 @@ with-motion-delta-kinematics = ["printhor-hwa-common/with-motion-delta-kinematic
 with-motion-anthropomorphic-kinematics = ["printhor-hwa-common/with-motion-anthropomorphic-kinematics"]
 with-motion-core-xy-kinematics = ["printhor-hwa-common/with-motion-core-xy-kinematics"]
 with-motion-broadcast = ["printhor-hwa-common/with-motion-broadcast"]
+# The motion core of the dual core boards (RP2040): a thread with its own executor here
+with-motion-core = ["printhor-hwa-common/with-motion-core"]
 debug-motion-broadcast = []
 with-probe = ["embedded-hal-0", "printhor-hwa-common/with-probe"]
 with-sd-card = ["embedded-sdmmc", "printhor-hwa-common/with-sd-card"]

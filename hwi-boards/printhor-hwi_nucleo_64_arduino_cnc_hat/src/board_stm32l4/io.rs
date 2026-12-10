@@ -203,6 +203,9 @@ impl MotionI2c {
     pub async fn new(pwm: embassy_stm32::i2c::I2c<'static, embassy_stm32::mode::Async, embassy_stm32::i2c::Master>) -> Self {
 
         let address = pwm_pca9685::Address::from((false, false, false, false, false, false));
+        // UNAVOIDABLE-PANIC: Pca9685::new only fails on an invalid address, and this one is the fixed
+        // base address (0x40, every address pin low): it never fails, and there is no driver to return
+        // without it
         let pwm = pwm_pca9685::Pca9685::new(pwm, address).unwrap();
 
         const PRESCALE:u8 = 126;
@@ -220,11 +223,17 @@ impl MotionI2c {
 
         let world_center = crate::Contract::DEFAULT_WORLD_ORIGIN_WU;
         hwa::info!("[MotionI2c] I2C: Proyecting {:?}", world_center);
-        let space_center = crate::Contract.project_to_space(&world_center).unwrap();
-        hwa::info!("[MotionI2c] I2C: Got {:?}", space_center);
-        space_center.foreach_values(|_c, _v| {
-            instance.set_angle(_c, _v);
-        });
+        // Out of reach of the kinematics (a wrong configuration): an unrecoverable failure of the
+        // start-up, the servos left where they are
+        match crate::Contract.project_to_space(&world_center) {
+            Ok(space_center) => {
+                hwa::info!("[MotionI2c] I2C: Got {:?}", space_center);
+                space_center.foreach_values(|_c, _v| {
+                    instance.set_angle(_c, _v);
+                });
+            }
+            Err(_) => hwa::raise_init_failure("servos (the world origin cannot be projected)"),
+        }
         let cmd_timeout = embassy_time::Duration::from_millis(500);
 
         let got_timeout =

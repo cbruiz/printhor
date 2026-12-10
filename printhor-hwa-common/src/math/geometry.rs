@@ -21,57 +21,76 @@ cfg_if::cfg_if! {
 }
 
 bitflags! {
+    /// A selection of axes (coordinates), one bit per axis, each of its own (checked at build
+    /// time), plus two marks that are not axes ([CoordSel::all_axis] excludes them)
     #[derive(PartialEq, Clone, Copy, Eq)]
     pub struct CoordSel: AxisNativeType {
-
-        const UNSET = 0b1 << 0;
-        const ALTERNATE_NAME = 0b1 << 1;
+        /// Not an axis: a selection not known yet (e.g. the enabled drivers and the directions
+        /// before the first step plan sets them, so that the first one writes every pin)
+        const UNSET = 1 << 0;
+        /// Not an axis: the alternate name of the axes (see [CoordSel::alternative_name])
+        const ALTERNATE_NAME = 1 << 1;
 
         #[cfg(feature = "with-e-axis")]
         /// E (Extruder) coordinate
-        const E = 0b1 << 2;
+        const E = 1 << 2;
 
         #[cfg(feature = "with-x-axis")]
         /// X axis coordinate
-        const X = 0b1 << 3;
+        const X = 1 << 3;
         #[cfg(feature = "with-y-axis")]
         /// Y axis coordinate
-        const Y = 0b1 << 4;
+        const Y = 1 << 4;
         #[cfg(feature = "with-z-axis")]
         /// Z axis coordinate
-        const Z = 0b1 << 5;
+        const Z = 1 << 5;
 
         #[cfg(feature = "with-a-axis")]
-        const A = 0b1 << 6;
         /// A axis coordinate
+        const A = 1 << 6;
         #[cfg(feature = "with-b-axis")]
-        const B = 0b1 << 7;
         /// B axis coordinate
+        const B = 1 << 7;
         #[cfg(feature = "with-c-axis")]
         /// C axis coordinate
-        const C = 0b1 << 8;
+        const C = 1 << 8;
 
         #[cfg(feature = "with-i-axis")]
         /// I axis coordinate
-        const I = 0b1 << 9;
+        const I = 1 << 9;
         #[cfg(feature = "with-j-axis")]
         /// J axis coordinate
-        const J = 0b1 << 10;
+        const J = 1 << 10;
         #[cfg(feature = "with-k-axis")]
         /// K axis coordinate
-        const K = 0b1 << 11;
+        const K = 1 << 11;
 
         #[cfg(feature = "with-u-axis")]
         /// U axis coordinate
-        const U = 0b1 << 12;
+        const U = 1 << 12;
         #[cfg(feature = "with-v-axis")]
         /// V axis coordinate
-        const V = 0b1 << 13;
+        const V = 1 << 13;
         #[cfg(feature = "with-w-axis")]
         /// W axis coordinate
-        const W = 0b1 << 14;
+        const W = 1 << 14;
     }
 }
+// Every flag of [CoordSel] has a bit of its own: one bit, not shared with another flag. At build
+// time (no cost on the machine)
+const _: () = {
+    let flags = <CoordSel as bitflags::Flags>::FLAGS;
+    let mut seen: AxisNativeType = 0;
+    let mut i = 0;
+    while i < flags.len() {
+        let bits = flags[i].value().bits();
+        assert!(bits.is_power_of_two(), "CoordSel: a flag without exactly one bit");
+        assert!(seen & bits == 0, "CoordSel: two flags share a bit");
+        seen |= bits;
+        i += 1;
+    }
+};
+
 impl CoordSel {
     pub const fn index(&self) -> usize {
         #[allow(unused_mut)]

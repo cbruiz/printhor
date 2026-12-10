@@ -939,6 +939,9 @@ impl HwiContract for Contract {
                 cfg.parity = embassy_stm32::usart::Parity::ParityNone;
                 cfg.detect_previous_overrun = true;
 
+                // UNAVOIDABLE-PANIC: the UART is configured from build constants (baud rate, 8N1) on the
+                // fixed clock of the board: it fails at every boot or never (a baud rate that clock cannot
+                // produce). The port is part of the board's types: there is no board without it to go on with
                 let (serial_port_1_tx_device, serial_port_1_rx_device) = embassy_stm32::usart::Uart::new(
                     p.USART1, p.PA10, p.PA9,
                     p.DMA2_CH3, p.DMA2_CH2,
@@ -974,6 +977,9 @@ impl HwiContract for Contract {
                 cfg.parity = embassy_stm32::usart::Parity::ParityNone;
                 cfg.detect_previous_overrun = true;
 
+                // UNAVOIDABLE-PANIC: the UART is configured from build constants (baud rate, 8N1) on the
+                // fixed clock of the board: it fails at every boot or never (a baud rate that clock cannot
+                // produce). The port is part of the board's types: there is no board without it to go on with
                 let (serial_port_2_tx_device, serial_port_2_rx_device) = embassy_stm32::usart::Uart::new(
                     p.USART2, p.PA3, p.PA2,
                     p.DMA2_CH5, p.DMA2_CH4,
@@ -1095,6 +1101,9 @@ impl HwiContract for Contract {
                     cfg.stop_bits = embassy_stm32::usart::StopBits::STOP1;
                     cfg.parity = embassy_stm32::usart::Parity::ParityNone;
                     cfg.detect_previous_overrun = false;
+                    // UNAVOIDABLE-PANIC: the UART of the drivers is configured from build constants (baud rate,
+                    // 8N1) on the fixed clock of the board: it fails at every boot or never (a baud rate that clock
+                    // cannot produce). It is part of the board's types: there is no board without it to go on with
                     io::TrinamicUartWrapper::new(
                         device::TrinamicUart::new(p.USART4, p.PC11, p.PC10,
                             p.DMA1_CH7, p.DMA1_CH6, BoardIrqs,

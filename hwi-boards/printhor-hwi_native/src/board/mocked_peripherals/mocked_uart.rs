@@ -69,7 +69,10 @@ pub struct MockedUart {
 impl MockedUart {
     pub(crate) fn new(spawner: SendSpawner) -> Self {
 
-        spawner.spawn(task_mocked_uart().unwrap());
+        match task_mocked_uart() {
+            Ok(token) => spawner.spawn(token),
+            Err(_) => hwa::raise_init_failure("serial port 1 task (mocked UART)"),
+        }
 
         Self {
             spawner,

@@ -2048,7 +2048,7 @@ mod tests {
         rb.used = 3;
         rb.head = 0;
 
-        let mutex = Mutex::<hwa::AsyncNoopMutexType, _>::new(rb);
+        let mutex = Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(rb);
         let mut guard = mutex.lock().await;
 
         perform_motion_chaining(&mut guard, Real::zero()).unwrap();
@@ -2081,7 +2081,7 @@ mod tests {
         v_max: f32,
         a_max: f32,
         j_max: f32,
-    ) -> embassy_sync::mutex::Mutex<hwa::AsyncNoopMutexType, RingBuffer> {
+    ) -> embassy_sync::mutex::Mutex<<Contract as HwiContract>::MotionRingBufferMutexType, RingBuffer> {
         let mut rb = RingBuffer::new();
         for k in 0..n as usize {
             let mut seg = create_test_segment(displacement, v_max, a_max, j_max);
@@ -2106,7 +2106,7 @@ mod tests {
         }
         rb.used = n;
         rb.head = 0;
-        embassy_sync::mutex::Mutex::<hwa::AsyncNoopMutexType, _>::new(rb)
+        embassy_sync::mutex::Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(rb)
     }
 
     /// After chaining, every adjacent pair must satisfy
@@ -2282,7 +2282,7 @@ mod tests {
             }
             rb.used = n as u8;
             rb.head = 0;
-            let mutex = Mutex::<hwa::AsyncNoopMutexType, _>::new(rb);
+            let mutex = Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(rb);
             let mut guard = mutex.lock().await;
             let tol = if case % 2 == 0 { Real::zero() } else { Real::from_f32(0.0125) };
             perform_motion_chaining(&mut guard, tol).unwrap();
@@ -2318,7 +2318,7 @@ mod tests {
         }
         rb.used = segs.len() as u8 + 1;
         rb.head = 0;
-        let mutex = Mutex::<hwa::AsyncNoopMutexType, _>::new(rb);
+        let mutex = Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(rb);
         let mut guard = mutex.lock().await;
         counters::reset();
         if windowed {
@@ -2373,7 +2373,7 @@ mod tests {
                 rb.used = queue.len() as u8 + 1;
                 rb.head = 0;
                 rb.unchained = BATCH as u8;
-                let mutex = Mutex::<hwa::AsyncNoopMutexType, _>::new(rb);
+                let mutex = Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(rb);
                 let mut guard = mutex.lock().await;
                 perform_motion_chaining_after_append(&mut guard, tol).unwrap();
                 let n = queue.len();
@@ -2901,7 +2901,7 @@ mod tests {
         rb.used = 3;
         rb.head = 0;
 
-        let mutex = Mutex::<hwa::AsyncNoopMutexType, _>::new(rb);
+        let mutex = Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(rb);
         let mut guard = mutex.lock().await;
         perform_motion_chaining(&mut guard, Real::zero()).unwrap();
 
@@ -2963,7 +2963,7 @@ mod tests {
         }
         rb.used = 5;
         rb.head = 0;
-        let mutex = Mutex::<hwa::AsyncNoopMutexType, _>::new(rb);
+        let mutex = Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(rb);
         let mut guard = mutex.lock().await;
         perform_motion_chaining(&mut guard, Real::zero()).unwrap();
         let oldest = guard.planned_segment_from_tail(4).unwrap();
@@ -2997,7 +2997,7 @@ mod tests {
         let mut rb = RingBuffer::new();
         rb.head = 0;
         rb.used = 0;
-        let mutex = Mutex::<hwa::AsyncNoopMutexType, _>::new(rb);
+        let mutex = Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(rb);
         let mut guard = mutex.lock().await;
         // Queue the job as the planner does: the previous tail may now exit up to its target
         // speed, append, then chain the window
@@ -3144,7 +3144,7 @@ mod tests {
                 }
                 rb.used = n as u8;
                 rb.head = 0;
-                let mutex = Mutex::<hwa::AsyncNoopMutexType, _>::new(rb);
+                let mutex = Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(rb);
                 let mut guard = mutex.lock().await;
                 perform_motion_chaining(&mut guard, chaining_tol).unwrap();
                 for i in 1..=n as u8 {
@@ -3339,7 +3339,7 @@ mod tests {
             rb.used = 0;
             rb
         };
-        let (incremental, full) = (Mutex::<hwa::AsyncNoopMutexType, _>::new(new_rb()), Mutex::<hwa::AsyncNoopMutexType, _>::new(new_rb()));
+        let (incremental, full) = (Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(new_rb()), Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(new_rb()));
         let mut max_dv = 0.0f32;
         for k in 0..N {
             for (windowed, mutex) in [(true, &incremental), (false, &full)] {
@@ -3411,7 +3411,7 @@ mod tests {
             rb.used = 0;
             rb
         };
-        let (incremental, full) = (Mutex::<hwa::AsyncNoopMutexType, _>::new(new_rb()), Mutex::<hwa::AsyncNoopMutexType, _>::new(new_rb()));
+        let (incremental, full) = (Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(new_rb()), Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(new_rb()));
         let mut max_dv = 0.0f32;
         for k in 0..N {
             for (windowed, mutex) in [(true, &incremental), (false, &full)] {
@@ -3502,7 +3502,7 @@ mod tests {
             rb.used = 0;
             rb
         };
-        let (incremental, full) = (Mutex::<hwa::AsyncNoopMutexType, _>::new(new_rb()), Mutex::<hwa::AsyncNoopMutexType, _>::new(new_rb()));
+        let (incremental, full) = (Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(new_rb()), Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(new_rb()));
         let mut max_dv = 0.0f32;
         let mut last_window = 0;
         for k in 0..N {
@@ -3603,7 +3603,7 @@ mod tests {
         rb.used = 5; // 1 SetPosition + 4 PlannedMoves
         rb.head = 0;
 
-        let mutex = embassy_sync::mutex::Mutex::<hwa::AsyncNoopMutexType, _>::new(rb);
+        let mutex = embassy_sync::mutex::Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(rb);
         let mut guard = mutex.lock().await;
 
         // Must succeed (not Err) even with SetPosition at head
@@ -3656,7 +3656,7 @@ mod tests {
         rb.used = 5;
         rb.head = 0;
 
-        let mutex = embassy_sync::mutex::Mutex::<hwa::AsyncNoopMutexType, _>::new(rb);
+        let mutex = embassy_sync::mutex::Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(rb);
         let mut guard = mutex.lock().await;
         perform_motion_chaining(&mut guard, Real::zero()).unwrap();
 
@@ -3740,7 +3740,7 @@ mod tests {
         rb.used = 5;
         rb.head = 0;
 
-        let mutex = embassy_sync::mutex::Mutex::<hwa::AsyncNoopMutexType, _>::new(rb);
+        let mutex = embassy_sync::mutex::Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(rb);
         let mut guard = mutex.lock().await;
         perform_motion_chaining(&mut guard, Real::zero()).unwrap();
 

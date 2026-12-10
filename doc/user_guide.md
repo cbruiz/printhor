@@ -164,6 +164,12 @@ triggered`, `Thermal Runaway`, `Heating failed`...), an `M112`, a failed homing,
 became ready. Fix the cause, then `M999`, then home again (`G28`). See
 [thermal_sensors.md](thermal_sensors.md#protections) for the heater protections.
 
+**Stopping the machine.** `M410` (quick stop: the motion stops where it is, the queued moves and the
+laser or spindle off) and `M112` (emergency stop: alarm mode, heaters and drivers off) act at once,
+also while the firmware waits to answer a command: a move waiting for room in a full motion queue
+(a host that does not wait for the `ok`, the segments of an arc), a probing. As in Marlin, the moves
+of that command not queued yet are discarded; the lines sent after the stop run normally.
+
 **Moves fail with `HomingRequired`** (or `echo: Resumed. Homing (G28) is required`). The position is
 unknown: after boot, `M112`, `M999` or a lost power. Home with `G28` (or set the position with `G92`
 when you know it).

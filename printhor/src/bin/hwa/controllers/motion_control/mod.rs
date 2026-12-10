@@ -158,8 +158,9 @@ pub enum ScheduledMove {
     Move(Segment, u32),
     /// A movement segment built ahead (`with-motion-core`: by the main core, see
     /// `MotionPlanner::build_move`): queued as a [ScheduledMove::Move], but the last planned
-    /// position was already advanced to its end when it was built.
-    BuiltMove(Segment, u32),
+    /// position was already advanced to its end when it was built. The aborts counted when its
+    /// command began (see `task_stepper::command_aborts`).
+    BuiltMove(Segment, u32, u32),
     /// A homing action.
     #[cfg(feature = "with-homing")]
     Homing(u32, HomingPlan),

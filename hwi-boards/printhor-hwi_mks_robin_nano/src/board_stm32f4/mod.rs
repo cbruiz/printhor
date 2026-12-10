@@ -711,6 +711,9 @@ impl HwiContract for Contract {
                 cfg.parity = embassy_stm32::usart::Parity::ParityNone;
                 cfg.detect_previous_overrun = true;
 
+                // UNAVOIDABLE-PANIC: the UART is configured from build constants (baud rate, 8N1) on the
+                // fixed clock of the board: it fails at every boot or never (a baud rate that clock cannot
+                // produce). The port is part of the board's types: there is no board without it to go on with
                 let (serial_port_1_tx_device, serial_port_1_rx_device) = embassy_stm32::usart::Uart::new(
                     p.USART1, p.PA10, p.PA9,
                     p.DMA2_CH7, p.DMA2_CH5, SerialPort1IRQs,
@@ -745,6 +748,9 @@ impl HwiContract for Contract {
                 cfg.parity = embassy_stm32::usart::Parity::ParityNone;
                 cfg.detect_previous_overrun = true;
 
+                // UNAVOIDABLE-PANIC: the UART is configured from build constants (baud rate, 8N1) on the
+                // fixed clock of the board: it fails at every boot or never (a baud rate that clock cannot
+                // produce). The port is part of the board's types: there is no board without it to go on with
                 let (serial_port_2_tx_device, serial_port_2_rx_device) = embassy_stm32::usart::Uart::new(
                     p.USART3, p.PB11, p.PB10,
                     p.DMA1_CH4, p.DMA1_CH1, SerialPort2IRQs,

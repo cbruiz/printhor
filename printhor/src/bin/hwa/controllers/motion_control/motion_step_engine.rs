@@ -137,14 +137,14 @@ pub struct EngineStats {
     pub underruns: u32,
     /// Outputs written before their time (the FIFO full)
     pub early_outputs: u32,
-    /// The interrupts served
-    #[cfg(feature = "motion-metrics")]
+    /// The interrupts served (measured on the board: not in the tests, which never read them)
+    #[cfg(all(feature = "motion-metrics", not(test)))]
     pub irqs: u32,
     /// Their time, µs
-    #[cfg(feature = "motion-metrics")]
+    #[cfg(all(feature = "motion-metrics", not(test)))]
     pub irq_us: u32,
     /// The longest one, µs
-    #[cfg(feature = "motion-metrics")]
+    #[cfg(all(feature = "motion-metrics", not(test)))]
     pub irq_max_us: u32,
 }
 
@@ -295,11 +295,11 @@ impl<H: StepEngineHw> StepEngine<H> {
                 nudged: 0,
                 underruns: 0,
                 early_outputs: 0,
-                #[cfg(feature = "motion-metrics")]
+                #[cfg(all(feature = "motion-metrics", not(test)))]
                 irqs: 0,
-                #[cfg(feature = "motion-metrics")]
+                #[cfg(all(feature = "motion-metrics", not(test)))]
                 irq_us: 0,
-                #[cfg(feature = "motion-metrics")]
+                #[cfg(all(feature = "motion-metrics", not(test)))]
                 irq_max_us: 0,
             },
             #[cfg(test)]

@@ -22,19 +22,26 @@
 //!   motion queue full it waits for a free slot, never deferring the answer), and its inbox (one
 //!   command) is the flow control: while it is full, the next move is not accepted, so not answered.
 //! * The same order as before: every command that does not run on the motion core waits first for
-//!   the built moves to be queued ([barrier]), so a setting change (`M204`...), a report (`M114`), a
-//!   wait (`M400`) or a stop (`M410`, `M112`) acts after the moves sent before it. The errors of a
-//!   move (homing required, printer halted...) are found when it is built, before its `ok`. A built
-//!   move can only fail when queued on an internal error, reported then with its `Error:` line.
+//!   the built moves to be queued ([barrier]), so a setting change (`M204`...), a report (`M114`) or
+//!   a wait (`M400`) acts after the moves sent before it. Not a stop (`M410`, `M112`): it acts at
+//!   once, and the moves built before it, answered and not queued yet (one waiting for a slot, one
+//!   in the inbox), are discarded as the queued ones (each keeps the aborts counted when its command
+//!   began, see `BuiltMove`). The errors of a move (homing required, printer halted...) are found
+//!   when it is built, before its `ok`. A built move can only fail when queued on an internal
+//!   error, reported then with its `Error:` line.
 //!
 //! The other motion commands (and every command of a blocking issuer, such as a print job) run on
 //! the motion core and their result is awaited ([execute]): their answers do not change.
+//!
+//! The callers hand their work over in turns, in the order they asked for it ([CALLER]): the moves
+//! of a host during a print job alternate with the job's for the slots of the queue, as without the
+//! motion core.
 use crate::hwa;
 use crate::processing::{CodeExecutionResult, CodeExecutionSuccess, GCodeCmd, GCodeProcessor, GCodeValue};
 use core::cell::Cell;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
-use embassy_sync::mutex::Mutex;
+use embassy_sync::semaphore::{FairSemaphore, Semaphore, SemaphoreReleaser};
 use embassy_sync::signal::Signal;
 use hwa::CommChannel;
 use hwa::controllers::motion_control::BuiltMove;
@@ -55,12 +62,34 @@ struct Request {
 /// The inbox of the motion core: one request (the flow control of the built moves)
 static REQUESTS: Channel<CriticalSectionRawMutex, Request, 1> = Channel::new();
 static RESULTS: Channel<CriticalSectionRawMutex, (u32, CodeExecutionResult), 1> = Channel::new();
-/// The callers take turns (the id of the last command)
-static CALLER: Mutex<CriticalSectionRawMutex, u32> = Mutex::new(0);
+/// The callers that may wait for their turn at once: the control task (the hosts), the print job and
+/// the integration scenarios
+const CALLERS: usize = 4;
+/// The callers take turns to hand their work over, in the order they asked for it (FIFO).
+///
+/// Not a mutex: a print job holds the turn while its move waits for a slot of the full queue, and
+/// would take it again with its next line (in the same poll) before the control task ran, so the
+/// moves of a host (Pronterface during a job) waited for the whole job. The built moves take it too:
+/// otherwise both would wait at once to send to the inbox, whose single waker would have them wake
+/// each other in a loop (the main core busy) while the motion core waits for a slot
+static CALLER: FairSemaphore<CriticalSectionRawMutex, CALLERS> = FairSemaphore::new(1);
+/// The id of the last command awaited, its result paired by it (changed with the turn held)
+static LAST_ID: critical_section::Mutex<Cell<u32>> = critical_section::Mutex::new(Cell::new(0));
 /// Built moves accepted and not yet queued
 static PENDING: critical_section::Mutex<Cell<u32>> = critical_section::Mutex::new(Cell::new(0));
 /// Signaled when the last built move is queued
 static DRAINED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Waits for the turn of a caller (see [CALLER])
+async fn turn() -> SemaphoreReleaser<'static, FairSemaphore<CriticalSectionRawMutex, CALLERS>> {
+    loop {
+        match CALLER.acquire(1).await {
+            Ok(turn) => return turn,
+            // More callers waiting than expected: it asks again
+            Err(_) => embassy_time::Timer::after(embassy_time::Duration::from_millis(1)).await,
+        }
+    }
+}
 
 /// Changes the count of built moves pending by `delta`: the new count
 fn pending_add(delta: i32) -> u32 {
@@ -106,9 +135,12 @@ pub fn runs_on_motion_core(value: &GCodeValue) -> bool {
     }
 }
 
-/// Hands a built move over to the motion core: answered (QUEUED) as soon as it is accepted
+/// Hands a built move over to the motion core: answered (QUEUED) as soon as it is accepted. With a
+/// print job running, its turn comes after the job's command waiting for a slot (see [CALLER]): the
+/// move enters the inbox while the motion core queues the job's, and they take turns for the slots,
+/// as without the motion core
 pub async fn queue_built_move(channel: CommChannel, gc: &GCodeCmd, built: BuiltMove) -> CodeExecutionResult {
-    let _caller = CALLER.lock().await;
+    let _turn = turn().await;
     pending_add(1);
     REQUESTS
         .send(Request {
@@ -121,9 +153,12 @@ pub async fn queue_built_move(channel: CommChannel, gc: &GCodeCmd, built: BuiltM
 
 /// Executes a motion command on the motion core and returns its result
 pub async fn execute(channel: CommChannel, gc: &GCodeCmd, blocking: bool) -> CodeExecutionResult {
-    let mut last_id = CALLER.lock().await;
-    *last_id = last_id.wrapping_add(1);
-    let id = *last_id;
+    let _turn = turn().await;
+    let id = critical_section::with(|cs| {
+        let last_id = LAST_ID.borrow(cs);
+        last_id.set(last_id.get().wrapping_add(1));
+        last_id.get()
+    });
     REQUESTS
         .send(Request {
             channel,

@@ -258,11 +258,15 @@ pub mod soft_pwm {
     impl SoftPwm {
         /// Spawns the task switching `pin` (low until a duty is set)
         pub fn new(spawner: embassy_executor::Spawner, pin: embassy_stm32::gpio::Output<'static>, state: &'static SoftPwmState) -> Self {
+            // Should its pool be busy (more soft PWM outputs than tasks), an unrecoverable failure
+            // of the start-up: the output is left low (off), the safe state of a heater or a fan
             match soft_pwm_task(pin, state) {
-                Ok(token) => spawner.spawn(token),
-                Err(_) => panic!("Unable to spawn the soft PWM task"),
+                Ok(token) => {
+                    spawner.spawn(token);
+                    hwa::debug!("Soft PWM task spawned");
+                }
+                Err(_) => hwa::raise_init_failure("soft PWM task"),
             }
-            hwa::debug!("Soft PWM task spawned");
             Self { state }
         }
     }

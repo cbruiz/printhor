@@ -863,3 +863,577 @@ mod display_tests {
         }
     }
 }
+
+/// The adapter against an emulated card ([Card]): the SPI side of an SD card (SD Physical Layer
+/// spec, SPI mode) byte by byte as the bus clocks them. Its identification (SD1, SD2, SDHC), the
+/// addressing of each kind (bytes, blocks), the reads and writes of one and several blocks, the
+/// capacity (CSD v1 and v2), and the faults: a CRC error, a block rejected, no data, offline
+#[cfg(all(test, feature = "with-sd-card"))]
+mod card_tests {
+    use super::*;
+    use embedded_sdmmc::embedded_sdmmc_types::sdcard::DATA_START_BLOCK;
+    use hwa::traits::AsyncSDBlockDevice;
+    use std::collections::{BTreeMap, VecDeque};
+    use std::sync::{Arc, Mutex};
+    use std::vec::Vec;
+
+    /// The working clock of the bus (Hz)
+    const WORKING_CLOCK: u32 = 12_000_000;
+    /// CMD25's data token, and the token that ends the write
+    const WRITE_MULTIPLE: u8 = 0xFC;
+    const STOP_TRANSMISSION: u8 = 0xFD;
+
+    /// What the card reads from the bus
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Receive {
+        /// Commands (0xFF between them: the bus idle)
+        Command,
+        /// The token of a block written (CMD24: 0xFE; CMD25: 0xFC, or 0xFD that ends it) at block `at`
+        Token { multiple: bool, at: u32 },
+        /// The bytes of the block written (and its CRC)
+        Data { multiple: bool, at: u32 },
+    }
+
+    /// The faults the card shows
+    #[derive(Default, Clone, Copy)]
+    struct Faults {
+        /// The CRC sent with the blocks read is wrong
+        bad_read_crc: bool,
+        /// The blocks written are rejected (data response: CRC error)
+        reject_writes: bool,
+        /// No data after a read command
+        no_data: bool,
+    }
+
+    struct Card {
+        kind: CardType,
+        /// The capacity it reports (CSD v1 for SD1 and SD2, v2 for SDHC), in blocks
+        capacity: u32,
+        /// ACMD41 answers "idle" this many times before "ready"
+        busy_inits: u32,
+        /// The blocks written; the others hold [Card::pattern]
+        blocks: BTreeMap<u32, [u8; 512]>,
+        selected: bool,
+        crc_on: bool,
+        /// After CMD55: the next command is an application one
+        app: bool,
+        receive: Receive,
+        cmd: Vec<u8>,
+        data: Vec<u8>,
+        out: VecDeque<u8>,
+        /// CMD18: the next block streamed
+        streaming: Option<u32>,
+        /// The commands received (`ACMD`s as 0x80 | index) with their argument
+        log: Vec<(u8, u32)>,
+        /// Commands with a wrong CRC7
+        crc_errors: u32,
+        /// Bytes clocked
+        clocked: usize,
+        /// The clocks the bus was set to (see [SPIAdapter::with_frequency_control])
+        clocks: Vec<u32>,
+        faults: Faults,
+    }
+
+    impl Card {
+        fn new(kind: CardType) -> Arc<Mutex<Card>> {
+            let capacity = match kind {
+                CardType::SDHC => 8 * 1024,
+                _ => 1024 << 9,
+            };
+            Arc::new(Mutex::new(Card {
+                kind,
+                capacity,
+                busy_inits: 3,
+                blocks: BTreeMap::new(),
+                selected: false,
+                crc_on: false,
+                app: false,
+                receive: Receive::Command,
+                cmd: Vec::new(),
+                data: Vec::new(),
+                out: VecDeque::new(),
+                streaming: None,
+                log: Vec::new(),
+                crc_errors: 0,
+                clocked: 0,
+                clocks: Vec::new(),
+                faults: Faults::default(),
+            }))
+        }
+
+        /// The content of a block never written
+        fn pattern(block: u32) -> [u8; 512] {
+            core::array::from_fn(|k| (block as usize * 7 + k * 3) as u8)
+        }
+
+        fn block(&self, block: u32) -> [u8; 512] {
+            self.blocks.get(&block).copied().unwrap_or_else(|| Self::pattern(block))
+        }
+
+        /// The block addressed by a command: in bytes on the standard capacity cards
+        fn address(&self, arg: u32) -> u32 {
+            match self.kind {
+                CardType::SDHC => arg,
+                _ => {
+                    assert_eq!(arg % 512, 0, "a byte address not at a block");
+                    arg / 512
+                }
+            }
+        }
+
+        /// The CSD register (with its CRC7): v2 for SDHC (C_SIZE), v1 for the others (C_SIZE,
+        /// C_SIZE_MULT, READ_BL_LEN)
+        fn csd(&self) -> [u8; 16] {
+            let mut raw = [0u8; 16];
+            let mut set = |lo: u32, hi: u32, value: u64| {
+                for bit in lo..=hi {
+                    if value >> (bit - lo) & 1 != 0 {
+                        raw[15 - (bit / 8) as usize] |= 1 << (bit % 8);
+                    }
+                }
+            };
+            set(80, 83, 9);
+            match self.kind {
+                CardType::SDHC => {
+                    set(126, 127, 1);
+                    set(48, 69, u64::from(self.capacity / 1024 - 1));
+                }
+                _ => {
+                    // (C_SIZE + 1) << (C_SIZE_MULT + READ_BL_LEN - 7) blocks
+                    set(62, 73, 1023);
+                    set(47, 49, 7);
+                }
+            }
+            raw[15] = (crc7(&raw[..15]) << 1) | 1;
+            raw
+        }
+
+        /// A data block as the card sends it: a byte of wait, its token, the data and its CRC
+        fn send_data(&mut self, data: &[u8]) {
+            let mut crc = crc16(data);
+            if self.faults.bad_read_crc {
+                crc ^= 0x5A5A;
+            }
+            self.out.extend([0xFF, DATA_START_BLOCK]);
+            self.out.extend(data.iter().copied());
+            self.out.extend(crc.to_be_bytes());
+        }
+
+        /// An R1 response, after a byte of wait (NCR)
+        fn respond(&mut self, r1: u8) {
+            self.out.extend([0xFF, r1]);
+        }
+
+        fn command(&mut self) {
+            let cmd = core::mem::take(&mut self.cmd);
+            let index = cmd[0] & 0x3F;
+            let arg = u32::from_be_bytes([cmd[1], cmd[2], cmd[3], cmd[4]]);
+            if cmd[5] != (crc7(&cmd[..5]) << 1) | 1 {
+                self.crc_errors += 1;
+            }
+            let app = core::mem::take(&mut self.app);
+            self.log.push((index | if app { 0x80 } else { 0 }, arg));
+            let idle = match self.busy_inits {
+                0 => R1_READY_STATE,
+                _ => R1_IDLE_STATE,
+            };
+            match (app, index) {
+                (_, CMD0) => {
+                    self.busy_inits = 3;
+                    self.crc_on = false;
+                    self.streaming = None;
+                    self.receive = Receive::Command;
+                    self.respond(R1_IDLE_STATE);
+                }
+                (_, CMD59) => {
+                    self.crc_on = arg & 1 != 0;
+                    self.respond(idle);
+                }
+                (_, CMD8) => match self.kind {
+                    CardType::SD1 => self.respond(R1_ILLEGAL_COMMAND | R1_IDLE_STATE),
+                    _ => {
+                        self.respond(idle);
+                        self.out.extend([0x00, 0x00, (arg >> 8) as u8 & 0x0F, arg as u8]);
+                    }
+                },
+                (_, CMD55) => {
+                    self.app = true;
+                    self.respond(idle);
+                }
+                (true, ACMD41) => {
+                    self.busy_inits = self.busy_inits.saturating_sub(1);
+                    let r1 = match self.busy_inits {
+                        0 => R1_READY_STATE,
+                        _ => R1_IDLE_STATE,
+                    };
+                    self.respond(r1);
+                }
+                (true, ACMD23) => self.respond(R1_READY_STATE),
+                (_, CMD58) => {
+                    self.respond(R1_READY_STATE);
+                    // Powered up; CCS (block addressing) on SDHC
+                    let ocr = match self.kind {
+                        CardType::SDHC => 0xC0,
+                        _ => 0x80,
+                    };
+                    self.out.extend([ocr, 0xFF, 0x80, 0x00]);
+                }
+                (_, CMD9) => {
+                    self.respond(R1_READY_STATE);
+                    let csd = self.csd();
+                    self.send_data(&csd);
+                }
+                (_, CMD13) => {
+                    self.respond(R1_READY_STATE);
+                    self.out.push_back(0x00);
+                }
+                (_, CMD17) => {
+                    self.respond(R1_READY_STATE);
+                    if !self.faults.no_data {
+                        let block = self.block(self.address(arg));
+                        self.send_data(&block);
+                    }
+                }
+                (_, CMD18) => {
+                    self.respond(R1_READY_STATE);
+                    self.streaming = Some(self.address(arg));
+                }
+                (_, CMD12) => {
+                    // The block being sent ends: the stuff byte, then the response
+                    self.streaming = None;
+                    self.out.clear();
+                    self.out.extend([0xFF, 0xFF, R1_READY_STATE]);
+                }
+                (_, CMD24) | (_, CMD25) => {
+                    self.respond(R1_READY_STATE);
+                    self.receive = Receive::Token { multiple: index == CMD25, at: self.address(arg) };
+                }
+                _ => self.respond(R1_ILLEGAL_COMMAND),
+            }
+        }
+
+        /// A byte clocked: the one the card sends, as it reads `input`
+        fn clock(&mut self, input: u8) -> u8 {
+            self.clocked += 1;
+            if !self.selected {
+                // MISO released: the pull-up
+                return 0xFF;
+            }
+            if self.out.is_empty()
+                && let Some(block) = self.streaming
+            {
+                self.streaming = Some(block + 1);
+                let data = self.block(block);
+                self.send_data(&data);
+            }
+            let output = self.out.pop_front().unwrap_or(0xFF);
+            match self.receive {
+                Receive::Command => {
+                    if !self.cmd.is_empty() || input & 0xC0 == 0x40 {
+                        self.cmd.push(input);
+                        if self.cmd.len() == 6 {
+                            self.command();
+                        }
+                    }
+                }
+                Receive::Token { multiple, at } => match input {
+                    DATA_START_BLOCK if !multiple => self.receive = Receive::Data { multiple, at },
+                    WRITE_MULTIPLE if multiple => self.receive = Receive::Data { multiple, at },
+                    STOP_TRANSMISSION if multiple => {
+                        self.receive = Receive::Command;
+                        // Busy while it programs
+                        self.out.extend([0xFF, 0x00, 0x00]);
+                    }
+                    _ => {}
+                },
+                Receive::Data { multiple, at } => {
+                    self.data.push(input);
+                    if self.data.len() == 514 {
+                        let data = core::mem::take(&mut self.data);
+                        let crc = u16::from_be_bytes([data[512], data[513]]);
+                        let bad_crc = self.crc_on && crc != crc16(&data[..512]);
+                        if bad_crc || self.faults.reject_writes {
+                            // Rejected: CRC error
+                            self.out.push_back(0x0B);
+                            self.receive = Receive::Command;
+                        } else {
+                            let mut block = [0u8; 512];
+                            block.copy_from_slice(&data[..512]);
+                            self.blocks.insert(at, block);
+                            // Accepted, then busy while it programs
+                            self.out.extend([DATA_RES_ACCEPTED, 0x00, 0x00, 0x00]);
+                            self.receive = match multiple {
+                                true => Receive::Token { multiple, at: at + 1 },
+                                false => Receive::Command,
+                            };
+                        }
+                    }
+                }
+            }
+            output
+        }
+
+        /// The commands received, by index (`ACMD`s as 0x80 | index)
+        fn commands(&self) -> Vec<u8> {
+            self.log.iter().map(|(index, _)| *index).collect()
+        }
+    }
+
+    /// The SPI bus with the card on it
+    struct CardSpi(Arc<Mutex<Card>>);
+
+    impl embedded_hal_0::blocking::spi::Transfer<u8> for CardSpi {
+        type Error = ();
+        fn transfer<'w>(&mut self, words: &'w mut [u8]) -> Result<&'w [u8], ()> {
+            let mut card = self.0.lock().map_err(|_| ())?;
+            for word in words.iter_mut() {
+                *word = card.clock(*word);
+            }
+            Ok(words)
+        }
+    }
+
+    impl embedded_hal_0::blocking::spi::Write<u8> for CardSpi {
+        type Error = ();
+        fn write(&mut self, words: &[u8]) -> Result<(), ()> {
+            let mut card = self.0.lock().map_err(|_| ())?;
+            for word in words {
+                card.clock(*word);
+            }
+            Ok(())
+        }
+    }
+
+    /// The chip select of the card
+    struct CardCs(Arc<Mutex<Card>>);
+
+    impl embedded_hal_0::digital::v2::OutputPin for CardCs {
+        type Error = ();
+        fn set_low(&mut self) -> Result<(), ()> {
+            self.0.lock().map_err(|_| ())?.selected = true;
+            Ok(())
+        }
+        fn set_high(&mut self) -> Result<(), ()> {
+            self.0.lock().map_err(|_| ())?.selected = false;
+            Ok(())
+        }
+    }
+
+    type SpiStrategy = hwa::AsyncHoldableStrategy<hwa::AsyncNoopMutexType, CardSpi>;
+
+    /// The clock of the bus, as a board sets it
+    fn set_clock(spi: &mut CardSpi, hz: u32) {
+        if let Ok(mut card) = spi.0.lock() {
+            card.clocks.push(hz);
+        }
+    }
+
+    /// An adapter on the bus of `card`, the bus held (each expansion a static bus of its own)
+    macro_rules! adapter {
+        ($card:expr) => {{
+            let spi = hwa::make_static_async_controller!("CardSpi", SpiStrategy, CardSpi($card.clone()));
+            let adapter = SPIAdapter::new(spi, CardCs($card.clone())).with_frequency_control(set_clock, WORKING_CLOCK);
+            let lock = adapter.do_lock().await.expect("the bus is free");
+            adapter.do_hold(lock).expect("the bus is held");
+            adapter
+        }};
+    }
+
+    fn blocks(n: usize) -> Vec<Block> {
+        (0..n).map(|_| Block::new()).collect()
+    }
+
+    /// Blocks with a content of their own
+    fn written(n: usize, seed: u8) -> Vec<Block> {
+        (0..n)
+            .map(|i| {
+                let mut block = Block::new();
+                for (k, byte) in block.contents.iter_mut().enumerate() {
+                    *byte = seed ^ (i * 31 + k) as u8;
+                }
+                block
+            })
+            .collect()
+    }
+
+    /// An SDHC card: identified (CMD0, CRC on, CMD8, ACMD41 until ready, CMD58: CCS), its capacity
+    /// from a CSD v2, blocks read and written one and several at a time, addressed by block
+    #[futures_test::test]
+    async fn an_sdhc_card_is_read_and_written_by_block() {
+        let card = Card::new(CardType::SDHC);
+        let mut adapter = adapter!(card);
+
+        // Identified by the first access (at the low clock, then the bus back to its working
+        // clock); one block read
+        let mut one = blocks(1);
+        adapter.read(&mut one, BlockIdx(5)).expect("a block read");
+        assert_eq!(one[0].contents, Card::pattern(5));
+        {
+            let card = card.lock().unwrap();
+            assert_eq!(card.clocks, [SD_INIT_FREQUENCY, WORKING_CLOCK]);
+            assert_eq!(
+                card.commands(),
+                [CMD0, CMD59, CMD8, CMD55, 0x80 | ACMD41, CMD55, 0x80 | ACMD41, CMD55, 0x80 | ACMD41, CMD58, CMD17]
+            );
+            assert!(card.crc_on, "CRC enabled");
+        }
+        assert_eq!(adapter.card_type.borrow().as_ref(), Some(&CardType::SDHC));
+        // The capacity, once identified (unlike a read or a write, it does not identify the card:
+        // embedded-sdmmc never asks it first)
+        assert_eq!(adapter.num_blocks().map(|count| count.0).ok(), Some(8 * 1024));
+
+        // Several blocks (CMD18 until CMD12)
+        let mut three = blocks(3);
+        adapter.read(&mut three, BlockIdx(10)).expect("three blocks read");
+        for (i, block) in three.iter().enumerate() {
+            assert_eq!(block.contents, Card::pattern(10 + i as u32), "block {}", 10 + i);
+        }
+        // Written: one (CMD24), several (ACMD23, CMD25 until the stop token), and read back
+        let single = written(1, 0x5A);
+        adapter.write(&single, BlockIdx(7)).expect("a block written");
+        let several = written(3, 0xA5);
+        adapter.write(&several, BlockIdx(20)).expect("three blocks written");
+        let mut back = blocks(1);
+        adapter.read(&mut back, BlockIdx(7)).expect("read back");
+        assert_eq!(back[0].contents, single[0].contents);
+        let mut back = blocks(3);
+        adapter.read(&mut back, BlockIdx(20)).expect("read back");
+        for (read, wrote) in back.iter().zip(several.iter()) {
+            assert_eq!(read.contents, wrote.contents);
+        }
+        let card = card.lock().unwrap();
+        // Addressed by block
+        let addressed: Vec<(u8, u32)> = card
+            .log
+            .iter()
+            .copied()
+            .filter(|(index, _)| [CMD17, CMD18, CMD24, CMD25, 0x80 | ACMD23].contains(index))
+            .collect();
+        assert_eq!(
+            addressed,
+            [(CMD17, 5), (CMD18, 10), (CMD24, 7), (0x80 | ACMD23, 3), (CMD25, 20), (CMD17, 7), (CMD18, 20)]
+        );
+        assert_eq!(card.crc_errors, 0, "every command with its CRC7");
+        assert!(card.log.iter().any(|(index, _)| *index == CMD12), "the multiple read stopped");
+        assert!(card.blocks.len() == 4 && card.streaming.is_none());
+        drop(card);
+        assert!(!adapter.take_fault());
+    }
+
+    /// The standard capacity cards: addressed in bytes, their capacity from a CSD v1. An SD2 is
+    /// told apart from an SDHC by its OCR (CMD58), an SD1 by CMD8 (illegal: no CMD58)
+    #[futures_test::test]
+    async fn standard_capacity_cards_are_addressed_in_bytes() {
+        let sd2 = Card::new(CardType::SD2);
+        let adapter = adapter!(sd2);
+        let mut one = blocks(1);
+        adapter.read(&mut one, BlockIdx(3)).expect("a block read");
+        assert_eq!(one[0].contents, Card::pattern(3));
+        adapter.write(&written(2, 1), BlockIdx(9)).expect("two blocks written");
+        assert_eq!(adapter.num_blocks().map(|count| count.0).ok(), Some(1024 << 9));
+        assert_eq!(adapter.card_type.borrow().as_ref(), Some(&CardType::SD2));
+        {
+            let card = sd2.lock().unwrap();
+            assert!(card.log.contains(&(CMD17, 3 * 512)) && card.log.contains(&(CMD25, 9 * 512)));
+            assert!(card.commands().contains(&CMD58));
+        }
+
+        let sd1 = Card::new(CardType::SD1);
+        let adapter = adapter!(sd1);
+        adapter.read(&mut one, BlockIdx(4)).expect("a block read");
+        assert_eq!(one[0].contents, Card::pattern(4));
+        assert_eq!(adapter.card_type.borrow().as_ref(), Some(&CardType::SD1));
+        let card = sd1.lock().unwrap();
+        assert!(card.log.contains(&(CMD17, 4 * 512)));
+        assert!(!card.commands().contains(&CMD58), "an SD1 card has no OCR to read");
+        // ACMD41 without HCS (an SD1 card does not know it)
+        assert!(card.log.iter().any(|entry| *entry == (0x80 | ACMD41, 0)));
+    }
+
+    /// A read with a CRC error fails, and is noted: the card is identified again at the next
+    /// access (it may have been replaced), which then succeeds
+    #[futures_test::test]
+    async fn a_crc_error_fails_the_read_and_the_card_is_identified_again() {
+        let card = Card::new(CardType::SDHC);
+        let mut adapter = adapter!(card);
+        card.lock().unwrap().faults.bad_read_crc = true;
+        let mut one = blocks(1);
+        assert!(matches!(adapter.read(&mut one, BlockIdx(1)), Err(Error::CrcError(_, _))));
+        assert!(adapter.take_fault(), "the failure is noted");
+        assert!(!adapter.take_fault(), "and forgotten once taken");
+        assert!(adapter.card_type.borrow().is_none(), "the card is forgotten");
+
+        card.lock().unwrap().faults.bad_read_crc = false;
+        adapter.read(&mut one, BlockIdx(1)).expect("read once identified again");
+        assert_eq!(one[0].contents, Card::pattern(1));
+        let identified = card.lock().unwrap().commands().iter().filter(|index| **index == CMD0).count();
+        assert_eq!(identified, 2);
+        assert!(!adapter.take_fault());
+
+        // As after `reset_card` (a card put in)
+        adapter.reset_card();
+        adapter.read(&mut one, BlockIdx(2)).expect("read once identified again");
+        let identified = card.lock().unwrap().commands().iter().filter(|index| **index == CMD0).count();
+        assert_eq!(identified, 3);
+    }
+
+    /// A block the card rejects (its data response) fails the write, one or several blocks
+    #[futures_test::test]
+    async fn a_rejected_block_fails_the_write() {
+        let card = Card::new(CardType::SDHC);
+        let mut adapter = adapter!(card);
+        adapter.write(&written(1, 0), BlockIdx(0)).expect("a block written");
+        card.lock().unwrap().faults.reject_writes = true;
+        assert!(matches!(adapter.write(&written(1, 1), BlockIdx(1)), Err(Error::WriteError)));
+        assert!(adapter.take_fault());
+        assert!(matches!(adapter.write(&written(2, 2), BlockIdx(2)), Err(Error::WriteError)));
+        assert!(adapter.take_fault());
+        assert_eq!(card.lock().unwrap().blocks.len(), 1, "nothing written but the first block");
+    }
+
+    /// A card that never sends the data asked for: the read gives up (bounded), noted
+    #[futures_test::test]
+    async fn a_read_without_data_times_out() {
+        let card = Card::new(CardType::SDHC);
+        let mut adapter = adapter!(card);
+        card.lock().unwrap().faults.no_data = true;
+        let started = std::time::Instant::now();
+        let mut one = blocks(1);
+        assert!(matches!(adapter.read(&mut one, BlockIdx(1)), Err(Error::TimeoutReadBuffer)));
+        assert!(adapter.take_fault());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// Offline every access fails at once: the bus is not touched, no fault is noted. Online
+    /// again, the card is used as before
+    #[futures_test::test]
+    async fn offline_the_card_is_not_touched() {
+        let card = Card::new(CardType::SDHC);
+        let mut adapter = adapter!(card);
+        let mut one = blocks(1);
+        adapter.read(&mut one, BlockIdx(1)).expect("a block read");
+        adapter.set_offline(true);
+        let clocked = card.lock().unwrap().clocked;
+        assert!(matches!(adapter.read(&mut one, BlockIdx(1)), Err(Error::CardNotFound)));
+        assert!(matches!(adapter.write(&written(1, 0), BlockIdx(1)), Err(Error::CardNotFound)));
+        assert!(matches!(adapter.num_blocks(), Err(Error::CardNotFound)));
+        assert_eq!(card.lock().unwrap().clocked, clocked, "the bus was used offline");
+        assert!(!adapter.take_fault(), "offline is not a fault");
+        adapter.set_offline(false);
+        adapter.read(&mut one, BlockIdx(1)).expect("a block read online again");
+    }
+
+    /// The bus released and retained again (as the card controller does around its accesses)
+    #[futures_test::test]
+    async fn the_bus_is_released_and_retained() {
+        let card = Card::new(CardType::SDHC);
+        let adapter = adapter!(card);
+        let mut one = blocks(1);
+        adapter.read(&mut one, BlockIdx(1)).expect("a block read");
+        adapter.do_release().expect("released");
+        adapter.retain().await;
+        adapter.read(&mut one, BlockIdx(2)).expect("a block read once retained");
+        assert_eq!(one[0].contents, Card::pattern(2));
+        adapter.release();
+    }
+}

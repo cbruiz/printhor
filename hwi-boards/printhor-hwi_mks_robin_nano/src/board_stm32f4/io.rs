@@ -73,11 +73,11 @@ pub mod serial_usb {
         pub fn spawn(&mut self, spawner: embassy_executor::Spawner) {
             self.builder
                 .take()
+                // The builder is taken: the task is spawned once (its pool is never busy). Should it
+                // be, an unrecoverable failure of the start-up: the port stays silent
                 .map(|builder| match serial_usb_task(builder.build()) {
                     Ok(token) => spawner.spawn(token),
-                    Err(_) => {
-                        panic!("Unable to spawn USB task")
-                    }
+                    Err(_) => hwa::raise_init_failure("USB task"),
                 });
         }
 

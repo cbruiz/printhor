@@ -41,6 +41,19 @@ where
     InputEvent::GCode(parser.next_gcode(channel).await)
 }
 
+/// `future`, or never when `held`
+#[cfg(any(
+    feature = "with-serial-usb",
+    feature = "with-serial-port-1",
+    feature = "with-serial-port-2"
+))]
+async fn unless_held<F: core::future::Future>(held: bool, future: F) -> F::Output {
+    match held {
+        true => core::future::pending().await,
+        false => future.await,
+    }
+}
+
 /// The input stream of every G-code parser: the host channels and the print job (an SD card file).
 ///
 /// All of them share this type so that the G-code parser (~6 KB of flash per stream type) is
@@ -160,6 +173,26 @@ impl GCodeMultiplexedInputStream {
     }
 
     pub async fn next_gcode(&mut self) -> (InputEvent, hwa::CommChannel) {
+        self.next_gcode_except(0).await
+    }
+
+    /// The bit of a host channel in the mask of [Self::next_gcode_except] (other channels: none)
+    pub const fn channel_bit(channel: hwa::CommChannel) -> u8 {
+        match channel {
+            #[cfg(feature = "with-serial-usb")]
+            hwa::CommChannel::SerialUsb => 1,
+            #[cfg(feature = "with-serial-port-1")]
+            hwa::CommChannel::SerialPort1 => 2,
+            #[cfg(feature = "with-serial-port-2")]
+            hwa::CommChannel::SerialPort2 => 4,
+            _ => 0,
+        }
+    }
+
+    /// The next G-code of the channels not `held` (their bits, see [Self::channel_bit]): those
+    /// are not read
+    pub async fn next_gcode_except(&mut self, held: u8) -> (InputEvent, hwa::CommChannel) {
+        let _ = held;
         // The raw buffer goes to the capturing channel only
         #[cfg(feature = "with-sd-card")]
         let (capture, mut raw) = (self.capture, Some(&mut self.raw[..]));
@@ -170,8 +203,9 @@ impl GCodeMultiplexedInputStream {
         };
         cfg_if::cfg_if! {
             if #[cfg(feature="with-serial-usb")] {
-                let f1 = next_of(&mut self.serial_usb_line_parser, hwa::CommChannel::SerialUsb,
-                    #[cfg(feature = "with-sd-card")] raw_for(hwa::CommChannel::SerialUsb));
+                let held_f1 = held & Self::channel_bit(hwa::CommChannel::SerialUsb) != 0;
+                let f1 = unless_held(held_f1, next_of(&mut self.serial_usb_line_parser, hwa::CommChannel::SerialUsb,
+                    #[cfg(feature = "with-sd-card")] raw_for(hwa::CommChannel::SerialUsb)));
             }
             else {
                 let f1 = core::future::pending::<InputEvent>();
@@ -179,8 +213,9 @@ impl GCodeMultiplexedInputStream {
         }
         cfg_if::cfg_if! {
             if #[cfg(feature="with-serial-port-1")] {
-                let f2 = next_of(&mut self.serial_port1_line_parser, hwa::CommChannel::SerialPort1,
-                    #[cfg(feature = "with-sd-card")] raw_for(hwa::CommChannel::SerialPort1));
+                let held_f2 = held & Self::channel_bit(hwa::CommChannel::SerialPort1) != 0;
+                let f2 = unless_held(held_f2, next_of(&mut self.serial_port1_line_parser, hwa::CommChannel::SerialPort1,
+                    #[cfg(feature = "with-sd-card")] raw_for(hwa::CommChannel::SerialPort1)));
             }
             else {
                 let f2 = core::future::pending::<InputEvent>();
@@ -188,8 +223,9 @@ impl GCodeMultiplexedInputStream {
         }
         cfg_if::cfg_if! {
             if #[cfg(feature="with-serial-port-2")] {
-                let f3 = next_of(&mut self.serial_port2_line_parser, hwa::CommChannel::SerialPort2,
-                    #[cfg(feature = "with-sd-card")] raw_for(hwa::CommChannel::SerialPort2));
+                let held_f3 = held & Self::channel_bit(hwa::CommChannel::SerialPort2) != 0;
+                let f3 = unless_held(held_f3, next_of(&mut self.serial_port2_line_parser, hwa::CommChannel::SerialPort2,
+                    #[cfg(feature = "with-sd-card")] raw_for(hwa::CommChannel::SerialPort2)));
             }
             else {
                 let f3 = core::future::pending::<InputEvent>();

@@ -488,6 +488,9 @@ impl HwiContract for Contract {
 
         //#region "Clocks"
 
+        // UNAVOIDABLE-PANIC: the system clock is a build constant (PROCESSOR_SYS_CK_MHZ): a frequency
+        // the PLL cannot make fails at every boot, before anything else runs. Another clock would change
+        // every timing of the firmware without notice
         let p = embassy_rp::init(embassy_rp::config::Config::new(
             embassy_rp::clocks::ClockConfig::system_freq(Self::PROCESSOR_SYS_CK_MHZ)
                 .expect("A valid system clock"),
@@ -1015,7 +1018,7 @@ impl HwiContract for Contract {
                     executor.run(move |spawner| {
                         match motion_core_heartbeat() {
                             Ok(token) => spawner.spawn(token),
-                            Err(_) => hwa::error!("Unable to spawn the motion core heartbeat"),
+                            Err(_) => hwa::raise_init_failure("motion core heartbeat task"),
                         }
                         init(spawner)
                     })

@@ -391,6 +391,9 @@ impl HwiContract for Contract {
 
         //#region "RCC setup"
 
+        // UNAVOIDABLE-PANIC: the system clock is a build constant (PROCESSOR_SYS_CK_MHZ): a frequency
+        // the PLL cannot make fails at every boot, before anything else runs. Another clock would change
+        // every timing of the firmware without notice
         let p = embassy_rp::init(embassy_rp::config::Config::new(
             embassy_rp::clocks::ClockConfig::system_freq(Self::PROCESSOR_SYS_CK_MHZ)
                 .expect("A valid system clock"),

@@ -604,7 +604,15 @@ fn a_train_stops_and_starts_again() {
 #[test]
 fn an_underrun_stalls_and_loses_nothing() {
     fn check<E: TrainEncoder>() {
-        let plans = motion();
+        // Long enough to run dry whatever the planner's clock: on a coarse one (the quadruped's
+        // 6 kHz) the steps of [motion] meet on the same ticks, too few entries to outlast the ring
+        // of the board from entry `starve` on. An axis alone, a step per tick: an entry per step
+        let x = CoordSel::X;
+        let mut plans = motion();
+        for _ in 0..(3 * E::LEN).div_ceil(40) {
+            let order = plans.len() as u32;
+            plans.push(window(order, 40, &[(x, 40)], x));
+        }
         let reference = ticker(&plans);
         // Dry at several entries: after the head of a pulse (pulsed BSRR) among them. Its refills
         // skipped at more interrupts (one per entry: see `NEVER`) than the ring holds

@@ -61,6 +61,9 @@ pub enum CodeExecutionFailure {
     NumericalError,
     /// The GCode is considered, but not yet implemented
     NotYetImplemented,
+    /// Refused: the start-up failed and the firmware cannot recover from it (see
+    /// `hwa::raise_init_failure`)
+    InitFailure,
 }
 
 pub type CodeExecutionResult = Result<CodeExecutionSuccess, CodeExecutionFailure>;

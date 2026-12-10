@@ -251,7 +251,7 @@ async fn perf_bench_chaining() {
     let reps: usize = std::env::var("PERF_CHAINING_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(2000);
     let mut total = std::time::Duration::ZERO;
     for _ in 0..reps {
-        let mutex = embassy_sync::mutex::Mutex::<hwa::AsyncNoopMutexType, _>::new(make_rb());
+        let mutex = embassy_sync::mutex::Mutex::<<hwa::Contract as hwa::HwiContract>::MotionRingBufferMutexType, _>::new(make_rb());
         let mut guard = mutex.lock().await;
         let t = Instant::now();
         let _ = black_box(motion::perform_motion_chaining(&mut guard, tol));
@@ -265,7 +265,7 @@ async fn perf_bench_chaining() {
     {
         use motion::motion_chaining_counters as c;
         c::reset();
-        let mutex = embassy_sync::mutex::Mutex::<hwa::AsyncNoopMutexType, _>::new(make_rb());
+        let mutex = embassy_sync::mutex::Mutex::<<hwa::Contract as hwa::HwiContract>::MotionRingBufferMutexType, _>::new(make_rb());
         let mut guard = mutex.lock().await;
         let _ = motion::perform_motion_chaining(&mut guard, tol);
         let [msp, bf, adm, cmes, newton, _floors, _infeasible] = c::get();

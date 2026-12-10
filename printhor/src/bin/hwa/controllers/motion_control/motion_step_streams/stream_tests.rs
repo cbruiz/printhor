@@ -7,10 +7,11 @@
 //!
 //! The plans, the ticker and the machine ([Head]) are those of the step engine's tests.
 use super::super::motion_step_engine::engine_tests::{
-    Head, Played, Trajectory, alone, diagonal, feed, laser_job, motion, motors, new_timer, parting, ticker, trajectory,
+    Head, Played, Trajectory, alone, diagonal, feed, laser_job, motion, motors, new_timer, parting, ticker, trajectory, window,
     zigzag,
 };
 use super::*;
+use super::super::motion_step_plan_executor::StepPlannerExecutorState;
 use crate::hwa::controllers::StepPlan;
 use core::cell::RefCell;
 use std::vec::Vec;
@@ -65,6 +66,17 @@ struct State {
     misses: u32,
     /// Z's interrupt found its time past (its safety moved it)
     late: u32,
+    /// The time the producer takes per entry it writes (counts): charged at the next access to the
+    /// hardware after it took the ring ([Replica::ring]). On the SKR a batch of 16 entries takes
+    /// tens of µs, as long as the margin it starts ahead of the counter
+    entry_cost: u64,
+    /// The ring taken last, and its content then: the entries written since are charged
+    taken: Option<(usize, [u32; LEN])>,
+    /// A stream that loads its next time too late (no cause known: what the engine's safety net is
+    /// for): every `.0`-th load of a DMA stream comes `.1` counts after its match
+    held_load: Option<(u32, u64)>,
+    /// The loads of the DMA streams so far
+    loads: u32,
 }
 
 impl State {
@@ -83,6 +95,10 @@ impl State {
         phantoms: 0,
         misses: 0,
         late: 0,
+        entry_cost: 0,
+        taken: None,
+        held_load: None,
+        loads: 0,
     };
 
     fn modulus(m: usize) -> u64 {
@@ -120,7 +136,15 @@ impl State {
                 self.edges.push((t, m, self.level[m]));
                 let raw = self.slot(m, self.next[m]);
                 self.next[m] = (self.next[m] + 1) % LEN as u32;
-                let load = t + LOAD_LATENCY[m];
+                let mut load = t + LOAD_LATENCY[m];
+                if m != Z
+                    && let Some((every, delay)) = self.held_load
+                {
+                    self.loads += 1;
+                    if self.loads % every == 0 {
+                        load += delay;
+                    }
+                }
                 let ahead = Self::ahead(m, raw, load);
                 let behind = ahead >= Self::modulus(m) / 2;
                 if m == Z && (behind || ahead == 0) {
@@ -136,8 +160,13 @@ impl State {
         }
     }
 
-    /// An access to the hardware: its time runs
+    /// An access to the hardware: its time runs, and the time of the entries written since the
+    /// ring was taken
     fn access(&mut self) {
+        if let Some((m, before)) = self.taken.take() {
+            let written = (0..LEN as u32).filter(|&k| self.slot(m, k) != before[k as usize]).count() as u64;
+            self.now += written * self.entry_cost;
+        }
         self.now += self.cost;
         self.play(self.now);
     }
@@ -171,6 +200,11 @@ impl<const EDGE: bool> StreamHw for Replica<EDGE> {
     fn ring(&mut self, motor: usize) -> Ring<'_> {
         let s = self.s.get_mut();
         s.access();
+        let mut content = [0u32; LEN];
+        for (k, slot) in content.iter_mut().enumerate() {
+            *slot = s.slot(motor, k as u32);
+        }
+        s.taken = Some((motor, content));
         match motor {
             0 => Ring::Word(&mut s.word[0]),
             1 => Ring::Half(&mut s.half[0]),
@@ -212,6 +246,13 @@ impl<const EDGE: bool> StreamHw for Replica<EDGE> {
     fn unpark(&mut self, motor: usize) {
         let s = self.s.get_mut();
         s.access();
+        // Its compare matched while it was parked (its pin forced, its stream off): no edge, and
+        // the flag the unpark clears. It matches again a whole turn of the counter later
+        let t = s.from[motor] + State::ahead(motor, s.ccr[motor], s.from[motor]);
+        if t <= s.now {
+            s.misses += 1;
+            s.from[motor] = t + 1;
+        }
         s.streaming[motor] = true;
     }
 
@@ -243,6 +284,8 @@ struct Run {
     /// Z's times its interrupt found past
     late: u32,
     irqs: u32,
+    /// The steps of the step ticker (the watched plans handed to it): time, motor bits
+    ticked: Vec<(u64, u16)>,
 }
 
 /// A misbehaving interrupt: held off at its interrupts `from..from + times` by `delay` counts each
@@ -259,18 +302,100 @@ const NO_HOLD: Hold = Hold {
     delay: 0,
 };
 
+/// How the engine and the hardware behave in a run
+#[derive(Clone, Copy)]
+struct Cfg {
+    /// Each access to the hardware (counts)
+    cost: u64,
+    /// The interrupt held off
+    hold: Hold,
+    /// Each entry the producer writes (counts, see [State::entry_cost])
+    entry_cost: u64,
+    /// The loads of the DMA streams held off (see [State::held_load])
+    held_load: Option<(u32, u64)>,
+}
+
+const QUIET: Cfg = Cfg {
+    cost: 1,
+    hold: NO_HOLD,
+    entry_cost: 0,
+    held_load: None,
+};
+
 /// The engine playing `batches` of plans (the next one queued once the train stopped, after
 /// [IDLE]), each access to the hardware taking `cost` counts, its interrupt held off as `hold`
 fn streams<const EDGE: bool>(batches: &[Vec<StepPlan>], cost: u64, hold: Hold) -> Run {
+    streams_with::<EDGE>(batches, Cfg { cost, hold, ..QUIET })
+}
+
+/// [streams], as `cfg` says
+fn streams_with<const EDGE: bool>(batches: &[Vec<StepPlan>], cfg: Cfg) -> Run {
+    let (cost, hold) = (cfg.cost, cfg.hold);
     let timer = new_timer();
     let mut engine = std::boxed::Box::new(StreamEngine::<Replica<EDGE>>::new());
-    engine.hw.s.get_mut().cost = cost;
+    {
+        let s = engine.hw.s.get_mut();
+        s.cost = cost;
+        s.entry_cost = cfg.entry_cost;
+        s.held_load = cfg.held_load;
+    }
     let mut batches = batches.iter();
     let no_plans: &[StepPlan] = &[];
     let mut queue = no_plans.iter().peekable();
     let mut irqs = 0u32;
+    let mut ticked: Vec<(u64, u16)> = Vec::new();
+    let mut ticks = 0u32;
     loop {
-        assert!(irqs < 1_000_000, "the train never ends");
+        if irqs >= 1_000_000 {
+            let s = engine.hw.s.get_mut();
+            panic!(
+                "the train never ends: {:?}; now {} ccr {:?} next {:?} streaming {:?} misses {}; streams w {:?}",
+                engine.stats,
+                s.now,
+                s.ccr,
+                s.next,
+                s.streaming,
+                s.misses,
+                engine.streams.iter().map(|stream| (stream.w % LEN as u32, stream.streaming, stream.last)).collect::<Vec<_>>()
+            );
+        }
+        if !engine.running && timer.with(|ex| ex.mode == StepMode::Tick) {
+            // The step ticker runs the watched plans handed to it, a tick at a time from the GPIO
+            // (their end-stops read at each tick: none here, they run to their end), and hands the
+            // plans after them back to the engine at a boundary (see `do_tick`)
+            ticks += 1;
+            assert!(ticks < 1_000_000, "the step ticker never hands the plans back");
+            let s = engine.hw.s.get_mut();
+            s.now += TICK;
+            let now = s.now;
+            s.play(now);
+            assert!(s.streaming.iter().all(|streaming| !streaming), "a stream plays while the ticker steps");
+            feed(&timer, &mut queue);
+            let stepped = timer.with(|ex| {
+                let ticker = ex.ticker;
+                let stepped = ex.on_interrupt();
+                if ex.ticker != ticker {
+                    ex.mode = StepMode::Idle;
+                } else if ex.state == StepPlannerExecutorState::Idle && ex.has_work() && !ex.next_is_watched() {
+                    ex.mode = StepMode::Engine;
+                }
+                stepped
+            });
+            let bits = stepped.map_or(0, |channels| channels.bits() as u16) & (0xF << 2);
+            if bits != 0 {
+                ticked.push((now, bits));
+                // A step from the GPIO: a pulse, or an edge (the pin the engine starts from later)
+                if EDGE {
+                    let s = engine.hw.s.get_mut();
+                    for m in 0..MOTORS {
+                        if bits & (1 << (m + 2)) != 0 {
+                            s.level[m] = !s.level[m];
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         if !engine.running {
             if queue.peek().is_none() {
                 match batches.next() {
@@ -293,7 +418,10 @@ fn streams<const EDGE: bool>(batches: &[Vec<StepPlan>], cost: u64, hold: Hold) -
                 }
             });
             engine.irq(&timer);
-            assert!(engine.running || !timer.is_busy(), "plans queued and nothing to play");
+            assert!(
+                engine.running || !timer.is_busy() || timer.with(|ex| ex.mode == StepMode::Tick),
+                "plans queued and nothing to play"
+            );
             continue;
         }
         irqs += 1;
@@ -350,6 +478,7 @@ fn streams<const EDGE: bool>(batches: &[Vec<StepPlan>], cost: u64, hold: Hold) -
         misses: s.misses,
         late: s.late,
         irqs,
+        ticked,
     }
 }
 
@@ -357,6 +486,12 @@ fn streams<const EDGE: bool>(batches: &[Vec<StepPlan>], cost: u64, hold: Hold) -
 /// as the board's, the edges of a motor its shortest gap apart (but Z's late ones)
 fn sound<const EDGE: bool>(run: &Run) {
     assert_eq!((run.phantoms, run.misses), (0, 0), "phantom edges, times missed");
+    sound_edges::<EDGE>(run);
+}
+
+/// The edges of [sound]: the pulses as wide as the board's, the edges of a motor its shortest gap
+/// apart (but Z's late ones)
+fn sound_edges<const EDGE: bool>(run: &Run) {
     type R<const E: bool> = Replica<E>;
     for (m, edges) in run.edges.iter().enumerate() {
         for pair in edges.windows(2) {
@@ -572,6 +707,88 @@ fn a_slow_interrupt_loses_no_step() {
     assert_eq!(run.stats.underruns, 0);
 }
 
+/// A producer as slow as the SKR's (a batch of 16 entries, tens of µs: as long as the margin it
+/// starts ahead of the counter), its interrupt held off at many points of the motion so that the
+/// motors run dry and park. The first time of a parked motor goes straight into its compare once
+/// its batch is written: never a time already past. On a 32-bit timer (Y, E) such a time waits a
+/// whole turn of the counter, 22 minutes at 50 kHz (the machine stops, the 2026-12-10 hang of the
+/// SKR); on a 16-bit one (X, Z), 20 ms
+#[test]
+fn a_slow_batch_never_arms_a_time_past() {
+    fn check<const EDGE: bool>(plans: &[StepPlan], entry_cost: u64, every: u32) -> u32 {
+        let reference = ticker(plans);
+        let expected = trajectory(&reference);
+        let mut underruns = 0;
+        let quiet = streams_with::<EDGE>(&[plans.to_vec()], Cfg { entry_cost, ..QUIET });
+        for from in core::iter::once(u32::MAX).chain((1..quiet.irqs).step_by(every as usize)) {
+            let hold = match from {
+                u32::MAX => NO_HOLD,
+                from => Hold {
+                    from,
+                    times: 1 + from % 3,
+                    delay: 12_800,
+                },
+            };
+            let run = streams_with::<EDGE>(&[plans.to_vec()], Cfg { entry_cost, hold, ..QUIET });
+            assert_eq!(parting(&trajectory(&run.played), &expected), None, "{} counts per entry, held off at {}", entry_cost, from);
+            assert_eq!(outputs(&run.played), outputs(&reference), "{} counts per entry, held off at {}", entry_cost, from);
+            sound::<EDGE>(&run);
+            assert_eq!(run.stats.rearms, 0, "{} counts per entry, held off at {}: a compare armed again", entry_cost, from);
+            underruns += run.stats.late_arms;
+        }
+        underruns
+    }
+    let mut underruns = 0;
+    for entry_cost in [8, 16, 24] {
+        underruns += check::<true>(&diagonal(), entry_cost, 97);
+        underruns += check::<false>(&diagonal(), entry_cost, 131);
+        underruns += check::<true>(&motion(), entry_cost, 7);
+        underruns += check::<false>(&motion(), entry_cost, 11);
+        underruns += check::<true>(&zigzag(), entry_cost, 13);
+        underruns += check::<false>(&laser_job(), entry_cost, 3);
+    }
+    assert!(underruns > 0, "no batch armed late");
+}
+
+/// A stream that loads its next time too late (no cause known: the engine never arms a compare past
+/// itself) leaves its compare behind the counter: it would wait a whole turn of the counter. The
+/// engine finds it MISSED_COUNTS behind at its next interrupt and arms it again ahead, with what
+/// the motor queued after it and the outputs after those: the steps late, none lost, none the other
+/// way round, the train ends
+#[test]
+fn a_missed_compare_is_armed_again() {
+    fn check<const EDGE: bool>(plans: &[StepPlan], every: u32) -> u32 {
+        let reference = ticker(plans);
+        let mut misses = 0;
+        for delay in [2 * TICK, 5 * TICK, 40 * TICK] {
+            let cfg = Cfg {
+                entry_cost: 12,
+                held_load: Some((every, delay)),
+                ..QUIET
+            };
+            let run = streams_with::<EDGE>(&[plans.to_vec()], cfg);
+            let case = format!("every {} loads, held {} counts", every, delay);
+            assert_eq!(parting(&trajectory(&run.played), &trajectory(&reference)), None, "{}", case);
+            assert_eq!(outputs(&run.played), outputs(&reference), "{}", case);
+            assert_eq!(run.phantoms, 0, "{}: phantom edges", case);
+            sound_edges::<EDGE>(&run);
+            assert_eq!(run.stats.rearms, run.misses, "{}: times missed, armed again", case);
+            misses += run.misses;
+        }
+        misses
+    }
+    let mut misses = 0;
+    for every in [3, 7, 19] {
+        misses += check::<true>(&diagonal(), every);
+        misses += check::<false>(&diagonal(), every);
+        misses += check::<true>(&motion(), every);
+        misses += check::<false>(&motion(), every);
+        misses += check::<true>(&zigzag(), every);
+        misses += check::<false>(&laser_job(), every);
+    }
+    assert!(misses > 0, "no time missed");
+}
+
 /// The DDA's work: a few motor-ticks per step of the motion (its windows' ticks, per motor that
 /// steps in them), and the interrupt about every [REFILL_TICKS] ticks
 #[test]
@@ -621,4 +838,56 @@ fn the_streams_delay_the_tools_as_the_ticker() {
         check::<true>(delay);
         check::<false>(delay);
     }
+}
+
+/// A watched plan (a homing, a probing: its end-stops read at every tick) between the plans: the
+/// train ends before it and hands it to the step ticker (the STEP pins to the GPIO), which hands
+/// the plans after it back at its end: the train starts again from the levels the ticker left on
+/// the pins. Every step played: the plans' by the streams, the watched one's by the ticker only,
+/// in their order. The SKR's homing and probing with `step-engine-dma`
+#[test]
+fn a_watched_plan_goes_to_the_ticker_and_back() {
+    fn check<const EDGE: bool>() {
+        let (x, y) = (hwa::CoordSel::X, hwa::CoordSel::Y);
+        let mut plans = motion();
+        let before = plans.len();
+        let mut watched = window(before as u32, 60, &[(x, 31), (y, 17)], x);
+        watched.watch = Some(x | y);
+        plans.push(watched);
+        plans.extend(motion());
+        let run = streams_with::<EDGE>(&[plans], QUIET);
+        sound::<EDGE>(&run);
+        assert_eq!(run.stats.starts, 2, "a train before the watched plan, another after it");
+
+        // The steps of each motor in the plans of `motion` (bit `m + 2` for motor `m`)
+        let reference = ticker(&motion());
+        let per_motor = |bits: &mut dyn Iterator<Item = u16>| {
+            let mut count = [0usize; MOTORS];
+            for b in bits {
+                for (m, n) in count.iter_mut().enumerate() {
+                    *n += (b >> (m + 2) & 1) as usize;
+                }
+            }
+            count
+        };
+        let motion_steps = per_motor(&mut reference.steps.iter().map(|(_, bits, _)| *bits));
+        // The ticker: the watched plan's steps, nothing else
+        let ticked = per_motor(&mut run.ticked.iter().map(|(_, bits)| *bits));
+        assert_eq!(ticked, [0, 31, 17, 0], "the steps of the watched plan, by the ticker");
+        let (Some(&(first_tick, _)), Some(&(last_tick, _))) = (run.ticked.first(), run.ticked.last()) else {
+            panic!("the ticker stepped nothing");
+        };
+        // The streams: the plans before it, all of them before the ticker's first step; those after
+        // it, all of them after its last one
+        for (m, edges) in run.edges.iter().enumerate() {
+            let steps = |range: &dyn Fn(u64) -> bool| {
+                edges.iter().filter(|(t, level)| range(*t) && (EDGE || *level)).count()
+            };
+            assert_eq!(steps(&|t| t < first_tick), motion_steps[m], "motor {}: the steps before the watched plan", m);
+            assert_eq!(steps(&|t| t > last_tick), motion_steps[m], "motor {}: the steps after it", m);
+            assert_eq!(steps(&|_| true), 2 * motion_steps[m], "motor {}: no step while the ticker runs", m);
+        }
+    }
+    check::<true>();
+    check::<false>();
 }

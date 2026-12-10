@@ -69,11 +69,26 @@ pub enum PrinterControllerError {
 /// Pending job events (e.g. `M23` immediately followed by `M24`) are queued, never overwritten.
 const PRINTER_CONTROLLER_QUEUE_LEN: usize = 4;
 
+/// A job event with the selection it belongs to (see [PrinterController::selection])
+pub type PrinterControllerJobEvent = (PrinterControllerEvent, u32);
+
 pub type PrinterControllerSignalType = embassy_sync::channel::Channel<
     hwa::types::PrinterControllerSignalMutexType,
-    PrinterControllerEvent,
+    PrinterControllerJobEvent,
     PRINTER_CONTROLLER_QUEUE_LEN,
 >;
+
+/// The file selections (`M23`) accepted so far: the selection the events belong to.
+///
+/// The print job task consumes the events in their order, but the status is that of the last one
+/// accepted: with several queued (the task held by an alarm, or opening a file), an event of a
+/// replaced selection would be taken for one of the current selection. E.g. a `M24` followed by
+/// `M524`, `M23` and `M24` would resume the aborted file (still open, its `Abort` not consumed
+/// yet), or the error of a file gone between `M23` and its opening would clear the next selection.
+/// Each event carries the selection current when it was accepted, and the events of a replaced one
+/// are stale. Zero-initialized (`.bss`); only [PrinterController::set] changes it
+static SELECTION: critical_section::Mutex<core::cell::Cell<u32>> =
+    critical_section::Mutex::new(core::cell::Cell::new(0));
 
 /// The `PrinterController` struct represents the controller for managing printer operations.
 ///
@@ -133,12 +148,16 @@ impl PrinterController {
         if self.channel.is_full() {
             return Err(PrinterControllerError::Busy);
         }
+        // The selection of the event: a new one for a file selected
+        let mut selection = self.selection();
         let update_result = match &event {
             PrinterControllerEvent::SetFile(_channel, _) => {
                 hwa::debug!(">> SetFile");
                 match &self.status.wait().await {
                     PrinterControllerStatus::Ready(channel) => {
                         hwa::debug!("Ready -> Paused");
+                        selection = selection.wrapping_add(1);
+                        critical_section::with(|cs| SELECTION.borrow(cs).set(selection));
                         self.status
                             .signal(PrinterControllerStatus::Paused(*channel));
                         Ok(())
@@ -211,7 +230,7 @@ impl PrinterController {
             Ok(()) => {
                 // Room was checked above and this is the only producer path
                 self.channel
-                    .try_send(event)
+                    .try_send((event, selection))
                     .map_err(|_| PrinterControllerError::Busy)
             }
             Err(_any) => Err(_any),
@@ -240,7 +259,20 @@ impl PrinterController {
         !matches!(self.status.wait().await, PrinterControllerStatus::Ready(_))
     }
 
-    pub async fn consume(&self) -> PrinterControllerEvent {
+    /// The last file selection accepted (see [SELECTION]): an event of another one is stale, and so
+    /// is the status for it
+    pub fn selection(&self) -> u32 {
+        critical_section::with(|cs| SELECTION.borrow(cs).get())
+    }
+
+    /// Whether the job of `selection` is (still) meant to be running: printing, and its file not
+    /// replaced by another selection meanwhile
+    pub async fn is_printing_selection(&self, selection: u32) -> bool {
+        self.selection() == selection && self.is_printing().await
+    }
+
+    /// The next job event, with the selection it belongs to
+    pub async fn consume(&self) -> PrinterControllerJobEvent {
         self.channel.receive().await
     }
 

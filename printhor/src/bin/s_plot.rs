@@ -508,15 +508,20 @@ async fn run_job(c: &instrumentation::machinery::SplotContext, gcode: &str) -> J
 
                                 let w = hwa::math::Real::from_lit(segment_iterator.dt_us().max(1) as i64, 0);
                                 let v_window_end = segment_iterator.current_speed();
-                                let _has_more = micro_segment_interpolator
-                                    .advance_to_with_velocity(
-                                        estimated_position,
-                                        w,
-                                        v_window_start,
-                                        v_window_end,
-                                        STEPPER_PLANNER_CLOCK_PERIOD_US,
-                                    )
-                                    .expect("bad advance");
+                                // As the stepper does: the rest of the segment is dropped
+                                let _has_more = match micro_segment_interpolator.advance_to_with_velocity(
+                                    estimated_position,
+                                    w,
+                                    v_window_start,
+                                    v_window_end,
+                                    STEPPER_PLANNER_CLOCK_PERIOD_US,
+                                ) {
+                                    Ok(has_more) => has_more,
+                                    Err(_) => {
+                                        hwa::error!("[s_plot] Unable to advance micro-segment (w = {:?} us)", w);
+                                        break;
+                                    }
+                                };
                                 v_window_start = v_window_end;
 
                                 #[cfg(feature = "debug-motion")]
@@ -1651,16 +1656,6 @@ impl StepDeviation {
         }
     }
 }
-
-//#region "Machinery initialization"
-
-pub fn initialization_error() {
-    let msg = "Unable to start because SYS_ALARM raised at startup. Giving up...";
-    hwa::error!("{}", msg);
-    panic!("{}", msg);
-}
-
-//#endregion
 
 //#region "Tests"
 

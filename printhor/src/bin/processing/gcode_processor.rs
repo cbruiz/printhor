@@ -418,10 +418,12 @@ impl GCodeProcessor {
                 ))).await;
             // The step streams: the motors parked (ran out of steps), the ticks their DDA ran (a
             // motor-tick each), and the time their interrupt took (counts: 2⁻⁶ of a tick)
+            // ... and the batches armed later (the counter past their first time once written),
+            // the compares armed again (a time missed)
             #[cfg(step_streams)]
-            self.write_line(channel, LineBuf::<96>::from_fmt(format_args!(
-                    "echo:M800 streams parks={} motor_ticks={} busy_counts={}\n",
-                    e.parks, e.ticks, e.produce_counts
+            self.write_line(channel, LineBuf::<128>::from_fmt(format_args!(
+                    "echo:M800 streams parks={} motor_ticks={} busy_counts={} late_arms={} rearms={}\n",
+                    e.parks, e.ticks, e.produce_counts, e.late_arms, e.rearms
                 ))).await;
             // The time of its interrupt (at the highest priority: the CPU it takes from the rest)
             #[cfg(feature = "motion-metrics")]
@@ -704,6 +706,21 @@ impl GCodeProcessor {
     /// Writes the reason of a command failure: to `channel`, or, when the command was run with no
     /// output (a print job runs with [CommChannel::Sink]), to every host channel (and the log), so
     /// that the reason of a job aborted by the failure is not lost.
+    /// Shows a message on the display channel (`M117`): `parts`, one after another (no heap). As a
+    /// Marlin host status notification with `marlin-compat` (the BTT TFT shows it in its status
+    /// bar), an `echo:` line otherwise. Unbounded, as [Self::write]
+    pub async fn display_message(&self, parts: &[&str]) {
+        #[cfg(feature = "marlin-compat")]
+        let prefix = "//action:notification ";
+        #[cfg(not(feature = "marlin-compat"))]
+        let prefix = "echo: ";
+        self.write(Contract::DISPLAY_CHANNEL, prefix).await;
+        for part in parts {
+            self.write(Contract::DISPLAY_CHANNEL, part).await;
+        }
+        self.write(Contract::DISPLAY_CHANNEL, "\n").await;
+    }
+
     pub async fn write_failure_reason(&self, channel: CommChannel, msg: &str) {
         match channel {
             CommChannel::Sink => self.write_all(msg).await,
@@ -1576,10 +1593,14 @@ impl GCodeProcessor {
         // The queued tool actions were discarded with the motion. A laser (or spindle) left on
         // over a still head burns a spot: it is turned off (and the coolant)
         self.cutter_off_now().await;
-        let current = self.motion_planner.motion_status().get_current_position();
-        self.motion_planner
-            .motion_status()
-            .update_last_planned_position(0, &current);
+        // The planned position is where the head stopped. Not when that is unknown: a homing
+        // stopped lost it, and copying it would mark its stale coordinates as known (the next move
+        // accepted from a wrong position, instead of requiring a homing)
+        let status = self.motion_planner.motion_status();
+        let current = status.get_current_position();
+        if current.is_set {
+            status.update_last_planned_position(0, &current);
+        }
         crate::tasks::task_stepper::abort_motion(false);
     }
 
@@ -1910,6 +1931,9 @@ impl GCodeProcessor {
         gc: &GCodeCmd,
         _blocking: bool,
     ) -> CodeExecutionResult {
+        // Its moves not queued yet when the motion is aborted are discarded
+        #[cfg(feature = "with-motion")]
+        crate::tasks::task_stepper::command_begins(channel);
         // The moves of a host are built here and queued on the motion core, the other motion
         // commands run there, and the rest after the moves handed to it (see
         // `tasks::task_motion_core`)
@@ -1921,7 +1945,11 @@ impl GCodeProcessor {
             if crate::tasks::task_motion_core::runs_on_motion_core(&gc.value) {
                 return crate::tasks::task_motion_core::execute(channel, gc, _blocking).await;
             }
-            crate::tasks::task_motion_core::barrier().await;
+            // A stop acts at once, as without the motion core: not after the moves built before it
+            // (with the queue full, a whole move each). Those are discarded by it (see `BuiltMove`)
+            if !matches!(gc.value, GCodeValue::M410 | GCodeValue::M112) {
+                crate::tasks::task_motion_core::barrier().await;
+            }
         }
         self.execute_here(channel, gc, _blocking).await
     }
@@ -1936,7 +1964,7 @@ impl GCodeProcessor {
         #[cfg(all(feature = "with-hot-end", feature = "with-e-axis"))]
         let gc = replacement.as_ref().unwrap_or(gc);
         self.require_motion_ready(channel).await?;
-        match self.motion_planner.build_move(gc)? {
+        match self.motion_planner.build_move(channel, gc)? {
             None => Ok(CodeExecutionSuccess::OK),
             Some(built) => crate::tasks::task_motion_core::queue_built_move(channel, gc, built).await,
         }
@@ -2403,15 +2431,7 @@ impl GCodeProcessor {
                 // An empty M117 only clears the status: nothing to show (an empty `echo:` line is
                 // popped up as a blank message by the displays)
                 if let Some(msg) = _msg.as_ref().map(|m| m.trim()).filter(|m| !m.is_empty()) {
-                    // Marlin host status notification: the BTT TFT shows it in its status bar
-                    #[cfg(feature = "marlin-compat")]
-                    let prefix = "//action:notification ";
-                    #[cfg(not(feature = "marlin-compat"))]
-                    let prefix = "echo: ";
-                    // Written in pieces: no heap
-                    let _ = self.write(Contract::DISPLAY_CHANNEL, prefix).await;
-                    let _ = self.write(Contract::DISPLAY_CHANNEL, msg).await;
-                    let _ = self.write(Contract::DISPLAY_CHANNEL, "\n").await;
+                    self.display_message(&[msg]).await;
                 }
                 Ok(CodeExecutionSuccess::OK)
             }
@@ -2501,7 +2521,7 @@ impl GCodeProcessor {
         result: Result<(), (hwa::controllers::HeaterError, f32)>,
     ) -> CodeExecutionResult {
         match result {
-            Ok(()) if deferred => Ok(CodeExecutionSuccess::DEFERRED(EventStatus::containing(EventFlags::NOTHING))),
+            Ok(()) if deferred => Ok(CodeExecutionSuccess::DEFERRED(EventStatus::containing(EventFlags::empty()))),
             Ok(()) => Ok(CodeExecutionSuccess::OK),
             Err((hwa::controllers::HeaterError::TargetTooHigh, _)) => {
                 self.write(channel, "PID Autotune failed! Temperature too high\n").await;
@@ -3989,8 +4009,8 @@ const M115_CAPABILITIES: &[(&str, bool)] = &[
     // Host protocol
     ("SERIAL_XON_XOFF", false),
     ("BINARY_FILE_TRANSFER", false),
-    // M112/M410 act at once only while the probing (G29, G30) runs, otherwise in order (the waits
-    // are deferred: read meanwhile); no M108: not Marlin's emergency parser
+    // M112/M410 act at once while a command runs (read meanwhile: a move waiting for a slot of a
+    // full queue, the probing), and the waits are deferred; no M108: not Marlin's emergency parser
     ("EMERGENCY_PARSER", false),
     ("HOST_ACTION_COMMANDS", false),
     ("PROMPT_SUPPORT", false),
