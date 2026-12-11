@@ -872,6 +872,13 @@ function swipe_owner(target, root, dx) {
 }
 
 export function watch_swipe(on_swipe) {
+  // A sideways swipe the app does not take (one started while the page still glides after a flick:
+  // its moves are the browser's, they cannot be cancelled) never goes back in the history (the
+  // overscroll navigation of Chrome on Android, Linux and Windows): sideways is the tabs' gesture.
+  // Only on a phone: a computer keeps its swipe back
+  for (const root of [document.documentElement, document.body]) {
+    root?.style.setProperty("overscroll-behavior-x", "none");
+  }
   // The gesture: the app, where it started, the last positions (the speed), whether it is a swipe
   // (null: not decided yet)
   let gesture = null;
