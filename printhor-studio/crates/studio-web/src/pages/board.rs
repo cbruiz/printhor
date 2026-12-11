@@ -15,6 +15,7 @@ use crate::route::Step;
 pub fn BoardPage() -> impl IntoView {
     let studio = use_studio();
     let select = move |board: String| {
+        let mut new = false;
         studio.spec.update(|spec| match spec {
             // Same board: keep everything
             Some(spec) if spec.board == board => {}
@@ -25,8 +26,13 @@ pub fn BoardPage() -> impl IntoView {
                     .and_then(|c| c.board(&board).and_then(|b| b.profiles.first().map(|p| p.id.clone())))
                     .unwrap_or_default();
                 *spec = Some(BuildSpec::new(&board, &profile));
+                new = true;
             }
         });
+        // A new configuration: neither built nor on the board
+        if new {
+            studio.forget_synced();
+        }
     };
     let boards = move || {
         let catalog = studio.catalog.get()?;

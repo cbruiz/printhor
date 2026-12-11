@@ -123,15 +123,29 @@ const JOINT_SPACE_CORNERS: bool = cfg!(any(
 ///
 /// The gain (½) trades how fast the queue fills (< 1 s on the pen-test circle) for the speed
 /// ripple a change of one queued move causes (±2.5% with a 40-move queue). Moves that last
-/// longer than `1.5·T` are never affected. One multiplication, plus a division when it slows
-/// down the move.
+/// longer than `1.5·T` are never affected.
+///
+/// The minimum duration bounds the move rate, not each move: a move that lasts longer than its
+/// share banks the difference in `credit_s` (up to `N/4` periods, 10 with a 40-move queue), and a
+/// shorter one draws on it before it is slowed down. Along a uniform run of short moves nothing
+/// is banked, so the speed is the same as without it. A short move among longer ones (the end of
+/// an infill line, a wipe, a segment of a few µm) used to be slowed down to `d/t_min`, which is
+/// proportional to its length: down to a few mm/s, a stop in the middle of a fast path, while the
+/// queue held plenty of motion. The credit is cleared when nothing is queued.
+///
+/// One multiplication and a comparison for a long move (a division while the credit is not
+/// full), plus a division for a short one.
 pub fn throughput_speed_cap(
     displacement: Real,
     v_target: Real,
     queued: u8,
     queue_size: u8,
     producer_period_s: Real,
+    credit_s: &mut Real,
 ) -> Real {
+    if queued == 0 {
+        *credit_s = math::ZERO;
+    }
     if queued >= queue_size || !(producer_period_s > math::ZERO) || !(v_target > math::ZERO) {
         return v_target;
     }
@@ -140,10 +154,20 @@ pub fn throughput_speed_cap(
     let den = Real::from_lit(2 * size, 0);
     let t_min = producer_period_s * num / den;
     if displacement >= v_target * t_min {
-        v_target
-    } else {
-        displacement / t_min
+        let max = producer_period_s * Real::from_lit((size / 4).max(1), 0);
+        if *credit_s < max {
+            *credit_s = (*credit_s + displacement / v_target - t_min).min(max);
+        }
+        return v_target;
     }
+    let short_by = t_min - displacement / v_target;
+    if *credit_s >= short_by {
+        *credit_s -= short_by;
+        return v_target;
+    }
+    let t = t_min - *credit_s;
+    *credit_s = math::ZERO;
+    displacement / t
 }
 
 /// Boundary accelerations below this fraction of `a_max` are routed to the S-Curve
@@ -499,20 +523,24 @@ fn cbrt_rough(x: Real) -> Real {
     (t - (t * t * t - x) / (math::THREE * t * t)) * Real::from_f32(1.0001)
 }
 
-/// Positive root of `t³ + p·t = q` (`p ≥ 0`, `q > 0`) given an upper bound `t_up` of it, to ~1e-5
-/// relative. The root also lies above `q/(p + t_up²)`: Newton starts at the middle of both bounds
-/// (from below the root, its first step lands above it, convexity, then it decreases to it), a
-/// couple of iterations of a few operations.
-fn cubic_root_bounded(p: Real, q: Real, t_up: Real) -> Real {
-    let mut t = (t_up + q / (p + t_up * t_up)) * HALF;
+/// Positive root of `k·t³ + p·t = q` (`k > 0`, `p ≥ 0`, `q > 0`) given an upper bound `t_up` of
+/// it, to ~1e-5 relative. The root also lies above `q/(p + k·t_up²)`: Newton starts at the middle
+/// of both bounds (from below the root, its first step lands above it, convexity, then it decreases
+/// to it), a couple of iterations of a few operations.
+///
+/// Not normalized by `k` (the jerk, up to 10⁶): every term is a speed (`k·t²`, `p`) or a distance,
+/// where the quotients by `k` (`q/k` ≈ 10⁻⁹ for the short ramps) would keep a few significant bits
+/// in the fixed point backends. The products by `k` come first, `(k·t)·t`
+fn cubic_root_bounded(k: Real, p: Real, q: Real, t_up: Real) -> Real {
+    let mut t = (t_up + q / (p + k * t_up * t_up)) * HALF;
     for _ in 0..12 {
         count(4);
-        let t2 = t * t;
-        let den = math::THREE * t2 + p;
+        let kt2 = k * t * t;
+        let den = math::THREE * kt2 + p;
         if !(den > math::ZERO) {
             break;
         }
-        let dt = ((t2 + p) * t - q) / den;
+        let dt = ((kt2 + p) * t - q) / den;
         t = t - dt;
         // Quadratic convergence: the relative error left after a step is below the square of
         // the relative step (f''/2f' ≤ 1/t here), so a step under √1e-5 leaves it under 1e-5
@@ -546,64 +574,96 @@ fn ramp_distance(v0: Real, v1: Real, a: Real, j: Real) -> Real {
     (v0 + v1) * HALF * t
 }
 
-/// Warm start of consecutive [ramp_peak_hinted] calls from the same speed and limits over growing
-/// displacements (the backward and forward passes): the previous root
-#[derive(Clone, Copy)]
+/// Consecutive [ramp_peak_hinted] calls from the same speed and limits over growing displacements
+/// (the backward and forward passes, often across anchors at the same cap): the constants of
+/// `(v₀, a, j)` (the divisions and products that do not depend on the displacement, computed
+/// once for each regime) and, to warm start the next root, the previous one
+#[derive(Clone, Copy, Default)]
 struct PeakHint {
+    consts: Option<PeakConsts>,
+    /// `(key, d, r)` of the last call in the short regime
+    root: Option<((Real, Real, Real), Real, Real)>,
+}
+
+/// The constants of [ramp_peak_hinted] for `key = (v₀, a, j)`
+#[derive(Clone, Copy)]
+struct PeakConsts {
     key: (Real, Real, Real),
-    q: Real,
-    r: Real,
+    /// `a/j` and the displacement at the regime boundary
+    t_j: Real,
+    d_b: Real,
+    /// Long regime: `b`, `b²` and `v₀·t_j`
+    long: Option<(Real, Real, Real)>,
 }
 
 /// Highest `v₁ ≥ v₀` with `R(v₀, v₁) ≤ d`: the speed reachable (or, backwards, the speed from
 /// which `v₀` is reachable braking) over the displacement `d`
 fn ramp_peak(v0: Real, d: Real, a: Real, j: Real) -> Real {
-    ramp_peak_hinted(v0, d, a, j, &mut None)
+    ramp_peak_hinted(v0, d, a, j, &mut PeakHint::default())
 }
 
-/// [ramp_peak], warm started from the previous call when it had the same `v₀`, `a`, `j` and a
-/// shorter displacement (see `hint`), which it updates
-fn ramp_peak_hinted(v0: Real, d: Real, a: Real, j: Real, hint: &mut Option<PeakHint>) -> Real {
+/// [ramp_peak], reusing the constants of the previous call with the same `v₀`, `a` and `j` (the
+/// values it would compute), and warm started from the previous root when it had the same ones
+/// and a shorter displacement (see `hint`, which it updates)
+fn ramp_peak_hinted(v0: Real, d: Real, a: Real, j: Real, hint: &mut PeakHint) -> Real {
     count(0);
     if !(d > math::ZERO) || !(a > math::ZERO) || !(j > math::ZERO) {
         return v0;
     }
-    let t_j = a / j;
-    let dv_b = a * t_j;
-    // Displacement at the regime boundary (Δ = a²/j, T = 2·t_j)
-    let d_b = (v0 + v0 + dv_b) * t_j;
-    let dv = if d >= d_b {
+    let key = (v0, a, j);
+    let k = match &mut hint.consts {
+        Some(k) if k.key == key => k,
+        consts => {
+            let t_j = a / j;
+            let dv_b = a * t_j;
+            consts.insert(PeakConsts {
+                key,
+                t_j,
+                // Displacement at the regime boundary (Δ = a²/j, T = 2·t_j)
+                d_b: (v0 + v0 + dv_b) * t_j,
+                long: None,
+            })
+        }
+    };
+    let t_j = k.t_j;
+    let dv = if d >= k.d_b {
         // (2v₀ + Δ)(t_j + Δ/a) = 2d  ⇔  Δ²/a + b·Δ + c = 0, cancellation-free positive root
-        let b = math::TWO * v0 / a + t_j;
-        let c = math::TWO * (v0 * t_j - d);
-        let disc = (b * b - math::FOUR * c / a).max(math::ZERO);
+        let (b, b2, v0_t_j) = *k.long.get_or_insert_with(|| {
+            let b = math::TWO * v0 / a + t_j;
+            (b, b * b, v0 * t_j)
+        });
+        let c = math::TWO * (v0_t_j - d);
+        let disc = (b2 - math::FOUR * c / a).max(math::ZERO);
         let den = b + disc.sqrt().unwrap_or(math::ZERO);
         if den > math::ZERO { -math::TWO * c / den } else { math::ZERO }
     } else {
-        // (2v₀ + j·r²)·r = d with r = √(Δ/j) < t_j, i.e. r³ + (2v₀/j)·r = d/j. Upper bounds of
-        // the root: t_j and each term alone (the cubic one through a cheap cube root, with a margin
-        // that keeps it above the root, only when it is the smallest)
-        let inv_j = j.recip();
-        let (p, q) = (math::TWO * v0 * inv_j, d * inv_j);
+        // (2v₀ + j·r²)·r = d with r = √(Δ/j) < t_j: j·r³ + 2v₀·r = d (see [cubic_root_bounded]).
+        // Upper bounds of the root: t_j and each term alone (the cubic one through a cheap cube
+        // root, with a margin that keeps it above the root, only when it is the smallest)
+        let p = v0 + v0;
         let mut r = t_j;
         if v0 > math::ZERO {
-            r = r.min(d / (math::TWO * v0));
+            r = r.min(d / p);
         }
-        let key = (v0, a, j);
-        match *hint {
-            // The previous root r₀ (of q₀ ≤ q) is below this one: the tangent there (Newton from
+        match hint.root {
+            // The previous root r₀ (of d₀ ≤ d) is below this one: the tangent there (Newton from
             // below a convex function) lands above it, and close when the displacement grew little
-            Some(h) if h.key == key && !(q < h.q) => {
-                r = r.min(h.r + (q - h.q) / (math::THREE * h.r * h.r + p));
+            Some((k0, d0, r0)) if k0 == key && !(d < d0) => {
+                r = r.min(r0 + (d - d0) / (math::THREE * j * r0 * r0 + p));
             }
             _ => {
-                if !(r * r * r <= q) {
-                    r = r.min(cbrt_rough(q));
+                if !(j * r * r * r <= d) {
+                    // Above the root unless the rounding of a tiny d/j (fixed point) took the
+                    // margin: then it is not a bound
+                    let c = cbrt_rough(d / j);
+                    if !(j * c * c * c < d) {
+                        r = r.min(c);
+                    }
                 }
             }
         }
-        let r = cubic_root_bounded(p, q, r);
-        *hint = Some(PeakHint { key, q, r });
+        let r = cubic_root_bounded(j, p, d, r);
+        hint.root = Some((key, d, r));
         j * r * r
     };
     v0 + dv.max(math::ZERO)
@@ -663,7 +723,7 @@ fn ramp_state(v0: Real, v1: Real, x: Real, a: Real, j: Real) -> (Real, Real) {
     ramp_state_hinted(v0, v1, x, a, j, &mut None)
 }
 
-/// The constants of a rising ramp (see [ramp_state]), kept by [StateHint]
+/// The constants of a rising ramp (see `ramp_state`), kept by [StateHint]
 #[derive(Clone, Copy)]
 struct RampShape {
     key: (Real, Real, Real, Real),
@@ -688,7 +748,7 @@ struct StateHint {
     prev: Option<(u8, Real, Real)>,
 }
 
-/// [ramp_state], reusing the constants of the ramp and warm starting from the previous call along
+/// `ramp_state`, reusing the constants of the ramp and warm starting from the previous call along
 /// it (see `hint`, which it updates)
 fn ramp_state_hinted(v0: Real, v1: Real, x: Real, a: Real, j: Real, hint: &mut Option<StateHint>) -> (Real, Real) {
     count(1);
@@ -731,7 +791,7 @@ fn ramp_state_hinted(v0: Real, v1: Real, x: Real, a: Real, j: Real, hint: &mut O
         return (v1, math::ZERO);
     }
     if !(x > x1) {
-        // v₀·t + j·t³/6 = x  ⇔  t³ + (6v₀/j)·t = 6x/j: upper bounds t_p, x/v₀, and the previous
+        // j/6·t³ + v₀·t = x (see [cubic_root_bounded]): upper bounds t_p, x/v₀, and the previous
         // root (a shorter x: the tangent there, Newton from below a convex function, lands above)
         let mut t = t_p;
         if v0 > math::ZERO {
@@ -743,8 +803,7 @@ fn ramp_state_hinted(v0: Real, v1: Real, x: Real, a: Real, j: Real, hint: &mut O
                 false => t_prev + (x - x_prev) / (v0 + j2 * t_prev * t_prev),
             });
         }
-        let inv_j6 = j6.recip();
-        let t = cubic_root_bounded(v0 * inv_j6, x * inv_j6, t);
+        let t = cubic_root_bounded(j6, v0, x, t);
         h.prev = Some((1, x, t));
         return (v0 + j2 * t * t, j * t);
     }
@@ -790,7 +849,7 @@ fn ramp_state_hinted(v0: Real, v1: Real, x: Real, a: Real, j: Real, hint: &mut O
     (v1 - j2 * tau * tau, j * tau)
 }
 
-/// Inverse of [ramp_state] in the speed: the displacement `x ∈ [0, R(v₀, v₁)]` of the rising
+/// Inverse of `ramp_state` in the speed: the displacement `x ∈ [0, R(v₀, v₁)]` of the rising
 /// ramp from `v₀` to `v₁` at which the speed is `v` (closed form: one square root)
 fn ramp_position(v0: Real, v1: Real, v: Real, a: Real, j: Real) -> Real {
     let dv = v1 - v0;
@@ -834,13 +893,19 @@ fn junction_cap(older: &hwa::controllers::Segment, seg: &hwa::controllers::Segme
 /// Number of newest planned segments to (re)chain (the window), at least 2 and at most `used`.
 ///
 /// Appending a segment only relaxes the plan (the end of the queue moves away), so only the
-/// junctions within braking distance of the end can change: the window covers the stopping
-/// distance from the highest target speed, plus the newest segment, and starts at a junction with
-/// zero acceleration at its cap. Older junctions keep their planned values, and the oldest segment
-/// of the window is treated as the pinned one (its entry state is the exit state of the frozen
-/// segment before it).
+/// junctions within braking distance of the end can change: the window starts at a junction with
+/// zero acceleration at its cap, and covers the stopping distance from that cap, plus the newest
+/// segment. Older junctions keep their planned values, and the oldest segment of the window is
+/// treated as the pinned one (its entry state is the exit state of the frozen segment before it).
+///
+/// The stopping distance from the cap `c` of the start junction is enough: from rest at the end of
+/// the previous plan, the backward pass reaches `c` within it, so a junction from there to that end
+/// (the start one at the latest) is at its cap in both plans, and the junctions before it do not
+/// depend on the end. With the highest target speed of the window instead, a fast travel and a
+/// slow-accelerating move (Z, 200 mm/s²) in the same window made it ~120 mm: the whole queue at
+/// every chaining along a print, its most expensive bursts.
 fn chain_window(rb: &RingBuffer, used: u8) -> Result<u8, ()> {
-    let (mut dist, mut v_ref) = (math::ZERO, math::ZERO);
+    let mut dist = math::ZERO;
     let (mut a, mut j) = (Real::from_f32(f32::MAX), Real::from_f32(f32::MAX));
     let newest_len = rb.planned_segment_from_tail(1)?.displacement_su;
     // Segments appended since the last chaining wait at their own rest speed, which may differ
@@ -859,7 +924,7 @@ fn chain_window(rb: &RingBuffer, used: u8) -> Result<u8, ()> {
             min_w = min_w.max(i);
         }
     }
-    // Stopping distance from v_ref, recomputed only when (v_ref, a, j) change (a square root and
+    // Stopping distance from the cap, recomputed only when (cap, a, j) change (a square root and
     // two divisions: the same for every segment of a uniform queue)
     let (mut brake, mut brake_key) = (math::ZERO, None);
     for i in 1..=used {
@@ -867,7 +932,6 @@ fn chain_window(rb: &RingBuffer, used: u8) -> Result<u8, ()> {
         let (a_i, j_i) = ramp_limits(seg);
         a = a.min(a_i);
         j = j.min(j_i);
-        v_ref = v_ref.max(seg.speed_target_su_s);
         dist += seg.displacement_su;
         // The window starts at a junction with zero acceleration (cruise, velocity extremum, rest):
         // the forward pass starts there as a fresh ramp, which would lose the momentum of a ramp
@@ -879,17 +943,17 @@ fn chain_window(rb: &RingBuffer, used: u8) -> Result<u8, ()> {
         // the junctions before it: frozen, they would stay slower (up to 12.5 mm/s, see
         // `test_windowed_chaining_relaxes_plateau_before_corner`)
         if i > min_w && seg.accel_enter_su_s.is_zero() {
-            if brake_key != Some((v_ref, a, j)) {
-                brake = ramp_distance(math::ZERO, v_ref, a, j);
-                brake_key = Some((v_ref, a, j));
+            if i == used {
+                return Ok(i);
             }
-            if dist >= brake + newest_len {
-                if i == used {
-                    return Ok(i);
+            // (with the rounding margin of the sampled junction speeds)
+            let cap = junction_cap(rb.planned_segment_from_tail(i + 1)?, seg);
+            if !(seg.speed_enter_su_s < cap * Real::from_f32(1.0 - 1.0e-4)) {
+                if brake_key != Some((cap, a, j)) {
+                    brake = ramp_distance(math::ZERO, cap, a, j);
+                    brake_key = Some((cap, a, j));
                 }
-                // (with the rounding margin of the sampled junction speeds)
-                let cap = junction_cap(rb.planned_segment_from_tail(i + 1)?, seg);
-                if !(seg.speed_enter_su_s < cap * Real::from_f32(1.0 - 1.0e-4)) {
+                if dist >= brake + newest_len {
                     return Ok(i);
                 }
             }
@@ -938,6 +1002,7 @@ pub fn perform_motion_chaining(
 /// chained (the planner): only the window the new segment can influence is (re)chained (see
 /// `chain_window`), so the cost is usually bounded by the braking distance instead of the queue
 /// length (the whole queue when the window can not be planned from its pinned entry, see `chain`).
+#[cfg_attr(feature = "motion-in-ram", inline(never))]
 pub fn perform_motion_chaining_after_append(
     rb: &mut embassy_sync::mutex::MutexGuard<
         <Contract as HwiContract>::MotionRingBufferMutexType,
@@ -1036,6 +1101,11 @@ fn keep_previous_plan(
 /// Plans to try in [chain]: the first one, and up to this minus one previous-plan fallbacks
 const MAX_PLAN_ATTEMPTS: usize = 4;
 
+/// What [chain_plan] knows of a run between two knots (see `run_known`): a sweep found it feasible
+/// (it changed nothing), and its junctions were sampled
+const RUN_FEASIBLE: u8 = 1;
+const RUN_SAMPLED: u8 = 2;
+
 /// One planning attempt of [chain] over the window of the `w` newest segments. Returns
 /// `Some(m)` without committing anything when the plan needs braking floors and `fallback` is
 /// allowed: the previous plan is kept up to its junction `m` (zero acceleration), see [chain].
@@ -1133,12 +1203,18 @@ fn chain_plan(
     {
         let (mut anchor, mut dist) = (v_end, math::ZERO);
         let (mut a, mut j) = (Real::from_f32(f32::MAX), Real::from_f32(f32::MAX));
-        let mut hint = None;
+        let mut hint = PeakHint::default();
         for k in (1..w).rev() {
             dist += s[k];
             a = a.min(lim[k].0);
             j = j.min(lim[k].1);
-            let reach = ramp_peak_hinted(anchor, dist, a, j, &mut hint);
+            // The cap binds when it is not above the anchor, or the ramp to it fits in the
+            // displacement (a square root): the reach (a cubic root, a few Newton steps) is only
+            // solved for when it does not
+            let reach = match cap[k] <= anchor || ramp_distance(anchor, cap[k], a, j) <= dist {
+                true => cap[k],
+                false => ramp_peak_hinted(anchor, dist, a, j, &mut hint),
+            };
             if cap[k] <= reach {
                 v[k] = cap[k];
                 anchor = cap[k];
@@ -1160,7 +1236,7 @@ fn chain_plan(
         let (mut anchor, mut dist) = (v_pin, math::ZERO);
         let (mut a, mut j) = (Real::from_f32(f32::MAX), Real::from_f32(f32::MAX));
         let mut from_pin = a_pin > math::ZERO;
-        let mut hint = None;
+        let mut hint = PeakHint::default();
         for k in 1..w {
             dist += s[k - 1];
             a = a.min(lim[k - 1].0);
@@ -1169,7 +1245,11 @@ fn chain_plan(
                 Some((v_virt, d_back, _)) => {
                     ramp_peak_hinted(v_virt, dist + d_back, a, j, &mut hint).max(v_prev[k])
                 }
-                None => ramp_peak_hinted(anchor, dist, a, j, &mut hint),
+                // (as in the backward pass: the reach only when the junction does not bind)
+                None => match v[k] <= anchor || ramp_distance(anchor, v[k], a, j) <= dist {
+                    true => v[k],
+                    false => ramp_peak_hinted(anchor, dist, a, j, &mut hint),
+                },
             };
             if v[k] <= reach {
                 from_pin = false;
@@ -1215,6 +1295,13 @@ fn chain_plan(
     // Knots made at a corner limit by a previous round
     let mut split_knot = [false; N + 1];
     let mut acc = [math::ZERO; N + 1];
+    // Runs already worked out, by their end knot: `(start knot, its speed, end speed)` and what is
+    // known of that run (`RUN_FEASIBLE`, `RUN_SAMPLED`). Both outcomes are functions of that key
+    // alone (the displacements and limits in between are fixed), so a run met again with the same
+    // key is skipped: the next sweep only checks the runs the previous one changed, and the next
+    // round only samples the runs a split or a sweep changed. The plan is the same, bit for bit
+    let mut run_key = [(u8::MAX, math::ZERO, math::ZERO); N + 1];
+    let mut run_known = [0u8; N + 1];
     // Corner limits: the passes bound the knots only. The junctions inside a run are sampled from
     // its S-Curve ramp, which passes them faster than the zero-acceleration peaks the passes reason
     // with: a gentle corner inside a ramp could be crossed above its limit. Such a junction becomes
@@ -1257,7 +1344,22 @@ fn chain_plan(
                     continue;
                 }
                 let vb = v[kb];
-                let (va, d_run) = match (ka == 0, pin_ramp(rj, vb)) {
+                let key = (ka as u8, v[ka], vb);
+                if run_key[kb] == key && run_known[kb] & RUN_FEASIBLE != 0 {
+                    ka = kb;
+                    d = math::ZERO;
+                    ra = Real::from_f32(f32::MAX);
+                    rj = Real::from_f32(f32::MAX);
+                    continue;
+                }
+                if run_key[kb] != key {
+                    run_key[kb] = key;
+                    run_known[kb] = 0;
+                }
+                // What this run changes (a feasible one, nothing: it is skipped while its key holds)
+                let before = (changed, floors, stuck.is_some());
+                changed = false;
+                let (va, d_run) = match (ka == 0, if ka == 0 { pin_ramp(rj, vb) } else { None }) {
                     (true, Some((v_virt, d_back))) => (v_virt, d + d_back),
                     (true, _) => (v_pin_eff, d - d_pin_lost),
                     _ => (v[ka], d),
@@ -1292,6 +1394,12 @@ fn chain_plan(
                         stuck = Some((va, vb));
                     }
                 }
+                // (`fixed` only ever gets set and `stuck` only once: a run that changed nothing
+                // changes nothing again with the same key)
+                if !changed && floors == before.1 && stuck.is_some() == before.2 {
+                    run_known[kb] |= RUN_FEASIBLE;
+                }
+                changed |= before.0;
                 ka = kb;
                 d = math::ZERO;
                 ra = Real::from_f32(f32::MAX);
@@ -1303,7 +1411,8 @@ fn chain_plan(
         }
 
         // ── Sampling: speeds and accelerations of the junctions inside each run ───────────
-        acc = [math::ZERO; N + 1];
+        // A run sampled by a previous round with the same key keeps its samples (the sweeps and
+        // splits only write knots), and the knots keep zero acceleration
         acc[0] = a_pin;
         {
             let mut ka = 0usize;
@@ -1312,7 +1421,17 @@ fn chain_plan(
                 while !knot[kb] {
                     kb += 1;
                 }
-                if kb > ka + 1 {
+                acc[kb] = math::ZERO;
+                let key = (ka as u8, v[ka], v[kb]);
+                let sampled = run_key[kb] == key && run_known[kb] & RUN_SAMPLED != 0;
+                if !sampled {
+                    if run_key[kb] != key {
+                        run_key[kb] = key;
+                        run_known[kb] = 0;
+                    }
+                    run_known[kb] |= RUN_SAMPLED;
+                }
+                if kb > ka + 1 && !sampled {
                     let (mut va, vb) = (v[ka], v[kb]);
                     let (mut ra, mut rj, mut d) =
                         (Real::from_f32(f32::MAX), Real::from_f32(f32::MAX), math::ZERO);
@@ -1350,7 +1469,10 @@ fn chain_plan(
                         for k in (ka + 1)..kb {
                             x += s[k - 1];
                             if cap[k] < hi && !(cap[k] < lo) {
-                                let xc = ramp_position(lo, hi, cap[k], ra, rj);
+                                // Aimed a millionth below the cap: placed exactly at it, the
+                                // speed sampled there (`ramp_state`, a root to the last bit) lands
+                                // on either side of the cap, and above it splits the run (below)
+                                let xc = ramp_position(lo, hi, cap[k] - cap[k] * Real::from_f32(1.0e-6), ra, rj);
                                 // Ramp coordinate of the junction must stay below `xc`
                                 let need = if vb > va { x - xc } else { r + slack - x - xc };
                                 e = e.max(need);
@@ -1600,7 +1722,10 @@ mod tests {
     /// it, less above it, never when full, and never affects long moves
     #[test]
     fn test_throughput_speed_cap() {
-        use super::throughput_speed_cap as cap;
+        let cap = |s, v, n, size, t| {
+            let mut credit = math::ZERO;
+            super::throughput_speed_cap(s, v, n, size, t, &mut credit)
+        };
         let r = Real::from_f32;
         let (s, v, t) = (r(0.55), r(116.7), r(0.011));
         let near = |a: Real, b: f64| (a.to_f64() - b).abs() < 1e-3 * b.max(1.0);
@@ -1615,6 +1740,41 @@ mod tests {
         assert_eq!(cap(r(50.0), v, 10, 40, t), v);
         // Never raises the target
         assert_eq!(cap(s, r(10.0), 10, 40, t), r(10.0));
+    }
+
+    /// The minimum duration bounds the move rate: a short move among longer ones draws on the
+    /// time they banked instead of being slowed down, a uniform run of short moves banks nothing
+    #[test]
+    fn test_throughput_speed_cap_credit() {
+        use super::throughput_speed_cap as cap;
+        let r = Real::from_f32;
+        let (v, t) = (r(120.0), r(0.004));
+        let mut credit = math::ZERO;
+        // A 3 mm line (25 ms, its share is 4 ms at half queue) banks the difference, a 10 mm one
+        // up to 10 periods
+        assert_eq!(cap(r(3.0), v, 20, 40, t, &mut credit), v);
+        assert!((credit.to_f64() - 0.021).abs() < 1e-6, "{:?}", credit);
+        assert_eq!(cap(r(10.0), v, 20, 40, t, &mut credit), v);
+        assert!((credit.to_f64() - 0.040).abs() < 1e-6, "{:?}", credit);
+        // A 0.02 mm connector (0.17 ms) is not slowed down to 5 mm/s: it draws 3.83 ms
+        assert_eq!(cap(r(0.02), v, 20, 40, t, &mut credit), v);
+        assert!((credit.to_f64() - (0.040 - 0.004 + 0.02 / 120.0)).abs() < 1e-6, "{:?}", credit);
+        // Once the credit is spent, the rest of the shortfall slows the move down
+        let mut credit = r(0.001);
+        let v1 = cap(r(0.02), v, 20, 40, t, &mut credit);
+        assert!((v1.to_f64() - 0.02 / 0.003).abs() < 1e-3, "{:?}", v1);
+        assert_eq!(credit, math::ZERO);
+        // A uniform run of short moves banks nothing: the same speed as without the credit
+        let mut credit = math::ZERO;
+        for _ in 0..100 {
+            let v1 = cap(r(0.1), v, 20, 40, t, &mut credit);
+            assert!((v1.to_f64() - 0.1 / 0.004).abs() < 1e-3, "{:?}", v1);
+            assert_eq!(credit, math::ZERO);
+        }
+        // Nothing queued, nothing banked
+        let mut credit = r(0.04);
+        assert!(cap(r(0.02), v, 0, 40, t, &mut credit) < v);
+        assert_eq!(credit, math::ZERO);
     }
 
     /// The corner limit keeps the velocity jump `2·v·sin(θ/2)` within `dv`, and never raises the
@@ -1888,7 +2048,7 @@ mod tests {
         rb.used = 3;
         rb.head = 0;
 
-        let mutex = Mutex::<hwa::AsyncNoopMutexType, _>::new(rb);
+        let mutex = Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(rb);
         let mut guard = mutex.lock().await;
 
         perform_motion_chaining(&mut guard, Real::zero()).unwrap();
@@ -1921,7 +2081,7 @@ mod tests {
         v_max: f32,
         a_max: f32,
         j_max: f32,
-    ) -> embassy_sync::mutex::Mutex<hwa::AsyncNoopMutexType, RingBuffer> {
+    ) -> embassy_sync::mutex::Mutex<<Contract as HwiContract>::MotionRingBufferMutexType, RingBuffer> {
         let mut rb = RingBuffer::new();
         for k in 0..n as usize {
             let mut seg = create_test_segment(displacement, v_max, a_max, j_max);
@@ -1946,7 +2106,7 @@ mod tests {
         }
         rb.used = n;
         rb.head = 0;
-        embassy_sync::mutex::Mutex::<hwa::AsyncNoopMutexType, _>::new(rb)
+        embassy_sync::mutex::Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(rb)
     }
 
     /// After chaining, every adjacent pair must satisfy
@@ -2122,7 +2282,7 @@ mod tests {
             }
             rb.used = n as u8;
             rb.head = 0;
-            let mutex = Mutex::<hwa::AsyncNoopMutexType, _>::new(rb);
+            let mutex = Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(rb);
             let mut guard = mutex.lock().await;
             let tol = if case % 2 == 0 { Real::zero() } else { Real::from_f32(0.0125) };
             perform_motion_chaining(&mut guard, tol).unwrap();
@@ -2158,7 +2318,7 @@ mod tests {
         }
         rb.used = segs.len() as u8 + 1;
         rb.head = 0;
-        let mutex = Mutex::<hwa::AsyncNoopMutexType, _>::new(rb);
+        let mutex = Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(rb);
         let mut guard = mutex.lock().await;
         counters::reset();
         if windowed {
@@ -2213,7 +2373,7 @@ mod tests {
                 rb.used = queue.len() as u8 + 1;
                 rb.head = 0;
                 rb.unchained = BATCH as u8;
-                let mutex = Mutex::<hwa::AsyncNoopMutexType, _>::new(rb);
+                let mutex = Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(rb);
                 let mut guard = mutex.lock().await;
                 perform_motion_chaining_after_append(&mut guard, tol).unwrap();
                 let n = queue.len();
@@ -2741,7 +2901,7 @@ mod tests {
         rb.used = 3;
         rb.head = 0;
 
-        let mutex = Mutex::<hwa::AsyncNoopMutexType, _>::new(rb);
+        let mutex = Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(rb);
         let mut guard = mutex.lock().await;
         perform_motion_chaining(&mut guard, Real::zero()).unwrap();
 
@@ -2803,7 +2963,7 @@ mod tests {
         }
         rb.used = 5;
         rb.head = 0;
-        let mutex = Mutex::<hwa::AsyncNoopMutexType, _>::new(rb);
+        let mutex = Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(rb);
         let mut guard = mutex.lock().await;
         perform_motion_chaining(&mut guard, Real::zero()).unwrap();
         let oldest = guard.planned_segment_from_tail(4).unwrap();
@@ -2837,7 +2997,7 @@ mod tests {
         let mut rb = RingBuffer::new();
         rb.head = 0;
         rb.used = 0;
-        let mutex = Mutex::<hwa::AsyncNoopMutexType, _>::new(rb);
+        let mutex = Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(rb);
         let mut guard = mutex.lock().await;
         // Queue the job as the planner does: the previous tail may now exit up to its target
         // speed, append, then chain the window
@@ -2984,7 +3144,7 @@ mod tests {
                 }
                 rb.used = n as u8;
                 rb.head = 0;
-                let mutex = Mutex::<hwa::AsyncNoopMutexType, _>::new(rb);
+                let mutex = Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(rb);
                 let mut guard = mutex.lock().await;
                 perform_motion_chaining(&mut guard, chaining_tol).unwrap();
                 for i in 1..=n as u8 {
@@ -3067,6 +3227,93 @@ mod tests {
         }
     }
 
+    /// The constants of [ramp_peak_hinted] kept in its hint give the same speeds, bit for bit, as
+    /// the implementation that computed them at every call (below, with its warm start), along
+    /// sequences of calls as the passes make them: growing displacements from an anchor, anchors
+    /// repeated (equal caps) or changed, both regimes
+    #[test]
+    fn test_ramp_peak_hint_constants_are_exact() {
+        #[derive(Clone, Copy)]
+        struct OldHint {
+            key: (Real, Real, Real),
+            d: Real,
+            r: Real,
+        }
+        fn old(v0: Real, d: Real, a: Real, j: Real, hint: &mut Option<OldHint>) -> Real {
+            if !(d > math::ZERO) || !(a > math::ZERO) || !(j > math::ZERO) {
+                return v0;
+            }
+            let t_j = a / j;
+            let dv_b = a * t_j;
+            let d_b = (v0 + v0 + dv_b) * t_j;
+            let dv = if d >= d_b {
+                let b = math::TWO * v0 / a + t_j;
+                let c = math::TWO * (v0 * t_j - d);
+                let disc = (b * b - math::FOUR * c / a).max(math::ZERO);
+                let den = b + disc.sqrt().unwrap_or(math::ZERO);
+                if den > math::ZERO { -math::TWO * c / den } else { math::ZERO }
+            } else {
+                let p = math::TWO * v0;
+                let mut r = t_j;
+                if v0 > math::ZERO {
+                    r = r.min(d / p);
+                }
+                let key = (v0, a, j);
+                match *hint {
+                    Some(h) if h.key == key && !(d < h.d) => {
+                        r = r.min(h.r + (d - h.d) / (math::THREE * j * h.r * h.r + p));
+                    }
+                    _ => {
+                        if !(j * r * r * r <= d) {
+                            let c = cbrt_rough(d / j);
+                            if !(j * c * c * c < d) {
+                                r = r.min(c);
+                            }
+                        }
+                    }
+                }
+                let r = cubic_root_bounded(j, p, d, r);
+                *hint = Some(OldHint { key, d, r });
+                j * r * r
+            };
+            v0 + dv.max(math::ZERO)
+        }
+        let mut seed = 0x2545_f491u32;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed as f32) / (u32::MAX as f32)
+        };
+        let anchors = [0.0f32, 2.5, 25.0, 80.0, 180.0];
+        let limits = [(1250.0f32, 40000.0f32), (200.0, 20000.0), (3000.0, 360000.0)];
+        let mut calls = 0;
+        for _pass in 0..200 {
+            let (mut new_hint, mut old_hint) = (PeakHint::default(), None);
+            let mut d = 0.0f32;
+            let mut anchor = anchors[(rnd() * 5.0) as usize % 5];
+            let mut lim = limits[(rnd() * 3.0) as usize % 3];
+            for _ in 0..40 {
+                d += 0.02 + 2.0 * rnd() * rnd();
+                if rnd() < 0.3 {
+                    // A new anchor (the same cap again, half of the times) or other limits
+                    d = 0.02 + rnd();
+                    if rnd() < 0.5 {
+                        anchor = anchors[(rnd() * 5.0) as usize % 5];
+                    }
+                    if rnd() < 0.2 {
+                        lim = limits[(rnd() * 3.0) as usize % 3];
+                    }
+                }
+                let (v0, dd, a, j) = (Real::from_f32(anchor), Real::from_f32(d), Real::from_f32(lim.0), Real::from_f32(lim.1));
+                let (n, o) = (ramp_peak_hinted(v0, dd, a, j, &mut new_hint), old(v0, dd, a, j, &mut old_hint));
+                assert_eq!(n, o, "v0 {:?} d {:?} a {:?} j {:?}", v0, dd, a, j);
+                calls += 1;
+            }
+        }
+        assert_eq!(calls, 8000);
+    }
+
     /// B1: chaining incrementally (as the planner does, the window only) gives the same plan as
     /// chaining the whole queue after every append, on a pen-test-like curve of 0.55 mm segments
     /// with an accelerating start, gentle turns and a sharper corner. Invariants hold throughout.
@@ -3092,7 +3339,7 @@ mod tests {
             rb.used = 0;
             rb
         };
-        let (incremental, full) = (Mutex::<hwa::AsyncNoopMutexType, _>::new(new_rb()), Mutex::<hwa::AsyncNoopMutexType, _>::new(new_rb()));
+        let (incremental, full) = (Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(new_rb()), Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(new_rb()));
         let mut max_dv = 0.0f32;
         for k in 0..N {
             for (windowed, mutex) in [(true, &incremental), (false, &full)] {
@@ -3164,7 +3411,7 @@ mod tests {
             rb.used = 0;
             rb
         };
-        let (incremental, full) = (Mutex::<hwa::AsyncNoopMutexType, _>::new(new_rb()), Mutex::<hwa::AsyncNoopMutexType, _>::new(new_rb()));
+        let (incremental, full) = (Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(new_rb()), Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(new_rb()));
         let mut max_dv = 0.0f32;
         for k in 0..N {
             for (windowed, mutex) in [(true, &incremental), (false, &full)] {
@@ -3218,6 +3465,71 @@ mod tests {
     async fn test_windowed_chaining_never_freezes_a_stop_after_a_corner() {
         let max_dv = windowed_vs_full_as_planner(2.0, 10).await;
         assert!(max_dv <= 0.01 * 116.7, "windowed chaining deviates {} mm/s from the full one", max_dv);
+    }
+
+    /// Regression: the window covered the stopping distance from the highest target speed in it,
+    /// with its lowest acceleration. A fast travel (220 mm/s) and the slow-accelerating moves
+    /// around it (Z, 200 mm/s²) among short print moves made it ~120 mm: the whole queue at every
+    /// chaining (`lizard.gcode` on the SKR Mini E3, bursts of 20-30 ms). It is the stopping distance
+    /// from the cap of its start junction: the window starts at the square corner after the travel
+    /// (the print moves after it are shorter than the stopping distance from their speed, so the
+    /// window could not start among them), and the plan is that of the whole queue
+    #[futures_test::test]
+    async fn test_windowed_chaining_window_with_mixed_limits() {
+        const N: usize = <Contract as HwiContract>::SEGMENT_QUEUE_SIZE as usize;
+        let tol = Real::from_f32(core::f32::consts::SQRT_2 / 80.0);
+        let mut segs = std::vec::Vec::new();
+        for k in 0..N {
+            // (displacement, target speed, rest speed, a, j, corner projection)
+            let (len, v, rest, a, j, proj) = match k {
+                // Z up, the travel, Z down: square corners
+                2 | 4 => (0.4, 12.0, 0.5, 200.0, 20000.0, 0.0),
+                3 => (12.0, 220.0, 2.5, 1500.0, 40000.0, 0.0),
+                // Short print moves with 3° turns
+                _ => (0.08, 80.0, 2.5, 1250.0, 40000.0, if k == 5 { 0.0 } else { 0.9986 }),
+            };
+            let mut seg = create_test_segment(len, v, a, j);
+            seg.speed_target_su_s = Real::from_f32(v);
+            seg.speed_rest_su_s = Real::from_f32(rest);
+            seg.speed_enter_su_s = Real::from_f32(rest);
+            seg.speed_exit_su_s = Real::from_f32(rest);
+            seg.proj_prev = Real::from_f32(if k == 0 { 1.0 } else { proj });
+            segs.push(seg);
+        }
+        let new_rb = || {
+            let mut rb = RingBuffer::new();
+            rb.head = 0;
+            rb.used = 0;
+            rb
+        };
+        let (incremental, full) = (Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(new_rb()), Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(new_rb()));
+        let mut max_dv = 0.0f32;
+        let mut last_window = 0;
+        for k in 0..N {
+            for (windowed, mutex) in [(true, &incremental), (false, &full)] {
+                let mut guard = mutex.lock().await;
+                guard.data[k] = PlanEntry::PlannedMove(segs[k], Default::default(), Default::default(), false, k as u32);
+                guard.used += 1;
+                guard.unchained = 1;
+                if windowed {
+                    let used = guard.used;
+                    last_window = chain_window(&guard, used).unwrap();
+                    perform_motion_chaining_after_append(&mut guard, tol).unwrap();
+                } else {
+                    perform_motion_chaining(&mut guard, tol).unwrap();
+                }
+                guard.unchained = 0;
+            }
+            let (gi, gf) = (incremental.lock().await, full.lock().await);
+            for i in 1..=gi.used {
+                let (si, sf) = (gi.planned_segment_from_tail(i).unwrap(), gf.planned_segment_from_tail(i).unwrap());
+                max_dv = max_dv.max((si.speed_exit_su_s - sf.speed_exit_su_s).abs().to_f64() as f32);
+            }
+        }
+        // The print moves after the travel and the square corner before them (the whole queue
+        // before: N)
+        assert!((last_window as usize) <= N - 5, "window {} of {}", last_window, N);
+        assert!(max_dv <= 0.01 * 80.0, "windowed chaining deviates {} mm/s from the full one", max_dv);
     }
 
     /// Boundary conditions for the oldest segment: accel_enter == 0.
@@ -3291,7 +3603,7 @@ mod tests {
         rb.used = 5; // 1 SetPosition + 4 PlannedMoves
         rb.head = 0;
 
-        let mutex = embassy_sync::mutex::Mutex::<hwa::AsyncNoopMutexType, _>::new(rb);
+        let mutex = embassy_sync::mutex::Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(rb);
         let mut guard = mutex.lock().await;
 
         // Must succeed (not Err) even with SetPosition at head
@@ -3344,7 +3656,7 @@ mod tests {
         rb.used = 5;
         rb.head = 0;
 
-        let mutex = embassy_sync::mutex::Mutex::<hwa::AsyncNoopMutexType, _>::new(rb);
+        let mutex = embassy_sync::mutex::Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(rb);
         let mut guard = mutex.lock().await;
         perform_motion_chaining(&mut guard, Real::zero()).unwrap();
 
@@ -3428,7 +3740,7 @@ mod tests {
         rb.used = 5;
         rb.head = 0;
 
-        let mutex = embassy_sync::mutex::Mutex::<hwa::AsyncNoopMutexType, _>::new(rb);
+        let mutex = embassy_sync::mutex::Mutex::<<Contract as HwiContract>::MotionRingBufferMutexType, _>::new(rb);
         let mut guard = mutex.lock().await;
         perform_motion_chaining(&mut guard, Real::zero()).unwrap();
 

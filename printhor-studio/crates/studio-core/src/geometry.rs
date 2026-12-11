@@ -4,8 +4,8 @@
 //!
 //! - `DEFAULT_WORLD_SIZE_FU` (world size): the operating area (printable, machinable or engravable: it depends on the tool), from the
 //!   world origin `(0, 0, 0)` in world units
-//! - `DEFAULT_WORLD_ORIGIN_WU` (offset to origin): the physical distance from the point of
-//!   minimum travel, the homing point (where the end-stops at the minimum are), to the world origin
+//! - `DEFAULT_WORLD_ORIGIN_WU` (offset to origin): the physical distance from the world origin to the
+//!   point of minimum travel, the homing point (where the end-stops at the minimum are)
 //! - `DEFAULT_HOME_OFFSET_FU` (home offset, `M206`): where the logical origin of the machine is
 //!   (X0 Y0 Z0, the origin of every Frame Units value), from the world origin
 //! - `DEFAULT_WORLD_CENTER_FU` (world center): computed, not edited: the center of the world size
@@ -20,9 +20,10 @@
 //! **margin after the area**, how far an axis may travel towards a coordinate beyond the world size
 //! (the soft bounds, not used by the firmware yet).
 //!
-//! Coordinates are ENU (East, North, Up), right-handed, seen from the front of the machine: X+ to
-//! the right, Y+ away (to the back), Z+ up. So the travel minimum is on the left (X), at the front
-//! (Y) and at the bottom (Z).
+//! Coordinates are ENU (East, North, Up), right-handed, seen from the front of the machine, of the
+//! tool over the work: X+ to the right, Y+ towards the back of the bed, Z+ up. So the travel minimum
+//! is on the left (X), at the front edge of the bed (Y) and at the bottom (Z). On a moving bed
+//! printer Y+ brings the bed towards the front, and the Y minimum is the bed at the back.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -104,6 +105,18 @@ impl GeometryLayout {
         std::array::from_fn(|i| self.world_size[i] / 2.0 - self.home_offset[i])
     }
 
+    /// The minimum corner of the printable area the tool reaches, as Frame Units: the world size box
+    /// (the bed) within the travel. The travel starts at the homing point, usually off the bed (the
+    /// end-stops on the left of it and in front of it: a negative offset to origin)
+    pub fn reachable_min(&self) -> [f64; 3] {
+        std::array::from_fn(|i| self.box_min()[i].max(self.travel_min()[i]))
+    }
+
+    /// The maximum corner of the printable area the tool reaches (see [Self::reachable_min])
+    pub fn reachable_max(&self) -> [f64; 3] {
+        std::array::from_fn(|i| self.box_max()[i].min(self.travel_max()[i]))
+    }
+
     /// The value of a firmware parameter of the layout
     pub fn param(&self, name: &str) -> Option<[f64; 3]> {
         match name {
@@ -120,10 +133,11 @@ impl GeometryLayout {
         let mut out = Vec::new();
         for i in (0..3).filter(|i| axes[*i]) {
             let axis = XYZ[i].to_uppercase();
-            if !(self.world_size[i] > 0.0) {
+            // Not a number fails too
+            if self.world_size[i].is_nan() || self.world_size[i] <= 0.0 {
                 out.push(crate::t!("The world size of {axis} must be greater than 0", axis = axis.clone()));
             }
-            if !(self.margin_max[i] >= 0.0) {
+            if self.margin_max[i].is_nan() || self.margin_max[i] < 0.0 {
                 out.push(crate::t!("The margin after the area of {axis} cannot be negative", axis = axis.clone()));
             }
             if !self.homing_point[i].is_finite() || !self.world_center[i].is_finite() || !self.home_offset[i].is_finite() {
@@ -277,6 +291,14 @@ mod tests {
         let shifted = GeometryLayout { home_offset: [5.0, 0.0, 0.0], ..layout };
         assert_eq!((shifted.box_min(), shifted.box_max()), ([-5.0, 0.0, 0.0], [232.3, 241.0, 220.0]));
         assert_eq!(shifted.box_center(), [113.65, 120.5, 110.0]);
+        // The printable area it reaches: the bed within the travel
+        assert_eq!((layout.reachable_min(), layout.reachable_max()), ([0.0; 3], [220.0, 220.0, 220.0]));
+        // A P3Steel: a 220 mm bed, the end-stops 18.2 mm left and 21 mm in front of it. The travel
+        // (from the end-stops, as long as the bed) misses the right and the back of the bed
+        let p3steel = GeometryLayout { world_size: [220.0; 3], homing_point: [-18.2, -21.0, 0.0], ..Default::default() };
+        let (lo, hi) = (p3steel.reachable_min(), p3steel.reachable_max());
+        assert_eq!(lo, [0.0; 3]);
+        assert!((hi[0] - 201.8).abs() < 1e-9 && hi[1] == 199.0 && hi[2] == 220.0, "{hi:?}");
     }
 
     #[test]
@@ -353,6 +375,14 @@ mod tests {
         spec.set_feature(&catalog, "with-probe", false);
         let r = spec.resolve(&catalog).unwrap();
         assert!(!r.params().iter().any(|p| p.name == Z_PROBE_POINT));
+        // A board without a point of its own (printhor's default has no value): the center of the
+        // travel, as the firmware takes it
+        let mut mks = BuildSpec::new("mks_robin_nano_v3_1", "mks_robin_nano_fdm");
+        mks.set_feature(&catalog, "with-probe", true);
+        let r = mks.resolve(&catalog).unwrap();
+        assert!(r.params().iter().any(|p| p.name == Z_PROBE_POINT));
+        let center = r.geometry_layout().travel_center();
+        assert_eq!(r.z_probe_point(), [center[0], center[1]]);
     }
 
     #[test]

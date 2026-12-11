@@ -22,13 +22,36 @@ mod motion_step_plan_executor;
 /// The module to drive the step pins.
 mod motion_step_actuator;
 
+// The renderer of the step engine: the plans played by a hardware DDA (`step-engine-dma` on a
+// board with a ring of periods: the MKS Robin Nano V3.1)
+#[cfg(any(step_train, test))]
+mod motion_step_engine;
+
+// The step streams: the plans played as a stream of step times per motor (`step-engine-dma` on a
+// board with timers that run free: the SKR Mini E3 V3)
+#[cfg(any(step_streams, test))]
+mod motion_step_streams;
+
+/// Pends the interrupt of the board's step engine: plans queued, or the step ticker handing them
+/// back (`step-engine-dma`)
+#[cfg(feature = "step-engine-dma")]
+#[inline(always)]
+pub(crate) fn engine_pend() {
+    #[cfg(step_train)]
+    motion_step_engine::pend();
+    #[cfg(step_streams)]
+    motion_step_streams::pend();
+}
+
 /// Motion execution metrics (feature `motion-metrics`, reported by `M800`)
 pub mod motion_metrics;
 
-/// The tool actions (fans, laser/spindle, coolant) queued with the motion.
-
-/// The plane of the arcs (G17/G18/G19) and the geometry of an arc (G2/G3).
+// The plane of the arcs (G17/G18/G19) and the geometry of an arc (G2/G3)
 mod arc;
+
+/// Bilinear mesh bed leveling (G29, M420)
+#[cfg(feature = "with-mesh-leveling")]
+pub mod bed_mesh;
 
 use crate::hwa;
 pub use motion_config::*;
@@ -38,18 +61,27 @@ pub use motion_status::*;
 pub use motion_step_actuator::*;
 pub use motion_step_plan::*;
 pub use motion_step_plan_executor::*;
+#[cfg(step_train)]
+pub use motion_step_engine::{EngineStats, engine_stats};
+#[cfg(all(step_train, feature = "motion-metrics"))]
+pub use motion_step_engine::reset_engine_stats;
+#[cfg(step_streams)]
+pub use motion_step_streams::{EngineStats, engine_stats};
+#[cfg(all(step_streams, feature = "motion-metrics"))]
+pub use motion_step_streams::reset_engine_stats;
 pub use super::tool_actions::*;
 pub use arc::*;
 
 pub(in crate::hwa) use motion_ring_buffer::RingBuffer;
 
-/// What a homing (`G28`) does, decided when it is planned (see [MotionPlanner::plan_homing]):
+/// What a homing (`G28`) does, decided when it is planned (see `MotionQueue::plan_homing`):
 /// the axes it homes and where it leaves the machine.
 ///
 /// `G28` alone (or with every axis) is the full homing. With some axes (Marlin's semantics, with
 /// `Z_SAFE_HOMING`): Z is raised first (never lowered), the given X/Y axes are homed and left at
-/// their end-stops, and Z (when given) is sampled at the safe homing point, where the machine is
-/// left as after the full homing (the probe over the bed center).
+/// their end-stops, and Z (when given) is sampled at the safe homing point (the probe over the bed
+/// center). Then, when the position is known, the X/Y that moved park at the minimum of their
+/// travel: a planned move queued right behind the homing ([HomingPlan::park]).
 #[derive(Clone, Copy, Debug)]
 pub struct HomingPlan {
     /// The axes homed. Every homing axis for the full homing
@@ -61,8 +93,13 @@ pub struct HomingPlan {
     /// The native Z to raise to before homing X and Y (never lower), when Z is known. Otherwise
     /// it is raised `HOMING_Z_RAISE_MM` from where it is (unknown)
     pub z_clearance: Option<hwa::math::Real>,
-    /// The native position after the homing: only the known coordinates
+    /// The native position where the homing leaves the machine: only the known coordinates
     pub end: hwa::math::TVector<hwa::math::Real>,
+    /// The native position X and Y park at afterwards (the minimum of their travel, Z as `end`):
+    /// a rapid move at the default travel speed, planned right behind the homing from `end`, so
+    /// the planned position after the homing is this one. `None`: no park (nothing to move, or the
+    /// position still unknown, e.g. `G28 X Y` before Z is known)
+    pub park: Option<hwa::math::TVector<hwa::math::Real>>,
     /// The axes whose position comes from a homing, afterwards
     pub homed: hwa::CoordSel,
 }
@@ -119,8 +156,9 @@ pub enum ScheduledMove {
     Move(Segment, u32),
     /// A movement segment built ahead (`with-motion-core`: by the main core, see
     /// `MotionPlanner::build_move`): queued as a [ScheduledMove::Move], but the last planned
-    /// position was already advanced to its end when it was built.
-    BuiltMove(Segment, u32),
+    /// position was already advanced to its end when it was built. The aborts counted when its
+    /// command began (see `task_stepper::command_aborts`).
+    BuiltMove(Segment, u32, u32),
     /// A homing action.
     #[cfg(feature = "with-homing")]
     Homing(u32, HomingPlan),

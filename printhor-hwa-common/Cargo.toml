@@ -1,6 +1,6 @@
 [package]
 name = "printhor-hwa-common"
-version = "0.0.5"
+version = "0.1.0"
 edition = "2024"
 authors = ["Carlos Barrales Ruiz <cbruiz@gmail.com>"]
 description = "Printhor hardware abstraction layer: common contract and machinery"
@@ -12,7 +12,7 @@ license.workspace = true
 documentation = "https://docs.rs/printhor-hwa-common"
 
 [package.metadata.docs.rs]
-# A math backend must be selected (see the `float-point-*` and `fixed-point-*` features)
+# The math backend: f32, the default (see the `float-point-*` and `fixed-point-*` features)
 features = ["float-point-f32-impl"]
 
 [lib]
@@ -45,6 +45,13 @@ with-fan-extra-1 = ["embedded-hal-0"]
 with-coolant = ["embedded-hal-0"]
 with-motion = ["embedded-hal-0"]
 with-motion-broadcast = []
+# The step engine (isr_plan.md, Phase 3): a ring of periods, the boards provide a
+# `HwiContract::StepEngine` (the MKS Robin Nano V3.1). Not named after the firmware's `step-engine-dma`:
+# a feature given on the command line at the workspace's root reaches every member that has it
+step-engine-train = ["with-motion"]
+# The step streams (srk_timer_engine_opt.md): a stream of step times per motor, on timers that run
+# free; the boards provide a `HwiContract::StepStreams`
+step-engine-streams = ["with-motion"]
 # The motion planning and the stepping run on a dedicated core (RP2040: core 1), with its own
 # executor: the board provides it (HwiContract::launch_motion_core)
 with-motion-core = ["with-motion"]
@@ -52,8 +59,14 @@ with-motion-cartessian-kinematics = []
 with-motion-delta-kinematics = []
 with-motion-core-xy-kinematics = []
 with-motion-anthropomorphic-kinematics = []
+# The curves of the motion (G2/G3 arcs, G5 Bézier curves): the chordal tolerance of their segments
+# (HwiContract::ARC_CHORD_TOLERANCE_STEPS, a default the boards can override)
+with-arcs = []
+with-beziers = []
 with-hot-end = ["embedded-hal-0"]
 with-hot-bed = ["embedded-hal-0"]
+# A heated chamber: its heater and thermistor (Incubation)
+with-chamber = ["embedded-hal-0"]
 with-sd-card = ["async-gcode", "embedded-sdmmc", "heapless"]
 with-print-job = []
 with-trinamic = []
@@ -63,9 +76,17 @@ sd-card-spi = []
 # The SD card on the SDIO bus of the MCU (the board crate provides the block device)
 sd-card-sdio = []
 
-# Math backend (exactly one is meant to be selected; fixed-point-128-impl, then float-point-f64-impl, take precedence)
-float-point-f32-impl = ["printhor-hwa-common-macros/float-point-f32-impl", "dep:micromath"]
-float-point-f64-impl = ["printhor-hwa-common-macros/float-point-f64-impl", "dep:micromath", "dep:ryu"]
+# Math backend (at most one is meant to be selected; fixed-point-128-impl, then float-point-f64-impl, then
+# fixed-point-i64-impl, then float-point-f32-qfplib-impl, take precedence over float-point-f32-impl).
+# None selected: f32, as with float-point-f32-impl
+float-point-f32-impl = ["printhor-hwa-common-macros/float-point-f32-impl"]
+# The f32 backend with the float routines of Qfplib-M0 (printhor-qfplib) on a Cortex-M0/M0+ (ARMv6-M)
+# instead of the compiler's: several times faster, more accurate transcendental functions; no NaN
+# (an infinity) and no denormals (zero). The compiler's operations elsewhere (the host). Qfplib is
+# licensed under the GNU GPL v2 only: a firmware built with this backend is GPL v2 as a whole
+float-point-f32-qfplib-impl = ["dep:printhor-qfplib"]
+fixed-point-i64-impl = ["printhor-hwa-common-macros/fixed-point-i64-impl", "dep:fixed"]
+float-point-f64-impl = ["printhor-hwa-common-macros/float-point-f64-impl", "dep:ryu"]
 # Soft-float operation counters of `Real` (host measuring aid, see `math::op_count`)
 op-count = []
 fixed-point-128-impl = ["printhor-hwa-common-macros/fixed-point-128-impl", "rust_decimal", "rust_decimal_macros"]
@@ -92,9 +113,11 @@ with-v-axis = []
 with-w-axis = []
 
 [dependencies]
-printhor-hwa-common-macros = { version = "0.0.5", default-features = false, path = "../printhor-hwa-common-macros" }
-printhor-hwa-utils = { version = "0.0.5",  default-features = false, path = "../printhor-hwa-utils", features = [] }
+printhor-hwa-common-macros = { version = "0.1.0", default-features = false, path = "../printhor-hwa-common-macros" }
+printhor-hwa-utils = { version = "0.1.0",  default-features = false, path = "../printhor-hwa-utils", features = [] }
 const_env = { version = "0.1.5"}
+
+fixed = { version = "1.31", optional = true, default-features = false }
 
 embassy-sync = { version = "0.8.0", features = [] }
 embassy-executor = { version = "0.10.0", default-features = false, features = [] }
@@ -115,7 +138,10 @@ log = { version = "0.4.35", default-features = false, optional = true }
 strum = { version = "0.28.0", default-features = false, features = ["derive"] }
 
 num-traits = { version = "0.2.19", default-features = false, features = [] }
-micromath = { version = "2.1.0", default-features = false, features = [], optional = true }
+# The f32 backend, the default, and the f64 one (its transcendental functions)
+micromath = { version = "2.1.0", default-features = false, features = [] }
+# GPL-2.0-only, unlike this crate: only `float-point-f32-qfplib-impl` links it
+printhor-qfplib = { version = "0.1.0", path = "../printhor-qfplib", optional = true }
 rust_decimal = { optional = true, version = "1.43.0", default-features = false, features = ["maths"] }
 rust_decimal_macros = { optional = true, version = "1.40.0" }
 ryu = { version = "1.0.23", default-features = false, features = ["small"], optional = true }

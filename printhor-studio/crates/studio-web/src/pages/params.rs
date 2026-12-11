@@ -273,7 +273,7 @@ pub fn ParamsPage() -> impl IntoView {
             .iter()
             .map(|p| {
                 let changed = p.names.iter().filter(|n| overrides.contains(*n)).count();
-                IndexEntry { id: p.panel.id.to_string(), label: studio_core::i18n::tr(p.panel.title), badge: (changed > 0).then(|| changed.to_string()) }
+                IndexEntry::new(p.panel.id.to_string(), studio_core::i18n::tr(p.panel.title), (changed > 0).then(|| changed.to_string()))
             })
             .collect()
     });

@@ -508,15 +508,20 @@ async fn run_job(c: &instrumentation::machinery::SplotContext, gcode: &str) -> J
 
                                 let w = hwa::math::Real::from_lit(segment_iterator.dt_us().max(1) as i64, 0);
                                 let v_window_end = segment_iterator.current_speed();
-                                let _has_more = micro_segment_interpolator
-                                    .advance_to_with_velocity(
-                                        estimated_position,
-                                        w,
-                                        v_window_start,
-                                        v_window_end,
-                                        STEPPER_PLANNER_CLOCK_PERIOD_US,
-                                    )
-                                    .expect("bad advance");
+                                // As the stepper does: the rest of the segment is dropped
+                                let _has_more = match micro_segment_interpolator.advance_to_with_velocity(
+                                    estimated_position,
+                                    w,
+                                    v_window_start,
+                                    v_window_end,
+                                    STEPPER_PLANNER_CLOCK_PERIOD_US,
+                                ) {
+                                    Ok(has_more) => has_more,
+                                    Err(_) => {
+                                        hwa::error!("[s_plot] Unable to advance micro-segment (w = {:?} us)", w);
+                                        break;
+                                    }
+                                };
                                 v_window_start = v_window_end;
 
                                 #[cfg(feature = "debug-motion")]
@@ -734,11 +739,14 @@ fn report(
         let _ = data_points.write_csv(&format!("s_plot{}.csv", suffix));
 
         cfg_if::cfg_if! {
-            if #[cfg(feature="float-point-f64-impl")] {
+            if #[cfg(feature="fixed-point-128-impl")] {
+                const MATH_PRECISION: &str = "[fixed point 128bits]";
+            }
+            else if #[cfg(feature="float-point-f64-impl")] {
                 const MATH_PRECISION: &str = "[float point 64bits]";
             }
-            else if #[cfg(feature="fixed-point-128-impl")] {
-                const MATH_PRECISION: &str = "[fixed point 128bits]";
+            else if #[cfg(feature="fixed-point-i64-impl")] {
+                const MATH_PRECISION: &str = "[fixed point 64bits]";
             }
             else {
                 const MATH_PRECISION: &str = "[float point 32bits]";
@@ -1648,16 +1656,6 @@ impl StepDeviation {
         }
     }
 }
-
-//#region "Machinery initialization"
-
-pub fn initialization_error() {
-    let msg = "Unable to start because SYS_ALARM raised at startup. Giving up...";
-    hwa::error!("{}", msg);
-    panic!("{}", msg);
-}
-
-//#endregion
 
 //#region "Tests"
 

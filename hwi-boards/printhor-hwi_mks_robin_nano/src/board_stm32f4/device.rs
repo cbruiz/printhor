@@ -65,10 +65,18 @@ pub type PwmProbeChannel = embassy_stm32::timer::Channel;
 compile_error!("MKS Robin Nano: the probe (BLTouch) and the laser share the BLTouch / servo header (PA8, TIM1): enable one of `with-probe` or `with-laser-or-spindle`");
 
 // Heaters, fans and thermistors (MKS Robin Nano V3.1 pinout):
-//  TH1 (hot-end) PC1 ADC1 | TB (hot-bed) PC0 ADC1
+//  TH1 (hot-end) PC1 ADC1 | TB (hot-bed) PC0 ADC1 | TH2 (chamber) PA2 ADC1
 //  HE0 PE5 TIM9_CH1 | H-BED PA0 TIM5_CH1 | FAN2 PB1 TIM3_CH4 | FAN1 PC14 (no timer: on/off)
+//  HE1 PB0 TIM3_CH3: the coolant or the chamber heater
+#[cfg(all(feature = "with-chamber", feature = "with-coolant"))]
+compile_error!("MKS Robin Nano V3.1: the chamber heater and the coolant share HE1 (PB0): enable one of `with-chamber` or `with-coolant`");
+// The second extruder (`NUM_EXTRUDERS` 2): its hot-end is HE1 + TH2
+#[cfg(all(multi_extruder, feature = "with-hot-end", feature = "with-chamber"))]
+compile_error!("MKS Robin Nano V3.1: the hot-end of the second extruder and the chamber share HE1 (PB0) and TH2 (PA2): one extruder (`NUM_EXTRUDERS` 1) or no `with-chamber`");
+#[cfg(all(multi_extruder, feature = "with-hot-end", feature = "with-coolant"))]
+compile_error!("MKS Robin Nano V3.1: the hot-end of the second extruder and the coolant share HE1 (PB0): one extruder (`NUM_EXTRUDERS` 1) or no `with-coolant`");
 cfg_if::cfg_if! {
-    if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))] {
+    if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
         pub type HotEndHotBedAdc = super::io::adc::AdcWrapper<embassy_stm32::peripherals::ADC1>;
         pub type HotEndHotBedAdcPin = embassy_stm32::adc::AnyAdcChannel<'static, embassy_stm32::peripherals::ADC1>;
     }
@@ -88,8 +96,9 @@ cfg_if::cfg_if! {
     }
 }
 cfg_if::cfg_if! {
-    if #[cfg(any(feature = "with-fan-layer", feature = "with-coolant"))] {
-        /// TIM3 drives FAN2 (PB1, CH4: the layer fan) and HE1 (PB0, CH3: the coolant)
+    if #[cfg(any(feature = "with-fan-layer", feature = "with-coolant", feature = "with-chamber", all(feature = "with-hot-end", multi_extruder)))] {
+        /// TIM3 drives FAN2 (PB1, CH4: the layer fan) and HE1 (PB0, CH3: the coolant, the
+        /// chamber heater or the hot-end of the second extruder)
         pub type PwmTim3 = embassy_stm32::timer::simple_pwm::SimplePwm<'static, embassy_stm32::peripherals::TIM3>;
     }
 }
@@ -101,6 +110,18 @@ cfg_if::cfg_if! {
 cfg_if::cfg_if! {
     if #[cfg(feature = "with-coolant")] {
         pub type CoolantPwmChannel = embassy_stm32::timer::Channel;
+    }
+}
+cfg_if::cfg_if! {
+    if #[cfg(feature = "with-chamber")] {
+        pub type ChamberAdcPin = HotEndHotBedAdcPin;
+        pub type ChamberPwmChannel = embassy_stm32::timer::Channel;
+    }
+}
+cfg_if::cfg_if! {
+    if #[cfg(all(feature = "with-hot-end", multi_extruder))] {
+        pub type ExtraHotEndAdcPin = HotEndHotBedAdcPin;
+        pub type ExtraHotEndPwmChannel = embassy_stm32::timer::Channel;
     }
 }
 cfg_if::cfg_if! {
@@ -166,9 +187,30 @@ cfg_if::cfg_if! {
             pub z_dir_pin: embassy_stm32::gpio::Output<'static>,
             #[cfg(feature = "with-e-axis")]
             pub e_dir_pin: embassy_stm32::gpio::Output<'static>,
+
+            /// The E1 socket (`NUM_EXTRUDERS` 2). The step pin of the selected extruder is the
+            /// one in `e_step_pin`: [hwa::traits::StepActuatorTrait::select_extruder] swaps them,
+            /// so the step pulses are not slower
+            #[cfg(all(feature = "with-e-axis", multi_extruder))]
+            pub e1_step_pin: embassy_stm32::gpio::Output<'static>,
+            #[cfg(all(feature = "with-e-axis", multi_extruder))]
+            pub e1_dir_pin: embassy_stm32::gpio::Output<'static>,
+            #[cfg(all(feature = "with-e-axis", multi_extruder))]
+            pub e1_enable_pin: embassy_stm32::gpio::Output<'static>,
+            /// The extruder whose step pin is in `e_step_pin`
+            #[cfg(all(feature = "with-e-axis", multi_extruder))]
+            pub active_extruder: u8,
         }
 
         impl hwa::traits::StepActuatorTrait for StepActuator {
+            #[cfg(all(feature = "with-e-axis", multi_extruder))]
+            fn select_extruder(&mut self, index: u8) {
+                if index != self.active_extruder && index < 2 {
+                    core::mem::swap(&mut self.e_step_pin, &mut self.e1_step_pin);
+                    self.active_extruder = index;
+                }
+            }
+
             fn set_enabled(&mut self, _channels: hwa::CoordSel, _enabled: bool) {
                 #[cfg(feature = "with-x-axis")]
                 if _channels.contains(hwa::CoordSel::X) {
@@ -201,9 +243,13 @@ cfg_if::cfg_if! {
                 if _channels.contains(hwa::CoordSel::E) {
                     if _enabled {
                         let _ = self.e_enable_pin.set_low();
+                        #[cfg(all(feature = "with-e-axis", multi_extruder))]
+                        self.e1_enable_pin.set_low();
                     }
                     else {
                         let _ = self.e_enable_pin.set_high();
+                        #[cfg(all(feature = "with-e-axis", multi_extruder))]
+                        self.e1_enable_pin.set_high();
                     }
                 }
             }
@@ -240,9 +286,13 @@ cfg_if::cfg_if! {
                 if _mask.contains(hwa::CoordSel::E) {
                     if _channels.contains(hwa::CoordSel::E)  {
                         let _ = self.e_dir_pin.set_high();
+                        #[cfg(all(feature = "with-e-axis", multi_extruder))]
+                        self.e1_dir_pin.set_high();
                     }
                     else {
                         let _ = self.e_dir_pin.set_low();
+                        #[cfg(all(feature = "with-e-axis", multi_extruder))]
+                        self.e1_dir_pin.set_low();
                     }
                 }
             }

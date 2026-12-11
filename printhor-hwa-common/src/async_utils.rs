@@ -22,7 +22,7 @@ impl<P> SerialTxWrapper<P> {
     pub const fn new(peri: P, baud_rate: u32) -> Self {
         // A word is 10 bits (start + 8 data + stop). Rounded up, so the wait is never shorter
         // than the actual transmission time
-        let word_us = (10_000_000u64 + baud_rate as u64 - 1) / baud_rate as u64;
+        let word_us = 10_000_000u64.div_ceil(baud_rate as u64);
         let _ticks_by_word = embassy_time::Duration::from_micros(word_us).as_ticks();
         Self {
             peri,
@@ -36,41 +36,28 @@ impl<P, E> AsyncWrapperWriter<E> for SerialTxWrapper<P>
 where
     P: embedded_io_async::Write<Error = E>,
 {
-    fn wrapped_write(
-        &mut self,
-        data: &[u8],
-    ) -> impl core::future::Future<Output = Result<usize, E>> {
-        async {
-            self.last_write_len = data.len();
-            let r = self.peri.write_all(data).await;
-            match &r {
-                Ok(()) => {
-                    crate::trace!("Wrote {} bytes", data.len());
-                }
-                Err(_e) => {
-                    crate::warn!("Error sending")
-                }
+    async fn wrapped_write(&mut self, data: &[u8]) -> Result<usize, E> {
+        self.last_write_len = data.len();
+        let r = self.peri.write_all(data).await;
+        match &r {
+            Ok(()) => {
+                crate::trace!("Wrote {} bytes", data.len());
             }
-            embassy_time::Timer::after(embassy_time::Duration::from_millis(1)).await;
-            r.map(|_| data.len())
+            Err(_e) => {
+                crate::warn!("Error sending")
+            }
         }
+        embassy_time::Timer::after(embassy_time::Duration::from_millis(1)).await;
+        r.map(|_| data.len())
     }
-    fn wrapped_flush(&mut self) -> impl core::future::Future<Output = ()> {
-        async {
-            let d = embassy_time::Duration::from_ticks(
-                self._ticks_by_word * ((self.last_write_len + 1) as u64),
-            );
-            hwa::trace!(
-                "flushing {} bytes ({}) us",
-                self.last_write_len,
-                d.as_micros()
-            );
-            if self.last_write_len > 0 {
-                //let _ = self.peri.flush().await;
+    async fn wrapped_flush(&mut self) {
+        let d = embassy_time::Duration::from_ticks(self._ticks_by_word * ((self.last_write_len + 1) as u64));
+        hwa::trace!("flushing {} bytes ({}) us", self.last_write_len, d.as_micros());
+        if self.last_write_len > 0 {
+            //let _ = self.peri.flush().await;
 
-                embassy_time::Timer::after(d).await;
-                self.last_write_len = 0;
-            }
+            embassy_time::Timer::after(d).await;
+            self.last_write_len = 0;
         }
     }
 }

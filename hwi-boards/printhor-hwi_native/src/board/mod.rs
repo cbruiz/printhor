@@ -47,8 +47,12 @@ impl hwa::HwiContract for Contract {
     /// The target [hwa::CommChannel] for M117 (display)
     const DISPLAY_CHANNEL: hwa::CommChannel = hwa::CommChannel::Internal;
 
-    /// The target [hwa::CommChannel] for M118 (host)
+    /// The target [hwa::CommChannel] for M118 (host): the simulated serial port 1, the internal
+    /// channel without it
+    #[cfg(feature = "with-serial-port-1")]
     const HOST_CHANNEL: hwa::CommChannel = hwa::CommChannel::SerialPort1;
+    #[cfg(not(feature = "with-serial-port-1"))]
+    const HOST_CHANNEL: hwa::CommChannel = hwa::CommChannel::Internal;
 
     //#endregion
 
@@ -58,6 +62,10 @@ impl hwa::HwiContract for Contract {
     const WATCHDOG_TIMEOUT_US: u32 = 10_000_000;
 
     //#endregion
+
+    /// The simulator drives up to four extruders (E motors and hot-ends): see `NUM_EXTRUDERS`
+    #[cfg(feature = "with-e-axis")]
+    const MAX_EXTRUDERS: usize = crate::simulation::MAX_EXTRUDERS;
 
     //#region "Memory management/tracking settings"
 
@@ -257,10 +265,10 @@ impl hwa::HwiContract for Contract {
         if #[cfg(feature="with-hot-end")] {
 
             #[const_env::env_item("HOT_END_ADC_V_REF_DEFAULT_MV")]
-            const HOT_END_ADC_V_REF_DEFAULT_MV: u16 = 4096;
+            const HOT_END_ADC_V_REF_DEFAULT_MV: u16 = 3300;
 
             #[const_env::env_item("HOT_END_ADC_V_REF_DEFAULT_SAMPLE")]
-            const HOT_END_ADC_V_REF_DEFAULT_SAMPLE: u16 = 4096;
+            const HOT_END_ADC_V_REF_DEFAULT_SAMPLE: u16 = 4095;
 
             #[const_env::env_item("HOT_END_THERM_BETA")]
             const HOT_END_THERM_BETA: f32 = 3950.0;
@@ -268,8 +276,10 @@ impl hwa::HwiContract for Contract {
             #[const_env::env_item("HOT_END_THERM_NOMINAL_RESISTANCE")]
             const HOT_END_THERM_NOMINAL_RESISTANCE: f32 = 100_000.0;
 
+            /// 4685 Ω: what the builds of the repository took from its `.cargo/config.toml` until it
+            /// left the value to each board (a slight correction of the nominal 4.7 kΩ, 2024)
             #[const_env::env_item("HOT_END_THERM_PULL_UP_RESISTANCE")]
-            const HOT_END_THERM_PULL_UP_RESISTANCE: f32 = 4700.0;
+            const HOT_END_THERM_PULL_UP_RESISTANCE: f32 = 4685.0;
         }
     }
 
@@ -281,10 +291,10 @@ impl hwa::HwiContract for Contract {
         if #[cfg(feature="with-hot-bed")] {
 
             #[const_env::env_item("HOT_BED_ADC_V_REF_DEFAULT_MV")]
-            const HOT_BED_ADC_V_REF_DEFAULT_MV: u16 = 4096;
+            const HOT_BED_ADC_V_REF_DEFAULT_MV: u16 = 3300;
 
             #[const_env::env_item("HOT_BED_ADC_V_REF_DEFAULT_SAMPLE")]
-            const HOT_BED_ADC_V_REF_DEFAULT_SAMPLE: u16 = 4096;
+            const HOT_BED_ADC_V_REF_DEFAULT_SAMPLE: u16 = 4095;
 
             #[const_env::env_item("HOT_BED_THERM_BETA")]
             const HOT_BED_THERM_BETA: f32 = 3950.0;
@@ -292,8 +302,34 @@ impl hwa::HwiContract for Contract {
             #[const_env::env_item("HOT_BED_THERM_NOMINAL_RESISTANCE")]
             const HOT_BED_THERM_NOMINAL_RESISTANCE: f32 = 100_000.0;
 
+            /// 4685 Ω: what the builds of the repository took from its `.cargo/config.toml` until it
+            /// left the value to each board (a slight correction of the nominal 4.7 kΩ, 2024)
             #[const_env::env_item("HOT_BED_THERM_PULL_UP_RESISTANCE")]
-            const HOT_BED_THERM_PULL_UP_RESISTANCE: f32 = 4700.0;
+            const HOT_BED_THERM_PULL_UP_RESISTANCE: f32 = 4685.0;
+        }
+    }
+
+    //#endregion
+
+    //#region Constant settings for with-chamber feature [...]
+
+    cfg_if::cfg_if! {
+        if #[cfg(feature="with-chamber")] {
+
+            #[const_env::env_item("CHAMBER_ADC_V_REF_DEFAULT_MV")]
+            const CHAMBER_ADC_V_REF_DEFAULT_MV: u16 = 3300;
+
+            #[const_env::env_item("CHAMBER_ADC_V_REF_DEFAULT_SAMPLE")]
+            const CHAMBER_ADC_V_REF_DEFAULT_SAMPLE: u16 = 4095;
+
+            #[const_env::env_item("CHAMBER_THERM_BETA")]
+            const CHAMBER_THERM_BETA: f32 = 3950.0;
+
+            #[const_env::env_item("CHAMBER_THERM_NOMINAL_RESISTANCE")]
+            const CHAMBER_THERM_NOMINAL_RESISTANCE: f32 = 100_000.0;
+
+            #[const_env::env_item("CHAMBER_THERM_PULL_UP_RESISTANCE")]
+            const CHAMBER_THERM_PULL_UP_RESISTANCE: f32 = 4700.0;
         }
     }
 
@@ -305,7 +341,7 @@ impl hwa::HwiContract for Contract {
     type WatchDogMutexStrategy = types::WatchDogMutexStrategy;
 
     cfg_if::cfg_if! {
-        if #[cfg(any(feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed"))] {
+        if #[cfg(any(feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
             type DeferChannelMutexType = types::DeferChannelMutexType;
         }
     }
@@ -420,6 +456,24 @@ impl hwa::HwiContract for Contract {
             type HotBedAdcPin = hwa::HwiResource<device::HotBedAdcPin>;
             type HotBedPwm = types::HotBedPwmMutexStrategy;
             type HotBedPwmChannel = hwa::HwiResource<device::HotBedPwmChannel>;
+        }
+    }
+
+    cfg_if::cfg_if! {
+        if #[cfg(all(feature = "with-hot-end", multi_extruder))] {
+            type ExtraHotEndAdc = types::HotEndAdcMutexStrategy;
+            type ExtraHotEndAdcPin = hwa::HwiResource<device::HotEndAdcPin>;
+            type ExtraHotEndPwm = types::HotEndPwmMutexStrategy;
+            type ExtraHotEndPwmChannel = hwa::HwiResource<device::HotEndPwmChannel>;
+        }
+    }
+
+    cfg_if::cfg_if! {
+        if #[cfg(feature = "with-chamber")] {
+            type ChamberAdc = types::ChamberAdcMutexStrategy;
+            type ChamberAdcPin = hwa::HwiResource<device::ChamberAdcPin>;
+            type ChamberPwm = types::ChamberPwmMutexStrategy;
+            type ChamberPwmChannel = hwa::HwiResource<device::ChamberPwmChannel>;
         }
     }
 
@@ -598,6 +652,15 @@ impl hwa::HwiContract for Contract {
                     y_dir_pin: mocked_peripherals::MockedIOPin::new(17, _pin_state),
                     z_dir_pin: mocked_peripherals::MockedIOPin::new(18, _pin_state),
                     e_dir_pin: mocked_peripherals::MockedIOPin::new(19, _pin_state),
+                    // The extra extruders: pins 40 (step), 50 (dir), 60 (enable) and on
+                    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+                    extra_e_step_pins: core::array::from_fn(|i| mocked_peripherals::MockedIOPin::new(40 + i as u8, _pin_state)),
+                    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+                    extra_e_dir_pins: core::array::from_fn(|i| mocked_peripherals::MockedIOPin::new(50 + i as u8, _pin_state)),
+                    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+                    extra_e_enable_pins: core::array::from_fn(|i| mocked_peripherals::MockedIOPin::new(60 + i as u8, _pin_state)),
+                    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+                    active_extruder: 0,
                 };
 
                 cfg_if::cfg_if! {
@@ -611,8 +674,7 @@ impl hwa::HwiContract for Contract {
 
         #[cfg(any(
             feature = "with-probe",
-            feature = "with-hot-end",
-            feature = "with-hot-bed",
+            feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber",
             feature = "with-fan-layer",
             feature = "with-fan-extra-1",
             feature = "with-laser-or-spindle",
@@ -624,11 +686,11 @@ impl hwa::HwiContract for Contract {
             device::Pwm1::new(20, _pin_state)
         );
 
-        #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+        #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
         let adc_any = hwa::make_static_async_controller!(
             "Adc1Controller",
             types::Adc1MutexStrategy,
-            device::Adc1::new(0, 4096)
+            device::Adc1::new(0, 3300)
         );
 
         #[cfg(feature = "with-motion")]
@@ -656,6 +718,28 @@ impl hwa::HwiContract for Contract {
                 let hot_bed_adc_pin = hwa::HwiResource::new(mocked_peripherals::MockedIOPin::new(crate::simulation::HEATER_ADC_PIN[crate::simulation::Heater::HotBed as usize], _pin_state));
                 let hot_bed_pwm= pwm1.clone();
                 let hot_bed_pwm_channel = hwa::HwiResource::new(crate::simulation::HEATER_PWM_CHANNEL[crate::simulation::Heater::HotBed as usize]);
+            }
+        }
+        cfg_if::cfg_if! {
+            if #[cfg(all(feature = "with-hot-end", multi_extruder))] {
+                use crate::simulation::{Heater, HEATER_ADC_PIN, HEATER_PWM_CHANNEL};
+                let extra_hot_end_adc = adc_any.clone();
+                let extra_hot_end_pwm = pwm1.clone();
+                let extra_hot_end_pins = core::array::from_fn(|i| {
+                    let heater = Heater::hot_end(i + 1) as usize;
+                    (
+                        hwa::HwiResource::new(mocked_peripherals::MockedIOPin::new(HEATER_ADC_PIN[heater], _pin_state)),
+                        hwa::HwiResource::new(HEATER_PWM_CHANNEL[heater]),
+                    )
+                });
+            }
+        }
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "with-chamber")] {
+                let chamber_adc = adc_any.clone();
+                let chamber_adc_pin = hwa::HwiResource::new(mocked_peripherals::MockedIOPin::new(crate::simulation::HEATER_ADC_PIN[crate::simulation::Heater::Chamber as usize], _pin_state));
+                let chamber_pwm = pwm1.clone();
+                let chamber_pwm_channel = hwa::HwiResource::new(crate::simulation::HEATER_PWM_CHANNEL[crate::simulation::Heater::Chamber as usize]);
             }
         }
         cfg_if::cfg_if! {
@@ -765,6 +849,20 @@ impl hwa::HwiContract for Contract {
             hot_bed_pwm,
             #[cfg(feature = "with-hot-bed")]
             hot_bed_pwm_channel,
+            #[cfg(all(feature = "with-hot-end", multi_extruder))]
+            extra_hot_end_adc,
+            #[cfg(all(feature = "with-hot-end", multi_extruder))]
+            extra_hot_end_pwm,
+            #[cfg(all(feature = "with-hot-end", multi_extruder))]
+            extra_hot_end_pins,
+            #[cfg(feature = "with-chamber")]
+            chamber_adc,
+            #[cfg(feature = "with-chamber")]
+            chamber_adc_pin,
+            #[cfg(feature = "with-chamber")]
+            chamber_pwm,
+            #[cfg(feature = "with-chamber")]
+            chamber_pwm_channel,
             #[cfg(feature = "with-fan-layer")]
             fan_layer_pwm,
             #[cfg(feature = "with-fan-layer")]
@@ -779,6 +877,8 @@ impl hwa::HwiContract for Contract {
             ),
             #[cfg(feature = "with-motion-broadcast")]
             high_priority_core: hwa::NoDevice,
+            #[cfg(feature = "with-motion-core")]
+            motion_core: (),
         }
     }
 
@@ -810,6 +910,8 @@ impl hwa::HwiContract for Contract {
 
                 let _ = thread_priority::ThreadBuilder::default().name("Ticker")
                     .spawn(move |_result| {
+                        // Woken by resume_ticker while paused
+                        let _ = TICKER_THREAD.set(std::thread::current());
                         let max_freq = Contract::STEP_PLANNER_CLOCK_FREQUENCY as f32;
                         let pulse_period = std::time::Duration::from_secs_f32(1.0/max_freq);
                         let mut next_frame = std::time::Instant::now();
@@ -830,22 +932,53 @@ impl hwa::HwiContract for Contract {
                                 next_frame += pulse_period;
                             }
                             else {
-                                std::thread::sleep(std::time::Duration::from_millis(500));
+                                // Until resumed (a plan queued after the executor stopped it, see
+                                // TICKER_STOPS_WHEN_IDLE), or the termination is checked again
+                                std::thread::park_timeout(std::time::Duration::from_millis(500));
                                 next_frame = std::time::Instant::now();
                             }
                         }
-                    }).map_err(|_e| hwa::error!("[task_stepper_ticker] Unable to start the ticker thread: {:?}", _e));
+                    }).map_err(|_e| hwa::raise_init_failure("step ticker (its thread)"));
             }
 
+            /// Also from the step ticker itself (see [Self::TICKER_STOPS_WHEN_IDLE]): no logging
             fn pause_ticker() {
-                hwa::debug!("Ticker Paused");
                 TICKER_SIGNAL.reset();
             }
 
+            /// Also from a critical section (see [Self::TICKER_STOPS_WHEN_IDLE]): no logging
             fn resume_ticker() {
-                hwa::debug!("Ticker Resumed");
                 TICKER_SIGNAL.signal(true);
+                if let Some(ticker) = TICKER_THREAD.get() {
+                    ticker.unpark();
+                }
             }
+
+            /// As the boards that do it: the stop and the start are exercised by the tests
+            const TICKER_STOPS_WHEN_IDLE: bool = true;
+        }
+    }
+
+    /// No core to hand over: a thread plays it
+    #[cfg(feature = "with-motion-core")]
+    type MotionCore = ();
+
+    /// The motion core of the dual core boards (RP2040's core 1): a thread with its own executor,
+    /// so that the motion tasks run concurrently with the rest, as on the board. The step ticker
+    /// (its own thread) reaches the executor through critical sections, from either
+    #[cfg(feature = "with-motion-core")]
+    fn launch_motion_core<F>(_core: Self::MotionCore, init: F)
+    where
+        F: FnOnce(embassy_executor::Spawner) + Send + 'static,
+    {
+        let launched = std::thread::Builder::new().name("MotionCore".into()).spawn(move || {
+            let executor: &'static mut embassy_executor::Executor =
+                std::boxed::Box::leak(std::boxed::Box::new(embassy_executor::Executor::new()));
+            executor.run(init)
+        });
+        match launched {
+            Ok(_) => hwa::info!("Motion core (a thread) started"),
+            Err(_e) => hwa::raise_init_failure("motion core (its thread)"),
         }
     }
 
@@ -860,7 +993,7 @@ impl hwa::HwiContract for Contract {
 
                 let tk = Arc::new(Mutex::new(Some(SendWrapper::new(token))));
 
-                let _ = thread_priority::ThreadBuilder::default()
+                thread_priority::ThreadBuilder::default()
                     .name("Broadcaster")
                     .priority(thread_priority::ThreadPriority::Max)
                     .spawn(move |_result| {
@@ -876,11 +1009,13 @@ impl hwa::HwiContract for Contract {
                             let mut mg = tk.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                             match mg.deref_mut().take() {
                                 Some(t) => spawner.spawn(t.inner),
-                                None => hwa::error!("[Broadcaster] No task to spawn"),
+                                None => hwa::raise_init_failure("motion broadcast task (no task to spawn)"),
                             }
                         });
-                    }).map_err(|_e| hwa::error!("[Broadcaster] Unable to start the thread: {:?}", _e));
-                Ok(())
+                    })
+                    .map(|_| ())
+                    // Reported by the caller as an unrecoverable failure of the start-up
+                    .map_err(|_e| ())
             }
         }
     }
@@ -893,6 +1028,8 @@ pub(crate) static TERMINATION: hwa::PersistentState<hwa::AsyncCsMutexType, bool>
 cfg_if::cfg_if! {
     if #[cfg(feature = "with-motion")] {
         pub(crate) static TICKER_SIGNAL: hwa::PersistentState<hwa::AsyncCsMutexType, bool> = hwa::PersistentState::new();
+        /// The thread of the step ticker (see `setup_ticker`)
+        pub(crate) static TICKER_THREAD: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
 
         unsafe extern "Rust" {fn do_tick();}
     }

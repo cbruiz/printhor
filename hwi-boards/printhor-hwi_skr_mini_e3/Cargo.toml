@@ -1,6 +1,6 @@
 [package]
 name = "printhor-hwi_skr_mini_e3"
-version = "0.0.5"
+version = "0.1.0"
 edition = "2024"
 authors = ["Carlos Barrales Ruiz <cbruiz@gmail.com>"]
 description = "Printhor Hardware Abstraction for SKR Mini E3 V3.0 board"
@@ -29,9 +29,12 @@ default = [
     "with-ps-on",
     "with-probe"
 ]
+# The hot paths of the motion run from RAM (printhor's `motion-in-ram`): printhor's build.rs appends
+# this crate's skr_mini_e3_v3/ram_code.x to the linker script. See SKR_perf.md
+motion-in-ram = []
 # Versions/boards
 skr_mini_e3_v3 = ["embassy-time/tick-hz-1_000_000", "embassy-time/generic-queue-32", "embassy-stm32/stm32g0b1re", "embassy-stm32/time-driver-tim4"]
-with-defmt = ["defmt", "printhor-hwa-common/with-defmt", "printhor-hwa-utils/with-defmt", "embassy-stm32/defmt", "embassy-executor/defmt", "embassy-usb?/defmt"]
+with-defmt = ["defmt", "printhor-hwa-common/with-defmt", "printhor-hwa-utils/with-defmt", "embassy-stm32?/defmt", "embassy-executor/defmt", "embassy-usb?/defmt"]
 
 nightly = ["embassy-executor/nightly"]
 # Hardware device features
@@ -45,6 +48,9 @@ with-i2c = ["printhor-hwa-common/with-i2c"]
 with-hot-end = ["printhor-hwa-common/with-hot-end"]
 with-hot-bed = ["printhor-hwa-common/with-hot-bed"]
 with-motion = ["printhor-hwa-common/with-motion"]
+# The curves of the motion (G2/G3, G5): the chordal tolerance of this board (ARC_CHORD_TOLERANCE_STEPS)
+with-arcs = ["printhor-hwa-common/with-arcs"]
+with-beziers = ["printhor-hwa-common/with-beziers"]
 with-motion-cartessian-kinematics = ["printhor-hwa-common/with-motion-cartessian-kinematics"]
 with-motion-anthropomorphic-kinematics = ["printhor-hwa-common/with-motion-anthropomorphic-kinematics"]
 with-motion-delta-kinematics = ["printhor-hwa-common/with-motion-delta-kinematics"]
@@ -53,6 +59,10 @@ with-motion-core-xy-kinematics = ["printhor-hwa-common/with-motion-core-xy-kinem
 with-motion-core = ["printhor-hwa-common/with-motion-core"]
 with-motion-broadcast = ["with-i2c", "printhor-hwa-common/with-motion-broadcast"]
 with-motion-stepper = []
+# The step engine (srk_timer_engine_opt.md): TIM1 and TIM2 run free, and each motor plays its steps
+# from a ring of times (three DMA streams, Z's compare interrupt; see src/board_stm32g0/step_engine.rs).
+# The probe's servo moves to TIM15 (PA1, TIM15_CH1N)
+step-engine-dma = ["with-motion", "printhor-hwa-common/step-engine-streams"]
 with-probe = ["printhor-hwa-common/with-probe"]
 with-sd-card = ["printhor-hwa-common/with-sd-card"]
 with-print-job = ["printhor-hwa-common/with-print-job"]
@@ -66,7 +76,7 @@ with-ps-on = ["printhor-hwa-common/with-ps-on"]
 with-endstops = ["printhor-hwa-common/with-endstops"]
 with-eeprom = ["printhor-hwa-common/with-eeprom"]
 with-display = [] # Broken
-without-bootloader = ["embassy-stm32/memory-x"]
+without-bootloader = ["embassy-stm32?/memory-x"]
 
 use-hsi = []
 
@@ -86,20 +96,23 @@ with-w-axis = ["printhor-hwa-common/with-w-axis"]
 
 verbose-timings = []
 sd-card-uses-spi = ["printhor-hwa-common/with-spi", "printhor-hwa-common/with-sd-card", "printhor-hwa-common/sd-card-spi"]
-without-vref-int = []
 without-ringbuffer = []
 
 float-point-f32-impl = ["printhor-hwa-common/float-point-f32-impl"]
+float-point-f32-qfplib-impl = ["printhor-hwa-common/float-point-f32-qfplib-impl"]
 float-point-f64-impl = ["printhor-hwa-common/float-point-f64-impl"]
+fixed-point-i64-impl = ["printhor-hwa-common/fixed-point-i64-impl"]
 fixed-point-128-impl = ["printhor-hwa-common/fixed-point-128-impl", "rust_decimal", "rust_decimal_macros"]
 
 [dependencies]
 defmt = { version = "1.2.0", optional = true, default-features = false, features = [] }
 
-printhor-hwa-common = { version = "0.0.5", default-features = false, features = [], path = "../../printhor-hwa-common"}
-printhor-hwa-utils = { version = "0.0.5", default-features = false, features = [], path = "../../printhor-hwa-utils"}
+printhor-hwa-common = { version = "0.1.0", default-features = false, features = [], path = "../../printhor-hwa-common"}
+printhor-hwa-utils = { version = "0.1.0", default-features = false, features = [], path = "../../printhor-hwa-utils"}
 
-embassy-stm32 = { version = "0.6.0", default-features = false, features = ["rt", "unstable-pac"] }
+# The chip comes with the board feature (`skr_mini_e3_v3`), which takes it: without a board the build
+# script says so instead of the HAL failing with no chip
+embassy-stm32 = { version = "0.6.0", default-features = false, optional = true, features = ["rt", "unstable-pac"] }
 embassy-executor = { version = "0.10.0", default-features = false, features = ["executor-thread", "platform-cortex-m", "executor-interrupt"] }
 embassy-time = { version = "0.5.1", default-features = false, features = [] }
 embassy-usb = { version = "0.6.0", default-features = false, features = [], optional = true }

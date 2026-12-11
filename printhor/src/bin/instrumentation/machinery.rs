@@ -39,7 +39,7 @@ pub(crate) async fn init_splot(spawner: embassy_executor::Spawner) -> SplotConte
     //#region "Setup defer channel (if hotends or motion are enabled)"
 
     cfg_if::cfg_if! {
-        if #[cfg(any(feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed"))] {
+        if #[cfg(any(feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
             type DeferChannelMutexType = <hwa::Contract as HwiContract>::DeferChannelMutexType;
             let _defer_channel: hwa::GenericDeferChannel<DeferChannelMutexType> = {
                 hwa::GenericDeferChannel::new(hwa::make_static_ref!(

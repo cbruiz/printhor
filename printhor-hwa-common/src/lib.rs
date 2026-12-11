@@ -1,5 +1,8 @@
 //! Common Hardware Abstraction types and traits
 #![cfg_attr(not(feature = "std"), no_std)]
+// `Result<_, ()>` is the convention of the HAL: the failure is logged where it happens and the
+// caller (printhor, the boards) only needs to know that it failed
+#![allow(clippy::result_unit_err)]
 extern crate alloc;
 extern crate core;
 
@@ -11,14 +14,23 @@ pub use printhor_hwa_common_macros::*;
 pub use printhor_hwa_utils::*;
 use strum::EnumCount;
 
-// `micromath` serves the f32 and f64 backends. With `fixed-point-128-impl` too (it takes precedence,
-// and `float-point-f32-impl` is a default feature), it is not used, which cargo would report as an
-// unused dependency
-#[cfg(all(
+// `micromath` serves the f32 backend (the default) and the f64 one: with a fixed point one it is
+// not used, which cargo would report as an unused dependency
+#[cfg(any(
     feature = "fixed-point-128-impl",
-    any(feature = "float-point-f32-impl", feature = "float-point-f64-impl")
+    all(feature = "fixed-point-i64-impl", not(feature = "float-point-f64-impl"))
 ))]
 use micromath as _;
+// Likewise `printhor-qfplib`: empty on the host, and unused when a backend that takes precedence over
+// `float-point-f32-qfplib-impl` is selected too
+#[cfg(feature = "float-point-f32-qfplib-impl")]
+use printhor_qfplib as _;
+// Likewise the crate of `fixed-point-i64-impl` when a backend that takes precedence is selected too
+#[cfg(all(
+    feature = "fixed-point-i64-impl",
+    any(feature = "fixed-point-128-impl", feature = "float-point-f64-impl")
+))]
+use fixed as _;
 
 mod event_bus;
 pub use event_bus::*;
@@ -44,7 +56,7 @@ mod persistent_state;
 pub use persistent_state::PersistentState;
 
 cfg_if::cfg_if! {
-    if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))] {
+    if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
         mod thermistor;
         pub use thermistor::*;
     }
@@ -52,6 +64,12 @@ cfg_if::cfg_if! {
 
 mod contract;
 mod event_bus_channel;
+// The step engine: a timer fed by circular DMA plays the step pulses (`isr_plan.md`, Phase 3)
+#[cfg(feature = "with-motion")]
+pub mod step_engine;
+// The step streams: a stream of step times per motor, on timers that run free
+#[cfg(feature = "with-motion")]
+pub mod step_streams;
 pub mod soft_uart;
 pub mod traits;
 pub mod uart;
@@ -85,9 +103,26 @@ compile_error!("with-sd-card needs the bus of the SD card of the board: `sd-card
 pub use crate::math::CoordSel;
 pub use event_bus_channel::*;
 
+/// The extruders of the machine (Incubation beyond one): an E motor each, and a hot-end each with
+/// `with-hot-end`, `T<n>` selecting the one that extrudes. A build-time parameter rather than a
+/// feature: more than one sets `cfg(multi_extruder)` (see `build.rs`), so that their code is not
+/// even compiled with one, the default. At most the drivers and heaters of the board
+/// ([HwiContract::MAX_EXTRUDERS]). Only with an E axis.
+#[cfg(feature = "with-e-axis")]
+#[const_env::env_item("NUM_EXTRUDERS")]
+pub const NUM_EXTRUDERS: usize = 1;
+
+#[cfg(feature = "with-e-axis")]
+const _: () = assert!(NUM_EXTRUDERS >= 1 && NUM_EXTRUDERS <= 8, "NUM_EXTRUDERS: from 1 to 8 extruders");
+#[cfg(all(feature = "with-e-axis", multi_extruder))]
+const _: () = assert!(NUM_EXTRUDERS > 1, "NUM_EXTRUDERS: cfg(multi_extruder) without more than one extruder");
+#[cfg(all(feature = "with-e-axis", not(multi_extruder)))]
+const _: () = assert!(NUM_EXTRUDERS == 1, "NUM_EXTRUDERS: more than one extruder without cfg(multi_extruder)");
+
 /// Represents a logical channel where the request(s) come from
 #[derive(strum::EnumCount, Clone, Copy, PartialEq, Debug)]
 #[cfg_attr(feature = "with-defmt", derive(defmt::Format))]
+#[derive(Default)]
 pub enum CommChannel {
     /// Communication through Serial USB
     #[cfg(feature = "with-serial-usb")]
@@ -100,15 +135,10 @@ pub enum CommChannel {
     SerialPort2,
     /// This variant is mandatory. Used by integration tests or macro/automation.
     /// It means the source communication channel comes from programmatic and/or internal routines.
+    #[default]
     Internal,
     /// This variant is mandatory. Used by SD prints. Output is discarded.
     Sink,
-}
-
-impl Default for CommChannel {
-    fn default() -> Self {
-        CommChannel::Internal
-    }
 }
 
 impl CommChannel {
@@ -380,6 +410,7 @@ impl CommChannel {
 
 // A dummy empty structure to model whether a device is not necessary.
 // This is zero-cost in memory but useful to maintain a common method signature across boards
+#[derive(Default)]
 pub struct NoDevice;
 impl NoDevice {
     #[allow(unused)]
@@ -446,8 +477,11 @@ mod test {
             else if #[cfg(feature = "float-point-f64-impl")] {
                 hwa::info!("Using floating point f64 precision");
             }
+            else if #[cfg(feature = "fixed-point-i64-impl")] {
+                hwa::info!("Using fixed point 64bits (Q31.32) precision");
+            }
             else {
-                // Assuming #[cfg(feature = "float-point-f32-impl")]
+                // `float-point-f32-impl`, also the default (no backend selected)
                 hwa::info!("Using floating point f32 precision");
             }
 
@@ -464,7 +498,7 @@ mod test {
         let _nd = hwa::NoDevice::new();
         let ch1 = hwa::CoordSel::X;
         hwa::debug!("{:?}", ch1);
-        let mut ch2 = ch1.clone();
+        let mut ch2 = ch1;
         assert_eq!(ch1, ch2);
         let ch3 = ch2;
         assert_eq!(ch2, ch3);

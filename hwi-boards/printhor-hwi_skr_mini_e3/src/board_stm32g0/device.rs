@@ -37,10 +37,12 @@ cfg_if::cfg_if! {
     }
 }
 
-/// The laser PWM (TTL): the signal of the Neopixel1 header, PA8 (TIM1_CH1), at 5 kHz
+/// The laser PWM (TTL): the signal of the Neopixel1 header, PA8 (LPTIM2_OUT), at 5 kHz
 #[cfg(feature = "with-laser-or-spindle")]
-pub type PwmLaser =
-    embassy_stm32::timer::simple_pwm::SimplePwm<'static, embassy_stm32::peripherals::TIM1>;
+pub type PwmLaser = super::io::laser::LaserPwm;
+/// Its only output
+#[cfg(feature = "with-laser-or-spindle")]
+pub type LaserPwmChannel = super::io::laser::LaserChannel;
 
 cfg_if::cfg_if! {
     if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))] {
@@ -105,7 +107,10 @@ use hwa::CoordSel;
 use crate::board_stm32g0::io::TrinamicUartWrapper;
 
 cfg_if::cfg_if! {
-    if #[cfg(feature = "with-probe")] {
+    if #[cfg(all(feature = "with-probe", feature = "step-engine-dma"))] {
+        /// TIM2 is the step engine's: the servo on TIM15_CH1N (PA1)
+        pub type PwmServo = embassy_stm32::timer::complementary_pwm::ComplementaryPwm<'static, embassy_stm32::peripherals::TIM15>;
+    } else if #[cfg(feature = "with-probe")] {
         pub type PwmServo = embassy_stm32::timer::simple_pwm::SimplePwm<'static, embassy_stm32::peripherals::TIM2>;
     }
 }
@@ -132,8 +137,7 @@ pub type PwmCoolant =
 pub type CoolantPwmChannel = PwmChannel;
 
 #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-probe",
-    feature = "with-fan-layer", feature = "with-fan-extra-1", feature = "with-laser-or-spindle",
-    feature = "with-coolant"))]
+    feature = "with-fan-layer", feature = "with-fan-extra-1", feature = "with-coolant"))]
 pub type PwmChannel = embassy_stm32::timer::Channel;
 
 pub type Watchdog =

@@ -5,6 +5,11 @@
 //! X = (A + B) / 2 and Y = (A − B) / 2: a move of the head along X turns both motors the same way,
 //! a move along Y turns them opposite.
 //!
+//! The feed rate (`F`) and the path accelerations (`M204`) are of the head along its path (the
+//! motion planner measures the path in the world, see `prepare_displacement`): the motors move √2
+//! times as much as the head along X and Y. The per-axis limits (max speed, acceleration, jerk) are
+//! of the motors.
+//!
 //! # End-stops and homing
 //!
 //! The end-stops are **head axes**, not motors: the X end-stop is triggered by the X of the head
@@ -42,15 +47,15 @@ impl WorldToSpaceTransformer for CoreXYTransformer {
     fn project_to_space(&self, _world_pos: &TVector<Real>) -> Result<TVector<Real>, ()> {
         cfg_if::cfg_if! {
             if #[cfg(all(feature = "with-x-axis", feature = "with-y-axis"))] {
-                let mut space_pos = _world_pos.clone();
+                let mut space_pos = *_world_pos;
                 let _x = _world_pos.get_coord(CoordSel::X);
                 let _y = _world_pos.get_coord(CoordSel::Y);
-                if let Some(x) = _x {
-                    if let Some(y) = _y {
-                        space_pos.set_coord(CoordSel::X, Some(x + y));
-                        space_pos.set_coord(CoordSel::Y, Some(x - y));
-                        return Ok(space_pos)
-                    }
+                if let Some(x) = _x
+                    && let Some(y) = _y
+                {
+                    space_pos.set_coord(CoordSel::X, Some(x + y));
+                    space_pos.set_coord(CoordSel::Y, Some(x - y));
+                    return Ok(space_pos)
                 }
             }
             else {
@@ -63,15 +68,15 @@ impl WorldToSpaceTransformer for CoreXYTransformer {
     fn project_to_world(&self, _space_coordinate: &TVector<Real>) -> Result<TVector<Real>, ()> {
         cfg_if::cfg_if! {
             if #[cfg(all(feature = "with-x-axis", feature = "with-y-axis"))] {
-                let mut world_pos = _space_coordinate.clone();
+                let mut world_pos = *_space_coordinate;
                 let _x = _space_coordinate.get_coord(CoordSel::X);
                 let _y = _space_coordinate.get_coord(CoordSel::Y);
-                if let Some(x) = _x {
-                    if let Some(y) = _y {
-                        world_pos.set_coord(CoordSel::X, Some((x + y) / hwa::math::TWO));
-                        world_pos.set_coord(CoordSel::Y, Some((x - y) / hwa::math::TWO));
-                        return Ok(world_pos)
-                    }
+                if let Some(x) = _x
+                    && let Some(y) = _y
+                {
+                    world_pos.set_coord(CoordSel::X, Some((x + y) / hwa::math::TWO));
+                    world_pos.set_coord(CoordSel::Y, Some((x - y) / hwa::math::TWO));
+                    return Ok(world_pos)
                 }
             }
             else {

@@ -1,5 +1,66 @@
 //! IO devices of the MKS Robin Nano V1.2 (STM32F103VET6): serial ports, ADC and the software PWM
 
+/// The USB port of the board as `with-serial-usb`: a CH340 (USB to UART) on USART3. The same
+/// stream as the serial port 1, with the transmitter of a USB port (`write_packet`)
+#[cfg(feature = "with-serial-usb")]
+pub mod serial_usb {
+    use printhor_hwa_common as hwa;
+
+    pub struct SerialUsbTx {
+        tx: embassy_stm32::usart::UartTx<'static, embassy_stm32::mode::Async>,
+    }
+
+    impl SerialUsbTx {
+        pub fn new(tx: embassy_stm32::usart::UartTx<'static, embassy_stm32::mode::Async>) -> Self {
+            Self { tx }
+        }
+
+        /// The packets of the USB serial (at most 64 bytes, see `GCodeProcessor::write`) go out as
+        /// they come: the CH340 makes the USB packets. An empty one (the end of a transfer on a
+        /// native USB) sends nothing
+        pub async fn write_packet(&mut self, data: &[u8]) -> Result<(), embassy_stm32::usart::Error> {
+            if data.is_empty() {
+                return Ok(());
+            }
+            self.tx.write(data).await
+        }
+    }
+
+    pub struct SerialUsbInputStream {
+        receiver: embassy_stm32::usart::RingBufferedUartRx<'static>,
+    }
+
+    impl SerialUsbInputStream {
+        pub fn new(receiver: embassy_stm32::usart::UartRx<'static, embassy_stm32::mode::Async>) -> Self {
+            type BufferType = [u8; crate::board::SERIAL_USB_RX_BUFFER_SIZE];
+
+            Self {
+                receiver: receiver.into_ring_buffered(hwa::make_static_ref!(
+                    "SerialUsbRXRingBuff",
+                    BufferType,
+                    [0; crate::board::SERIAL_USB_RX_BUFFER_SIZE]
+                )),
+            }
+        }
+    }
+
+    impl async_gcode::ByteStream for SerialUsbInputStream {
+        type Item = Result<u8, async_gcode::Error>;
+
+        async fn next(&mut self) -> Option<Self::Item> {
+            use embedded_io_async::Read;
+
+            let mut buff: [u8; 1] = [0; 1];
+            match self.receiver.read_exact(&mut buff).await {
+                Ok(_r) => Some(Ok(buff[0])),
+                Err(_e) => None,
+            }
+        }
+
+        async fn recovery_check(&mut self) {}
+    }
+}
+
 #[cfg(feature = "with-serial-port-1")]
 pub mod serial_port_1 {
     use printhor_hwa_common as hwa;
@@ -90,12 +151,17 @@ pub mod serial_port_2 {
 
 #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
 /// ADC for the thermistors (TH1: PC1, TB1: PC0). The F1 ADC converts asynchronously: the task waits
-/// for the end of the conversion (EOC interrupt, `ADC1_2`) instead of holding the CPU
+/// for the end of the conversion (EOC interrupt, `ADC1_2`) instead of holding the CPU. The average
+/// of 16 conversions, rounded.
+///
+/// The reference is the nominal one (3.3 V): the F103 has no factory calibration of its internal
+/// reference (1.16 to 1.24 V), which would measure VDDA worse than assuming it. The resistance of
+/// the thermistors does not depend on it (ratiometric)
 pub mod adc {
     use printhor_hwa_common as hwa;
 
     /// Number of conversions averaged per sample (the F1 ADC has no hardware oversampling)
-    const AVERAGED_SAMPLES: u32 = 8;
+    const AVERAGED_SAMPLES: u32 = 16;
 
     embassy_stm32::bind_interrupts!(struct AdcIrqs {
         ADC1_2 => embassy_stm32::adc::InterruptHandler<embassy_stm32::peripherals::ADC1>;
@@ -135,7 +201,7 @@ pub mod adc {
                 for _ in 0..AVERAGED_SAMPLES {
                     sum += self.adc.read(pin, embassy_stm32::adc::SampleTime::CYCLES239_5).await as u32;
                 }
-                (sum / AVERAGED_SAMPLES) as u16
+                ((sum + AVERAGED_SAMPLES / 2) / AVERAGED_SAMPLES) as u16
             }
         }
     }
@@ -150,7 +216,7 @@ pub mod soft_pwm {
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use printhor_hwa_common as hwa;
 
-    /// The resolution of the duty (per mille)
+    /// The resolution of the duty (thousandths)
     const MAX_DUTY: u32 = 1000;
     /// The period: 100 ms
     const PERIOD_US: u64 = 100_000;
@@ -192,11 +258,15 @@ pub mod soft_pwm {
     impl SoftPwm {
         /// Spawns the task switching `pin` (low until a duty is set)
         pub fn new(spawner: embassy_executor::Spawner, pin: embassy_stm32::gpio::Output<'static>, state: &'static SoftPwmState) -> Self {
+            // Should its pool be busy (more soft PWM outputs than tasks), an unrecoverable failure
+            // of the start-up: the output is left low (off), the safe state of a heater or a fan
             match soft_pwm_task(pin, state) {
-                Ok(token) => spawner.spawn(token),
-                Err(_) => panic!("Unable to spawn the soft PWM task"),
+                Ok(token) => {
+                    spawner.spawn(token);
+                    hwa::debug!("Soft PWM task spawned");
+                }
+                Err(_) => hwa::raise_init_failure("soft PWM task"),
             }
-            hwa::debug!("Soft PWM task spawned");
             Self { state }
         }
     }
@@ -559,6 +629,10 @@ pub mod sd_card {
     struct State {
         device: Device,
         ready: bool,
+        /// An access failed (see `AsyncSDBlockDevice::take_fault`)
+        fault: bool,
+        /// The accesses are refused (see `AsyncSDBlockDevice::set_offline`)
+        offline: bool,
         frequency: u32,
     }
 
@@ -572,16 +646,20 @@ pub mod sd_card {
         pub fn new(sdio: embassy_stm32::Peri<'static, embassy_stm32::peripherals::SDIO>, pins: SdioPins, frequency: u32) -> Self {
             let bus = F1SdioBus::new(sdio, pins, frequency);
             Self {
-                state: RefCell::new(State { device: Device::new_uninit(bus, embassy_time::Delay), ready: false, frequency }),
+                state: RefCell::new(State { device: Device::new_uninit(bus, embassy_time::Delay), ready: false, fault: false, offline: false, frequency }),
             }
         }
 
-        /// Identifies the card when it is not yet
+        /// Identifies the card when it is not yet. Refused while offline (not noted as a fault)
         fn ensure_ready(state: &mut State) -> Result<(), MmcError> {
+            if state.offline {
+                return Err(MmcError::Other);
+            }
             if !state.ready {
                 let frequency = state.frequency;
                 if let Err(e) = block_on(state.device.reacquire(frequency)) {
                     hwa::warn!("SD card (SDIO): not ready");
+                    state.fault = true;
                     regs().power().write(|w| w.set_pwrctrl(0));
                     return Err(e);
                 }
@@ -603,6 +681,7 @@ pub mod sd_card {
                 if let Err(e) = block_on(state.device.read(start_block_idx.0 + i as u32, &mut buf)) {
                     // The card may have been taken out: identified again on the next access
                     state.ready = false;
+                    state.fault = true;
                     return Err(e);
                 }
                 block.contents.copy_from_slice(&buf[0][..]);
@@ -618,6 +697,7 @@ pub mod sd_card {
                 buf[0].copy_from_slice(&block.contents);
                 if let Err(e) = block_on(state.device.write(start_block_idx.0 + i as u32, &buf)) {
                     state.ready = false;
+                    state.fault = true;
                     return Err(e);
                 }
             }
@@ -650,6 +730,14 @@ pub mod sd_card {
 
         fn reset_card(&mut self) {
             self.state.borrow_mut().ready = false;
+        }
+
+        fn take_fault(&mut self) -> bool {
+            core::mem::take(&mut self.state.borrow_mut().fault)
+        }
+
+        fn set_offline(&mut self, offline: bool) {
+            self.state.borrow_mut().offline = offline;
         }
     }
 }

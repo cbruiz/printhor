@@ -246,10 +246,10 @@ impl HwiContract for Contract {
         if #[cfg(feature="with-hot-end")] {
 
             #[const_env::env_item("HOT_END_ADC_V_REF_DEFAULT_MV")]
-            const HOT_END_ADC_V_REF_DEFAULT_MV: u16 = 4096;
+            const HOT_END_ADC_V_REF_DEFAULT_MV: u16 = 3300;
 
             #[const_env::env_item("HOT_END_ADC_V_REF_DEFAULT_SAMPLE")]
-            const HOT_END_ADC_V_REF_DEFAULT_SAMPLE: u16 = 4096;
+            const HOT_END_ADC_V_REF_DEFAULT_SAMPLE: u16 = 4095;
 
             #[const_env::env_item("HOT_END_THERM_BETA")]
             const HOT_END_THERM_BETA: f32 = 3950.0;
@@ -265,10 +265,10 @@ impl HwiContract for Contract {
         if #[cfg(feature="with-hot-bed")] {
 
             #[const_env::env_item("HOT_BED_ADC_V_REF_DEFAULT_MV")]
-            const HOT_BED_ADC_V_REF_DEFAULT_MV: u16 = 4096;
+            const HOT_BED_ADC_V_REF_DEFAULT_MV: u16 = 3300;
 
             #[const_env::env_item("HOT_BED_ADC_V_REF_DEFAULT_SAMPLE")]
-            const HOT_BED_ADC_V_REF_DEFAULT_SAMPLE: u16 = 4096;
+            const HOT_BED_ADC_V_REF_DEFAULT_SAMPLE: u16 = 4095;
 
             #[const_env::env_item("HOT_BED_THERM_BETA")]
             const HOT_BED_THERM_BETA: f32 = 3950.0;
@@ -582,6 +582,9 @@ impl HwiContract for Contract {
                 cfg.parity = embassy_stm32::usart::Parity::ParityNone;
                 cfg.detect_previous_overrun = true;
 
+                // UNAVOIDABLE-PANIC: the UART is configured from build constants (baud rate, 8N1) on the
+                // fixed clock of the board: it fails at every boot or never (a baud rate that clock cannot
+                // produce). The port is part of the board's types: there is no board without it to go on with
                 let (serial_port_1_tx_device, serial_port_1_rx_device) = embassy_stm32::usart::Uart::new(
                     p.USART2,
                     p.PA3, p.PA2,

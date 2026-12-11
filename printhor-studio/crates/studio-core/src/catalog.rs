@@ -85,6 +85,60 @@ impl SdCardBus {
     }
 }
 
+fn one_extruder() -> u32 {
+    1
+}
+
+/// The timers of the hardware step engine of a board (`step-engine-dma`): they split a tick of
+/// the step clock (`STEP_PLANNER_CLOCK_FREQUENCY`) into a whole number of counts, each a whole
+/// number of timer clocks, or the firmware does not build
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StepEngineClock {
+    /// The clock of its timers, Hz
+    pub timer_hz: u64,
+    /// The counts of a tick (its time unit: 64 on the SKR Mini E3, 2⁻⁶ of a tick). 1 when not given
+    #[serde(default = "one_count", skip_serializing_if = "is_one_count")]
+    pub counts_per_tick: u64,
+}
+
+fn one_count() -> u64 {
+    1
+}
+
+fn is_one_count(n: &u64) -> bool {
+    *n == 1
+}
+
+impl StepEngineClock {
+    /// The rate of a count at the slowest tick, Hz: the step clocks the engine takes are its
+    /// divisors
+    pub fn base_hz(&self) -> u64 {
+        self.timer_hz / self.counts_per_tick.max(1)
+    }
+
+    /// Whether the engine takes a step clock (Hz)
+    pub fn takes(&self, clock: u64) -> bool {
+        clock > 0 && self.timer_hz.is_multiple_of(self.counts_per_tick.max(1)) && self.base_hz().is_multiple_of(clock)
+    }
+
+    /// The step clocks the engine takes nearest to `clock` (Hz): the one below and the one above
+    pub fn nearest(&self, clock: f64) -> (Option<u64>, Option<u64>) {
+        let base = self.base_hz();
+        if base == 0 || !clock.is_finite() || clock <= 0.0 {
+            return (None, None);
+        }
+        // The divisors of the base around the clock: base / k, for k around base / clock
+        let k = (base as f64 / clock).floor().max(1.0) as u64;
+        let below = (k.max(1)..=base).find(|k| base.is_multiple_of(*k) && (base / k) as f64 <= clock).map(|k| base / k);
+        let above = (1..=k.min(base)).rev().find(|k| base.is_multiple_of(*k) && (base / k) as f64 >= clock).map(|k| base / k);
+        (below, above)
+    }
+}
+
+fn is_one_extruder(n: &u32) -> bool {
+    *n == 1
+}
+
 /// Two features that exclude each other on a board
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct BoardConflict {
@@ -130,6 +184,18 @@ pub struct PeripheralUse {
     /// `x_step_pin`...)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roles: Vec<String>,
+    /// The signal it carries: the parameters of the constructors it is passed to, outer first and
+    /// `/` separated (`rx`, `tx_dma`, `ch1/pwm_out`, `x_stepper_pin/io`), see [signal_text]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signals: Vec<String>,
+    /// The internal resistor of an input pin, as the board code configures it (`Pull::Up` of
+    /// `Input::new(pin, Pull::Up)`): `up`, `down` or `none`. `None`: not an input, or not told
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull: Option<String>,
+    /// The level an output pin starts at, as the board code configures it (`Level::Low` of
+    /// `Output::new(pin, Level::Low, speed)`): `low` or `high`. `None`: not an output, or not told
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
 }
 
 /// What an MCU resource is
@@ -196,12 +262,70 @@ impl Catalog {
         }
         let mut roles: Vec<String> = usage.roles.iter().map(|r| crate::i18n::tr(&role_text(r))).collect();
         roles.dedup();
-        roles.join(", ")
+        let mut signals: Vec<String> = usage
+            .signals
+            .iter()
+            .map(|path| path.split('/').map(signal_text).collect::<Vec<_>>().join(" \u{b7} "))
+            .collect();
+        signals.dedup();
+        match (roles.join(", "), signals.join(", ")) {
+            (roles, signals) if signals.is_empty() => roles,
+            (roles, signals) if roles.is_empty() => upper_first(&signals),
+            (roles, signals) => format!("{roles}: {signals}"),
+        }
     }
 
     /// Whether a feature uses a resource of a board (it links to the glossary)
     pub fn feature_uses_peripherals(&self, board: &str, feature: &str) -> bool {
         self.peripherals.iter().any(|p| p.board == board && p.features.iter().any(|f| f == feature))
+    }
+}
+
+/// The signals [signal_text] has a text for
+const KNOWN_SIGNALS: [&str; 27] = [
+    "rx", "tx", "sck", "clk", "mosi", "miso", "cs", "scl", "sda", "dp", "dm", "tx_dma", "rx_dma", "dma", "ch1", "ch2", "ch3", "ch4", "pwm_out",
+    "pwm_a", "pwm_b", "output", "input", "input_exti", "exti", "io", "analog",
+];
+
+/// What a signal is (a parameter of the constructor a resource is passed to, see
+/// [PeripheralUse::signals]), translated: `rx` → "RX (receive)", `mosi` → "MOSI (data out)"...
+pub fn signal_text(signal: &str) -> String {
+    match signal {
+        "rx" => crate::t!("RX (receive)"),
+        "tx" => crate::t!("TX (transmit)"),
+        "sck" | "clk" => crate::t!("SCK (clock)"),
+        "mosi" => crate::t!("MOSI (data out)"),
+        "miso" => crate::t!("MISO (data in)"),
+        "cs" => crate::t!("CS (chip select)"),
+        "scl" => crate::t!("SCL (clock)"),
+        "sda" => crate::t!("SDA (data)"),
+        "dp" => crate::t!("USB D+"),
+        "dm" => crate::t!("USB D\u{2212}"),
+        "tx_dma" => crate::t!("DMA of the transmission"),
+        "rx_dma" => crate::t!("DMA of the reception"),
+        "dma" => crate::t!("DMA"),
+        "ch1" => crate::t!("channel 1"),
+        "ch2" => crate::t!("channel 2"),
+        "ch3" => crate::t!("channel 3"),
+        "ch4" => crate::t!("channel 4"),
+        "pwm_out" => crate::t!("PWM output"),
+        "pwm_a" => crate::t!("PWM output A"),
+        "pwm_b" => crate::t!("PWM output B"),
+        "output" => crate::t!("digital output"),
+        "input" => crate::t!("digital input"),
+        "input_exti" => crate::t!("digital input (interrupt)"),
+        "exti" => crate::t!("interrupt line"),
+        "io" => crate::t!("digital input/output"),
+        "analog" => crate::t!("analog input"),
+        other => crate::i18n::tr(&role_text(other)),
+    }
+}
+
+fn upper_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
     }
 }
 
@@ -318,6 +442,14 @@ pub struct Board {
     /// Features the board crate declares that do not build on this board yet, with the reason
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub broken_features: BTreeMap<String, String>,
+    /// The extruders the board drives (`NUM_EXTRUDERS` at most, its `MAX_EXTRUDERS`): 1 when not
+    /// given
+    #[serde(default = "one_extruder", skip_serializing_if = "is_one_extruder")]
+    pub max_extruders: u32,
+    /// Features whose outputs the extra extruders take (more than one extruder excludes them),
+    /// with the reason
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extruder_conflicts: BTreeMap<String, String>,
     /// The machine profiles: presets of firmware features (expanded into fine-grained ones when
     /// the board has [Board::board_features])
     pub profiles: Vec<Profile>,
@@ -334,6 +466,9 @@ pub struct Board {
     /// of the serial console
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_board: Option<String>,
+    /// The timers of its hardware step engine (`step-engine-dma`), when it has one
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_engine: Option<StepEngineClock>,
     #[serde(default)]
     pub notes: Vec<String>,
 }
@@ -707,6 +842,10 @@ pub struct Param {
     /// (see [crate::footprint])
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub footprint: bool,
+    /// Another parameter whose value this one takes when not set (the hot-ends of the extra
+    /// extruders take the first one's: the firmware's default, negative, says so)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherits: Option<String>,
     pub definitions: Vec<ParamDefinition>,
 }
 
@@ -825,6 +964,7 @@ pub fn translatable_texts(catalog: &Catalog) -> std::collections::BTreeSet<Strin
     for board in &catalog.boards {
         texts.extend(board.resource_labels.values().cloned());
         texts.extend(board.conflicts.iter().map(|c| c.reason.clone()));
+        texts.extend(board.extruder_conflicts.values().cloned());
         texts.extend(board.skip_defaults.iter().map(|c| c.reason.clone()));
         for method in &board.flash {
             if let FlashMethod::SdCard { variants, .. } = method {
@@ -833,6 +973,15 @@ pub fn translatable_texts(catalog: &Catalog) -> std::collections::BTreeSet<Strin
         }
     }
     texts.extend(catalog.peripherals.iter().flat_map(|p| p.roles.iter().map(|r| role_text(r))));
+    // The signals without a text of their own: their name made readable
+    texts.extend(
+        catalog
+            .peripherals
+            .iter()
+            .flat_map(|p| p.signals.iter().flat_map(|s| s.split('/')))
+            .filter(|s| !KNOWN_SIGNALS.contains(s))
+            .map(role_text),
+    );
     texts.extend(
         catalog
             .features

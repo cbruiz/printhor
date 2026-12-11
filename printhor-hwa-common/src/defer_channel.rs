@@ -83,12 +83,14 @@ use hwa::CommChannel;
 /// * `Dwell` - Dwell action, for pausing or waiting, within the motion feature.
 /// * `HotEndTemperature` - Action to set or monitor hot-end temperature.
 /// * `HotBedTemperature` - Action to set or monitor hot-bed temperature.
+/// * `ChamberTemperature` - Action to set or monitor the chamber temperature.
 ///
 /// # Examples
 ///
 /// See [DeferEvent]
 #[derive(Copy, Clone, PartialEq, Debug)]
 #[cfg_attr(feature = "with-defmt", derive(defmt::Format))]
+#[cfg_attr(feature = "with-motion", derive(Default))]
 pub enum DeferAction {
     /// Homing action for the motion feature.
     #[cfg(feature = "with-motion")]
@@ -100,6 +102,7 @@ pub enum DeferAction {
 
     /// Linear movement action for the motion feature.
     #[cfg(feature = "with-motion")]
+    #[default]
     LinearMove,
 
     /// Dwell action, for pausing or waiting, within the motion feature.
@@ -117,20 +120,22 @@ pub enum DeferAction {
     /// Action to set or monitor hotbed temperature.
     #[cfg(feature = "with-hot-bed")]
     HotBedTemperature,
-}
 
-#[cfg(feature = "with-motion")]
-impl Default for DeferAction {
-    fn default() -> Self {
-        DeferAction::LinearMove
-    }
+    /// Action to set or monitor the chamber temperature.
+    #[cfg(feature = "with-chamber")]
+    ChamberTemperature,
+
+    /// Action to set or monitor the temperature of the hot-end of an extra extruder (1 to
+    /// `NUM_EXTRUDERS` - 1)
+    #[cfg(all(feature = "with-hot-end", multi_extruder))]
+    ExtraHotEndTemperature(u8),
 }
 
 //#endregion
 
 //#region "Defer Event"
 
-///! These are the Events that can be deferred
+/// These are the Events that can be deferred
 ///
 /// # Variants
 ///
@@ -270,8 +275,8 @@ pub mod tests {
     #[futures_test::test]
     async fn test_event_bus() {
         initialize();
-        let mg = DEFER_CHANNEL.read().unwrap();
-        let defer_channel = mg.as_ref().unwrap();
+        // A handle of its own: the lock is not held across the awaits
+        let defer_channel = DEFER_CHANNEL.read().unwrap().as_ref().unwrap().clone();
 
         // Can clone
         let _cloned_defer_channel = defer_channel.clone();

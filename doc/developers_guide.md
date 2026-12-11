@@ -36,25 +36,41 @@ is its own workspace, so they are built through `printhor` with a board feature.
 Everything is selected with cargo features of `printhor/Cargo.toml`; most of them are forwarded to
 the board crate (`printhor-hwi_xxx?/with-...`).
 
-- **Board** (exactly one): `native` (default), `skr_mini_e3_v3`, `mks_robin_nano`,
-  `nucleo_64_arduino_cnc_hat` + `nucleo64-f410rb` / `nucleo64-l476rg`, `rp-2040`, `skr_pico_v1`.
-  The `*_fdm` profiles (`skr_mini_e3_v3_fdm`, `mks_robin_nano_fdm`, `skr_pico_v1_fdm`) add the
-  heaters and fans of a printer.
+- **Board** (exactly one): `native` (default), `skr_mini_e3_v3`, `mks_robin_nano_v3_1`,
+  `mks_robin_nano_v1_2`, `nucleo64-f410rb`, `nucleo64-l476rg`, `rp-2040`, `skr_pico_v1`: the board
+  alone, its hardware and nothing else.
+- **Board profiles**: `<board>_base`, the board with the options it usually runs
+  (`skr_mini_e3_v3_base`, `mks_robin_nano_base`, `mks_robin_nano_v1_2_base`,
+  `nucleo64-l476rg_base`, `nucleo64-f410rb_base`, `rp-2040_base`, `skr_pico_v1_base`), and
+  `<board>_fdm`, the board as an FDM printer (`mks_robin_nano_fdm`, `mks_robin_nano_v1_2_fdm`,
+  `skr_pico_v1_fdm`). The SKR Mini E3 V3 has no `_fdm` profile: its base plus `cartessian-fdm` and
+  the options (see its README), or the published build `firmwares/P3Steel-skr_mini_e3_v3.conf`.
+  An entry marked `# default` in a profile is on by default in Printhor Studio, which builds with
+  the board and explicit features, never with a profile.
 - **Machine profiles** (for the native simulator or as a base of the board profiles):
   `cartessian-fdm`, `cartessian-cnc` (the default), `core-xy-fdm`, `core-xy-cnc`,
   `anthropomorphic-quad-robot`.
 - **Axes**: `with-x-axis` ... `with-e-axis`, and `with-a-axis` ... `with-w-axis`.
-- **Kinematics**: Cartesian by default, `with-motion-core-xy-kinematics`,
-  `with-motion-delta-kinematics`, `with-motion-anthropomorphic-kinematics`.
+- **Kinematics**: Cartesian by default (`with-motion-cartessian-kinematics`),
+  `with-motion-core-xy-kinematics`, `with-motion-anthropomorphic-kinematics`;
+  `with-motion-delta-kinematics` is a stub (TODO).
 - **Motion**: `with-motion`, `with-motion-chaining` (look-ahead), `with-arcs`, `with-beziers`,
-  `with-mesh-leveling`, `with-pressure-advance`, `with-input-shaping`, `with-motion-core` (SKR Pico
-  dual core, in its profiles).
-- **Peripherals**: `with-serial-usb`, `with-serial-port-1/2`, `with-hot-end`, `with-hot-bed`,
-  `with-fan-layer`, `with-fan-extra-1`, `with-probe`, `with-laser-or-spindle`, `with-coolant`, `with-sd-card`, `with-print-job`,
-  `with-trinamic`, `with-eeprom`, `with-ps-on`...
-- **Precision**: `float-point-f32-impl` (default), `float-point-f64-impl`, `fixed-point-128-impl`.
-  The motion code uses `hwa::math::Real`, never a primitive float, so it builds with any of them.
-- **Protocol**: `marlin-compat` (Marlin replies and `M115` capabilities, needed by the BTT TFTs).
+  `with-pressure-advance`, `with-input-shaping`, `with-motion-core` (SKR Pico dual core, in its
+  profiles), `with-mesh-leveling` (bilinear mesh, `G29`/`M420`: see
+  [MESH_LEVELING.md](MESH_LEVELING.md)), `with-firmware-retraction` (`G10`/`G11`, `M207`/`M208`; on
+  in the FDM profiles).
+- **Peripherals**: `with-serial-usb`, `with-serial-port-1/2`, `with-endstops`, `with-homing`, `with-hot-end`, `with-hot-bed`,
+  `with-chamber` (heated chamber, Incubation: native and MKS Robin Nano V3.1), `with-fan-layer`, `with-fan-extra-1`, `with-probe`, `with-laser-or-spindle`, `with-coolant`, `with-sd-card`, `with-print-job`,
+  `with-trinamic`, `with-eeprom`, `with-ps-on` (with `with-ps-on-default-on`, a default of every board, the power
+  supply is switched on at boot: `ATX_ON` without an `M80`; `M81`/`M80` as usual)...
+- **Precision**: `float-point-f32-impl` (the MCU boards), `fixed-point-i64-impl` (Q31.32, the native
+  board), `float-point-f64-impl`, `fixed-point-128-impl`, and `float-point-f32-qfplib-impl` (f32 on
+  the routines of Qfplib-M0, a Cortex-M0/M0+ only, under the GPL v2: see
+  [printhor-qfplib](../printhor-qfplib/README.md)). The highest one enabled wins (128-bit fixed point >
+  f64 > i64 > f32 with Qfplib > f32). The motion code uses `hwa::math::Real`, never a primitive float,
+  so it builds with any of them.
+- **Protocol**: `marlin-compat` (Marlin replies and `M115` capabilities, needed by the BTT TFTs),
+  `grbl-compat` (the GRBL `?` status and `$` commands).
 - **Diagnostics**: `motion-metrics` (`M800`), `mcu-bench` (`M801`), `trace-commands`, `debug-*`,
   `verbose-timings`, `with-defmt` (logs through a debug probe).
 
@@ -62,14 +78,34 @@ Building for a board always takes `--no-default-features` (the default is the na
 and the target of its MCU:
 
 ```shell
-cargo build --bin printhor --release --no-default-features --features skr_mini_e3_v3_fdm \
+cargo build --bin printhor --profile release-opt --no-default-features \
+  --features skr_mini_e3_v3_base,cartessian-fdm,with-motion-chaining,with-trinamic,with-eeprom \
   --target thumbv6m-none-eabi
 ```
+
+`release-opt` is the profile of the published firmwares (`--release` keeps the debug assertions
+and the overflow checks). A published build is described by a `firmwares/*.conf` file (features and
+build-time parameters) and built with `tools/cicd_build_firmware.sh firmwares/<name>.conf`.
 
 The machine parameters that are not features (frequencies, queue sizes, thermistors, directions,
 homing...) are build-time environment variables read with `const_env`: see the `[env]` section of
 `.cargo/config.toml` and each board README. Cargo does not rebuild when they change: touch the
 board `mod.rs` or use another `--target-dir`.
+
+The number of extruders is one of them, `NUM_EXTRUDERS` (1 by default; Incubation beyond), and an
+exception: the `build.rs` of `printhor-hwa-common`, of the firmware and of the boards that drive
+more than one set `cfg(multi_extruder)` when it is above 1 (and cargo rebuilds them when it
+changes). The code of the extra extruders (their hot-ends, `T<n>`, the `T`/`E` words, the extra
+EEPROM records) is under that cfg, so that a build with one extruder is the same as before.
+The step pulses cost the same: `T<n>` swaps the step pin of the selected motor into the E slot of
+the board's `StepActuator` (`StepActuatorTrait::select_extruder`), the direction and enable pins
+drive every E motor. A board declares the extruders it drives with `HwiContract::MAX_EXTRUDERS` (1
+by default), checks the variable in its `build.rs` for a clear message, and gives the extra
+hot-ends in `HwiContext::extra_hot_end_pins` (`ExtraHotEnd*` types). The extra extruders share the
+position, the flow, the pressure advance and the firmware retraction of the first; their hot-ends
+take its thermistor model and PID defaults, with their own PID (`M301 E<n>`, stored by `M500`).
+Native: `NUM_EXTRUDERS=2 cargo test --bin printhor --features integration-test integration` runs
+the scenario `T47`.
 
 ## The native simulator
 
@@ -174,11 +210,23 @@ Conventions of the tests:
   doc of `printhor/src/bin/milling_plot.rs`. Its unit tests: `cargo test --bin milling_plot
   --features milling-plot-bin -- tests::`.
 - **`M800`** (`motion-metrics`): step ticker load, stalls, planner and queue statistics measured on
-  the target. `M800 S0` resets them. It costs a couple of µs per tick: production profiles leave it
-  off. `M800` also sets the S-curve jerk (units/s³, always built): `J` on every motion axis, the
+  the target. `M800 S0` resets them. The step ticks are timed in processor cycles with the cycle
+  clock of the ticker (SysTick, `HwiContract::ticker_elapsed_cycles`): per kind of tick (`idle`,
+  `s0` a window without a step, `s1` to `s4` steps on 1 to 4+ motors) the average and longest cycles
+  inside `do_tick`; the entry (cycles from the tick to `do_tick`: its minimum is the exception entry,
+  the rest a delay by a critical section in thread mode or another interrupt); and the ticks lost
+  (delayed past a whole period, from the time the ticker ran: one tick of resolution). Its load
+  leaves out the exception return and its own bookkeeping, which costs ~185 cycles per tick on the
+  M0+ (`M801` with and without the feature): production profiles leave it off. `M800` also sets the S-curve jerk (units/s³, always built): `J` on every motion axis, the
   axis words (`M800 E200000 X40000 Y40000 Z2000`) on each one, after `J`. `M503` reports it as an
   `M800` line. It is not Marlin's jerk: that one (`M205 X Y`, units/s) is the corner speed change.
-- **`M801`** (`mcu-bench`): cost of the arithmetic and of the motion hot paths on the target.
+- **`M801`** (`mcu-bench`): cost of the arithmetic and of the motion hot paths on the target. Then
+  the step interrupt, once the motors are parked (it waits up to 15 s, with the move queue locked):
+  its exact cost per tick, idle and with 1 to 4 motors stepping on every tick (from the slowdown of
+  an integer loop: exception entry and exit included), and Klipper's step rate benchmark (the
+  shortest ticker period at which 1 and 3 steppers step on every tick without losing ticks;
+  `steppers × clock / interval`). Its windows step with the drivers disabled, a whole number of
+  electrical cycles per motor. Not on the native simulator nor with `with-motion-core`.
 - **`M100`**: heap and stack usage.
 - The `*_perf.md` files of the boards (`SKR_perf.md`, `MKS_perf.md`, `SKR_PICO_perf.md`) are examples
   of benchmarks done with these tools.

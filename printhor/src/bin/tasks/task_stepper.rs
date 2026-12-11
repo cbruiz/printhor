@@ -128,6 +128,12 @@ pub const STEPPER_PLANNER_MICROSEGMENT_PERIOD_US: u32 =
 /// ```
 pub const STEPPER_PLANNER_CLOCK_PERIOD_US: u32 = 1_000_000 / Contract::STEP_PLANNER_CLOCK_FREQUENCY;
 
+/// The time the pressure advance builds (or releases) the lead mismatch of a segment in, at its
+/// start: two sampling windows (see `motion::PressureAdvance::begin`). The start of an extrusion
+/// after a travel or a retraction gets its lead that soon, instead of along the whole move
+#[cfg(feature = "with-pressure-advance")]
+pub const PRESSURE_ADVANCE_BUILD_US: u32 = 2 * STEPPER_PLANNER_MICROSEGMENT_PERIOD_US;
+
 /// This asynchronous task manages the steps of the stepper motors
 /// based on motion segments from the motion queue.
 ///
@@ -154,9 +160,21 @@ pub async fn task_stepper(
     _watchdog: hwa::types::WatchDogController,
 ) {
     let mut steppers_off = true;
+    // The layer fan in dynamic mode (M106 D1), as delivered to the step executor (in G-code order,
+    // see `deliver_tools`): only then do the windows carry their fan speed ratio (see `fan_scale`).
+    // Its cost (a product and a conversion per window: ~8 µs on the SKR soft-float) is paid only
+    // while the mode is on
+    #[cfg(feature = "with-fan-layer")]
+    let mut fan_dynamic = false;
+    // The scale of the fan speed ratio of the windows (the speed of its full power), converted once
+    #[cfg(feature = "with-fan-layer")]
+    let fan_ratio_scale = hwa::controllers::fan_speed_ratio_scale();
 
     let micro_segment_period_secs: Real =
         Real::from_lit(STEPPER_PLANNER_MICROSEGMENT_PERIOD_US as i64, 6).rdp(6);
+    // The pressure advance build time (s), converted once
+    #[cfg(feature = "with-pressure-advance")]
+    let pressure_advance_build_s = Real::from_lit(PRESSURE_ADVANCE_BUILD_US as i64, 6);
 
     let _sampling_time: Real = Real::from_lit(STEPPER_PLANNER_CLOCK_PERIOD_US as i64, 6).rdp(6);
 
@@ -469,11 +487,8 @@ pub async fn task_stepper(
                             }
                         }
 
-                        // Steps per world unit ratio
-                        let steps_per_su: TVector<Real> = motion_planner
-                            .motion_config()
-                            .get_units_per_space_magnitude()
-                            * motion_planner.motion_config().get_micro_steps_as_vector();
+                        // Steps per world unit ratio (the one the deviation was measured with)
+                        let steps_per_su: TVector<Real> = deviation_spu;
 
                         #[cfg(feature = "with-motion-broadcast")]
                         let mut delta = hwa::MotionDelta::new();
@@ -490,6 +505,7 @@ pub async fn task_stepper(
                             trajectory.eval_velocity(math::ZERO),
                             trajectory.eval_acceleration(math::ZERO),
                             STEPPER_PLANNER_CLOCK_PERIOD_US,
+                            pressure_advance_build_s,
                         );
                         // The axes moved by the interpolator, and the steppers enabled
                         #[cfg(feature = "with-pressure-advance")]
@@ -551,6 +567,11 @@ pub async fn task_stepper(
                             &start_offset_steps,
                             trajectory.eval_velocity(math::ZERO),
                         );
+                        // The shaper times the steps of its axes: the interpolator only counts them
+                        #[cfg(feature = "with-input-shaping")]
+                        if shaping {
+                            micro_segment_interpolator.set_counts_only(input_shaper.shaped_axes());
+                        }
                         // The tool actions follow the head, which lags behind the commanded motion
                         // while shaping (see `SoftTimer::set_tool_delay_us`)
                         #[cfg(feature = "with-input-shaping")]
@@ -610,11 +631,23 @@ pub async fn task_stepper(
                         let mut v_window_start = trajectory.eval_velocity(math::ZERO);
 
                         // Laser dynamic power (M4): the mean speed of each window relative to the
-                        // programmed one, per mille (`(v_start + v_end) · 500 / v_programmed`).
-                        // None for the moves without a programmed cutting speed (G0)
+                        // programmed one, in thousandths (`(v_start + v_end) · 500 / v_programmed`).
+                        // None for the moves without a programmed speed (G0)
                         #[cfg(feature = "with-laser-or-spindle")]
-                        let laser_ratio_scale = match segment.speed_programmed_su_s.is_defined_positive() {
-                            true => Some(Real::from_lit(500, 0) / segment.speed_programmed_su_s),
+                        let tool_ratio_scale = hwa::controllers::speed_ratio_scale(segment.speed_programmed_su_s);
+                        // Layer fan dynamic power (M106 D1): the mean speed of each window
+                        // relative to the speed of its full power, along the moves that extrude
+                        // (the plastic it cools). None over the others (travel, retraction,
+                        // rapids: the fan stays at its minimum), and while the fan is not in
+                        // dynamic mode (nobody reads it)
+                        #[cfg(all(feature = "with-fan-layer", feature = "with-e-axis"))]
+                        let extruding = segment.unit_vector_dir.get_coord(CoordSel::E).is_some_and(|u| u > math::ZERO);
+                        #[cfg(all(feature = "with-fan-layer", not(feature = "with-e-axis")))]
+                        let extruding = segment.speed_programmed_su_s.is_defined_positive();
+                        #[cfg(feature = "with-fan-layer")]
+                        let fan_scale = match fan_dynamic && extruding {
+                            // Of the head along its path (a Core-XY: not of the motors)
+                            true => hwa::controllers::fan_segment_scale(fan_ratio_scale, &segment.unit_vector_dir),
                             false => None,
                         };
 
@@ -669,13 +702,15 @@ pub async fn task_stepper(
                                 // of the window to the one at its end (continuous motor velocity).
                                 let v_window_end = segment_iterator.current_speed();
                                 #[cfg(feature = "with-laser-or-spindle")]
-                                let speed_ratio = laser_ratio_scale.map(|scale| {
-                                    ((v_window_start + v_window_end) * scale)
-                                        .int()
-                                        .clamp(0, u16::MAX as i64) as u16
+                                let speed_ratio = tool_ratio_scale.map(|scale| {
+                                    hwa::controllers::window_speed_ratio(scale, v_window_start, v_window_end)
                                 });
                                 #[cfg(not(feature = "with-laser-or-spindle"))]
                                 let speed_ratio = None;
+                                #[cfg(feature = "with-fan-layer")]
+                                let fan_speed_ratio = fan_scale.map_or(0, |scale| {
+                                    hwa::controllers::window_speed_ratio(scale, v_window_start, v_window_end)
+                                });
                                 let _has_more = match micro_segment_interpolator
                                     .advance_to_with_velocity(
                                         estimated_position,
@@ -769,6 +804,8 @@ pub async fn task_stepper(
                                             stepper_enable_flags,
                                             dir_fwd,
                                             speed_ratio,
+                                            #[cfg(feature = "with-fan-layer")]
+                                            fan_speed_ratio,
                                         )
                                         .await;
                                 }
@@ -1038,6 +1075,9 @@ pub async fn task_stepper(
                 release_pressure(&mut pressure_advance, &event_bus, _order_num, steppers_off).await;
 
                 let mut homing_failed = false;
+                // A homing discarded by a stop (M410) before it moved: the machine is where the
+                // moves before it left it, its position known as it was
+                let mut position_kept = false;
                 // Where the homing ended (native, its known coordinates): the expected point unless
                 // it ran (dry run and debug skip leave the machine where it is assumed to be)
                 #[allow(unused_mut)]
@@ -1045,6 +1085,7 @@ pub async fn task_stepper(
                 if motion_aborted() {
                     hwa::warn!("[task_stepper] Homing discarded (motion aborted)");
                     homing_failed = true;
+                    position_kept = true;
                 } else if !wait_motion_ready(&mut _s, &event_bus, &motion_planner).await {
                     hwa::warn!("[task_stepper] Homing discarded (not ready)");
                     homing_failed = true;
@@ -1082,19 +1123,28 @@ pub async fn task_stepper(
                     hwa::debug!("dry_run: Skipping homing");
                 }
                 if homing_failed {
-                    // The position is unknown
                     park(&motion_planner).await;
                     steppers_off = true;
-                    motion_planner.motion_status().invalidate_position();
+                    // The position is unknown: the homing moved the axes (stopped, or its end-stop
+                    // never found), or it never could (not ready)
+                    if !position_kept {
+                        motion_planner.motion_status().invalidate_position();
+                    }
                 } else {
                     // Right after homing, the logical position is where the homing ended (the safe
                     // homing point, Z at the clearance above the bed plane, or the end-stops of the
                     // axes homed alone) plus the home offsets (M206)
                     let status = motion_planner.motion_status();
+                    let parks = plan.park.is_some();
                     let plan = hwa::controllers::HomingPlan { end: homed_native, ..plan };
                     let position = motion_planner
                         .homing_end_position(&status.get_current_position(), &plan);
-                    status.update_last_planned_position(_order_num, &position);
+                    // The park is planned behind the homing already, from where it was expected to
+                    // end: the last planned position is the park's. Its start deviation (the
+                    // rounding of the motors) is corrected as the one of any segment
+                    if !parks {
+                        status.update_last_planned_position(_order_num, &position);
+                    }
                     status.update_current_position(_order_num, &position);
                     status.set_homed_axes(plan.homed);
                     // Some axes are still unknown (e.g. `G28 X Y` before Z is homed)
@@ -1111,7 +1161,12 @@ pub async fn task_stepper(
         hwa::trace!("Moves left: {}", consumed.moves_left);
         // The tool actions requested right after the consumed entry
         if !consumed.tools.is_empty() {
-            deliver_tools(&event_bus, consumed.tools, consumed.order_num, steppers_off).await;
+            let _delivered = deliver_tools(&event_bus, consumed.tools, consumed.order_num, steppers_off).await;
+            // Only the delivered ones: the mode follows the one of the step executor
+            #[cfg(feature = "with-fan-layer")]
+            if let (true, Some(dynamic)) = (_delivered, consumed.tools.fan_layer_dynamic) {
+                fan_dynamic = dynamic.is_on();
+            }
         }
     }
 }
@@ -1120,7 +1175,7 @@ pub async fn task_stepper(
 /// [motion::PressureAdvance::release]): an extruder-only window queued after the motion, so that
 /// the extruder is at its nominal position while stopped. Not on abort (M410/M112), nor with the
 /// steppers parked, nor with the motion broadcast (a window without a position): the lead is then
-/// kept, and spread along the next move
+/// kept, and built at the start of the next move
 #[cfg(feature = "with-pressure-advance")]
 async fn release_pressure(
     pressure_advance: &mut motion::PressureAdvance,
@@ -1155,6 +1210,8 @@ async fn release_pressure(
                     false => CoordSel::empty(),
                 },
                 None,
+                #[cfg(feature = "with-fan-layer")]
+                0,
             )
             .await;
         // Not part of the next segment (whose steps are checked by its own)
@@ -1191,7 +1248,15 @@ async fn flush_shaping(
         };
         if !virtual_motion {
             STEP_DRIVER
-                .push(order_num, multi_timer, CoordSel::X | CoordSel::Y, dir_fwd, None)
+                .push(
+                    order_num,
+                    multi_timer,
+                    CoordSel::X | CoordSel::Y,
+                    dir_fwd,
+                    None,
+                    #[cfg(feature = "with-fan-layer")]
+                    0,
+                )
                 .await;
         }
     }
@@ -1234,16 +1299,17 @@ fn abort_shaping(input_shaper: &mut motion::InputShaper, motion_planner: &hwa::c
 /// before the windows of the next motion, which is not delayed (see
 /// [hwa::controllers::StepPlan::marker]). Applied at once when nothing moves (the steppers are
 /// parked: the step executor is idle and its ticker paused) or the motion is virtual (dry run, no
-/// step actuator), and discarded with the motion on abort (M410/M112) or alarm.
+/// step actuator), and discarded with the motion on abort (M410/M112) or alarm. Returns whether
+/// they were delivered (not discarded).
 async fn deliver_tools(
     event_bus: &hwa::types::EventBus,
     tools: hwa::controllers::ToolActions,
     order_num: u32,
     steppers_off: bool,
-) {
+) -> bool {
     if motion_aborted() || event_bus.has_flags(EventFlags::SYS_ALARM).await {
         hwa::debug!("[task_stepper] order_num:{:?} Tool actions discarded", order_num);
-        return;
+        return false;
     }
     let dry_run = event_bus.has_flags(EventFlags::DRY_RUN).await;
     let tools = if dry_run { tools.for_dry_run() } else { tools };
@@ -1252,6 +1318,7 @@ async fn deliver_tools(
     } else {
         STEP_DRIVER.push_tools(order_num, tools).await;
     }
+    true
 }
 
 /// The tool outputs the step executor switches: the PWM of the fans and the laser (shared with
@@ -1357,7 +1424,75 @@ static MOTION_ABORT: core::sync::atomic::AtomicBool = core::sync::atomic::Atomic
 /// position is kept consistent with the steps actually performed) and every queued plan is
 /// discarded without being executed.
 pub fn abort_motion(abort: bool) {
+    if abort {
+        // A load and a store: no read-modify-write atomics on the Cortex-M0+ (only the aborts,
+        // in turn, write it)
+        let aborts = ABORTS.load(core::sync::atomic::Ordering::Relaxed);
+        ABORTS.store(aborts.wrapping_add(1), core::sync::atomic::Ordering::Release);
+    }
     MOTION_ABORT.store(abort, core::sync::atomic::Ordering::Release);
+}
+
+/// The motion aborts so far (M410/M112). The abort request only lasts while the motion stops: a
+/// command made of several motions (G29, G30) compares this count to know it was aborted meanwhile
+static ABORTS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// The motion aborts so far (see [ABORTS])
+pub fn aborts() -> u32 {
+    ABORTS.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Whether the motion was aborted since `aborts` (a count of [aborts()]) or an abort is in
+/// progress: what a sequence of moves checks, as the request is cleared once the motion stopped
+/// (a move suspended meanwhile, e.g. the probing of G29 while the stop runs, does not see it)
+pub fn aborted_since(aborts: u32) -> bool {
+    motion_aborted() || self::aborts() != aborts
+}
+
+/// The host channels: the first ones of [hwa::CommChannel], all but `Internal` and `Sink`
+const HOST_CHANNELS: usize = <hwa::CommChannel as strum::EnumCount>::COUNT - 2;
+const _: () = assert!(hwa::CommChannel::Internal as usize == HOST_CHANNELS);
+
+/// The aborts counted when the command of each host channel began ([command_begins])
+static COMMAND_ABORTS: [core::sync::atomic::AtomicU32; HOST_CHANNELS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; HOST_CHANNELS];
+
+/// The command of a host `channel` begins (each channel runs one at a time): its moves not queued
+/// yet when the motion is aborted (M410, M112: a move waiting for a slot of a full queue, the
+/// segments of an arc) are discarded, as Marlin's, instead of moving once the stop ends. Only the
+/// host channels: the others are not only the commands' (the pieces of an arc, of a move split by
+/// the bed mesh, are queued as `Internal`'s), see [moves_aborted]
+pub fn command_begins(channel: hwa::CommChannel) {
+    if let Some(begun) = COMMAND_ABORTS.get(channel as usize) {
+        begun.store(aborts(), core::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The aborts counted when the command of a host `channel` began ([command_begins]); the current
+/// count for the other channels. What a move built ahead keeps (`with-motion-core`): queued later
+/// by the motion core, when the host may have begun its next command, it is discarded by an abort
+/// since its own command began (see [moves_aborted])
+pub fn command_aborts(channel: hwa::CommChannel) -> u32 {
+    match COMMAND_ABORTS.get(channel as usize) {
+        Some(begun) => begun.load(core::sync::atomic::Ordering::Acquire),
+        None => aborts(),
+    }
+}
+
+/// Whether the motion was aborted since the command of a host `channel` began, or an abort is in
+/// progress (the other channels: only the latter)
+pub fn command_aborted(channel: hwa::CommChannel) -> bool {
+    match COMMAND_ABORTS.get(channel as usize) {
+        Some(begun) => aborted_since(begun.load(core::sync::atomic::Ordering::Acquire)),
+        None => motion_aborted(),
+    }
+}
+
+/// Whether the moves of `channel` that began at `begun` (a count of [aborts()]: a move waiting for
+/// a slot, the pieces of an arc) are discarded: the motion was aborted since, or since the command
+/// of its host began
+pub fn moves_aborted(channel: hwa::CommChannel, begun: u32) -> bool {
+    aborted_since(begun) || command_aborted(channel)
 }
 
 /// Whether a motion abort (M410/M112) is in progress

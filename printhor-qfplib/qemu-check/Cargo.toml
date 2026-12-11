@@ -1,0 +1,24 @@
+# The check of printhor-qfplib on an emulated Cortex-M0 (qemu's BBC micro:bit, an nRF51822): the
+# routines against the compiler's soft-float and libm, through the bindings and through the
+# `float-point-f32-qfplib-impl` backend of printhor-hwa-common. Not part of the workspace (it builds
+# for the MCU only): `cargo run --release` from this directory (see ../README.md)
+[package]
+name = "qfplib-qemu-check"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "GPL-2.0-only"
+
+[workspace]
+
+[dependencies]
+printhor-qfplib = { path = ".." }
+printhor-hwa-common = { path = "../../printhor-hwa-common", default-features = false, features = ["float-point-f32-qfplib-impl"] }
+cortex-m-rt = "0.7.5"
+libm = "0.2.15"
+
+[profile.release]
+opt-level = "s"
+debug = 2
+lto = true
+codegen-units = 1

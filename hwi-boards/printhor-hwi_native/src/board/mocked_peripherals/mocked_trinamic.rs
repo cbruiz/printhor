@@ -18,8 +18,9 @@ use hwa::CoordSel;
 use hwa::uart::SerialError;
 use core::sync::atomic::{AtomicU8, Ordering};
 
-/// Number of driver slots (X, Y, Z, E)
-const NUM_DRIVERS: usize = 4;
+/// Number of driver slots (X, Y, Z, and the E of each extruder: see
+/// [hwa::traits::TrinamicUartTrait::select_extruder_driver])
+const NUM_DRIVERS: usize = 3 + crate::simulation::MAX_EXTRUDERS;
 
 /// What an idle line looks like to a read: the time without an answer before it gives up
 const IDLE_LINE_MS: u64 = 2;
@@ -48,7 +49,17 @@ static CURRENT_REGS: [[core::sync::atomic::AtomicU32; 3]; NUM_DRIVERS] =
 /// range (`vsense`) and the run and standstill scales (`IRUN`, `IHOLD`). `None` when the driver
 /// takes its current from the `VREF` pin (`GCONF.i_scale_analog`, the power-on setting)
 pub fn trinamic_run_current(axis: CoordSel) -> Option<(bool, u8, u8)> {
-    let regs = &CURRENT_REGS[slot_of(axis)?];
+    run_current_of_slot(slot_of(axis)?)
+}
+
+/// [trinamic_run_current] of the E driver of the extruder `index` (`NUM_EXTRUDERS` > 1)
+pub fn trinamic_extruder_run_current(index: usize) -> Option<(bool, u8, u8)> {
+    (index < crate::simulation::MAX_EXTRUDERS).then_some(())?;
+    run_current_of_slot(3 + index)
+}
+
+fn run_current_of_slot(slot: usize) -> Option<(bool, u8, u8)> {
+    let regs = &CURRENT_REGS[slot];
     let gconf = tmc2209::reg::GCONF::from(regs[0].load(Ordering::Acquire));
     let chopconf = tmc2209::reg::CHOPCONF::from(regs[1].load(Ordering::Acquire));
     let ihold_irun = tmc2209::reg::IHOLD_IRUN::from(regs[2].load(Ordering::Acquire));
@@ -214,6 +225,9 @@ impl MockedTmc2209 {
 /// MKS Robin Nano. It implements [hwa::traits::TrinamicUartTrait].
 pub struct MockedTrinamicUart {
     selected: Option<usize>,
+    /// The extruder whose driver is addressed as E
+    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+    e_driver: usize,
     drivers: [MockedTmc2209; NUM_DRIVERS],
     /// The reply to the last read request, still unread
     reply: [u8; tmc2209::ReadResponse::LEN_BYTES],
@@ -224,6 +238,8 @@ impl MockedTrinamicUart {
     pub fn new() -> Self {
         Self {
             selected: None,
+            #[cfg(all(feature = "with-e-axis", multi_extruder))]
+            e_driver: 0,
             drivers: [MockedTmc2209::power_on(); NUM_DRIVERS],
             reply: [0; tmc2209::ReadResponse::LEN_BYTES],
             reply_len: 0,
@@ -270,6 +286,17 @@ impl MockedTrinamicUart {
 }
 
 impl hwa::traits::TrinamicUartTrait for MockedTrinamicUart {
+    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+    fn select_extruder_driver(&mut self, index: u8) -> Result<(), ()> {
+        match (index as usize) < hwa::NUM_EXTRUDERS {
+            true => {
+                self.e_driver = index as usize;
+                Ok(())
+            }
+            false => Err(()),
+        }
+    }
+
     fn select_stepper_of_axis(&mut self, axis: CoordSel) -> Result<(), ()> {
         self.reply_len = 0;
         if axis.is_empty() {
@@ -278,6 +305,9 @@ impl hwa::traits::TrinamicUartTrait for MockedTrinamicUart {
         }
         match slot_of(axis) {
             Some(slot) => {
+                // E: the driver of the extruder selected (the slot of E, 3, is the first one's)
+                #[cfg(all(feature = "with-e-axis", multi_extruder))]
+                let slot = if slot == 3 { 3 + self.e_driver } else { slot };
                 self.selected = Some(slot);
                 Ok(())
             }

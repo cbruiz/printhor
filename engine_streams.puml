@@ -1,0 +1,126 @@
+@startuml engine_streams
+' The step streams of the SKR Mini E3 V3 (`step-engine-dma`, srk_timer_engine_opt.md Phases 2-3): how
+' a window of the step queue becomes step times, one ring per motor, played by TIM1 and TIM2 running
+' free. Sources:
+'   printhor/src/bin/hwa/controllers/motion_control/motion_step_streams.rs       (the engine)
+'   printhor/src/bin/hwa/controllers/motion_control/motion_step_plan_executor.rs (begin_window, end_window)
+'   printhor/src/bin/hwa/controllers/motion_control/motion_step_plan.rs          (dda_lanes, carry_ticks)
+'   printhor-hwa-common/src/step_streams.rs                                      (StreamHw, the rings)
+'   hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/step_engine.rs         (TIM1, TIM2, DMA2, Z)
+' [CPU] marks the work the CPU does; [HW] what runs without it. Cycle counts are read from the
+' Thumb code of the release-opt build, not measured on the board.
+
+skinparam monochrome true
+skinparam backgroundColor white
+skinparam sequenceMessageAlign left
+skinparam maxMessageSize 440
+skinparam responseMessageBelowArrow true
+skinparam noteTextAlignment left
+
+box "Embassy task (thread mode)"
+  participant "task_stepper\n(window producer)" as Task
+end box
+box "Shared state (one critical section per access)"
+  participant "StepPlanExecutor\n(SoftTimer::with)" as Exec
+end box
+box "TIM2 interrupt (level 1)"
+  participant "StreamEngine\n(DDA per motor, outputs)" as Eng
+  participant "Rings (RAM)\nX Z 64 x u16, Y E 64 x u32" as Ring
+end box
+box "TIM1_CC interrupt (level 0)"
+  participant "Z's stream" as ZIsr
+end box
+box "Hardware"
+  participant "DMA2_CH1 X (req 20)\nDMA2_CH2 Y (req 28)\nDMA2_CH3 E (req 27)" as Dma
+  participant "TIM1 (16 bit, free)\nCCR1 X  CCR2 Z" as T1
+  participant "TIM2 (32 bit, free)\nCCR2 E  CCR3 Y\nCCR4 event" as T2
+  participant "TMC2209\nSTEP / DIR" as Drv
+end box
+
+== 0. Init: the timers run free, in lockstep ==
+
+T1 -> T2 : PSC 24 both (a count = 2^-6 tick = 390.625 ns).\nTIM1 TRGO on enable, TIM2 trigger mode on ITR0:\none CEN starts both, TIM1.CNT = TIM2.CNT mod 2^16 [HW]
+note over T1, T2 : STEP channels in toggle mode, preload off,\noutputs forced to their level (parked). CCR4 frozen: no pin.
+
+== 1. A window is queued ==
+
+Task -> Exec : push_plan(StepPlan): one sampling window\n(per motor: phase, rate, rate_inc, steps)
+activate Exec
+Exec -> Exec : kick(): mode Idle -> Engine
+Exec -> Eng : engine_pend(): pend TIM2's interrupt
+deactivate Exec
+
+== 2. A train starts (serve(), not running: start()) ==
+
+activate Eng
+Eng -> Exec : with(): mode Engine, work queued, not a watched plan? [CPU]
+Exec --> Eng : go
+Eng -> Drv : steps_to_timer(): STEP pins to AF2, each at its level [CPU]
+Eng -> Eng : every motor parked at the slot its stream loads next;\ncursor = now [CPU]
+
+== 3. produce(): each motor's steps written ahead, window by window ==
+
+loop windows until HORIZON (80 ticks ahead) or the budget (96 entries)
+  Eng -> Exec : open_window(): with() { begin_window(lanes, stop) }\nthe DDA of each motor (DdaLane), the carry ticks,\nthe motors whose DIR / enable change, the outputs [CPU]
+  Exec --> Eng : Window(len, carry, changed) + outputs
+  Eng -> Eng : base = cursor (or now + 6 ticks after a stop).\nA DIR change: its output LEAD (4 ticks) before the motor's first\nstep, after its last edge; the window stretched if that needs it.\nOutputs into the FIFO; the motor fenced until they apply [CPU]
+  loop each motor of the window (produce_lanes, a share of 16 entries at a time)
+    Eng -> Eng : run(): the carry ticks, a tight loop\nphase += rate; rate += rate_inc; carry?\n9 Thumb instructions, ~10 cycles a motor-tick [CPU]
+    Eng -> Eng : at a carry: fraction(phase, rate) = floor(64 x / r),\n6 bits by restoring division, unrolled (~45 cycles);\ntime = base + tick x 64 - fraction [CPU]
+    Eng -> Ring : the time into the motor's next slot (two in pulsed mode:\nthe rise, the fall PULSE later); a guard after the last\n(+0x7F00 counts on TIM1, +0x7FFF0000 on TIM2) [CPU]
+    opt the motor was parked
+      Eng -> T2 : CCRx = its first time (in the future); the stream\nre-armed at the slot; CCxDE on, toggle [CPU]
+    end
+  end
+  note right of Eng : The steps left at the end of the window go one per tick\n(StepPlan::next's flush). Nothing is done per tick of a\nmotor without steps, and nothing per tick in the interrupt.
+  Eng -> Exec : close_window(): with() { end_window() }\ncursor = base + the window's length x 64 [CPU]
+end
+Eng -> T2 : CCR4 = the first output due, or now + 16 ticks (refill) [CPU]
+deactivate Eng
+
+== 4. The hardware plays the rings (no CPU) ==
+
+loop every step of Y (E alike on CCR2 / DMA2_CH3)
+  T2 -> Drv : CNT == CCR3: PB10 toggles (one step, dedge) [HW]
+  T2 -> Dma : the compare's DMA request (28) [HW]
+  Dma -> Ring : read the next slot (circular) [HW]
+  Dma -> T2 : CCR3 = the next time [HW]
+end
+loop every step of X
+  T1 -> Drv : CNT == CCR1 (the low half of the time): PB13 toggles [HW]
+  T1 -> Dma : request 20: DMA2_CH1 loads CCR1 from X's ring [HW]
+end
+loop every step of Z (no fourth DMA channel)
+  T1 -> Drv : CNT == CCR2: PB0 toggles [HW]
+  T1 -> ZIsr : CC2IF
+  activate ZIsr
+  ZIsr -> Ring : the next time of Z's ring [CPU]
+  ZIsr -> T1 : CCR2 = it (already past: CNT + 2) [CPU]
+  deactivate ZIsr
+end
+note over Dma, T2 : A stream that reaches its guard loads a time ~12.7 ms (TIM1:\nhalf its wrap) or ~14 min (TIM2) ahead: no phantom step\nbefore the engine parks it (every 16 ticks, 0.4 ms).
+
+== 5. The engine's interrupt: serve() ==
+
+T2 -> Eng : CNT == CCR4 (CC4IF): an output due, or the refill
+activate Eng
+Eng -> Drv : apply_due(): the outputs whose time came: DIR, enables (GPIO),\nthe laser (LPTIM2), the tools; the fenced motors go on [CPU]
+Eng -> Dma : park_dry(): a stream past its guard (CNDTR)?\nits output forced to its level, CCxDE off [CPU]
+Eng -> Eng : produce() (3), up to 4 rounds while outputs apply [CPU]
+alt budget cut
+  Eng -> T2 : CCR4 = now + 16 counts (back at once) [CPU]
+else every window written, nothing streaming, nothing queued
+  Eng -> Exec : stop(): with() { mode Idle, notify } [CPU]
+  Eng -> T2 : CCR4 off
+else
+  Eng -> T2 : CCR4 = the next output or the refill [CPU]
+end
+deactivate Eng
+
+== 6. Watched plans (homing, probing) ==
+
+Eng -> Exec : the next plan is watched: hand_over()
+Eng -> Drv : steps_to_gpio(): STEP pins back to GPIO outputs [CPU]
+Exec -> Exec : mode Tick: the step ticker runs them (its end-stops read\nat every tick), and pends the engine when they end
+
+@enduml

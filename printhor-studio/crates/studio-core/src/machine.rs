@@ -128,8 +128,8 @@ impl Purpose {
     /// drivers on every purpose with steppers; the EEPROM settings on the FDM, the CNC and the laser;
     /// Marlin compatibility (hosts and displays) on the FDM and the CNC; the print jobs from the SD
     /// card on the FDM, the CNC and the laser (the SD card brings SPI and the SD over SPI; a board
-    /// without them goes without SPI too); the asynchronous ADC, the pressure advance and the input
-    /// shaping on the FDM
+    /// without them goes without SPI too); the pressure advance, the input shaping, the volumetric
+    /// extrusion and the firmware retraction on the FDM
     pub fn defaults(&self) -> &'static [&'static str] {
         match self {
             Purpose::Fdm => &[
@@ -137,7 +137,8 @@ impl Purpose {
                 "with-hot-bed", "with-fan-layer", "marlin-compat",
                 "with-print-job", "with-sd-card",
                 "with-arcs", "with-trinamic", "with-eeprom",
-                "adc-is-async", "with-pressure-advance", "with-input-shaping",
+                "with-pressure-advance", "with-input-shaping", "with-volumetric-extrusion",
+                "with-firmware-retraction",
             ],
             Purpose::Cnc => &[
                 "with-motion-chaining", "with-ps-on", "with-probe", "with-homing", "with-endstops",
@@ -292,23 +293,30 @@ impl Kinematics {
 }
 
 /// The numeric precision of the motion math. printhor-hwa-common compiles the highest one enabled
-/// (fixed point 128 > f64 > f32), so a profile's f32 can be raised by adding a higher one, never
-/// lowered
+/// (128-bit fixed point > f64 > 64-bit fixed point > f32 with Qfplib-M0 > f32), so a profile's f32
+/// can be raised by adding a higher one, never lowered. Declared lowest first: the order is that
+/// precedence
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Precision {
     F32,
+    /// f32 with the float routines of Qfplib-M0 (a Cortex-M0/M0+ only)
+    F32Qfplib,
+    FixedI64,
     F64,
     Fixed128,
 }
 
 impl Precision {
     /// Lowest first
-    pub const ALL: [Precision; 3] = [Precision::F32, Precision::F64, Precision::Fixed128];
+    pub const ALL: [Precision; 5] =
+        [Precision::F32, Precision::F32Qfplib, Precision::FixedI64, Precision::F64, Precision::Fixed128];
 
     pub fn feature(&self) -> &'static str {
         match self {
             Precision::F32 => "float-point-f32-impl",
+            Precision::F32Qfplib => "float-point-f32-qfplib-impl",
+            Precision::FixedI64 => "fixed-point-i64-impl",
             Precision::F64 => "float-point-f64-impl",
             Precision::Fixed128 => "fixed-point-128-impl",
         }
@@ -317,6 +325,8 @@ impl Precision {
     pub fn label(&self) -> String {
         match self {
             Precision::F32 => crate::t!("32-bit float"),
+            Precision::F32Qfplib => crate::t!("32-bit float, Qfplib-M0"),
+            Precision::FixedI64 => crate::t!("64-bit fixed point"),
             Precision::F64 => crate::t!("64-bit float"),
             Precision::Fixed128 => crate::t!("128-bit fixed point"),
         }
@@ -325,9 +335,31 @@ impl Precision {
     pub fn description(&self) -> String {
         match self {
             Precision::F32 => crate::t!("Single precision: in hardware on a Cortex-M4F, emulated on a Cortex-M0+. The usual choice."),
+            Precision::F32Qfplib => crate::t!("Single precision on a Cortex-M0/M0+, with the hand-written routines of Qfplib-M0 instead of the compiler's: the same arithmetic results (but no NaN and no denormals), division, square root and functions several times faster by its author's figures. Qfplib is licensed under the GPL v2: so is a firmware built with it."),
+            Precision::FixedI64 => crate::t!("Q31.32 on 64-bit integers, no FPU involved: a resolution of 2.3·10⁻¹⁰ over ±2.1·10⁹, the same results on every board. Its products and quotients take 128-bit intermediates, in software on these MCUs."),
             Precision::F64 => crate::t!("Double precision: more headroom for long moves and small steps. Emulated in software on every board here (the M4F FPU is single precision): bigger and slower."),
             Precision::Fixed128 => crate::t!("Exact decimal arithmetic (rust_decimal), no FPU involved: the most robust numerically, the biggest and the slowest."),
         }
+    }
+
+    /// Whether it builds for the board's core: Qfplib-M0 is written for the ARMv6-M (Cortex-M0/M0+)
+    /// and the ARMv8-M Baseline (Cortex-M23)
+    pub fn runs_on(&self, board: &Board) -> bool {
+        match self {
+            Precision::F32Qfplib => board.target.starts_with("thumbv6m") || board.target.starts_with("thumbv8m.base"),
+            _ => true,
+        }
+    }
+
+    /// Under the GPL v2 (Qfplib-M0): a firmware built with it is GPL v2 as a whole
+    pub fn gpl(&self) -> bool {
+        matches!(self, Precision::F32Qfplib)
+    }
+
+    /// Emulated floating point or wide decimals: too slow and too big for a microcontroller without
+    /// double precision in hardware (the 64-bit fixed point is integer arithmetic)
+    pub fn demanding(&self) -> bool {
+        matches!(self, Precision::F64 | Precision::Fixed128)
     }
 
     /// The precision a feature set compiles (`None`: no precision feature, the build fails)
@@ -740,6 +772,7 @@ pub mod targets {
     pub const WORLD_CENTER: &str = "DEFAULT_WORLD_CENTER_FU";
     pub const HOMING_POINT: &str = "DEFAULT_WORLD_ORIGIN_WU";
     pub const PROBE_OFFSET: &str = "DEFAULT_PROBE_OFFSET_FU";
+    pub const LASER_SPINDLE_OFFSET: &str = "DEFAULT_LASER_SPINDLE_OFFSET_FU";
     pub const HOME_OFFSET: &str = "DEFAULT_HOME_OFFSET_FU";
     pub const X_HOME_TO_MAX: &str = "X_HOME_TO_MAX";
     pub const Y_HOME_TO_MAX: &str = "Y_HOME_TO_MAX";
@@ -775,10 +808,14 @@ pub struct MachineGeometry {
     pub endstop_max: [bool; 3],
     /// Whether the motor direction of each axis is inverted
     pub inverted: [bool; 3],
-    /// The tool to probe offset (the probe position relative to the tool tip), when the build has a probe
+    /// The tool to probe offset (the probe position relative to the nozzle tip), when the build has a probe
     pub probe_offset: Option<[f64; 3]>,
     /// Where the probe touches the bed to home Z (X, Y), when the build has the parameter
     pub z_probe_point: Option<[f64; 2]>,
+    /// The laser/spindle tool offset (its tip relative to the probe, or to the nozzle tip without a
+    /// probe), on an FDM machine with
+    /// a laser or a spindle (the build has the parameter)
+    pub laser_spindle_offset: Option<[f64; 3]>,
     /// The parameters set by the configuration (overridden), for highlighting
     pub overridden: Vec<String>,
     /// The parameters compiled in this build (the schematic links only to those)
@@ -862,6 +899,10 @@ impl MachineGeometry {
                 .iter()
                 .any(|p| p.name == crate::geometry::Z_PROBE_POINT)
                 .then(|| r.z_probe_point()),
+            laser_spindle_offset: r.params().iter().any(|p| p.name == targets::LASER_SPINDLE_OFFSET).then(|| {
+                let o = r.vector(targets::LASER_SPINDLE_OFFSET);
+                XYZ.map(|a| o.get(a).copied().unwrap_or(0.0))
+            }),
             overridden: r.spec.overrides.keys().cloned().collect(),
             params: r.params().iter().map(|p| p.name.clone()).collect(),
         }
@@ -872,6 +913,31 @@ impl MachineGeometry {
 mod tests {
     use super::*;
     use crate::catalog::ParamValue;
+
+    /// The SKR Mini E3 has no debug probe attached in use: its default builds (the board alone, and
+    /// each purpose with its defaults) must not compile defmt in (flash, and RTT for nobody)
+    #[test]
+    fn skr_mini_e3_defaults_build_without_defmt() {
+        let catalog = real_catalog();
+        let board = catalog.board("skr_mini_e3_v3").expect("the SKR Mini E3 V3 in the catalog");
+        let mut specs = vec![BuildSpec::new(&board.id, &board.profiles[0].id)];
+        for purpose in Purpose::ALL {
+            let mut spec = BuildSpec::new(&board.id, &board.profiles[0].id);
+            spec.set_purpose(&catalog, purpose);
+            specs.push(spec);
+        }
+        for spec in specs {
+            let resolved = spec.resolve(&catalog).expect("resolves");
+            assert!(!resolved.features.has(FIRMWARE_CRATE, "with-defmt"), "{:?}: with-defmt", spec.purpose);
+            assert!(
+                !resolved.cargo_args().iter().any(|a| a.contains("defmt")),
+                "{:?}: {:?}",
+                spec.purpose,
+                resolved.cargo_args()
+            );
+            assert!(!resolved.env().unwrap_or_default().contains_key("DEFMT_LOG"), "{:?}: DEFMT_LOG", spec.purpose);
+        }
+    }
 
     fn real_catalog() -> Catalog {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../catalog/catalog.json");
@@ -1005,6 +1071,25 @@ mod tests {
         assert!(!crate::validate::has_errors(&crate::validate::validate(&catalog, &spec)));
     }
 
+    /// Qfplib-M0's precision: on a Cortex-M0+ with a licence note, an error on another core
+    #[test]
+    fn the_qfplib_precision_only_on_a_cortex_m0() {
+        let catalog = real_catalog();
+        let issues = |spec: &BuildSpec| crate::validate::validate(&catalog, spec);
+        let mut spec = BuildSpec::new("skr_pico_v1", "skr_pico_v1_fdm");
+        spec.set_precision(&catalog, Precision::F32Qfplib);
+        assert_eq!(spec.resolve(&catalog).unwrap().precision(), Some(Precision::F32Qfplib));
+        assert!(!crate::validate::has_errors(&issues(&spec)));
+        assert!(issues(&spec).iter().any(|i| i.code == "precision-licence"));
+        let board = |id: &str| catalog.board(id).unwrap();
+        assert!(Precision::F32Qfplib.runs_on(board("skr_mini_e3_v3")));
+        assert!(!Precision::F32Qfplib.runs_on(board("mks_robin_nano_v3_1")));
+        assert!(Precision::ALL.iter().all(|p| *p == Precision::F32Qfplib || p.runs_on(board("mks_robin_nano_v3_1"))));
+        let mut spec = BuildSpec::new("mks_robin_nano_v3_1", "mks_robin_nano_fdm");
+        spec.extra_features = vec!["float-point-f32-qfplib-impl".into()];
+        assert!(issues(&spec).iter().any(|i| i.code == "precision-core"));
+    }
+
     #[test]
     fn purpose_inferred_from_old_configurations() {
         let catalog = real_catalog();
@@ -1041,8 +1126,7 @@ mod tests {
 
 /// Features always kept for the advanced view: low-level switches of the thermal readings and the
 /// logging backends
-pub const ADVANCED_FEATURES: [&str; 6] =
-    ["enable_vrefint-with-delay", "without-vref-int", "bypass-hotend", "bypass-hotbed", "with-defmt", "with-log"];
+pub const ADVANCED_FEATURES: [&str; 4] = ["bypass-hotend", "bypass-hotbed", "with-defmt", "with-log"];
 
 /// The axes a purpose usually needs: FDM X, Y, Z, E; CNC and laser X, Y, Z; a robot all of them
 /// (its joints). `None`: every axis
@@ -1055,11 +1139,14 @@ pub fn usual_axes(purpose: Purpose) -> Option<&'static [&'static str]> {
 }
 
 /// Whether a feature is never offered on this board, not even in the advanced view (an enabled
-/// one is shown anyway: the caller keeps it): the native backend's own features, and the motion on
-/// its own core and the step interrupt in RAM on a single-core board
+/// one is shown anyway: the caller keeps it): the native backend's own features, the motion on its
+/// own core and the step interrupt in RAM on a single-core board (the SKR Mini E3's `motion-in-ram`
+/// brings the latter in: shown then, read-only), and the motion in RAM on a board without the
+/// linker script that places it (the SKR Mini E3 only)
 pub fn feature_is_hidden(board: &crate::catalog::Board, feature: &str) -> bool {
     crate::catalog::is_native_only(feature)
         || (matches!(feature, "with-motion-core" | "step-isr-in-ram") && !board.is_multicore())
+        || (feature == "motion-in-ram" && board.crate_name != "printhor-hwi_skr_mini_e3")
         // The bus of the SD card of another board (SDIO: the boards with an SD card on it only)
         || (matches!(feature, "sd-card-uses-spi" | "sd-card-uses-sdio") && feature != board.sd_card_bus.bus_feature())
         || (feature == "with-sdio" && feature != board.sd_card_bus.bus())
@@ -1099,14 +1186,33 @@ mod visibility_tests {
         crate::Catalog::from_json(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
 
-    /// The defaults of each purpose, on every board where they build: the asynchronous ADC, the
-    /// pressure advance and the input shaping on the FDM; the arcs on every machine but the robots;
+    /// A configuration saved with `adc-is-async` (an FDM default until printhor dropped it) builds
+    /// the same firmware without it: no error, not in the command line, the same fingerprint
+    #[test]
+    fn a_retired_feature_is_left_out() {
+        let catalog = catalog();
+        let mut spec = BuildSpec::new("skr_mini_e3_v3", &catalog.board("skr_mini_e3_v3").unwrap().profiles[0].id);
+        spec.set_purpose(&catalog, Purpose::Fdm);
+        let clean = spec.clone();
+        spec.extra_features.push("adc-is-async".into());
+        let r = spec.resolve(&catalog).unwrap();
+        assert!(!r.has_feature("adc-is-async"));
+        assert!(!r.command_line().unwrap().contains("adc-is-async"));
+        let issues = crate::validate::validate(&catalog, &spec);
+        assert!(!issues.iter().any(|i| i.code == "unknown-feature"), "{issues:?}");
+        assert_eq!(spec.fingerprint(), clean.fingerprint());
+        assert!(spec.drop_retired_features() && !spec.drop_retired_features());
+        assert_eq!(spec, clean);
+    }
+
+    /// The defaults of each purpose, on every board where they build: the pressure advance and the
+    /// input shaping on the FDM; the arcs on every machine but the robots;
     /// the Trinamic drivers wherever steppers move; the EEPROM on the FDM, the CNC and the laser
     #[test]
     fn purpose_defaults_on_every_board_that_builds_them() {
         let catalog = catalog();
         let expected = |purpose: Purpose, feature: &str| match feature {
-            "adc-is-async" | "with-pressure-advance" | "with-input-shaping" => purpose == Purpose::Fdm,
+            "with-pressure-advance" | "with-input-shaping" => purpose == Purpose::Fdm,
             "with-arcs" | "with-eeprom" => matches!(purpose, Purpose::Fdm | Purpose::Cnc | Purpose::Laser),
             "with-trinamic" => purpose != Purpose::Robot,
             _ => unreachable!(),
@@ -1116,7 +1222,7 @@ mod visibility_tests {
                 let mut spec = BuildSpec::new(&board.id, &board.profiles[0].id);
                 spec.set_purpose(&catalog, purpose);
                 let r = spec.resolve(&catalog).unwrap();
-                for feature in ["adc-is-async", "with-arcs", "with-pressure-advance", "with-input-shaping", "with-trinamic", "with-eeprom"] {
+                for feature in ["with-arcs", "with-pressure-advance", "with-input-shaping", "with-trinamic", "with-eeprom"] {
                     let builds = board_implements(&catalog, board, feature) && !board.broken_features.contains_key(feature);
                     assert_eq!(
                         r.has_feature(feature),
@@ -1144,6 +1250,8 @@ mod visibility_tests {
         assert!(adv(skr, Purpose::Fdm, "with-motion-core") && adv(pico, Purpose::Fdm, "with-motion-core"));
         assert!(feature_is_hidden(skr, "with-motion-core") && feature_is_hidden(skr, "step-isr-in-ram"));
         assert!(!feature_is_hidden(pico, "with-motion-core") && !feature_is_hidden(pico, "step-isr-in-ram"));
+        assert!(!feature_is_hidden(skr, "motion-in-ram") && feature_is_hidden(pico, "motion-in-ram"));
+        assert!(board_implements(&catalog, skr, "motion-in-ram") && !board_implements(&catalog, pico, "motion-in-ram"));
         assert!(feature_is_hidden(pico, "with-log") && feature_is_hidden(skr, "integration-test"));
         assert!(adv(skr, Purpose::Fdm, "with-motion-broadcast") && !adv(skr, Purpose::Robot, "with-motion-broadcast"));
         assert!(adv(skr, Purpose::Fdm, "step-isr-in-ram") && adv(pico, Purpose::Fdm, "step-isr-in-ram"));
@@ -1155,13 +1263,22 @@ mod visibility_tests {
     fn flash_bank_of_the_stm32g0b1() {
         let catalog = catalog();
         let skr = catalog.board("skr_mini_e3_v3").unwrap();
+        use crate::validate::{Severity, flash_bank_issue};
         // 512 KB in two banks of 256 KB, the firmware at 8 KB
-        assert!(crate::validate::flash_bank_issue(skr, 248 * 1024).is_none());
-        let issue = crate::validate::flash_bank_issue(skr, 250 * 1024).unwrap();
+        assert!(flash_bank_issue(skr, 248 * 1024, Some(240 * 1024)).is_none());
+        assert!(flash_bank_issue(skr, 248 * 1024, None).is_none());
+        // Only the code counts: an image past the bank with its code before it is fine
+        assert!(flash_bank_issue(skr, 260 * 1024, Some(248 * 1024)).is_none());
+        let issue = flash_bank_issue(skr, 260 * 1024, Some(250 * 1024)).unwrap();
+        assert_eq!(issue.severity, Severity::Warning);
         assert!(issue.message.contains("2.2.10") && issue.url.as_deref().is_some_and(|u| u.contains("es0548")));
-        assert!(issue.message.contains("2 KB past"), "{}", issue.message);
+        assert!(issue.message.contains("code of the firmware ends 2 KB past"), "{}", issue.message);
+        // Where the code ends unknown: a note
+        let issue = flash_bank_issue(skr, 250 * 1024, None).unwrap();
+        assert_eq!(issue.severity, Severity::Info);
+        assert!(issue.message.contains("image ends 2 KB past"), "{}", issue.message);
         let pico = catalog.board("skr_pico_v1").unwrap();
-        assert!(crate::validate::flash_bank_issue(pico, 1 << 20).is_none());
+        assert!(flash_bank_issue(pico, 1 << 20, Some(1 << 20)).is_none());
     }
 
     /// The build is the board alone plus explicit fine-grained features: no profile features
@@ -1235,6 +1352,56 @@ mod visibility_tests {
             sd.set_feature(&catalog, "with-sd-card", true);
             let r = sd.resolve(&catalog).unwrap();
             assert!(r.has_feature("with-spi") && r.has_feature("sd-card-uses-spi") && !r.has_feature("with-print-job"), "{board}");
+        }
+    }
+
+    /// The MKS Robin Nano V1.2: the settings in its AT24C16 (`with-eeprom`, a default) and its USB
+    /// port (the CH340 on USART3) as the serial port 1 (the default) or as the serial USB, not both
+    #[test]
+    fn the_robin_nano_v1_2_builds_the_eeprom_and_the_serial_usb() {
+        let catalog = catalog();
+        let errors = |spec: &BuildSpec| -> Vec<String> {
+            crate::validate::validate(&catalog, spec)
+                .into_iter()
+                .filter(|i| i.severity == crate::validate::Severity::Error)
+                .map(|i| i.code.to_string())
+                .collect()
+        };
+        for profile in ["mks_robin_nano_v1_2", "mks_robin_nano_v1_2_fdm"] {
+            let mut spec = BuildSpec::new("mks_robin_nano_v1_2", profile);
+            let r = spec.resolve(&catalog).unwrap();
+            assert!(r.has_feature("with-eeprom") && r.is_profile_default("with-eeprom"), "{profile}");
+            assert!(r.has_feature("with-serial-port-1") && !r.has_feature("with-serial-usb"), "{profile}");
+            assert!(errors(&spec).is_empty(), "{profile}: {:?}", errors(&spec));
+            // The serial USB with the serial port 1: the same port
+            spec.set_feature(&catalog, "with-serial-usb", true);
+            assert!(errors(&spec).contains(&"board-conflict".to_string()), "{profile}");
+            // In its place: it builds
+            spec.set_feature(&catalog, "with-serial-port-1", false);
+            let r = spec.resolve(&catalog).unwrap();
+            assert!(r.has_feature("with-serial-usb") && !r.has_feature("with-serial-port-1"), "{profile}");
+            assert!(errors(&spec).is_empty(), "{profile}: {:?}", errors(&spec));
+            assert!(r.cargo_args().join(" ").contains("with-serial-usb"), "{profile}");
+        }
+    }
+
+    /// `with-ps-on-default-on`: a default of every board, which can be turned off
+    #[test]
+    fn the_power_supply_is_on_at_boot_by_default_on_every_board() {
+        let catalog = catalog();
+        const FEATURE: &str = "with-ps-on-default-on";
+        for board in &catalog.boards {
+            for profile in &board.profiles {
+                let mut spec = BuildSpec::new(&board.id, &profile.id);
+                let r = spec.resolve(&catalog).unwrap();
+                assert!(r.has_feature(FEATURE), "{} {}: on by default", board.id, profile.id);
+                assert!(r.is_profile_default(FEATURE), "{} {}: a default, not required", board.id, profile.id);
+                // It can be turned off: then not in the build
+                spec.set_feature(&catalog, FEATURE, false);
+                let r = spec.resolve(&catalog).unwrap();
+                assert!(!r.has_feature(FEATURE), "{} {}: off", board.id, profile.id);
+                assert!(!r.cargo_args().join(" ").contains(FEATURE), "{} {}", board.id, profile.id);
+            }
         }
     }
 

@@ -360,6 +360,8 @@ impl HwiContract for Contract {
 
                 hwa::info!("Creating USB Driver");
 
+                // UNAVOIDABLE-PANIC(template): placeholders of a new board port (its peripherals), to be
+                // written for its MCU. The template is not built by the CI
                 let mut usb_serial_device = io::serial_usb::SerialUsbDevice::new(
                     todo!("Provide me")
                 );
@@ -416,6 +418,8 @@ impl HwiContract for Contract {
 
         //#endregion
 
+        // UNAVOIDABLE-PANIC(template): the todo!() of the context below are placeholders of a new board
+        // port (its devices), to be written for its MCU. The template is not built by the CI
         hwa::HwiContext {
             sys_watch_dog : hwa::make_static_async_controller!(
                 "WatchDogController",
@@ -519,6 +523,8 @@ impl HwiContract for Contract {
 
             type HighPriorityCore = hwa::NoDevice;
 
+            // UNAVOIDABLE-PANIC(template): placeholders of a new board port (its peripherals), to be
+            // written for its MCU. The template is not built by the CI
             fn launch_high_priotity<S: 'static + Sized + Send>(_core: Self::HighPriorityCore, _token: embassy_executor::SpawnToken<S>) -> Result<(),()>
             {
                 todo!()

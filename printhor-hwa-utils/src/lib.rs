@@ -106,10 +106,11 @@ use printhor_hwa_common_macros as _;
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-/// Increments the stack reservation counter.
-pub fn stack_allocation_increment(nbytes: usize) -> Result<usize, usize> {
+/// Increments the stack reservation counter (an account of the static cells: it does not
+/// reserve anything, so it cannot fail). Returns `nbytes`
+pub fn stack_allocation_increment(nbytes: usize) -> usize {
     let _ = COUNTER.fetch_add(nbytes, Ordering::Relaxed);
-    Ok(nbytes)
+    nbytes
 }
 
 pub fn stack_allocation_get() -> usize {

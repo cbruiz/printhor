@@ -4,7 +4,6 @@
 
 use printhor_hwa_common as hwa;
 use hwa::HwiContract;
-use printhor_hwa_common::SerialTxWrapper;
 
 mod device;
 mod types;
@@ -391,6 +390,9 @@ impl HwiContract for Contract {
 
         //#region "RCC setup"
 
+        // UNAVOIDABLE-PANIC: the system clock is a build constant (PROCESSOR_SYS_CK_MHZ): a frequency
+        // the PLL cannot make fails at every boot, before anything else runs. Another clock would change
+        // every timing of the firmware without notice
         let p = embassy_rp::init(embassy_rp::config::Config::new(
             embassy_rp::clocks::ClockConfig::system_freq(Self::PROCESSOR_SYS_CK_MHZ)
                 .expect("A valid system clock"),
@@ -477,7 +479,7 @@ impl HwiContract for Contract {
                 let serial_port_1_tx = hwa::make_static_async_controller!(
                     "SerialPort1Tx",
                     types::SerialPort1TxMutexStrategy,
-                    SerialTxWrapper::new(io::serial_port_1::SerialPort1TxAdapter::new(serial_port_1_tx_device), Self::SERIAL_PORT1_BAUD_RATE),
+                    hwa::SerialTxWrapper::new(io::serial_port_1::SerialPort1TxAdapter::new(serial_port_1_tx_device), Self::SERIAL_PORT1_BAUD_RATE),
                 );
                 let serial_port_1_rx_stream = io::serial_port_1::SerialPort1RxInputStream::new(serial_port1_rx_device);
             }
@@ -509,7 +511,7 @@ impl HwiContract for Contract {
                 let serial_port_2_tx = hwa::make_static_async_controller!(
                     "SerialPort2Tx",
                     types::SerialPort2TxMutexStrategy,
-                    SerialTxWrapper::new(io::serial_port_2::SerialPort2TxAdapter::new(serial_port_2_tx_device), Self::SERIAL_PORT2_BAUD_RATE),
+                    hwa::SerialTxWrapper::new(io::serial_port_2::SerialPort2TxAdapter::new(serial_port_2_tx_device), Self::SERIAL_PORT2_BAUD_RATE),
                 );
                 let serial_port_2_rx_stream = io::serial_port_2::SerialPort2RxInputStream::new(serial_port2_rx_device);
             }

@@ -29,7 +29,7 @@ pub type EventBus = hwa::GenericEventBus<
 >;
 
 cfg_if::cfg_if! {
-    if #[cfg(any(feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed"))] {
+    if #[cfg(any(feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
         pub type DeferChannel = hwa::GenericDeferChannel<
             <hwa::Contract as HwiContract>::DeferChannelMutexType
         >;
@@ -177,6 +177,28 @@ cfg_if::cfg_if! {
 }
 
 cfg_if::cfg_if! {
+    if #[cfg(all(feature = "with-hot-end", multi_extruder))] {
+        /// The hot-ends of the extruders past the first (`NUM_EXTRUDERS` > 1)
+        pub type ExtraHotEndPwmController = hwa::controllers::GenericPwmController<
+            <hwa::Contract as HwiContract>::ExtraHotEndPwm
+        >;
+        pub type ExtraHotEndAdcController = hwa::controllers::GenericAdcController<
+            <hwa::Contract as HwiContract>::ExtraHotEndAdc,
+        >;
+        pub type ExtraHotEndHeater = hwa::controllers::HeaterController<
+            <hwa::Contract as HwiContract>::ExtraHotEndAdc,
+            <hwa::Contract as HwiContract>::ExtraHotEndPwm,
+        >;
+        pub type ExtraHotEndControllerMutexStrategy = hwa::AsyncStandardStrategy<ControllerMutexType, ExtraHotEndHeater>;
+        pub type ExtraHotEndController = hwa::StaticAsyncController<ExtraHotEndControllerMutexStrategy>;
+        /// One per extruder past the first
+        pub type ExtraHotEndControllers = [ExtraHotEndController; hwa::NUM_EXTRUDERS - 1];
+        /// Their mutexes (one static array)
+        pub type ExtraHotEndMutexes = [hwa::AsyncMutex<ControllerMutexType, ExtraHotEndHeater>; hwa::NUM_EXTRUDERS - 1];
+    }
+}
+
+cfg_if::cfg_if! {
     if #[cfg(feature = "with-hot-bed")] {
 
         pub type HotBedPwmController = hwa::controllers::GenericPwmController<
@@ -194,6 +216,27 @@ cfg_if::cfg_if! {
             >
         >;
         pub type HotBedController = hwa::StaticAsyncController<HotBedControllerMutexStrategy>;
+    }
+}
+
+cfg_if::cfg_if! {
+    if #[cfg(feature = "with-chamber")] {
+
+        pub type ChamberPwmController = hwa::controllers::GenericPwmController<
+            <hwa::Contract as HwiContract>::ChamberPwm
+        >;
+        pub type ChamberAdcController = hwa::controllers::GenericAdcController<
+            <hwa::Contract as HwiContract>::ChamberAdc,
+        >;
+
+        pub type ChamberControllerMutexStrategy = hwa::AsyncStandardStrategy<
+            ControllerMutexType,
+            hwa::controllers::HeaterController<
+                <hwa::Contract as HwiContract>::ChamberAdc,
+                <hwa::Contract as HwiContract>::ChamberPwm,
+            >
+        >;
+        pub type ChamberController = hwa::StaticAsyncController<ChamberControllerMutexStrategy>;
     }
 }
 

@@ -16,6 +16,7 @@
 //! | `POST /api/picotool/load?board=<id>` | a firmware ELF (`application/octet-stream`) → [PicotoolRun]: reboots a running printhor into BOOTSEL, writes, verifies and starts it (`409` while another picotool runs) |
 //! | `POST /api/picotool/reboot?board=<id>` | → [PicotoolRun]: reboots a running printhor into BOOTSEL |
 //! | `POST /api/probe-rs/download?board=<id>` | a firmware ELF → [PicotoolRun]: writes it through a debug probe (SWD) with probe-rs, verifies it and starts the board (`409` while another board operation runs) |
+//! | `GET /api/probe-rs/progress` | [ProbeProgress]: the step of the probe-rs flashing running, and how far it is |
 //! | `GET /api/sandbox` | the disk space of the sandbox → [SandboxUsage] (`404` without a sandbox) |
 //! | `DELETE /api/sandbox/{part}` | empties a [SandboxPart] (`409` while building or installing) → [SandboxUsage] |
 //!
@@ -84,6 +85,32 @@ pub struct PicotoolRun {
     /// One line: what happened, or why it failed and what to do
     pub message: String,
     pub log: Vec<String>,
+}
+
+/// A step of a flashing through a debug probe (probe-rs), in order
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeStep {
+    /// Attaching to the probe and the chip, preparing the flash algorithm
+    Connecting,
+    /// Reading the flash kept around what is written, before erasing it (`Reading flash`)
+    Reading,
+    Erasing,
+    Programming,
+    Verifying,
+    /// Resetting the board into the new firmware
+    Restarting,
+}
+
+/// How far the running flashing through a debug probe is (`GET /api/probe-rs/progress`)
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ProbeProgress {
+    /// The step it is at; `None` when no flashing runs
+    pub step: Option<ProbeStep>,
+    /// The share of the step done (0 to 100), when probe-rs tells it
+    pub percent: Option<u8>,
+    /// Since the flashing started
+    pub elapsed_ms: u64,
 }
 
 /// The C/C++ compiler and linker of the system: Rust links with it, and some build scripts compile

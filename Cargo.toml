@@ -6,6 +6,7 @@ members = [
 	"printhor-hwa-common",
 	"printhor-hwa-common-macros",
 	"printhor-hwa-utils",
+	"printhor-qfplib",
 ]
 
 exclude = [
@@ -19,6 +20,8 @@ exclude = [
 	"hwi-boards/printhor-hwi_boilerplate",
 	# The firmware configurator (a workspace of its own, partly built for wasm32-unknown-unknown)
 	"printhor-studio",
+	# The check of printhor-qfplib on an emulated Cortex-M0 (a workspace of its own, for the MCU)
+	"printhor-qfplib/qemu-check",
 ]
 
 [workspace.package]
@@ -30,8 +33,8 @@ license = "MIT"
 
 [patch.crates-io]
 
-printhor-hwa-common = { path = "printhor-hwa-common" }
-printhor-hwa-utils = { path = "printhor-hwa-utils" }
+# The firmware takes the boards by version (its features select them): these patches take them
+# from the checkout. The other printhor crates are path dependencies everywhere
 printhor-hwi_native = { path = "hwi-boards/printhor-hwi_native" }
 printhor-hwi_skr_mini_e3 = { path = "hwi-boards/printhor-hwi_skr_mini_e3" }
 printhor-hwi_mks_robin_nano = { path = "hwi-boards/printhor-hwi_mks_robin_nano" }

@@ -4,11 +4,14 @@ Each `*.conf` file here describes one compiled firmware. The
 [Firmwares workflow](../.github/workflows/firmwares.yml) builds every one of them with
 `tools/cicd_build_firmware.sh` into `<FRAME>-<BOARD>-<VERSION>[-beta|-dev]`:
 
-- `.bin`: the binary image;
-- `.elf`: the ELF without symbols (what Printhor Studio loads to flash);
-- `.txt`: version, channel, commit, toolchain, size, SHA-256, the enabled features, the build-time
+- `.bin`: the binary image, from the application base of the board (what Printhor Studio flashes,
+  placed at that base from its catalog; no ELF is published);
+- `.txt`: version, channel, commit, toolchain, size, static RAM, SHA-256, the enabled features, the build-time
   parameters and the full command line that reproduces it (Studio rebuilds its configuration from it);
 - `.json`: its entry in the index of published builds.
+
+The `.txt` (`Purpose:`) and the `.json` (`purpose`) tell the purpose of the machine. The builds
+published before it was recorded do not: Printhor Studio takes them as FDM 3D printers.
 
 The channel follows a segment of the branch name (`beta/0.0.6` → beta, `release/0.0.6` → final,
 `dev/0.0.5` → dev; no other branch, `main` included, publishes; the rule:
@@ -24,6 +27,7 @@ One `KEY=VALUE` per line, no quotes, `#` for comments:
 |------------|------------------------------------------------------------|
 | `FRAME`    | Machine / frame name (first part of the file name)         |
 | `BOARD`    | Board id of the studio catalog (second part of the name)   |
+| `PURPOSE`  | What the machine does, as Printhor Studio's purpose id: `fdm`, `cnc`, `laser`, `robot` or `robot-arm` (required; Studio filters the builds by it) |
 | `TARGET`   | Rust target triple, e.g. `thumbv6m-none-eabi`              |
 | `PROFILE`  | Cargo profile (default `release-opt`)                      |
 | `FEATURES` | Comma separated cargo features (`--no-default-features`)   |

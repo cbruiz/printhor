@@ -13,7 +13,49 @@ unit = "Hz"
 group = "motion_timing"
 min = 1000
 max = 500000
-help = "Frequency of the step ticker. Each motor takes one step (pin toggle) per tick at most, so the top speed of a motor is this frequency divided by its steps per mm (SKR Mini E3: 40 kHz / 80 steps/mm = 500 mm/s). Every tick costs CPU time, linearly: ~5.4 µs on the SKR Mini E3 (40 kHz takes 22 % of the CPU), ~2.2 µs on the SKR Pico; the MKS Robin Nano runs 200 kHz. See the *_perf.md notes of each board."
+help = "Frequency of the step ticker. Each motor takes one step (pin toggle) per tick at most, so the top speed of a motor is this frequency divided by its steps per mm (SKR Mini E3: 40 kHz / 80 steps/mm = 500 mm/s). Every tick costs CPU time, linearly: ~5.4 µs on the SKR Mini E3 (40 kHz takes 22 % of the CPU), ~2.2 µs on the SKR Pico; the MKS Robin Nano runs 200 kHz. With the hardware step engine (step-engine-dma), its timer clock divided by a whole number of counts: 1 MHz divided by a whole number on the SKR Mini E3 (40000, 50000, 62500, 100000...), 168 MHz divided by a whole number on the MKS Robin Nano V3.1. See the *_perf.md notes of each board."
+
+[params.STEP_PULSE_MODE]
+label = "Step pulse mode (step engine)"
+group = "motion_timing"
+advanced = true
+help = "How the step engine (step-engine-dma) tells a driver to step: edge (one edge per step, rising or falling: the TMC2209 with dedge, which with-trinamic sets; the default with it) or pulsed (a pulse per step: every driver; the default without with-trinamic). Edge needs drivers that step on both edges: without them it makes half the steps."
+
+[params.STEP_PULSE_WIDTH_NS]
+label = "Step pulse width (step engine)"
+unit = "ns"
+group = "motion_timing"
+advanced = true
+min = 100
+max = 10000
+help = "The high time of a step pulse in pulsed mode (STEP_PULSE_MODE), with as much low time after it: a tick of the step clock must hold both. 2 µs covers the common drivers (A4988 1 µs, DRV8825 1.9 µs, TMC2209 100 ns)."
+
+[params.STEP_DIR_HOLD_NS]
+label = "DIR setup and hold (step engine)"
+unit = "ns"
+group = "motion_timing"
+advanced = true
+min = 20
+max = 10000
+help = "Where the step engine writes the DIR pins with the steps (the MKS Robin Nano V3.1: BSRR), how long a DIR pin holds before and after a step edge. 1 µs covers the common drivers (TMC2209 20 ns, A4988 200 ns, DRV8825 650 ns)."
+
+[params.STEP_ENGINE_RING_ENTRIES]
+label = "Step engine ring"
+unit = "entries"
+group = "motion_timing"
+advanced = true
+min = 16
+max = 1024
+help = "The entries of the step engine's rings (a power of two). The SKR Mini E3: a ring of step times per motor (2 bytes each for X and Z, 4 for Y and E: 64 take 768 bytes), one per step (two in pulsed mode); they hold the steps of a motor at a step per tick between two interrupts of the engine: 32 at least, 64 pulsed (the default). The MKS Robin Nano V3.1: a single ring of 24-byte entries, one per tick with steps (two in pulsed mode), rendered from the queued moves every few entries; 256 hold 0.64 ms of pulses at 200 kHz (its default)."
+
+[params.MAX_STEP_RATE]
+label = "Max step rate"
+unit = "steps/s"
+group = "motion_timing"
+advanced = true
+min = 0
+max = 1000000
+help = "The most steps per second the board's stepping keeps up with, all the motors (and extruders) together: the planner slows down every move whose motors would step faster. A diagonal gets half of it on each axis. Above it the step engine falls behind: the motors stutter and the host goes unanswered until the move ends. 0: no cap, only the max speed per axis (M203), which the step clock bounds (a step per tick). Measured with the step engine: the MKS Robin Nano V3.1, 64000 (X alone at 160 mm/s at 400 steps/mm, 75 % of its CPU at most); the SKR Mini E3 V3, 28000 in edge mode (with-trinamic: X alone at 350 mm/s at 80 steps/mm) and 24000 pulsed (about 70 % of its CPU at most), measured before its step streams and kept until they are. The step ticker (no step engine) needs no cap."
 
 [params.MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY]
 label = "Sampling frequency (micro-segments)"
@@ -43,6 +85,14 @@ footprint = true
 advanced = true
 footprint = true
 
+[params.ARC_CHORD_TOLERANCE_STEPS]
+label = "Arc chordal tolerance"
+unit = "steps"
+group = "motion_timing"
+min = 0.05
+max = 8
+help = "How far the straight segments that approximate the arcs (G2/G3) and the Bézier curves (G5) may stray from the curve, in steps of the finest XY axis. 0.2 keeps the path within one step of the curve, but splits the arcs of small radius into many short moves, more than a board without FPU can plan in arc-fitted G-code (gyroid infill at 80 mm/s): the printer then slows down. 1 step (12.5 µm at 80 steps/mm, PrusaSlicer's default resolution) plans about 2.2 times fewer moves on them, still finer than Marlin's 1 mm segments: the default of the SKR Mini E3 V3 and the MKS Robin Nano V1.2."
+
 # Dynamics and geometry
 
 [params.DEFAULT_UNITS_PER_WU]
@@ -66,15 +116,15 @@ min = 0
 
 [params.DEFAULT_WORLD_ORIGIN_WU]
 label = "Offset to origin"
-help = "World Units (WU): the physical distance from the point of minimum travel of each axis, the homing point (where an end-stop at the minimum is), to the world origin (0, 0, 0 in world units, the corner of the world size). Marlin's X/Y/Z_MIN_POS. An axis homed towards its maximum has its end-stop at the end of the world size."
+help = "World Units (WU): the physical distance from the world origin (0, 0, 0 in world units, the corner of the world size, the operating area) to the point of minimum travel of each axis, the homing point (where an end-stop at the minimum is): the coordinate of the end-stops, negative when they are before the corner. Marlin's X/Y/Z_MIN_POS. An axis homed towards its maximum has its end-stop at the end of the world size."
 
 [params.DEFAULT_WORLD_SIZE_FU]
 label = "World size"
-help = "Frame Units (FU): the size of each axis, which is the operating area (printable, machinable or engravable: it depends on the tool), from the world origin (0, 0, 0 in world units, where the offset to origin leads)."
+help = "Frame Units (FU): the size of each axis, which is the operating area (printable, machinable or engravable: it depends on the tool), from the world origin (0, 0, 0 in world units, where the offset to origin starts)."
 
 [params.DEFAULT_WORLD_CENTER_FU]
 label = "World center"
-help = "Frame Units (FU): the reference point of the kinematics, as a coordinate of the frame. Robot kinematics (anthropomorphic arm, quadruped legs) take the G-code coordinates relative to it (X0 Y0 Z0 is the rest pose). Cartesian and Core-XY compute no position from it (only reported at boot); by convention it is the center of the world size box: world size / 2 - home offset."
+help = "Frame Units (FU): the reference point of the kinematics, as a coordinate of the frame. Robot kinematics (anthropomorphic arm, quadruped legs) take the G-code coordinates relative to it (X0 Y0 Z0 is the rest pose). Cartesian and Core-XY compute no position from it; it only places the bed for the bed mesh (G29: the world size box around it). By convention it is the center of the world size box: world size / 2 - home offset."
 
 [params.DEFAULT_HOME_OFFSET_FU]
 label = "Home offset"
@@ -85,27 +135,39 @@ help = "Frame Units (FU): where the logical origin of the machine (X0 Y0 Z0 of t
 [params.X_HOME_TO_MAX]
 label = "X end-stop at the maximum"
 group = "homing"
-help = "The X end-stop sits at the maximum of the travel and X homes towards it (Marlin's X_HOME_DIR 1). Off: at the minimum (the homing point)."
+help = "Where the X end-stop is, told by where the head is when it triggers. Max: at the right end of the travel, and X homes towards it (Marlin's X_HOME_DIR 1). Min: at the left end (the homing point). A homing that runs away from the end-stop is the X motor turning the wrong way (Motor direction, in Stepper drivers), not an end-stop on the other side."
 
 [params.X_ENDSTOP_INVERTED]
 label = "X end-stop signal"
 group = "homing"
-help = "Inverted: the X end-stop reads as triggered on a low level (a normally closed switch, the safer wiring: a broken wire stops the axis). Normal: on a high level (a normally open switch, most optical and Hall sensors). Check it with M119, or in Verify and calibrate: an end-stop TRIGGERED while nothing presses it is inverted."
+help = "Inverted: the X end-stop reads as triggered on a low level (a normally closed switch, the safer wiring: a broken wire stops the axis). Normal: on a high level (a normally open switch, most optical and Hall sensors). Check it with M119, or in Verify and adjust: an end-stop TRIGGERED while nothing presses it is inverted."
 
 [params.Y_ENDSTOP_INVERTED]
 label = "Y end-stop signal"
 group = "homing"
-help = "Inverted: the Y end-stop reads as triggered on a low level (a normally closed switch, the safer wiring: a broken wire stops the axis). Normal: on a high level (a normally open switch, most optical and Hall sensors). Check it with M119, or in Verify and calibrate: an end-stop TRIGGERED while nothing presses it is inverted."
+help = "Inverted: the Y end-stop reads as triggered on a low level (a normally closed switch, the safer wiring: a broken wire stops the axis). Normal: on a high level (a normally open switch, most optical and Hall sensors). Check it with M119, or in Verify and adjust: an end-stop TRIGGERED while nothing presses it is inverted."
 
 [params.Z_ENDSTOP_INVERTED]
 label = "Z end-stop signal"
 group = "homing"
-help = "Inverted: the Z end-stop reads as triggered on a low level (a normally closed switch, the safer wiring: a broken wire stops the axis). Normal: on a high level (a normally open switch, most optical and Hall sensors). Check it with M119, or in Verify and calibrate: an end-stop TRIGGERED while nothing presses it is inverted."
+help = "Inverted: the Z end-stop reads as triggered on a low level (a normally closed switch, the safer wiring: a broken wire stops the axis). Normal: on a high level (a normally open switch, most optical and Hall sensors). Check it with M119, or in Verify and adjust: an end-stop TRIGGERED while nothing presses it is inverted."
 
 [params.Y_HOME_TO_MAX]
 label = "Y end-stop at the maximum"
 group = "homing"
-help = "The Y end-stop sits at the maximum of the travel and Y homes towards it (Marlin's Y_HOME_DIR 1, e.g. a Voron). Off: at the minimum (the homing point). Z always homes downwards."
+help = "Where the Y end-stop is, told by where the nozzle is over the bed when it triggers (not by which way the bed moves). Min: over the front edge of the bed, the homing point; on a moving bed printer (an Ender-3, a Prusa i3), the bed is then at the back. Max: over the back edge, and Y homes towards it (Marlin's Y_HOME_DIR 1, e.g. a Voron); a moving bed is then at the front. A homing that runs away from the end-stop is the Y motor turning the wrong way (Motor direction, in Stepper drivers): switching the end-stop to the other side instead would mirror Y. Z always homes downwards."
+
+[params.INVERT_X_DIR]
+help = "Inverted: the X motor turns the other way (Marlin's INVERT_X_DIR), for a motor wired the other way round. Right when G1 X+ moves the head to the right. On Core-XY it is the motor A (X + Y). Check it before the first homing (Verify and adjust, Directions): with the motor inverted, the homing runs away from the end-stop."
+
+[params.INVERT_Y_DIR]
+help = "Inverted: the Y motor turns the other way (Marlin's INVERT_Y_DIR), for a motor wired the other way round. Right when G1 Y+ moves the nozzle towards the back of the bed: on a moving bed printer, the bed comes towards you. On Core-XY it is the motor B (X - Y). Check it before the first homing (Verify and adjust, Directions): with the motor inverted, the homing runs away from the end-stop. Fix it here, not by switching the end-stop to the other side."
+
+[params.INVERT_Z_DIR]
+help = "Inverted: the Z motor turns the other way (Marlin's INVERT_Z_DIR), for a motor wired the other way round. Right when G1 Z+ moves the nozzle away from the bed (the head up, or a moving bed down). Check it before the first homing (Verify and adjust, Directions)."
+
+[params.INVERT_E_DIR]
+help = "Inverted: the extruder motor turns the other way (Marlin's INVERT_E0_DIR). Right when G1 E+ pushes the filament into the hot-end. Check it in Verify and adjust (Extrusion), with the hot-end hot."
 
 [params.HOMING_FEED_RATE_PS]
 help = "Homing speed of each axis (Marlin's HOMING_FEEDRATE_MM_M divided by 60): the fast approach to the end-stop; the slow approach is this speed divided by 2 (X, Y) or 4 (Z). Without a value, the axis homes at fixed step rates. The homing moves have no acceleration ramp: keep it within what the motor starts at once."
@@ -118,13 +180,357 @@ help = "Limits every move to the top speed the step clock can deliver to each mo
 
 [params.DEFAULT_PROBE_OFFSET_FU]
 label = "Tool to probe offset"
-help = "Where the probe is relative to the tool tip (the nozzle, laser or spindle), as Marlin's NOZZLE_TO_PROBE_OFFSET. A negative Z is a probe that triggers below the tool tip. Also settable at runtime with M851 and stored with M500."
+help = "Where the probe is relative to the nozzle tip (the tool tip on a machine without a nozzle: the laser or the spindle), as Marlin's NOZZLE_TO_PROBE_OFFSET. A negative Z is a probe that triggers below the nozzle tip. Also settable at runtime with M851 and stored with M500."
+
+[params.DEFAULT_LASER_SPINDLE_OFFSET_FU]
+label = "Laser/spindle tool offset"
+unit = "mm"
+group = "geometry"
+help = "On an FDM printer with a laser or a spindle (with-laser-or-spindle): where the tip of that tool is (the focus of the laser, the end of the bit) relative to the probe, where it triggers (relative to the nozzle tip without a probe). The laser or the spindle and the probe are fixed to the carriage and the nozzle tip is not: a new nozzle, its probe Z offset measured again, leaves this offset right. A negative Z is a tip below the probe. The laser/spindle is the tool after the extruders (T1 with one): once selected, G-code positions are those of its tip, so G0 X0 Y0 Z0 puts it at the origin; T0 selects the nozzle again. Also settable at runtime with M218 and stored with M500."
 
 [params.DEFAULT_Z_PROBE_POINT_FU]
 label = "Z probe point"
 unit = "mm"
 group = "geometry"
-help = "The X, Y of the bed where the probe touches to home Z, and where G28 leaves the head (Marlin's Z_SAFE_HOMING_X_POINT / Y_POINT): the head goes to this point minus the tool to probe offset, within the travel. In G-code coordinates. Empty: the center of the travel (the value shown)."
+help = "The X, Y of the bed where the probe touches to home Z (Marlin's Z_SAFE_HOMING_X_POINT / Y_POINT): the head goes to this point minus the tool to probe offset, within the travel; G28 then parks it at the start of the X and Y travel. In G-code coordinates. Empty: the center of the travel (the value shown)."
+
+[params.NUM_EXTRUDERS]
+label = "Extruders"
+group = "dynamics"
+min = 1
+max = 4
+help = "The extruders of the machine (Incubation beyond one): an E motor and a hot-end each, T0, T1... selecting the one that extrudes (M104/M109 T, M301 E, M303 E<n>, M105 T0:/T1:). On the boards with the drivers and heaters for them: the MKS Robin Nano V3.1 (2: the E1 socket, HE1 and TH2, instead of the chamber or the coolant) and the native simulator (4); 1 on the others. With one, the extra code is not even built: nothing changes. The position, the flow (M221), the pressure advance and the firmware retraction are shared by every extruder, and the nozzle offsets are the slicer's."
+
+[params.DEFAULT_RETRACT_LENGTH_MM]
+label = "Firmware retraction length"
+unit = "mm"
+group = "dynamics"
+min = 0
+max = 20
+help = "The filament the firmware retraction pulls back (G10), as Marlin's RETRACT_LENGTH: a Bowden needs 3-6 mm, a direct drive 0.5-1.5 mm. With the slicer's firmware retraction (G10/G11), the retraction is tuned in the printer, for every G-code. Also settable at runtime with M207 S and stored with M500: the retraction test (Calibration tests) finds it."
+
+[params.DEFAULT_RETRACT_SPEED_PS]
+label = "Firmware retraction speed"
+unit = "mm/s"
+group = "dynamics"
+min = 1
+max = 200
+help = "The speed of the filament in the firmware retraction (G10), as Marlin's RETRACT_FEEDRATE. Too fast grinds the filament. Also settable at runtime with M207 F (mm/min) and stored with M500."
+
+[params.DEFAULT_RETRACT_Z_HOP_MM]
+label = "Firmware retraction Z lift"
+unit = "mm"
+group = "dynamics"
+min = 0
+max = 5
+help = "How much the firmware retraction (G10) lifts the nozzle, lowered back by the recover (G11), as Marlin's RETRACT_ZRAISE: it keeps the nozzle off the part over the travel. 0: no lift. Also settable at runtime with M207 Z and stored with M500."
+
+[params.DEFAULT_RECOVER_EXTRA_MM]
+label = "Firmware recover extra length"
+unit = "mm"
+group = "dynamics"
+min = -5
+max = 5
+help = "The filament the recover (G11) pushes beyond what the retraction took, as Marlin's RETRACT_RECOVER_LENGTH: it makes up for the oozing during the travel (negative: less). Also settable at runtime with M208 S and stored with M500."
+
+[params.DEFAULT_RECOVER_SPEED_PS]
+label = "Firmware recover speed"
+unit = "mm/s"
+group = "dynamics"
+min = 1
+max = 200
+help = "The speed of the filament in the recover (G11), as Marlin's RETRACT_RECOVER_FEEDRATE. Also settable at runtime with M208 F (mm/min) and stored with M500."
+
+[params.DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT]
+label = "Volumetric flow limit"
+unit = "mm³/s"
+group = "dynamics"
+min = 0
+max = 1000
+help = "The highest volumetric flow of the extruding moves, as Marlin's DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT (0: unlimited, the default): the firmware slows down a move whose filament feed would melt more than this, whatever the slicer asks. The maximum flow of the hot-end (a standard one melts ~10-15 mm³/s of PLA, a Volcano ~30): the Maximum volumetric flow test (Calibration tests) measures it and sets it. Applied at boot and by M502, settable at runtime with M200 L and stored with M500; up to the highest volumetric flow limit."
+
+[params.VOLUMETRIC_EXTRUDER_LIMIT_MAX]
+label = "Highest volumetric flow limit"
+unit = "mm³/s"
+group = "dynamics"
+min = 1
+max = 1000
+help = "The highest flow limit that M200 L takes, as Marlin's VOLUMETRIC_EXTRUDER_LIMIT_MAX (20 by default): a larger L is refused. Raise it for a high flow hot-end (a Volcano melts ~30 mm³/s); the Maximum volumetric flow test (Calibration tests) proposes it when its best result is above."
+
+[params.MESH_LEVELING_POINTS_X]
+label = "Bed mesh points along X"
+group = "homing"
+min = 2
+max = 15
+help = "The points of the bed mesh along X that G29 probes (Marlin's GRID_MAX_POINTS_X, Klipper's probe_count): 3 is enough for a tilted bed, a warped one needs 5 or more. Each point takes 4 bytes of RAM and of EEPROM, and a probing more in every G29."
+
+[params.MESH_LEVELING_POINTS_Y]
+label = "Bed mesh points along Y"
+group = "homing"
+min = 2
+max = 15
+help = "The points of the bed mesh along Y that G29 probes (Marlin's GRID_MAX_POINTS_Y)."
+
+[params.MESH_LEVELING_INSET_MM]
+label = "Bed mesh margin"
+unit = "mm"
+group = "homing"
+min = 0
+max = 100
+help = "The margin of the probed area to the edges of the bed (the world size box around the world center), as Marlin's PROBING_MARGIN: the mesh covers the bed within this margin as far as the probe can go, centered on the world center (where the probe offset limits one side, the other one gives up as much). Outside the mesh, the height of its nearest edge applies."
+
+[params.MESH_LEVELING_FADE_HEIGHT_MM]
+label = "Bed mesh fade height"
+unit = "mm"
+group = "homing"
+min = 0
+max = 100
+help = "The correction of the bed mesh fades out up to this height, as Marlin's DEFAULT_LEVELING_FADE_HEIGHT: the whole correction on the first layer, none from here up, so the part ends square. 0: it never fades. Also settable at runtime with M420 Z and stored with M500."
+
+# Thermal
+
+[params.HOT_END_THERM_PULL_UP_RESISTANCE]
+help = "The resistor of the board between 3.3 V and the thermistor input: the top of the voltage divider, from the board schematic (4.7 kΩ on most boards, as Klipper's and Marlin's default). Not the internal pull-up of the MCU (an analog input has none) nor a correction of the reading: the temperature comes from the resistance that this value gives and the thermistor model (nominal resistance and beta)."
+
+[params.HOT_BED_THERM_PULL_UP_RESISTANCE]
+help = "The resistor of the board between 3.3 V and the thermistor input: the top of the voltage divider, from the board schematic (4.7 kΩ on most boards, as Klipper's and Marlin's default). Not the internal pull-up of the MCU (an analog input has none) nor a correction of the reading: the temperature comes from the resistance that this value gives and the thermistor model (nominal resistance and beta)."
+
+[params.CHAMBER_THERM_PULL_UP_RESISTANCE]
+help = "The resistor of the board between 3.3 V and the thermistor input of the chamber: the top of the voltage divider, from the board schematic (4.7 kΩ on most boards, as Klipper's and Marlin's default). Not the internal pull-up of the MCU (an analog input has none) nor a correction of the reading: the temperature comes from the resistance that this value gives and the thermistor model (nominal resistance and beta)."
+
+[params.HOT_END_PID_KP]
+label = "Hot-end PID Kp"
+group = "thermal"
+min = 0
+help = "The proportional constant of the PID of this heater (Marlin units: output 0-255 per °C of error; M301 for the hot-ends, M304 for the bed, M309 for the chamber). Tune it with M303 (the PID autotune of Verify and adjust sets it here too). A PID stored on the board with M500 prevails over the firmware's at boot: M502 restores it."
+
+[params.HOT_BED_PID_KP]
+label = "Bed PID Kp"
+group = "thermal"
+min = 0
+help = "The proportional constant of the PID of this heater (Marlin units: output 0-255 per °C of error; M301 for the hot-ends, M304 for the bed, M309 for the chamber). Tune it with M303 (the PID autotune of Verify and adjust sets it here too). A PID stored on the board with M500 prevails over the firmware's at boot: M502 restores it."
+
+[params.CHAMBER_PID_KP]
+label = "Chamber PID Kp"
+group = "thermal"
+min = 0
+help = "The proportional constant of the PID of this heater (Marlin units: output 0-255 per °C of error; M301 for the hot-ends, M304 for the bed, M309 for the chamber). Tune it with M303 (the PID autotune of Verify and adjust sets it here too). A PID stored on the board with M500 prevails over the firmware's at boot: M502 restores it."
+
+[params.HOT_END_PID_KI]
+label = "Hot-end PID Ki"
+group = "thermal"
+min = 0
+help = "The integral constant of the PID of this heater (Marlin units: per second). See the proportional constant (Kp)."
+
+[params.HOT_BED_PID_KI]
+label = "Bed PID Ki"
+group = "thermal"
+min = 0
+help = "The integral constant of the PID of this heater (Marlin units: per second). See the proportional constant (Kp)."
+
+[params.CHAMBER_PID_KI]
+label = "Chamber PID Ki"
+group = "thermal"
+min = 0
+help = "The integral constant of the PID of this heater (Marlin units: per second). See the proportional constant (Kp)."
+
+[params.HOT_END_PID_KD]
+label = "Hot-end PID Kd"
+group = "thermal"
+min = 0
+help = "The derivative constant of the PID of this heater (Marlin units: seconds). See the proportional constant (Kp)."
+
+[params.HOT_BED_PID_KD]
+label = "Bed PID Kd"
+group = "thermal"
+min = 0
+help = "The derivative constant of the PID of this heater (Marlin units: seconds). See the proportional constant (Kp)."
+
+[params.CHAMBER_PID_KD]
+label = "Chamber PID Kd"
+group = "thermal"
+min = 0
+help = "The derivative constant of the PID of this heater (Marlin units: seconds). See the proportional constant (Kp)."
+
+[params.HOT_END_1_THERM_BETA]
+inherits = "HOT_END_THERM_BETA"
+label = "Hot-end T1 thermistor beta"
+group = "thermal"
+min = 1000
+help = "The beta of the thermistor of the hot-end of an extra extruder, that of the first hot-end unless set: another hot-end may have another thermistor."
+
+[params.HOT_END_1_THERM_NOMINAL_RESISTANCE]
+inherits = "HOT_END_THERM_NOMINAL_RESISTANCE"
+label = "Hot-end T1 nominal resistance"
+unit = "Ω"
+group = "thermal"
+min = 100
+help = "The nominal resistance (at 25 °C) of the thermistor of the hot-end of an extra extruder, that of the first hot-end unless set."
+
+[params.HOT_END_1_THERM_PULL_UP_RESISTANCE]
+inherits = "HOT_END_THERM_PULL_UP_RESISTANCE"
+label = "Hot-end T1 pull-up resistance"
+unit = "Ω"
+group = "thermal"
+min = 100
+help = "The resistor of the board between 3.3 V and the thermistor input of the hot-end of an extra extruder (TH2 of the MKS Robin Nano V3.1 for T1), from the board schematic: that of the first hot-end unless set."
+
+[params.HOT_END_1_PID_KP]
+inherits = "HOT_END_PID_KP"
+label = "Hot-end T1 PID Kp"
+group = "thermal"
+min = 0
+help = "The proportional constant of the PID of the hot-end of an extra extruder (M301 E1, E2, E3; Marlin units: output 0-255 per °C of error), that of the first hot-end unless set. Tune it with M303 E1... (Verify and adjust sets it here too). A PID stored on the board with M500 prevails over the firmware's at boot: M502 restores it."
+
+[params.HOT_END_1_PID_KI]
+inherits = "HOT_END_PID_KI"
+label = "Hot-end T1 PID Ki"
+group = "thermal"
+min = 0
+help = "The integral constant of the PID of the hot-end of an extra extruder (Marlin units: per second), that of the first hot-end unless set."
+
+[params.HOT_END_1_PID_KD]
+inherits = "HOT_END_PID_KD"
+label = "Hot-end T1 PID Kd"
+group = "thermal"
+min = 0
+help = "The derivative constant of the PID of the hot-end of an extra extruder (Marlin units: seconds), that of the first hot-end unless set."
+
+[params.HOT_END_2_THERM_BETA]
+inherits = "HOT_END_THERM_BETA"
+label = "Hot-end T2 thermistor beta"
+group = "thermal"
+min = 1000
+help = "The beta of the thermistor of the hot-end of an extra extruder, that of the first hot-end unless set: another hot-end may have another thermistor."
+
+[params.HOT_END_2_THERM_NOMINAL_RESISTANCE]
+inherits = "HOT_END_THERM_NOMINAL_RESISTANCE"
+label = "Hot-end T2 nominal resistance"
+unit = "Ω"
+group = "thermal"
+min = 100
+help = "The nominal resistance (at 25 °C) of the thermistor of the hot-end of an extra extruder, that of the first hot-end unless set."
+
+[params.HOT_END_2_THERM_PULL_UP_RESISTANCE]
+inherits = "HOT_END_THERM_PULL_UP_RESISTANCE"
+label = "Hot-end T2 pull-up resistance"
+unit = "Ω"
+group = "thermal"
+min = 100
+help = "The resistor of the board between 3.3 V and the thermistor input of the hot-end of an extra extruder (TH2 of the MKS Robin Nano V3.1 for T1), from the board schematic: that of the first hot-end unless set."
+
+[params.HOT_END_2_PID_KP]
+inherits = "HOT_END_PID_KP"
+label = "Hot-end T2 PID Kp"
+group = "thermal"
+min = 0
+help = "The proportional constant of the PID of the hot-end of an extra extruder (M301 E1, E2, E3; Marlin units: output 0-255 per °C of error), that of the first hot-end unless set. Tune it with M303 E1... (Verify and adjust sets it here too). A PID stored on the board with M500 prevails over the firmware's at boot: M502 restores it."
+
+[params.HOT_END_2_PID_KI]
+inherits = "HOT_END_PID_KI"
+label = "Hot-end T2 PID Ki"
+group = "thermal"
+min = 0
+help = "The integral constant of the PID of the hot-end of an extra extruder (Marlin units: per second), that of the first hot-end unless set."
+
+[params.HOT_END_2_PID_KD]
+inherits = "HOT_END_PID_KD"
+label = "Hot-end T2 PID Kd"
+group = "thermal"
+min = 0
+help = "The derivative constant of the PID of the hot-end of an extra extruder (Marlin units: seconds), that of the first hot-end unless set."
+
+[params.HOT_END_3_THERM_BETA]
+inherits = "HOT_END_THERM_BETA"
+label = "Hot-end T3 thermistor beta"
+group = "thermal"
+min = 1000
+help = "The beta of the thermistor of the hot-end of an extra extruder, that of the first hot-end unless set: another hot-end may have another thermistor."
+
+[params.HOT_END_3_THERM_NOMINAL_RESISTANCE]
+inherits = "HOT_END_THERM_NOMINAL_RESISTANCE"
+label = "Hot-end T3 nominal resistance"
+unit = "Ω"
+group = "thermal"
+min = 100
+help = "The nominal resistance (at 25 °C) of the thermistor of the hot-end of an extra extruder, that of the first hot-end unless set."
+
+[params.HOT_END_3_THERM_PULL_UP_RESISTANCE]
+inherits = "HOT_END_THERM_PULL_UP_RESISTANCE"
+label = "Hot-end T3 pull-up resistance"
+unit = "Ω"
+group = "thermal"
+min = 100
+help = "The resistor of the board between 3.3 V and the thermistor input of the hot-end of an extra extruder (TH2 of the MKS Robin Nano V3.1 for T1), from the board schematic: that of the first hot-end unless set."
+
+[params.HOT_END_3_PID_KP]
+inherits = "HOT_END_PID_KP"
+label = "Hot-end T3 PID Kp"
+group = "thermal"
+min = 0
+help = "The proportional constant of the PID of the hot-end of an extra extruder (M301 E1, E2, E3; Marlin units: output 0-255 per °C of error), that of the first hot-end unless set. Tune it with M303 E1... (Verify and adjust sets it here too). A PID stored on the board with M500 prevails over the firmware's at boot: M502 restores it."
+
+[params.HOT_END_3_PID_KI]
+inherits = "HOT_END_PID_KI"
+label = "Hot-end T3 PID Ki"
+group = "thermal"
+min = 0
+help = "The integral constant of the PID of the hot-end of an extra extruder (Marlin units: per second), that of the first hot-end unless set."
+
+[params.HOT_END_3_PID_KD]
+inherits = "HOT_END_PID_KD"
+label = "Hot-end T3 PID Kd"
+group = "thermal"
+min = 0
+help = "The derivative constant of the PID of the hot-end of an extra extruder (Marlin units: seconds), that of the first hot-end unless set."
+
+[params.HOT_END_MAX_TEMP]
+label = "Hot-end max temperature"
+unit = "°C"
+group = "thermal"
+min = 150
+max = 500
+help = "MAXTEMP of the hot-end: reaching it shuts down every heater and halts the machine (SYS_ALARM), as Marlin's HEATER_0_MAXTEMP and Klipper's max_temp. Targets above it less 15 °C are refused, and the tests of the Studio stay below that limit. 310 °C suits an all-metal hot-end; lower it to 265 °C for a hot-end lined with PTFE (targets up to 250 °C: the tube degrades above that). Raise it only with a sensor rated for it: a 100 kΩ NTC loses resolution above 300 °C."
+
+[params.HOT_BED_MAX_TEMP]
+label = "Bed max temperature"
+unit = "°C"
+group = "thermal"
+min = 50
+max = 200
+help = "MAXTEMP of the bed: reaching it shuts down every heater and halts the machine (SYS_ALARM), as Marlin's BED_MAXTEMP and Klipper's max_temp. Targets above it less 15 °C are refused, and the tests of the Studio stay below that limit. 150 °C by default (130 °C on the MKS Robin Nano V1.2, as Klipper's config of the Sapphire Pro): keep it below what the bed, its magnet and its sheet withstand."
+
+[params.CHAMBER_MAX_TEMP]
+label = "Chamber max temperature"
+unit = "°C"
+group = "thermal"
+min = 30
+max = 120
+help = "MAXTEMP of the chamber, its air: reaching it shuts down every heater and halts the machine (SYS_ALARM), as Marlin's CHAMBER_MAXTEMP. Targets above it less 15 °C are refused, and the tests of the Studio stay below that limit. 80 °C by default: keep it below what the electronics, the motors and the printed parts in the chamber withstand."
+
+[params.HOT_END_FAN_TEMP]
+label = "Hot-end fan temperature"
+unit = "°C"
+group = "thermal"
+min = 30
+max = 100
+help = "The fan of the hot-end heat sink (the extra fan) runs while the hot-end heats (it has a target) or is at or above this temperature, as Klipper's heater_fan (heater_temp) and Marlin's E0_AUTO_FAN (EXTRUDER_AUTO_FAN_TEMPERATURE). It keeps the heat break cold: stopped, the heat creeps up and the filament jams. On a fault or M112 it runs at full power."
+
+[params.HOT_END_FAN_POWER]
+label = "Hot-end fan power"
+unit = "%"
+group = "thermal"
+min = 1
+max = 100
+help = "The power of the hot-end fan while it runs (Klipper's fan_speed × 100, Marlin's EXTRUDER_AUTO_FAN_SPEED × 100 / 255). Below 100 it starts at full power for half a second, to spin up. M106 P1 can raise it, not lower it."
+
+[params.FAN_LAYER_FULL_POWER_SPEED_PS]
+label = "Head speed for the layer fan at 100%"
+unit = "mm/s"
+group = "thermal"
+min = 1
+max = 1000
+help = "With the layer fan in dynamic mode (M106 D1), the M106 power is its minimum: kept over the travel, the retractions and while stopped. Along the moves that extrude it rises linearly with the speed of the head, up to full power at this speed and above: M106 S13 D1 (5 %) gives 29 % at 50 mm/s and 52 % at 100 mm/s with 200 mm/s. The faster the plastic is laid, the more air it gets, and slow moves (arcs, short perimeters) never stop the fan. S0 and M107 still turn it off."
 
 # Drivers
 
@@ -185,6 +591,20 @@ advanced = true
 min = 400000
 max = 12000000
 help = "The SDIO clock of the SD card once initialized (MKS Robin Nano V1.2), on 4 data lines. The FIFO is filled and drained by polling (the F103 SDIO has no working flow control): 2.4 MHz (~1.2 MB/s) leaves the CPU room for the interrupts. Raise it only if the reads hold up the print."
+
+[params.SERIAL_USB_BAUD_RATE]
+label = "Serial USB baud rate"
+unit = "baud"
+group = "communication"
+help = "The baud rate of the USB port on the boards whose USB port is a USB to serial converter (the CH340 of the MKS Robin Nano V1.2): the host opens the port at it. A native USB has none."
+
+[params.SERIAL_USB_RX_BUFFER_SIZE]
+label = "Serial USB RX buffer size"
+unit = "bytes"
+group = "communication"
+advanced = true
+footprint = true
+help = "The receive buffer of the USB port on the boards whose USB port is a USB to serial converter (the CH340 of the MKS Robin Nano V1.2), filled by DMA."
 
 [params.SERIAL_USB_PACKET_SIZE]
 advanced = true

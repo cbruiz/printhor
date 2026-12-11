@@ -16,6 +16,8 @@ extern "C" {
     #[wasm_bindgen(catch)]
     async fn read_input_file(input: &web_sys::HtmlInputElement) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch)]
+    async fn read_input_files(input: &web_sys::HtmlInputElement) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch)]
     async fn copy_text(text: &str) -> Result<JsValue, JsValue>;
     fn register_service_worker(on_update: &Closure<dyn Fn()>) -> bool;
     pub fn apply_update();
@@ -36,6 +38,9 @@ extern "C" {
     pub fn local_flag(key: &str, fallback: bool) -> bool;
     pub fn set_local_flag(key: &str, value: bool);
     pub fn is_narrow() -> bool;
+    /// The page runs on a phone (see `glue.js`): the phone layout
+    pub fn is_phone() -> bool;
+    fn watch_swipe(on_swipe: &Closure<dyn Fn(i32)>);
     /// A number kept in the browser (NaN when there is none)
     pub fn local_number(key: &str) -> f64;
     /// Keeps a number in the browser (NaN forgets it)
@@ -76,6 +81,10 @@ extern "C" {
     pub fn usb_supported() -> bool;
     #[wasm_bindgen(catch, js_name = serial_pick)]
     async fn serial_pick_js(vendor_id: u32, product_id: u32) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(js_name = serial_remembered)]
+    async fn serial_remembered_js() -> JsValue;
+    #[wasm_bindgen(js_name = serial_reuse)]
+    async fn serial_reuse_js() -> JsValue;
     #[wasm_bindgen(catch, js_name = serial_open)]
     async fn serial_open_js(
         baud: u32,
@@ -165,6 +174,19 @@ pub async fn read_file(input: &web_sys::HtmlInputElement) -> Result<Option<(Stri
     Ok(Some((name, js_sys::Uint8Array::new(&bytes).to_vec())))
 }
 
+/// Every file of a file input: (name, bytes)
+pub async fn read_files(input: &web_sys::HtmlInputElement) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let value = read_input_files(input).await.map_err(message)?;
+    let files = js_sys::Array::from(&value);
+    let mut out = Vec::new();
+    for file in files.iter() {
+        let name = js_sys::Reflect::get(&file, &"name".into()).ok().and_then(|n| n.as_string()).unwrap_or_default();
+        let bytes = js_sys::Reflect::get(&file, &"bytes".into()).map_err(message)?;
+        out.push((name, js_sys::Uint8Array::new(&bytes).to_vec()));
+    }
+    Ok(out)
+}
+
 pub async fn copy(text: &str) -> Result<(), String> {
     copy_text(text).await.map(|_| ()).map_err(message)
 }
@@ -217,6 +239,14 @@ pub fn on_section_change(callback: impl Fn(String) + 'static) -> js_sys::Functio
     let refresh = watch_sections(&closure);
     closure.forget();
     refresh
+}
+
+/// Phones: calls back with +1 (the next tab) or -1 (the previous one) when the app is swiped
+/// sideways; the panes follow the finger meanwhile (see `watch_swipe` in `glue.js`)
+pub fn on_swipe(callback: impl Fn(i32) + 'static) {
+    let closure = Closure::<dyn Fn(i32)>::new(callback);
+    watch_swipe(&closure);
+    closure.forget();
 }
 
 /// Calls back with the size (CSS pixels) of `element`, now and whenever it changes
@@ -306,6 +336,18 @@ pub async fn serial_pick(usb: Option<(u16, u16)>) -> Result<Option<String>, Stri
     }
 }
 
+/// The port of the last connection, when the browser still lets this page use it and it is
+/// plugged in: its description
+pub async fn serial_remembered() -> Option<String> {
+    serial_remembered_js().await.as_string()
+}
+
+/// Chooses the port of the last connection without asking (see [serial_remembered]): its
+/// description, `None` when the user has to pick one
+pub async fn serial_reuse() -> Option<String> {
+    serial_reuse_js().await.as_string()
+}
+
 /// Opens the chosen port: `on_line` gets every line received, `on_close` the end (`None`, or why)
 pub async fn serial_open(baud: u32, on_line: impl Fn(String) + 'static, on_close: impl Fn(Option<String>) + 'static) -> Result<(), String> {
     let line = Closure::<dyn Fn(String)>::new(on_line);
@@ -323,7 +365,7 @@ pub async fn serial_command(text: &str, timeout_ms: u32) -> Result<Vec<String>, 
     Ok(js_sys::Array::from(&lines).iter().filter_map(|l| l.as_string()).collect())
 }
 
-/// Waits `ms` milliseconds (the polls of Verify and calibrate)
+/// Waits `ms` milliseconds (the polls of Verify and adjust)
 pub async fn sleep(ms: i32) {
     let promise = js_sys::Promise::new(&mut |resolve, _| {
         if let Some(window) = web_sys::window() {

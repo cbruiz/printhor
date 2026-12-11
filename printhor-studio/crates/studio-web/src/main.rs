@@ -14,6 +14,7 @@ mod glue;
 mod footprint_ui;
 mod helper;
 mod icons;
+mod importer;
 mod pages;
 mod prebuilt;
 mod route;

@@ -7,45 +7,136 @@ use studio_core::footprint::{self, Cost, Estimate, PartKind, Slope, kb, signed_k
 use crate::app::use_studio;
 use crate::pages::Issues;
 
-/// The flash and RAM bars of the configuration (nothing without measurements)
+/// The flash and RAM of the configuration, two indicators each: the estimate (from the measured
+/// builds) and the real build of the configuration, once built (or loaded prebuilt). The real one
+/// prevails: the colour of the meter and the warnings are its own
 #[component]
 pub fn FootprintMeters(#[prop(optional)] compact: bool) -> impl IntoView {
     let studio = use_studio();
     move || {
-        studio.estimate().map(|e| {
-            view! {
-                <div class="meters" class:compact=compact>
-                    {meter(t!("Flash"), e.flash, e.flash_capacity as u64, footprint::FLASH_WARN, e.exact)}
-                    {meter(t!("Static RAM"), e.ram, e.ram_capacity as u64, footprint::RAM_WARN, e.exact)}
-                </div>
-            }
+        let estimate = studio.estimate();
+        let built = studio.built_size();
+        if estimate.is_none() && built.is_none() {
+            return None;
+        }
+        let (flash_capacity, ram_capacity) = match &estimate {
+            Some(e) => (e.flash_capacity, e.ram_capacity),
+            None => studio.capacity()?,
+        };
+        let exact = estimate.as_ref().is_some_and(|e| e.exact);
+        let name = built.as_ref().map(|b| b.name.clone()).unwrap_or_default();
+        Some(view! {
+            <div class="meters" class:compact=compact>
+                {meter(
+                    t!("Flash"),
+                    estimate.as_ref().map(|e| (e.flash, e.code)),
+                    built.as_ref().map(|b| (b.flash, b.code)),
+                    flash_capacity as u64,
+                    footprint::FLASH_WARN,
+                    exact,
+                    name.clone(),
+                )}
+                {meter(
+                    t!("Static RAM"),
+                    estimate.as_ref().map(|e| (e.ram, None)),
+                    built.as_ref().and_then(|b| b.ram).map(|ram| (ram, None)),
+                    ram_capacity as u64,
+                    footprint::RAM_WARN,
+                    exact,
+                    name,
+                )}
+            </div>
         })
     }
 }
 
-fn meter(label: String, used: u64, capacity: u64, warn_at: f64, exact: bool) -> impl IntoView + use<> {
-    let ratio = used as f64 / capacity.max(1) as f64;
-    let class = if ratio > 1.0 {
-        "meter over"
+fn level(ratio: f64, warn_at: f64) -> &'static str {
+    if ratio > 1.0 {
+        "over"
     } else if ratio > warn_at {
-        "meter warn"
+        "warn"
     } else {
-        "meter"
+        ""
+    }
+}
+
+/// One indicator of a meter: its label, figure and bar. `code`: where the code ends in the flash
+/// (`.text`): the bar splits it from the constant data and the initial values of the variables
+/// after it (`.rodata`, `.data`), each with its size
+#[allow(clippy::too_many_arguments)]
+fn indicator(label: String, used: u64, code: Option<u64>, capacity: u64, warn_at: f64, about: &str, class: &'static str, title: String) -> impl IntoView + use<> {
+    let ratio = used as f64 / capacity.max(1) as f64;
+    let percent = |bytes: u64| bytes as f64 / capacity.max(1) as f64 * 100.0;
+    let code = code.map(|code| code.min(used));
+    // The code as the fill, the data after it as its own segment (up to the end of the bar)
+    let fill = match code {
+        Some(code) => percent(code).min(100.0),
+        None => (ratio * 100.0).min(100.0),
     };
-    let about = if exact { "" } else { "\u{2248} " };
+    let data = code.map(|code| {
+        let left = percent(code).min(100.0);
+        let width = (percent(used) - left).clamp(0.0, 100.0 - left);
+        view! { <div class="meter-fill-data" style=format!("left: {left:.1}%; width: {width:.1}%")></div> }
+    });
+    let split = code.map(|code| {
+        view! {
+            <div class="meter-split small muted" title=t!("The code (.text), then the constant data and the initial values of the variables (.rodata, .data), copied to RAM at boot")>
+                <span class="meter-swatch meter-swatch-text"></span>
+                {format!(".text {}", kb(code as i64))}
+                <span class="meter-swatch meter-swatch-data"></span>
+                {format!(".rodata + .data {}", kb(used.saturating_sub(code) as i64))}
+            </div>
+        }
+    });
     view! {
-        <div class=class>
+        <div class=format!("meter-indicator {class} {}", level(ratio, warn_at)) title=title>
             <div class="meter-text">
-                <span class="meter-label">{label}</span>
+                <span class="meter-kind">{label}</span>
                 <span>
-                    {t!("{about}{used} of {capacity}", about = about, used = kb(used as i64), capacity = kb(capacity as i64))}
+                    {format!("{about}{}", kb(used as i64))}
                     <strong>{format!(" {:.0} %", ratio * 100.0)}</strong>
                 </span>
             </div>
             <div class="meter-bar" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow=format!("{:.0}", ratio * 100.0)>
-                <div class="meter-fill" style=format!("width: {:.1}%", (ratio * 100.0).min(100.0))></div>
+                <div class="meter-fill" class:split=code.is_some() style=format!("width: {fill:.1}%")></div>
+                {data}
                 <div class="meter-mark" style=format!("left: {:.1}%", warn_at * 100.0)></div>
             </div>
+            {split}
+        </div>
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn meter(label: String, estimated: Option<(u64, Option<u64>)>, built: Option<(u64, Option<u64>)>, capacity: u64, warn_at: f64, exact: bool, name: String) -> impl IntoView + use<> {
+    // The level of the meter: the real build's when there is one
+    let shown = built.or(estimated).map_or(0, |(used, _)| used);
+    let class = format!("meter {}", level(shown as f64 / capacity.max(1) as f64, warn_at));
+    let estimate = estimated.map(|(used, code)| {
+        indicator(
+            t!("Estimated"),
+            used,
+            code,
+            capacity,
+            warn_at,
+            if exact { "" } else { "\u{2248} " },
+            "estimated",
+            t!("From the measured builds (footprint.json): the closest one plus the measured cost of the rest"),
+        )
+    });
+    let real = built.map(|(used, code)| {
+        indicator(t!("Real"), used, code, capacity, warn_at, "", "real", t!("The firmware built for this configuration: {name}", name = name.clone()))
+    });
+    let pending = built.is_none().then(|| view! { <div class="meter-pending muted small">{t!("Real: once built or loaded")}</div> });
+    view! {
+        <div class=class>
+            <div class="meter-text">
+                <span class="meter-label">{label}</span>
+                <span class="muted small">{t!("of {capacity}", capacity = kb(capacity as i64))}</span>
+            </div>
+            {estimate}
+            {real}
+            {pending}
         </div>
     }
 }
@@ -157,6 +248,7 @@ pub fn FootprintBreakdown() -> impl IntoView {
             return view! { <p class="muted">{t!("This profile has no measurements in footprint.json.")}</p> }.into_any();
         };
         let issues = studio.footprint_issues();
+        let built = studio.built_size();
         let rows = e
             .parts
             .iter()
@@ -217,10 +309,33 @@ pub fn FootprintBreakdown() -> impl IntoView {
                 <tfoot>
                     <tr>
                         <td></td>
-                        <td>{t!("Total")}</td>
+                        <td>{t!("Total (estimated)")}</td>
                         <td class="num">{kb(e.flash as i64)}</td>
                         <td class="num">{kb(e.ram as i64)}</td>
                     </tr>
+                    {built.map(|b| {
+                        let diff = |real: u64, estimated: u64| {
+                            let pct = (estimated as f64 - real as f64) / (real.max(1) as f64) * 100.0;
+                            format!(" ({:+.1} %)", pct)
+                        };
+                        view! {
+                            <tr class="real-row">
+                                <td></td>
+                                <td>
+                                    {t!("Real build")}
+                                    <span class="muted small">{format!(" \u{b7} {}", b.name)}</span>
+                                    <span class="muted small">{t!(" \u{b7} estimate off by")}</span>
+                                </td>
+                                <td class="num">{kb(b.flash as i64)}<span class="muted small">{diff(b.flash, e.flash)}</span></td>
+                                <td class="num">
+                                    {match b.ram {
+                                        Some(ram) => view! { {kb(ram as i64)}<span class="muted small">{diff(ram, e.ram)}</span> }.into_any(),
+                                        None => view! { <span class="muted" title=t!("Not told by the build description of this firmware")>"?"</span> }.into_any(),
+                                    }}
+                                </td>
+                            </tr>
+                        }
+                    })}
                 </tfoot>
             </table>
             {unknown}

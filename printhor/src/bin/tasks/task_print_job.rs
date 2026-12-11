@@ -78,7 +78,15 @@ pub async fn task_print_job(
             Some((secs, _)) => Duration::from_secs(u64::from(secs)).min(Duration::from_secs(10)),
             None => Duration::from_secs(10),
         };
-        match embassy_time::with_timeout(idle_timeout, printer_controller.consume()).await {
+        // The integration scenarios hold the events here, to queue several (see [event_gate])
+        #[cfg(test)]
+        event_gate::wait().await;
+        let consumed = embassy_time::with_timeout(idle_timeout, printer_controller.consume()).await;
+        #[cfg(test)]
+        if consumed.is_ok() {
+            event_gate::consumed();
+        }
+        match consumed {
             Err(_) => {
                 autoreport(&processor, &mut last_report).await;
                 #[cfg(feature = "trace-commands")]
@@ -89,7 +97,7 @@ pub async fn task_print_job(
                     return ();
                 }
             }
-            Ok(PrinterControllerEvent::SetFile(channel, file_path)) => {
+            Ok((PrinterControllerEvent::SetFile(channel, file_path), selection)) => {
                 #[cfg(feature = "trace-commands")]
                 hwa::info!(
                     "[trace-commands] [task_print_job] SetFile: {}",
@@ -121,9 +129,14 @@ pub async fn task_print_job(
                             .write(channel, crate::processing::LineBuf::<192>::from_fmt(format_args!("error; {}\n", error_msg)).as_str())
                             .await;
                         // Nothing selected: back to Ready, so M24 is rejected instead of
-                        // starting a job without a file
-                        printer_controller.finish(channel);
-                        publish_job_idle(&processor).await;
+                        // starting a job without a file (its M24 already accepted, queued after
+                        // this event, finds it not printing: stale). Unless another file was
+                        // selected meanwhile (M524 and M23 while this one was not opened yet):
+                        // the status is that selection's, which is still to be opened
+                        if printer_controller.selection() == selection {
+                            printer_controller.finish(channel);
+                            publish_job_idle(&processor).await;
+                        }
                         continue;
                     }
                 }
@@ -146,10 +159,11 @@ pub async fn task_print_job(
                     )
                     .await;
             }
-            Ok(PrinterControllerEvent::Resume(channel)) => {
+            Ok((PrinterControllerEvent::Resume(channel), selection)) => {
                 // A stale event (e.g. M24 followed by M524 before it was consumed): the status
-                // is the reference
-                if !printer_controller.is_printing().await {
+                // is the reference, for the selection it belongs to (followed by M23 and M24, the
+                // status is the new selection's: the aborted file, still open, is not resumed)
+                if !printer_controller.is_printing_selection(selection).await {
                     hwa::debug!("[task-print-job] Stale Resume ignored");
                     continue;
                 }
@@ -222,7 +236,7 @@ pub async fn task_print_job(
                                             // a condition that may never come (e.g. heating)
                                             let waited = embassy_futures::select::select(
                                                 subscriber.ft_wait_for(_status),
-                                                wait_not_printing(&printer_controller),
+                                                wait_not_printing(&printer_controller, selection),
                                             )
                                             .await;
                                             if let embassy_futures::select::Either::Second(_) =
@@ -257,7 +271,8 @@ pub async fn task_print_job(
                                         }
                                         Err(
                                             CodeExecutionFailure::ERR
-                                            | CodeExecutionFailure::NumericalError,
+                                            | CodeExecutionFailure::NumericalError
+                                            | CodeExecutionFailure::InitFailure,
                                         ) => {
                                             fatal_error = true;
                                             hwa::error!("[task-print-job] Response: ERR {}", gcode);
@@ -295,7 +310,16 @@ pub async fn task_print_job(
                                 .map_or(0, |parser| parser.get_line());
                             match error {
                                 processing::GCodeLineParserError::EOF => {
-                                    // EOF
+                                    // The end of the file, or a read that failed before it (e.g.
+                                    // the card was taken out): then the job is not completed
+                                    if JOB_PROGRESS.sd_bytes().is_some_and(|(pos, size)| pos < size) {
+                                        hwa::error!(
+                                            "[task-print-job] SD card read failed at line {}",
+                                            current_line
+                                        );
+                                        processor.write(channel, "error; SD card read failed\n").await;
+                                        fatal_error = true;
+                                    }
                                     break;
                                 }
                                 processing::GCodeLineParserError::FatalError => {
@@ -351,8 +375,9 @@ pub async fn task_print_job(
                         }
                     }
                     // Paused (M25) or aborted (M524): the status changes before the event is
-                    // consumed, so the job stops right after the current command
-                    if !printer_controller.is_printing().await {
+                    // consumed, so the job stops right after the current command. Also when
+                    // another file was selected meanwhile (M524, M23 and M24 during a command)
+                    if !printer_controller.is_printing_selection(selection).await {
                         interrupted = true;
                         break;
                     }
@@ -360,8 +385,14 @@ pub async fn task_print_job(
                 }
                 // An error caused by an intentional interruption (e.g. a move cut by M524's quick
                 // stop) is not a job failure
-                if fatal_error && !printer_controller.is_printing().await {
+                if fatal_error && !printer_controller.is_printing_selection(selection).await {
                     fatal_error = false;
+                    interrupted = true;
+                }
+                // Its end reached after it was aborted and another file selected (M524 and M23
+                // during its last command): not completed, the status and the flags are the new
+                // selection's (its Abort, queued, closes the file)
+                if printer_controller.selection() != selection {
                     interrupted = true;
                 }
                 if subscriber
@@ -407,13 +438,16 @@ pub async fn task_print_job(
                     );
                 }
             }
-            Ok(PrinterControllerEvent::Pause(channel)) => {
+            Ok((PrinterControllerEvent::Pause(channel), selection)) => {
                 // The job loop was interrupted. The parser is kept so that M24 resumes from here.
-                // A stale event (already resumed or aborted) does not change the flags
-                if !matches!(
-                    printer_controller.status().await,
-                    hwa::controllers::PrinterControllerStatus::Paused(_)
-                ) {
+                // A stale event (already resumed or aborted, or another file selected) does not
+                // change the flags
+                if printer_controller.selection() != selection
+                    || !matches!(
+                        printer_controller.status().await,
+                        hwa::controllers::PrinterControllerStatus::Paused(_)
+                    )
+                {
                     continue;
                 }
                 processor
@@ -425,13 +459,16 @@ pub async fn task_print_job(
                     .await;
                 let _ = channel;
             }
-            Ok(PrinterControllerEvent::Abort(channel)) => {
-                // The aborted file is closed in any case. The flags only when nothing new was
+            Ok((PrinterControllerEvent::Abort(channel), selection)) => {
+                // The aborted file is closed in any case (the events are consumed in order: the
+                // file open is the one of its selection). The flags only when nothing new was
                 // selected meanwhile (M524 quickly followed by M23)
-                if matches!(
-                    printer_controller.status().await,
-                    hwa::controllers::PrinterControllerStatus::Ready(_)
-                ) {
+                if printer_controller.selection() == selection
+                    && matches!(
+                        printer_controller.status().await,
+                        hwa::controllers::PrinterControllerStatus::Ready(_)
+                    )
+                {
                     publish_job_idle(&processor).await;
                 }
                 JOB_PROGRESS.clear();
@@ -439,6 +476,45 @@ pub async fn task_print_job(
                 close_job_file(&mut print_job_parser).await;
                 hwa::debug!("[task-print-job] File done");
             }
+        }
+    }
+}
+
+/// The gate of the job events, for the integration scenarios: they queue several events while the
+/// task does not consume them (on the machine: while it opens a file, or waits for an alarm to
+/// clear), then let them through one at a time or all at once
+#[cfg(test)]
+pub mod event_gate {
+    use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
+    /// The events the task may still consume: negative, every one (the gate open)
+    static PASSES: AtomicI32 = AtomicI32::new(-1);
+    /// The task waits at the gate (closed) for its next event
+    static HELD: AtomicBool = AtomicBool::new(false);
+
+    /// Lets `events` more events through, then holds the next one; negative, opens the gate
+    pub fn allow(events: i32) {
+        PASSES.store(events, Ordering::Release);
+    }
+
+    /// Whether the task waits at the gate (it gets there after its next event or its idle period:
+    /// a second with `M27 S1`)
+    pub fn held() -> bool {
+        HELD.load(Ordering::Acquire)
+    }
+
+    pub(super) async fn wait() {
+        while PASSES.load(Ordering::Acquire) == 0 {
+            HELD.store(true, Ordering::Release);
+            embassy_time::Timer::after(embassy_time::Duration::from_millis(2)).await;
+        }
+        HELD.store(false, Ordering::Release);
+    }
+
+    pub(super) fn consumed() {
+        let passes = PASSES.load(Ordering::Acquire);
+        if passes > 0 {
+            PASSES.store(passes - 1, Ordering::Release);
         }
     }
 }
@@ -482,9 +558,10 @@ async fn publish_job_idle(processor: &processing::GCodeProcessor) {
         .await;
 }
 
-/// Completes when the job is not meant to be running any more (paused or aborted)
-async fn wait_not_printing(printer_controller: &PrinterController) {
-    while printer_controller.is_printing().await {
+/// Completes when the job of `selection` is not meant to be running any more (paused, aborted or
+/// replaced by another selection)
+async fn wait_not_printing(printer_controller: &PrinterController, selection: u32) {
+    while printer_controller.is_printing_selection(selection).await {
         embassy_time::Timer::after(Duration::from_millis(50)).await;
     }
 }

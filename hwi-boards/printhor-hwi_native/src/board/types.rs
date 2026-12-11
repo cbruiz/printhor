@@ -1,16 +1,34 @@
 use printhor_hwa_common as hwa;
 
+cfg_if::cfg_if! {
+    if #[cfg(feature = "with-motion-core")] {
+        /// The controllers are shared by both executors (the motion core's thread and the main
+        /// one, see `Contract::launch_motion_core`): critical section mutexes, as the RP2040
+        pub type AsyncSharedMutexType = hwa::AsyncCsMutexType;
+        // Only the power supply pin locks synchronously
+        #[cfg(feature = "with-ps-on")]
+        pub type SyncSharedMutexType = hwa::SyncCsMutexType;
+    }
+    else {
+        /// A single executor: no locking needed
+        pub type AsyncSharedMutexType = hwa::AsyncNoopMutexType;
+        // Only the power supply pin locks synchronously
+        #[cfg(feature = "with-ps-on")]
+        pub type SyncSharedMutexType = hwa::SyncNoopMutexType;
+    }
+}
+
 //#region "General controllers lock types"
-pub type EventBusPubSubMutexType = hwa::AsyncNoopMutexType;
-pub type EventBusLockType = hwa::AsyncNoopMutexType;
+pub type EventBusPubSubMutexType = AsyncSharedMutexType;
+pub type EventBusLockType = AsyncSharedMutexType;
 //#endregion
 
 //#region "HWI Shared controllers lock types"
-pub type WatchDogLockType = hwa::AsyncNoopMutexType;
+pub type WatchDogLockType = AsyncSharedMutexType;
 
 cfg_if::cfg_if! {
-    if #[cfg(any(feature = "with-motion", feature = "with-hot-end", feature="with-hot-bed"))] {
-        pub type DeferChannelMutexType = hwa::AsyncNoopMutexType;
+    if #[cfg(any(feature = "with-motion", feature = "with-hot-end", feature="with-hot-bed", feature = "with-chamber"))] {
+        pub type DeferChannelMutexType = AsyncSharedMutexType;
     }
 }
 
@@ -26,32 +44,32 @@ cfg_if::cfg_if! {
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "with-serial-usb")] {
-        pub type SerialUsbTxLockType = hwa::AsyncNoopMutexType;
+        pub type SerialUsbTxLockType = AsyncSharedMutexType;
     }
 }
 cfg_if::cfg_if! {
     if #[cfg(feature = "with-serial-port-1")] {
-        pub type SerialPort1TxLockType = hwa::AsyncNoopMutexType;
+        pub type SerialPort1TxLockType = AsyncSharedMutexType;
     }
 }
 cfg_if::cfg_if! {
     if #[cfg(feature = "with-serial-port-2")] {
-        pub type SerialPort2TxLockType = hwa::AsyncNoopMutexType;
+        pub type SerialPort2TxLockType = AsyncSharedMutexType;
     }
 }
 cfg_if::cfg_if! {
     if #[cfg(feature = "with-motion")] {
         pub type StepActuatorMutexType = hwa::SyncCsMutexType;
-        pub type MotionRingBufferMutexType = hwa::AsyncNoopMutexType;
-        pub type MotionSignalMutexType = hwa::AsyncNoopMutexType;
+        pub type MotionRingBufferMutexType = AsyncSharedMutexType;
+        pub type MotionSignalMutexType = AsyncSharedMutexType;
         pub type MotionConfigMutexType = hwa::AsyncCsMutexType;
-        pub type MotionStatusMutexType = hwa::AsyncNoopMutexType;
-        pub type MotionDriverMutexType = hwa::AsyncNoopMutexType;
+        pub type MotionStatusMutexType = AsyncSharedMutexType;
+        pub type MotionDriverMutexType = AsyncSharedMutexType;
     }
 }
 
 cfg_if::cfg_if! {
-    if #[cfg(any(feature = "with-probe", feature = "with-hot-end",feature = "with-hot-bed",
+    if #[cfg(any(feature = "with-probe", feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber",
         feature = "with-laser-or-spindle", feature = "with-fan-layer", feature = "with-fan-extra-1",
         feature = "with-coolant"))] {
         /// A critical section mutex: the fans and the laser are also switched by the step
@@ -61,8 +79,8 @@ cfg_if::cfg_if! {
 }
 
 cfg_if::cfg_if! {
-    if #[cfg(any(feature = "with-hot-end",feature = "with-hot-bed"))] {
-        pub type Adc1LockType = hwa::AsyncNoopMutexType;
+    if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
+        pub type Adc1LockType = AsyncSharedMutexType;
     }
 }
 
@@ -95,7 +113,7 @@ cfg_if::cfg_if! {
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "with-spi")] {
-        pub type Spi1MutexType = hwa::AsyncNoopMutexType;
+        pub type Spi1MutexType = AsyncSharedMutexType;
         pub type Spi1MutexStrategyType = hwa::AsyncHoldableStrategy<Spi1MutexType, super::device::Spi>;
     }
 }
@@ -115,13 +133,13 @@ cfg_if::cfg_if! {
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "with-ps-on")] {
-        pub type PSOnLockType = hwa::SyncNoopMutexType;
+        pub type PSOnLockType = SyncSharedMutexType;
         pub type PSOnMutexStrategy = hwa::SyncStandardStrategy<PSOnLockType, super::device::PsOnPin>;
     }
 }
 
 cfg_if::cfg_if! {
-    if #[cfg(any(feature = "with-probe", feature = "with-hot-end",feature = "with-hot-bed",
+    if #[cfg(any(feature = "with-probe", feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber",
         feature = "with-laser-or-spindle", feature = "with-fan-layer", feature = "with-fan-extra-1",
         feature = "with-coolant"))] {
         pub type Pwm1MutexStrategy = hwa::SyncStandardStrategy<Pwm1LockType, super::device::Pwm1>;
@@ -135,7 +153,7 @@ cfg_if::cfg_if! {
 }
 
 cfg_if::cfg_if! {
-    if #[cfg(any(feature = "with-hot-end",feature = "with-hot-bed"))] {
+    if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
         pub type Adc1MutexStrategy = hwa::AsyncStandardStrategy<Adc1LockType, super::device::Adc1>;
     }
 }
@@ -155,6 +173,13 @@ cfg_if::cfg_if! {
 }
 
 cfg_if::cfg_if! {
+    if #[cfg(feature = "with-chamber")] {
+        pub type ChamberAdcMutexStrategy = Adc1MutexStrategy;
+        pub type ChamberPwmMutexStrategy = Pwm1MutexStrategy;
+    }
+}
+
+cfg_if::cfg_if! {
     if #[cfg(feature = "with-fan-layer")] {
         pub type FanLayerPwmMutexStrategy = Pwm1MutexStrategy;
     }
@@ -169,13 +194,13 @@ cfg_if::cfg_if! {
 cfg_if::cfg_if! {
     if #[cfg(feature = "with-eeprom")] {
         // Lock-free: the EEPROM is only used from the (single) executor of the GCode processing
-        pub type EepromMutexStrategy = hwa::AsyncStandardStrategy<hwa::AsyncNoopMutexType, super::device::Eeprom>;
+        pub type EepromMutexStrategy = hwa::AsyncStandardStrategy<AsyncSharedMutexType, super::device::Eeprom>;
     }
 }
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "with-print-job")] {
-        pub type PrinterControllerSignalMutexType = hwa::AsyncNoopMutexType;
+        pub type PrinterControllerSignalMutexType = AsyncSharedMutexType;
     }
 }
 

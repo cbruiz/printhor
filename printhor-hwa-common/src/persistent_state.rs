@@ -120,13 +120,13 @@ mod tests {
     #[futures_test::test]
     async fn foundation_test() {
         let persistent_state: hwa::PersistentState<MutexType, bool> = hwa::PersistentState::new();
-        assert_eq!(persistent_state.signaled(), false);
+        assert!(!persistent_state.signaled());
         persistent_state.signal(true);
-        assert_eq!(persistent_state.signaled(), true);
+        assert!(persistent_state.signaled());
         // The value stored is `true`
-        assert_eq!(persistent_state.wait().await, true);
+        assert!(persistent_state.wait().await);
         // The value stored is still `true`
-        assert_eq!(persistent_state.wait().await, true);
+        assert!(persistent_state.wait().await);
         persistent_state.reset();
 
         let persistent_state: hwa::PersistentState<MutexType, bool> = Default::default();

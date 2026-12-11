@@ -1,4 +1,10 @@
 #![allow(stable_features)]
+// `async-gcode` serves the input streams of the serial ports, `thread-priority` the threads of the
+// motion: without them they are not used, which cargo would report as unused dependencies
+#[cfg(not(any(feature = "with-serial-usb", feature = "with-serial-port-1", feature = "with-serial-port-2")))]
+use async_gcode as _;
+#[cfg(not(any(feature = "with-motion", feature = "with-motion-broadcast")))]
+use thread_priority as _;
 mod board;
 pub use board::Contract;
 
@@ -10,10 +16,13 @@ pub mod test_hooks {
     /// Fault injection on the simulated Trinamic drivers (see `MockedTrinamicUart`)
     #[cfg(feature = "with-trinamic")]
     pub use crate::board::mocked_peripherals::{
-        trinamic_clear_injections, trinamic_inject_reset, trinamic_resets_cleared, trinamic_run_current,
+        trinamic_clear_injections, trinamic_extruder_run_current, trinamic_inject_reset, trinamic_resets_cleared, trinamic_run_current,
         trinamic_set_fault, trinamic_set_mute,
     };
     use crate::board::mocked_peripherals::{SERIAL_PIPE, SERIAL_PORT_1_CAPTURE};
+    /// Takes the simulated SD card out (`false`) or puts it back in (`true`)
+    #[cfg(feature = "with-sd-card")]
+    pub use crate::board::mocked_peripherals::sd_card_set_inserted;
 
     /// Feeds bytes to serial port 1, as if they were typed on the standard input.
     pub async fn serial_port_1_input(bytes: &[u8]) {

@@ -3,7 +3,7 @@
 
 use leptos::prelude::*;
 use std::collections::BTreeMap;
-use studio_core::catalog::{FIRMWARE_CRATE, FeatureGroup, ResourceKind};
+use studio_core::catalog::{FIRMWARE_CRATE, FeatureGroup, ParamValue, ResourceKind};
 use studio_core::features;
 use studio_core::footprint::{Cost, Estimate};
 use studio_core::machine::{self, Precision};
@@ -158,9 +158,9 @@ pub fn FeaturesPage() -> impl IntoView {
             .iter()
             .map(|g| {
                 let on = g.features.iter().filter(|(n, _)| states.get(n).is_some_and(|s| s.enabled)).count();
-                IndexEntry { id: group_id(g.group), label: g.group.label(), badge: (on > 0).then(|| on.to_string()) }
+                IndexEntry::new(group_id(g.group), g.group.label(), (on > 0).then(|| on.to_string()))
             })
-            .chain(std::iter::once(IndexEntry { id: "glossary".into(), label: t!("Pins and peripherals"), badge: None }))
+            .chain(std::iter::once(IndexEntry::new("glossary", t!("Pins and peripherals"), None)))
             .collect()
     });
     let issues = move || {
@@ -203,7 +203,9 @@ pub fn FeaturesPage() -> impl IntoView {
                                 .into_iter()
                                 .map(|(name, description)| view! { <FeatureRow name=name description=description states=states estimate=estimate /> })
                                 .collect_view();
-                            view! { <ul class="features">{rows}</ul> }.into_any()
+                            // The extruders, the first of the tools
+                            let extruders = (group.group == FeatureGroup::Tools).then(|| view! { <ExtrudersPicker /> });
+                            view! { {extruders}<ul class="features">{rows}</ul> }.into_any()
                         };
                         view! {
                             <section class="panel" id=format!("section-{id}") data-spy>
@@ -225,6 +227,72 @@ pub fn FeaturesPage() -> impl IntoView {
                 <Glossary />
             </div>
         </div>
+    }
+}
+
+/// The number of extruders (`NUM_EXTRUDERS`): up to the ones the board drives, with an E axis
+#[component]
+fn ExtrudersPicker() -> impl IntoView {
+    let studio = use_studio();
+    // (extruders, at most, the default)
+    let info = move || {
+        studio
+            .with_resolved(|r| {
+                let default = r.catalog.param("NUM_EXTRUDERS").and_then(|p| r.default_value(p));
+                let default = match default {
+                    Some(ParamValue::Scalar(text)) => text.trim().parse::<usize>().unwrap_or(1),
+                    _ => 1,
+                };
+                r.has_feature("with-e-axis").then(|| (r.extruders(), r.board.max_extruders.max(1) as usize, default))
+            })
+            .flatten()
+    };
+    let issues = move || {
+        let catalog = studio.catalog.get()?;
+        let spec = studio.spec.get()?;
+        let found: Vec<_> = validate::validate(&catalog, &spec)
+            .into_iter()
+            .filter(|i| i.severity == Severity::Error && i.param.as_deref() == Some("NUM_EXTRUDERS"))
+            .collect();
+        (!found.is_empty()).then(|| view! { <Issues issues=found /> })
+    };
+    move || {
+        info().map(|(n, max, default)| {
+            let note = match max {
+                1 => t!("This board drives one extruder."),
+                _ => t!(
+                    "Up to {max} on this board (Incubation beyond one): T0, T1... with an E driver and a hot-end each. The thermistor and the PID of each hot-end: Parameters, Heaters and thermistors.",
+                    max = max
+                ),
+            };
+            view! {
+                <div class="extruders-picker" id="extruders-picker">
+                    <div class="row-actions">
+                        <label for="features-extruders">{t!("Extruders")}</label>
+                        <select
+                            id="features-extruders"
+                            prop:disabled=max <= 1 && n <= 1
+                            on:change=move |ev| {
+                                if let Ok(k) = event_target_value(&ev).parse::<usize>() {
+                                    studio.update_spec(|s| match k == default {
+                                        true => {
+                                            s.overrides.remove("NUM_EXTRUDERS");
+                                        }
+                                        false => {
+                                            s.overrides.insert("NUM_EXTRUDERS".into(), ParamValue::Scalar(k.to_string()));
+                                        }
+                                    });
+                                }
+                            }
+                        >
+                            {(1..=max.max(n)).map(|k| view! { <option value=k.to_string() selected=k == n>{k}</option> }).collect_view()}
+                        </select>
+                        <span class="muted small">{note}</span>
+                    </div>
+                    {issues}
+                </div>
+            }
+        })
     }
 }
 
@@ -466,8 +534,8 @@ fn FeatureRow(
     }
 }
 
-/// The numeric precision as a choice of three: printhor compiles the highest one enabled, so the
-/// profile's precision is the floor
+/// The numeric precision as a choice of five: printhor compiles the highest one enabled, so the
+/// profile's precision is the floor. Qfplib-M0's only on a Cortex-M0/M0+
 #[component]
 fn PrecisionPicker() -> impl IntoView {
     let studio = use_studio();
@@ -481,16 +549,20 @@ fn PrecisionPicker() -> impl IntoView {
             Precision::ALL.into_iter().filter(|p| floor.is_none() && resolved.is_profile_default(p.feature())).collect();
         let footprint = studio.footprint.get();
         let estimate = studio.estimate();
+        let board = catalog.board(&spec.board).cloned();
         let choices = Precision::ALL
             .into_iter()
             .map(|precision| {
                 let below = floor.is_some_and(|f| precision < f);
+                let elsewhere = board.as_ref().is_some_and(|b| !precision.runs_on(b)) && current != Some(precision);
                 let selected = current == Some(precision);
                 let is_floor = floor == Some(precision) || profile_default.contains(&precision);
                 let cost = if is_floor {
                     view! { <span class="cost cost-tiny">{t!("the profile's")}</span> }.into_any()
                 } else if below {
                     view! { <span class="cost cost-unknown">{t!("below the profile's")}</span> }.into_any()
+                } else if elsewhere {
+                    view! { <span class="cost cost-unknown">{t!("Cortex-M0/M0+ only")}</span> }.into_any()
                 } else {
                     cost_badge(
                         precision.feature(),
@@ -500,7 +572,7 @@ fn PrecisionPicker() -> impl IntoView {
                     )
                 };
                 let catalog = catalog.clone();
-                let demanding = precision != Precision::F32;
+                let demanding = precision.demanding();
                 view! {
                     <button
                         id=format!("precision-{}", precision.feature())
@@ -508,21 +580,27 @@ fn PrecisionPicker() -> impl IntoView {
                         class="card choice-card precision"
                         class:selected=selected
                         aria-pressed=selected.to_string()
-                        prop:disabled=below
-                        title=if below { t!("The profile compiles a higher precision: cargo features only add") } else { String::new() }
+                        prop:disabled=below || elsewhere
+                        title=if below {
+                            t!("The profile compiles a higher precision: cargo features only add")
+                        } else if elsewhere {
+                            t!("Qfplib-M0 is written for the Cortex-M0/M0+: it does not build for this board")
+                        } else {
+                            String::new()
+                        }
                         on:click=move |_| studio.update_spec(|s| s.set_precision(&catalog, precision))
                     >
                         <span class="choice-title">{precision.label()} {cost}</span>
                         {demanding.then(|| view! { <span class="badge badge-warn">{t!("High-performance boards only")}</span> })}
+                        {precision.gpl().then(|| view! { <span class="badge badge-warn">{t!("GPL v2")}</span> })}
                         <code class="small">{precision.feature()}</code>
                         <span class="muted small">{precision.description()}</span>
                     </button>
                 }
             })
             .collect_view();
-        let board = catalog.board(&spec.board).cloned();
         // Only when a demanding precision is chosen (the badges of the cards warn beforehand)
-        let warning = board.filter(|b| !b.is_high_performance() && current.is_some_and(|p| p != Precision::F32)).map(|b| {
+        let warning = board.filter(|b| !b.is_high_performance() && current.is_some_and(|p| p.demanding())).map(|b| {
             view! {
                 <p class="note small precision-warning" id="precision-warning" role="note">
                     <strong>{t!("64-bit float and 128-bit fixed point are only suitable for high-performance boards")}</strong>
@@ -540,8 +618,9 @@ fn PrecisionPicker() -> impl IntoView {
             {warning}
             <p class="muted small intro">
                 {if floor.is_some() {
-                    t!("printhor compiles the highest precision enabled (128-bit fixed point > 64-bit float > 32-bit float): \
-                     the profile's precision can be raised, not lowered.")
+                    t!("printhor compiles the highest precision enabled (128-bit fixed point > 64-bit float > 64-bit \
+                     fixed point > 32-bit float with Qfplib-M0 > 32-bit float): the profile's precision can be raised, \
+                     not lowered.")
                 } else {
                     t!("printhor compiles one numeric precision: the build enables only the one chosen here.")
                 }}

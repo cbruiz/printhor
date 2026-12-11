@@ -23,6 +23,21 @@ pub type WatchDogMutexStrategy =
 
 
 cfg_if::cfg_if! {
+    if #[cfg(feature = "with-serial-usb")] {
+        pub type SerialUsbTxLockType = hwa::AsyncNoopMutexType;
+        pub type SerialUsbTxMutexStrategy = hwa::AsyncStandardStrategy<SerialUsbTxLockType, super::device::SerialUsbTx>;
+    }
+}
+
+cfg_if::cfg_if! {
+    if #[cfg(feature = "with-eeprom")] {
+        // Lock-free: the settings are only stored/retrieved from the (single) executor of the GCode
+        // processing
+        pub type EepromMutexStrategy = hwa::AsyncStandardStrategy<hwa::AsyncNoopMutexType, super::device::Eeprom>;
+    }
+}
+
+cfg_if::cfg_if! {
     if #[cfg(feature = "with-serial-port-1")] {
         pub type SerialPort1TxLockType = hwa::AsyncNoopMutexType;
         pub type SerialPort1TxMutexStrategy = hwa::AsyncStandardStrategy<SerialPort1TxLockType, super::device::SerialPort1Tx>;

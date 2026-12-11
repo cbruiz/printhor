@@ -10,14 +10,19 @@ use crate::hwa;
 use embassy_time::{Duration, Instant};
 use hwa::HwiContract;
 
-/// An ADC that returns the sample set by the test
+/// An ADC that returns the sample set by the test, and the reference it measures (if any)
 pub struct FakeAdc {
     pub sample: u16,
+    pub reference_mv: Option<u16>,
 }
 
 impl hwa::traits::UnifiedAdc16 for FakeAdc {
     type VRefPin = ();
     type SamplePin = ();
+
+    async fn read_reference_mv(&mut self) -> Result<u16, ()> {
+        self.reference_mv.ok_or(())
+    }
 
     async fn read_adc(&mut self, _pin: &mut Self::SamplePin) -> u16 {
         self.sample
@@ -90,14 +95,14 @@ fn heater(
     hwa::types::DeferChannel,
     &'static hwa::AsyncMutex<hwa::AsyncCsMutexType, FakeAdc>,
 ) {
-    let adc_mutex: &'static _ = Box::leak(Box::new(hwa::AsyncMutex::new(FakeAdc { sample })));
+    let adc_mutex: &'static _ = Box::leak(Box::new(hwa::AsyncMutex::new(FakeAdc { sample, reference_mv: None })));
     let pwm_mutex: &'static _ = Box::leak(Box::new(hwa::SyncMutex::new(core::cell::RefCell::new(
         FakePwm::default(),
     ))));
     let adc = hwa::controllers::GenericAdcController::new(
         hwa::StaticAsyncController::new(TestAdc::new(adc_mutex)),
         (),
-        0,
+        4095,
     );
     let pwm = hwa::controllers::GenericPwmController::new(
         hwa::StaticSyncController::new(TestPwm::new(pwm_mutex)),
@@ -120,7 +125,7 @@ fn heater(
     (heater, defer_channel, adc_mutex)
 }
 
-/// The ADC sample that reads the given thermistor resistance (with the controller's v_ratio = 1)
+/// The ADC sample that reads the given thermistor resistance (ratiometric)
 fn sample_for_resistance(r: f32) -> u16 {
     (4095.0 * r / (r + R_PULL_UP)).round() as u16
 }
@@ -167,6 +172,29 @@ fn thermistor_conversion_is_accurate_in_the_printing_range() {
         let exact = exact_temperature(sample);
         assert!((read - exact).abs() <= 1.0, "at {} ºC read {} instead of {}", t, read, exact);
     }
+}
+
+/// What `M802` reports of the ADC: the last sample, its voltage and the reference. Without a
+/// reference of its own the nominal one (3300 mV for a sample of 4095) is assumed; with one, it
+/// is measured at boot. The resistance does not depend on it (ratiometric)
+#[futures_test::test]
+async fn the_adc_reading_has_the_sample_its_voltage_and_the_reference() {
+    let (mut h, _, adc) = heater(3930);
+    h.init(3300).await;
+    let _ = h.read_temp().await;
+    let resistance = h.get_current_resistance();
+    let (sample, mv, reference, measured) = h.adc_reading();
+    assert_eq!((sample, measured), (3930, false));
+    assert!((mv - 3930.0 * 3300.0 / 4095.0).abs() < 0.01, "{} mV", mv);
+    assert!((reference - 3300.0).abs() < 0.01, "reference {} mV", reference);
+    adc.lock().await.reference_mv = Some(3273);
+    h.init(3300).await;
+    let (sample, mv, reference, measured) = h.adc_reading();
+    assert_eq!((sample, measured), (3930, true));
+    assert!((mv - 3930.0 * 3273.0 / 4095.0).abs() < 0.01, "{} mV", mv);
+    assert!((reference - 3273.0).abs() < 0.01, "reference {} mV", reference);
+    let _ = h.read_temp().await;
+    assert_eq!(h.get_current_resistance(), resistance);
 }
 
 #[futures_test::test]

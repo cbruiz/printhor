@@ -4,6 +4,23 @@
 use printhor_hwa_common as hwa;
 
 cfg_if::cfg_if! {
+    if #[cfg(feature="with-serial-usb")] {
+        /// The USB port of the board: no native USB, a CH340 on USART3 (PB10: TX, PB11: RX)
+        pub type SerialUsbTx = super::io::serial_usb::SerialUsbTx;
+        pub type SerialUsbRx = super::io::serial_usb::SerialUsbInputStream;
+    }
+}
+
+cfg_if::cfg_if! {
+    if #[cfg(feature = "with-eeprom")] {
+        /// I2C1 (PB6: SCL, PB7: SDA) of the EEPROM, with its 4.7K pull-ups on the board (R17, R18)
+        pub type EepromI2c = embassy_stm32::i2c::I2c<'static, embassy_stm32::mode::Async, embassy_stm32::i2c::Master>;
+        /// The settings (M500/M501): the AT24C16 of the board (U4, 2 KB), as Marlin's I2C EEPROM
+        pub type Eeprom = hwa::eeprom::At24c16<EepromI2c>;
+    }
+}
+
+cfg_if::cfg_if! {
     if #[cfg(feature="with-serial-port-1")] {
         /// USART3 (PB10: TX, PB11: RX): the CH340 behind the USB port of the board
         pub type SerialPort1Tx = hwa::SerialTxWrapper<embassy_stm32::usart::UartTx<'static, embassy_stm32::mode::Async>>;

@@ -182,7 +182,7 @@ fn assign_and_assign_if_set_copy_only_selected_coords() {
     // Selection: the first half of the axes
     let selection = all
         .iter()
-        .take((all.len() + 1) / 2)
+        .take(all.len().div_ceil(2))
         .fold(CoordSel::empty(), |acc, c| acc.union(*c));
 
     let mut dst = TVector::new_with_const_value(-math::ONE);
@@ -546,28 +546,50 @@ fn arithmetic_and_real_ops_of_real_coordinates() {
 //#endregion
 
 /// The integer square root (no-FPU targets) is correctly rounded: it matches the hardware one
-// The f32 backend only (`float-point-f32-impl` is a default feature: the others take precedence)
-#[cfg(all(
-    feature = "float-point-f32-impl",
-    not(feature = "float-point-f64-impl"),
-    not(feature = "fixed-point-128-impl")
-))]
 #[test]
 fn sqrt_bitwise_is_correctly_rounded() {
-    use crate::math::Real;
+    use crate::math::sqrt_bitwise;
     let mut x = 1.0e-30f32;
     while x < 1.0e30 {
         for k in 0..64u32 {
             let v = f32::from_bits(x.to_bits() + k * 7919);
-            assert_eq!(Real::sqrt_bitwise(v).to_bits(), v.sqrt().to_bits(), "sqrt({:e})", v);
+            assert_eq!(sqrt_bitwise(v).to_bits(), v.sqrt().to_bits(), "sqrt({:e})", v);
         }
         x *= 1.7;
     }
     // Subnormals
     for bits in [1u32, 2, 3, 1000, 0x0040_0000, 0x007f_ffff] {
         let v = f32::from_bits(bits);
-        assert_eq!(Real::sqrt_bitwise(v).to_bits(), v.sqrt().to_bits(), "sqrt({:e})", v);
+        assert_eq!(sqrt_bitwise(v).to_bits(), v.sqrt().to_bits(), "sqrt({:e})", v);
     }
-    assert_eq!(Real::sqrt_bitwise(4.0), 2.0);
-    assert_eq!(Real::sqrt_bitwise(0.0), 0.0);
+    assert_eq!(sqrt_bitwise(4.0), 2.0);
+    assert_eq!(sqrt_bitwise(0.0), 0.0);
+}
+
+/// The square root of the `f32` quantities, the same with every backend: within 1 ulp of the
+/// correctly rounded one (the host's kernel; the MCUs' are exact), over the whole range
+#[test]
+fn f32_sqrt_is_within_an_ulp_with_every_backend() {
+    use crate::math::{RealOps, sqrt_f32};
+    let ulps = |a: f32, b: f32| (a.to_bits() as i64 - b.to_bits() as i64).abs();
+    let mut x = 1.0e-38f32;
+    while x < 3.0e38 {
+        for k in 0..64u32 {
+            let v = f32::from_bits(x.to_bits() + k * 7919);
+            let root = sqrt_f32(v).unwrap();
+            assert!(ulps(root, v.sqrt()) <= 1, "sqrt({v:e}) = {root:e}");
+            assert_eq!(RealOps::sqrt(&v), Some(root));
+        }
+        x *= 1.7;
+    }
+    for bits in [1u32, 2, 3, 1000, 0x0040_0000, 0x007f_ffff] {
+        let v = f32::from_bits(bits);
+        assert!(ulps(sqrt_f32(v).unwrap(), v.sqrt()) <= 1, "sqrt({v:e})");
+    }
+    assert_eq!(sqrt_f32(4.0), Some(2.0));
+    assert_eq!(sqrt_f32(0.0).map(f32::to_bits), Some(0));
+    assert_eq!(sqrt_f32(-0.0).map(f32::to_bits), Some(0));
+    assert_eq!(sqrt_f32(-1.0), None);
+    assert_eq!(sqrt_f32(f32::INFINITY), Some(f32::INFINITY));
+    assert!(sqrt_f32(f32::NAN).is_some_and(f32::is_nan));
 }

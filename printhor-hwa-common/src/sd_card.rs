@@ -112,7 +112,9 @@ pub enum Entry {
 struct RefCounts {
     ref_count: u8,
     parent_idx: u8,
-    entry_name: alloc::string::String,
+    /// The short (8.3) name of the entry; empty for the root directory. No heap: a small heap
+    /// could not hold it (a failed allocation panics)
+    entry_name: ShortName,
 }
 
 impl RefCounts {
@@ -120,14 +122,22 @@ impl RefCounts {
         Self {
             ref_count: 0,
             parent_idx: 0,
-            entry_name: alloc::string::String::new(),
+            entry_name: ShortName::new(),
         }
     }
-    const fn new(parent_idx: u8, entry_name: alloc::string::String) -> Self {
+    /// `entry_name`: a short name (at most 12 bytes, else truncated: never empty, which is the
+    /// root's)
+    fn new(parent_idx: u8, entry_name: &str) -> Self {
+        let mut name = ShortName::new();
+        for c in entry_name.chars() {
+            if name.push(c).is_err() {
+                break;
+            }
+        }
         Self {
             ref_count: 1,
             parent_idx,
-            entry_name,
+            entry_name: name,
         }
     }
 }
@@ -147,6 +157,9 @@ pub struct SDStateManager<
     partition: usize,
     /// Why the volume could not be opened (empty when it is, or was not tried yet)
     mount_error: heapless::String<MOUNT_ERROR_LEN>,
+    /// An access to the card failed while the volume was open: the card may have been taken out
+    /// or replaced, so the volume is opened again as soon as nothing is open on it
+    stale: bool,
     opened_entries: heapless::Vec<Option<Entry>, MAX_OPENED_ENTRIES>,
     opened_entries_ref_counts: heapless::Vec<RefCounts, MAX_OPENED_ENTRIES>,
 }
@@ -172,6 +185,7 @@ where
             vol: None,
             partition,
             mount_error: heapless::String::new(),
+            stale: false,
             opened_entries: opened_dirs,
             opened_entries_ref_counts: opened_dirs_ref_counts,
         };
@@ -182,8 +196,9 @@ where
 
     /// Opens the volume when it is not open yet: the card is initialized again (it may have been
     /// inserted or replaced after the start). On failure, [Self::mount_error] tells why.
+    /// A volume made stale by a failed access (see [Self::recover]) is opened again first.
     pub async fn mount(&mut self) -> Result<(), SDCardError> {
-        if self.vol.is_some() {
+        if self.vol.is_some() && !self.recover() {
             return Ok(());
         }
         self.mgr.device(|d| d.reset_card());
@@ -196,6 +211,8 @@ where
             Ok(vol) => {
                 hwa::info!("[sd_card] Volume {} opened", self.partition);
                 self.vol = Some(vol);
+                self.stale = false;
+                let _ = self.mgr.device(|d| d.take_fault());
                 Ok(())
             }
             Err(_e) => {
@@ -207,17 +224,91 @@ where
         }
     }
 
+    /// After a failed access to the card (it may have been taken out, or replaced by another one):
+    /// closes the volume when nothing is open on it, so that the next [Self::mount] initializes the
+    /// card and opens it again. While entries are open (e.g. the file of a print job, which then
+    /// fails), the volume is kept stale until they are closed. Returns whether it was closed.
+    pub fn recover(&mut self) -> bool {
+        if self.mgr.device(|d| d.take_fault()) {
+            self.stale = true;
+        }
+        match self.vol {
+            Some(vol) if self.stale && self.opened_entries_count() == 0 => {
+                hwa::warn!("[sd_card] Card access failed: the volume is opened again");
+                // Only the state kept in memory: the card is not accessed
+                let _ = self.close_volume(vol);
+                self.vol = None;
+                self.stale = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Initializes the card and opens the volume again (M21), as after a card change. Refused
+    /// while entries are open.
+    pub async fn remount(&mut self) -> Result<(), SDCardError> {
+        self.unmount()?;
+        self.mount().await
+    }
+
+    /// Runs `op` on the volume (mounted first if needed), with the device retained. When the card
+    /// fails (taken out and inserted again, or replaced) and nothing else is open on it, the card
+    /// is initialized and the volume opened again, and `op` is retried once.
+    pub async fn run<T>(
+        &mut self,
+        mut op: impl FnMut(&mut Self) -> Result<T, SDCardError>,
+    ) -> Result<T, SDCardError> {
+        let mut retry = true;
+        loop {
+            let _ = self.mount().await;
+            let _ = self.retain_device().await;
+            let result = op(self);
+            let _ = self.release_device();
+            if result.is_err() && retry && self.recover() {
+                retry = false;
+                continue;
+            }
+            return result;
+        }
+    }
+
     /// Closes the volume (M22: the card can then be removed). Refused while entries are open.
+    /// The card is not accessed (see `close_volume`)
     pub fn unmount(&mut self) -> Result<(), SDCardError> {
         match self.vol {
             None => Ok(()),
             Some(_) if self.opened_entries_count() > 0 => Err(SDCardError::Busy),
             Some(vol) => {
-                let result = self.mgr.close_volume(vol).map_err(|_| SDCardError::InternalError);
+                let result = self.close_volume(vol);
                 self.vol = None;
+                self.stale = false;
                 self.mount_error.clear();
                 result
             }
+        }
+    }
+
+    /// Closes the volume without accessing the card (the device is offline meanwhile, see
+    /// [hwa::traits::AsyncSDBlockDevice::set_offline]). embedded-sdmmc writes the FSInfo sector of
+    /// a FAT32 volume when it closes it:
+    /// - The card may be another one by then (taken out and replaced): the FSInfo of the old one
+    ///   would be written on it.
+    /// - Through the SPI adapter the bus is not held here, so that access failed: M21 (which
+    ///   opens the volume again, and the BTT TFT sends it whenever its media menu is opened)
+    ///   failed every other time, and M22 reported the card in use.
+    ///
+    /// The free clusters of FSInfo are only a hint (FAT spec), which Marlin does not write either.
+    /// The volume is closed even when that write fails (embedded-sdmmc 0.10 removes it first)
+    fn close_volume(&mut self, vol: RawVolume) -> Result<(), SDCardError> {
+        self.mgr.device(|d| d.set_offline(true));
+        let result = self.mgr.close_volume(vol);
+        self.mgr.device(|d| d.set_offline(false));
+        match result {
+            // The FSInfo sector, not written: the volume is closed
+            Ok(()) | Err(embedded_sdmmc::Error::DeviceError(_)) => Ok(()),
+            // Entries still open on it, or an unknown volume: it is not closed
+            Err(_) => Err(SDCardError::InternalError),
         }
     }
 
@@ -264,16 +355,16 @@ where
                         } else if sub_dir_entry_name == ".." {
                             // as we are descending, we need to release current dir in our depth
                             // unless it's the root
-                            if path_stack.len() > 1 {
-                                if let Some(current_dir) = path_stack.pop() {
-                                    self.close_entry(current_dir);
-                                }
+                            if path_stack.len() > 1
+                                && let Some(current_dir) = path_stack.pop()
+                            {
+                                self.close_entry(current_dir);
                             }
                             continue;
                         }
                         hwa::debug!("---- Opening {}", sub_dir_entry_name);
-                        if let Some(&ref current_dir) = path_stack.last() {
-                            match self.raw_open_entry(&current_dir, sub_dir_entry_name) {
+                        if let Some(current_dir) = path_stack.last() {
+                            match self.raw_open_entry(current_dir, sub_dir_entry_name) {
                                 Ok(sub_dir) => {
                                     if let Err(_dir) = path_stack.push(sub_dir) {
                                         self.close_entry(_dir);
@@ -302,13 +393,8 @@ where
     }
 
     pub fn release_path(&mut self, _path_stack: &mut heapless::Vec<EntryRef, MAX_OPENED_ENTRIES>) {
-        loop {
-            match _path_stack.pop() {
-                Some(dir) => {
-                    self.close_entry(dir);
-                }
-                None => break,
-            }
+        while let Some(dir) = _path_stack.pop() {
+            self.close_entry(dir);
         }
     }
 
@@ -353,7 +439,7 @@ where
                     let d: &mut RefCounts = &mut self.opened_entries_ref_counts[_i as usize];
                     if d.ref_count > 0 && d.entry_name.is_empty() {
                         d.ref_count += 1;
-                        cached_entry_ref = Some(EntryRef(_i.into()));
+                        cached_entry_ref = Some(EntryRef(_i));
                         break;
                     }
                 }
@@ -372,16 +458,14 @@ where
                                 self.opened_entries[new_idx as usize] =
                                     Some(Entry::Directory(directory));
                                 self.opened_entries_ref_counts[new_idx as usize] =
-                                    RefCounts::new(new_idx, alloc::string::String::new());
+                                    RefCounts::new(new_idx, "");
                                 Ok(EntryRef(new_idx))
                             } else {
                                 let _ = self.mgr.close_dir(directory);
                                 Err(SDCardError::MaxOpenDirs)
                             }
                         }
-                        Err(reason) => match reason {
-                            _e => Err(SDCardError::InternalError),
-                        },
+                        Err(_e) => Err(SDCardError::InternalError),
                     },
                     Some(entry_ref) => Ok(entry_ref),
                 }
@@ -440,10 +524,7 @@ where
                                             self.opened_entries[new_idx as usize] =
                                                 Some(Entry::Directory(directory));
                                             self.opened_entries_ref_counts[new_idx as usize] =
-                                                RefCounts::new(
-                                                    parent_ref.0,
-                                                    alloc::string::String::from(entry_name),
-                                                );
+                                                RefCounts::new(parent_ref.0, entry_name);
                                             Ok(EntryRef(new_idx))
                                         } else {
                                             let _ = self.mgr.close_dir(directory);
@@ -465,10 +546,7 @@ where
                                             self.opened_entries[new_idx as usize] =
                                                 Some(Entry::File(file));
                                             self.opened_entries_ref_counts[new_idx as usize] =
-                                                RefCounts::new(
-                                                    parent_ref.0,
-                                                    alloc::string::String::from(entry_name),
-                                                );
+                                                RefCounts::new(parent_ref.0, entry_name);
                                             Ok(EntryRef(new_idx))
                                         } else {
                                             let _ = self.mgr.close_file(file);
@@ -482,7 +560,7 @@ where
                                 }
                             } else {
                                 hwa::error!("Unsuported entry type");
-                                return Err(SDCardError::InconsistencyError);
+                                Err(SDCardError::InconsistencyError)
                             }
                         }
                         Err(_) => Err(SDCardError::NotFound),
@@ -506,10 +584,10 @@ where
         mut long: Option<&mut LongName>,
     ) -> Option<DirEntry> {
         // A short name: found without reading the long names
-        if long.is_none() {
-            if let Ok(entry) = self.mgr.find_directory_entry(dir, name) {
-                return Some(entry);
-            }
+        if long.is_none()
+            && let Ok(entry) = self.mgr.find_directory_entry(dir, name)
+        {
+            return Some(entry);
         }
         let mut storage = [0u8; LONG_NAME_LEN];
         let mut lfn = LfnBuffer::new(&mut storage);
@@ -683,7 +761,7 @@ where
             Ok(file) => {
                 self.opened_entries[new_idx] = Some(Entry::File(file));
                 self.opened_entries_ref_counts[new_idx] =
-                    RefCounts::new(parent.0, alloc::string::String::from(name));
+                    RefCounts::new(parent.0, name);
                 if let Err(entry) = path_stack.push(EntryRef(new_idx as u8)) {
                     self.close_entry(entry);
                     self.release_path(&mut path_stack);
@@ -825,6 +903,9 @@ mod test {
         fn do_release(&self) -> Result<(), ()> {
             self.dev.release()
         }
+
+        /// Its writes go nowhere
+        fn set_offline(&mut self, _offline: bool) {}
     }
 
     impl<H> hwa::traits::SDBlockDevice for BlockDeviceAdaptor<H>

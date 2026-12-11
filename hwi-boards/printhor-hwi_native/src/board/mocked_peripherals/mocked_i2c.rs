@@ -16,6 +16,9 @@ impl MockedI2c {
         let dev = I2CDevice();
 
         let address = pwm_pca9685::Address::from((false, false, false, false, false, false));
+        // UNAVOIDABLE-PANIC: Pca9685::new only fails on an invalid address, and this one is the fixed
+        // base address (0x40, every address pin low): it never fails, and there is no driver to return
+        // without it
         let mut pwm = pwm_pca9685::Pca9685::new(dev, address).unwrap();
 
         // The mocked bus never fails; errors are reported, never panic

@@ -5,8 +5,18 @@
 //!
 //! The pinout follows Marlin's `pins_MKS_ROBIN_NANO_common.h`. The SD card is on SDIO
 //! (`sd-card-uses-sdio`). Not on this board (the build stops with a message): native USB (its USB
-//! port is a CH340 on serial port 1), SPI, EEPROM, I2C and a second fan. The TMC2209 drivers in UART
-//! mode need a wire from each PDN_UART to a free pin (the sockets have no UART line: see the README).
+//! port is a CH340 on serial port 1), SPI, EEPROM, I2C and a second fan. The TMC2208/TMC2209
+//! drivers in UART mode need a wire from each PDN_UART to the WiFi header (the sockets have no UART
+//! line: see the README).
+//!
+//! The defaults are those of the machine this board is in: a Two Trees Sapphire Pro (Core-XY, 235 mm
+//! cube, BLTouch homing Z, the drivers on the WiFi header), as its Klipper configuration. Every one
+//! is a build-time parameter (Printhor Studio, `firmwares/SapphirePro-mks_robin_nano_v1_2.conf`).
+
+#[cfg(feature = "with-chamber")]
+compile_error!("MKS Robin Nano V1.2: the chamber (`with-chamber`) is not implemented on this board yet (only the V3.1, on HE1 + TH2)");
+#[cfg(multi_extruder)]
+compile_error!("MKS Robin Nano V1.2: more than one extruder (`NUM_EXTRUDERS`) is not implemented on this board yet (only the V3.1, on E1 + HE1 + TH2)");
 
 use hwa::HwiContract;
 use printhor_hwa_common as hwa;
@@ -20,8 +30,12 @@ pub(crate) mod io;
 compile_error!("MKS Robin Nano V1.2: `with-motion-core` needs a dual-core MCU and the STM32F103 has a single core (only the SKR Pico implements it)");
 pub(crate) mod types;
 
-#[cfg(feature = "with-serial-usb")]
-compile_error!("MKS Robin Nano V1.2: no native USB. Its USB port is a CH340 on USART3: use `with-serial-port-1`");
+#[cfg(feature = "step-engine-dma")]
+compile_error!("MKS Robin Nano V1.2: no step engine yet (`step-engine-dma`): only the V3.1 has one");
+
+// The USB port of the board is a CH340 on USART3, the serial port 1 too: one port with two names
+#[cfg(all(feature = "with-serial-usb", feature = "with-serial-port-1"))]
+compile_error!("MKS Robin Nano V1.2: its USB port is a CH340 on USART3 (PB10, PB11), which is the serial port 1 too: enable one of `with-serial-usb` or `with-serial-port-1`");
 #[cfg(feature = "with-spi")]
 compile_error!("MKS Robin Nano V1.2: SPI is not implemented on this board yet (its SD card is on SDIO: `sd-card-uses-sdio`)");
 #[cfg(any(feature = "sd-card-uses-spi", all(feature = "with-sd-card", not(all(feature = "sd-card-uses-sdio", feature = "with-sdio")))))]
@@ -34,8 +48,18 @@ compile_error!("MKS Robin Nano V1.2: its SD card is on SDIO: enable `sd-card-use
 #[cfg(feature = "with-sd-card")]
 #[const_env::env_item("SDIO_FREQUENCY")]
 const SDIO_FREQUENCY: u32 = 2_400_000;
-#[cfg(feature = "with-eeprom")]
-compile_error!("MKS Robin Nano V1.2: the EEPROM is not implemented on this board yet");
+
+/// The baud rate of the USB port (`with-serial-usb`): the board has no native USB, its USB port is
+/// a CH340 (USB to UART) on USART3. Overridable at build time with the `SERIAL_USB_BAUD_RATE`
+/// environment variable
+#[cfg(feature = "with-serial-usb")]
+#[const_env::env_item("SERIAL_USB_BAUD_RATE")]
+const SERIAL_USB_BAUD_RATE: u32 = 115200;
+/// The receive buffer of the USB port (`with-serial-usb`, the CH340 on USART3), filled by DMA.
+/// Overridable at build time with the `SERIAL_USB_RX_BUFFER_SIZE` environment variable
+#[cfg(feature = "with-serial-usb")]
+#[const_env::env_item("SERIAL_USB_RX_BUFFER_SIZE")]
+const SERIAL_USB_RX_BUFFER_SIZE: usize = 128;
 #[cfg(feature = "with-i2c")]
 compile_error!("MKS Robin Nano V1.2: I2C is not implemented on this board yet");
 // PB0 (HEATER2) is FAN1 for Marlin with a single hot-end, and the coolant output here: one or the other
@@ -43,6 +67,117 @@ compile_error!("MKS Robin Nano V1.2: I2C is not implemented on this board yet");
 compile_error!("MKS Robin Nano V1.2: the extra fan and the coolant share the HEATER2 output (PB0, Marlin's FAN1): enable one of `with-fan-extra-1` or `with-coolant`");
 #[cfg(any(feature = "with-motion-broadcast", feature = "with-motion-anthropomorphic-kinematics", feature = "with-motion-delta-kinematics"))]
 compile_error!("MKS Robin Nano V1.2: cartesian and Core-XY kinematics only");
+// The UART of the X and Y drivers is wired to the TX and RX of the WiFi header (USART1)
+#[cfg(all(feature = "with-trinamic", feature = "with-serial-port-2"))]
+compile_error!("MKS Robin Nano V1.2: the UART of the X and Y drivers (`with-trinamic`) and the serial port 2 share the WiFi header (PA10, PA9): enable one of them");
+
+//#region "Machine defaults: directions, end-stops and homing (Two Trees Sapphire Pro)"
+
+// The contract reads these variables too (`printhor_hwa_common::contract`), with `false` for every
+// one: the board has its own defaults, those of its machine, still overridable at build time
+
+/// The X motor (motor A of Core-XY: X + Y) turns the other way round: DIR inverted (Klipper's
+/// `dir_pin: !PE2`)
+#[cfg(feature = "with-x-axis")]
+#[const_env::env_item("INVERT_X_DIR")]
+const INVERT_X_DIR: bool = true;
+/// The Y motor (motor B of Core-XY: X - Y): DIR inverted (Klipper's `dir_pin: !PB9`)
+#[cfg(feature = "with-y-axis")]
+#[const_env::env_item("INVERT_Y_DIR")]
+const INVERT_Y_DIR: bool = true;
+/// The Z motor: DIR inverted (Klipper's `dir_pin: !PB4`)
+#[cfg(feature = "with-z-axis")]
+#[const_env::env_item("INVERT_Z_DIR")]
+const INVERT_Z_DIR: bool = true;
+/// The extruder (Klipper's `dir_pin: PD3`)
+#[cfg(feature = "with-e-axis")]
+#[const_env::env_item("INVERT_E_DIR")]
+const INVERT_E_DIR: bool = false;
+
+/// The X and Y end-stops read low when triggered (Klipper's `!PA15`, `!PA12`): the line rests
+/// high, held up by the pull-up of the input
+#[cfg(all(feature = "with-endstops", feature = "with-x-axis"))]
+#[const_env::env_item("X_ENDSTOP_INVERTED")]
+const X_ENDSTOP_INVERTED: bool = true;
+#[cfg(all(feature = "with-endstops", feature = "with-y-axis"))]
+#[const_env::env_item("Y_ENDSTOP_INVERTED")]
+const Y_ENDSTOP_INVERTED: bool = true;
+/// The Z- end-stop is the signal of the BLTouch: high when triggered (Klipper's `^PA11`)
+#[cfg(all(feature = "with-endstops", feature = "with-z-axis"))]
+#[const_env::env_item("Z_ENDSTOP_INVERTED")]
+const Z_ENDSTOP_INVERTED: bool = false;
+
+/// X homes to the left (Klipper's `position_endstop: 0`)
+#[cfg(feature = "with-x-axis")]
+#[const_env::env_item("X_HOME_TO_MAX")]
+const X_HOME_TO_MAX: bool = false;
+/// Y homes to the back: the end-stop at the maximum (Klipper's `position_endstop: 235`, its
+/// `position_max`)
+#[cfg(feature = "with-y-axis")]
+#[const_env::env_item("Y_HOME_TO_MAX")]
+const Y_HOME_TO_MAX: bool = true;
+
+/// [HwiContract::STEPPER_DIR_INVERTED] from the `INVERT_*_DIR` above
+#[cfg(feature = "with-motion")]
+const STEPPER_DIR_INVERTED: hwa::CoordSel = const {
+    #[allow(unused_mut)]
+    let mut motors = hwa::CoordSel::empty();
+    #[cfg(feature = "with-x-axis")]
+    if INVERT_X_DIR {
+        motors = motors.union(hwa::CoordSel::X);
+    }
+    #[cfg(feature = "with-y-axis")]
+    if INVERT_Y_DIR {
+        motors = motors.union(hwa::CoordSel::Y);
+    }
+    #[cfg(feature = "with-z-axis")]
+    if INVERT_Z_DIR {
+        motors = motors.union(hwa::CoordSel::Z);
+    }
+    #[cfg(feature = "with-e-axis")]
+    if INVERT_E_DIR {
+        motors = motors.union(hwa::CoordSel::E);
+    }
+    motors
+};
+
+/// [HwiContract::ENDSTOP_INVERTED] from the `*_ENDSTOP_INVERTED` above
+#[cfg(feature = "with-motion")]
+const ENDSTOP_INVERTED: hwa::CoordSel = const {
+    #[allow(unused_mut)]
+    let mut axes = hwa::CoordSel::empty();
+    #[cfg(all(feature = "with-endstops", feature = "with-x-axis"))]
+    if X_ENDSTOP_INVERTED {
+        axes = axes.union(hwa::CoordSel::X);
+    }
+    #[cfg(all(feature = "with-endstops", feature = "with-y-axis"))]
+    if Y_ENDSTOP_INVERTED {
+        axes = axes.union(hwa::CoordSel::Y);
+    }
+    #[cfg(all(feature = "with-endstops", feature = "with-z-axis"))]
+    if Z_ENDSTOP_INVERTED {
+        axes = axes.union(hwa::CoordSel::Z);
+    }
+    axes
+};
+
+/// [HwiContract::HOMING_TO_MAX] from `X_HOME_TO_MAX` and `Y_HOME_TO_MAX` above
+#[cfg(feature = "with-motion")]
+const HOMING_TO_MAX: hwa::CoordSel = const {
+    #[allow(unused_mut)]
+    let mut axes = hwa::CoordSel::empty();
+    #[cfg(feature = "with-x-axis")]
+    if X_HOME_TO_MAX {
+        axes = axes.union(hwa::CoordSel::X);
+    }
+    #[cfg(feature = "with-y-axis")]
+    if Y_HOME_TO_MAX {
+        axes = axes.union(hwa::CoordSel::Y);
+    }
+    axes
+};
+
+//#endregion
 
 #[global_allocator]
 static HEAP: embedded_alloc::LlffHeap = embedded_alloc::LlffHeap::empty();
@@ -55,12 +190,17 @@ const DISPLAY_CHANNEL: &str = "internal";
 
 /// The channel of the M118 messages (the host): `serial-usb`, `serial-port-1`, `serial-port-2` or
 /// `internal` (no port). Overridable at build time with the `HOST_CHANNEL` environment variable
-#[cfg(feature = "with-serial-port-1")]
+#[cfg(feature = "with-serial-usb")]
+#[const_env::env_item("HOST_CHANNEL")]
+const HOST_CHANNEL: &str = "serial-usb";
+/// The channel of the M118 messages (the host): `serial-usb`, `serial-port-1`, `serial-port-2` or
+/// `internal` (no port). Overridable at build time with the `HOST_CHANNEL` environment variable
+#[cfg(all(not(feature = "with-serial-usb"), feature = "with-serial-port-1"))]
 #[const_env::env_item("HOST_CHANNEL")]
 const HOST_CHANNEL: &str = "serial-port-1";
 /// The channel of the M118 messages (the host): `serial-usb`, `serial-port-1`, `serial-port-2` or
 /// `internal` (no port). Overridable at build time with the `HOST_CHANNEL` environment variable
-#[cfg(not(feature = "with-serial-port-1"))]
+#[cfg(not(any(feature = "with-serial-usb", feature = "with-serial-port-1")))]
 #[const_env::env_item("HOST_CHANNEL")]
 const HOST_CHANNEL: &str = "internal";
 
@@ -110,56 +250,97 @@ impl HwiContract for Contract {
 
     cfg_if::cfg_if! {
         if #[cfg(feature = "with-motion")] {
-            // Cartesian or Core-XY (the others stop the build above): the same mechanics
+            // Cartesian or Core-XY (the others stop the build above). The machine: a Two Trees
+            // Sapphire Pro (Core-XY), as its Klipper configuration (`[stepper_*]`, `[printer]`,
+            // `[bltouch]`, `[safe_z_home]`)
+
+                    /// The directions of the motors (`INVERT_*_DIR`, above)
+                    const STEPPER_DIR_INVERTED: hwa::CoordSel = STEPPER_DIR_INVERTED;
+                    /// The end-stops read low when triggered: X and Y (`*_ENDSTOP_INVERTED`, above)
+                    const ENDSTOP_INVERTED: hwa::CoordSel = ENDSTOP_INVERTED;
+                    /// Y homes to the back (`*_HOME_TO_MAX`, above)
+                    const HOMING_TO_MAX: hwa::CoordSel = HOMING_TO_MAX;
+
+                    /// The travel of the Sapphire Pro: 235 mm on every axis (Klipper's
+                    /// `position_max`), from the homing point at 0
                     const DEFAULT_WORLD_SIZE_FU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_WORLD_SIZE_FU", x=220.0, y=220.0, z=220.0)
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_SIZE_FU", x=235.0, y=235.0, z=235.0)
                     };
 
+                    /// The center of the world size box
                     const DEFAULT_WORLD_CENTER_FU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_WORLD_CENTER_FU", x=100.0, y=100.0, z=100.0)
+                        hwa::make_vector_real!(env = "DEFAULT_WORLD_CENTER_FU", x=117.5, y=117.5, z=117.5)
                     };
 
-                    /// Tool to probe offset (`M851`): the probe (BLTouch) position relative to the
-                    /// tool, as Marlin's `NOZZLE_TO_PROBE_OFFSET`. Zero by default (it depends on
-                    /// the probe mount): measure it and set it at build time or with `M851` + `M500`
+                    /// Tool to probe offset (`M851`): the BLTouch 30 mm left of the nozzle and 10 mm to
+                    /// the front, triggering 1.864 mm below it (Klipper's `x_offset`, `y_offset` and
+                    /// the `z_offset` of its `SAVE_CONFIG`, as Marlin's `NOZZLE_TO_PROBE_OFFSET`).
+                    /// Adjust Z with `M851 Z` (a lower value: the nozzle closer to the bed)
                     const DEFAULT_PROBE_OFFSET_FU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_PROBE_OFFSET_FU", x=0.0, y=0.0, z=0.0)
+                        hwa::make_vector_real!(env = "DEFAULT_PROBE_OFFSET_FU", x=-30.0, y=-10.0, z=-1.864)
                     };
 
-                    /// The homing feed rates of the fixed step rates the homing takes without them
-                    /// (2000 steps/s on X/Y and 1000 steps/s on Z, the slow approaches a quarter):
-                    /// 80 steps/mm on X/Y and 400 steps/mm on Z
+                    /// Where the BLTouch touches the bed to home Z: Klipper's `home_xy_position`
+                    /// (112, 122, the nozzle) plus the probe offset
+                    #[cfg(feature = "with-probe")]
+                    const DEFAULT_Z_PROBE_POINT_FU: hwa::math::TVector<hwa::math::Real> = const {
+                        hwa::make_vector_real!(env = "DEFAULT_Z_PROBE_POINT_FU", x=82.0, y=112.0)
+                    };
+
+                    /// Klipper's `homing_speed`: 75 mm/s on X and Y (375 full steps/s), 5 mm/s on Z
+                    /// (500 full steps/s); the slow approaches a half (X, Y) and a quarter (Z)
                     const HOMING_FEED_RATE_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "HOMING_FEED_RATE_PS", x=25.0, y=25.0, z=2.5)
+                        hwa::make_vector_real!(env = "HOMING_FEED_RATE_PS", x=75.0, y=75.0, z=5.0)
                     };
 
-                    /// 40 kHz step clock: X/Y 300 mm/s is 24 kHz at 80 steps/mm, Z 10 mm/s is 4 kHz at
-                    /// 400 steps/mm, E 50 mm/s is 4.7 kHz at 93 steps/mm
+                    /// Klipper's `max_velocity` and `max_z_velocity`; the extruder, Klipper's default
+                    /// for this one (`max_velocity` × 4·nozzle² / filament area). With the 40 kHz step
+                    /// clock: X/Y 130 mm/s (184 mm/s of a Core-XY motor on the diagonal) is 14.7 kHz at
+                    /// 80 steps/mm, Z 10 mm/s is 16 kHz at 1600 steps/mm, E 35 mm/s is 14 kHz at 400
+                    /// steps/mm
                     const DEFAULT_MAX_SPEED_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=500.0, y=500.0, z=100.0, e=300.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_SPEED_PS", x=130.0, y=130.0, z=10.0, e=35.0)
                     };
 
+                    /// Klipper's `max_accel` and `max_z_accel`; the extruder, its default for this one
                     const DEFAULT_MAX_ACCEL_PS: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_MAX_ACCEL_PS", x=3000.0, y=3000.0, z=100.0, e=3000.0)
+                        hwa::make_vector_real!(env = "DEFAULT_MAX_ACCEL_PS", x=2500.0, y=2500.0, z=80.0, e=665.0)
                     };
 
                     const DEFAULT_MAX_JERK_PS: hwa::math::TVector<hwa::math::Real> = const {
                         hwa::make_vector_real!(env = "DEFAULT_MAX_JERK_PS", x=40000.0, y=40000.0, z=2000.0, e=200000.0)
                     };
 
+                    /// The moves without a feed rate: the top speed of X and Y
                     const DEFAULT_TRAVEL_SPEED_PS: hwa::math::Real = const {
-                        hwa::make_real!(env = "DEFAULT_TRAVEL_SPEED_PS", 150.0)
+                        hwa::make_real!(env = "DEFAULT_TRAVEL_SPEED_PS", 130.0)
                     };
 
-                    /// Full steps per mm with the usual mechanics of the printers with this board
-                    /// (GT2 belt and 20T pulley, T8 lead screw, a geared extruder): 80, 400 and 93
-                    /// steps/mm at 16 microsteps (the jumpers under the driver sockets)
+                    /// Klipper's `square_corner_velocity`
+                    const DEFAULT_CORNER_SPEED_CHANGE_PS: hwa::math::Real = hwa::make_real!(env = "DEFAULT_CORNER_SPEED_CHANGE_PS", 8.0);
+
+                    /// Full steps per mm, as Klipper's `rotation_distance` (200 steps per turn): GT2
+                    /// belt and 20T pulleys (40 mm), a 2 mm lead screw, and the extruder geared 50:17
+                    /// (23.52 mm): 5, 100 and 25.01
                     const DEFAULT_UNITS_PER_WU: hwa::math::TVector<hwa::math::Real> = const {
-                        hwa::make_vector_real!(env = "DEFAULT_UNITS_PER_WU", x=5.0, y=5.0, z=25.0, e=5.8125)
+                        hwa::make_vector_real!(env = "DEFAULT_UNITS_PER_WU", x=5.0, y=5.0, z=100.0, e=25.01)
                     };
 
+                    /// With the UART (`with-trinamic`), set in each driver: 16, interpolated to 256 by
+                    /// the drivers (`TMC_INTERPOLATE_ALL_AXES`). The steps fall on the ticks of the
+                    /// 40 kHz step clock: at most one every two ticks, so that they stay even (the
+                    /// interpolation times the micro-steps by the last interval). Klipper's 128 (X, Y)
+                    /// would be 117 kHz on a Core-XY motor at 130 mm/s, its 32 (Z) 32 kHz at 10 mm/s
+                    #[cfg(feature = "with-trinamic")]
                     const DEFAULT_MICRO_STEPS_PER_AXIS: hwa::math::TVector<u16> = const {
-                        hwa::make_vector!(env = "DEFAULT_MICRO_STEPS_PER_AXIS", x=8, y=8, z=8, e=4)
+                        hwa::make_vector!(env = "DEFAULT_MICRO_STEPS_PER_AXIS", x=16, y=16, z=16, e=16)
+                    };
+
+                    /// Standalone drivers: set by their MS1 and MS2 pins, both low on the sockets wired
+                    /// for the UART (the address 0): 8 on the TMC2208 and the TMC2209
+                    #[cfg(not(feature = "with-trinamic"))]
+                    const DEFAULT_MICRO_STEPS_PER_AXIS: hwa::math::TVector<u16> = const {
+                        hwa::make_vector!(env = "DEFAULT_MICRO_STEPS_PER_AXIS", x=8, y=8, z=8, e=8)
                     };
 
                     // The F103 has no FPU: the motion math is soft-float, as on the SKR Mini E3 (Cortex-M0+
@@ -167,6 +348,13 @@ impl HwiContract for Contract {
                     // and 125 Hz (see the board README)
                     #[const_env::env_item("MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY")]
                     const MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY: u32 = 125;
+
+                    /// The arcs and Bézier curves within 1 step instead of 0.2, as the SKR Mini E3: its
+                    /// soft-float planner cannot keep up with the many short moves of the small radii of
+                    /// arc-fitted G-code at 0.2
+                    #[cfg(any(feature = "with-arcs", feature = "with-beziers"))]
+                    #[const_env::env_item("ARC_CHORD_TOLERANCE_STEPS")]
+                    const ARC_CHORD_TOLERANCE_STEPS: f32 = 1.0;
 
                     #[const_env::env_item("STEP_PLANNER_CLOCK_FREQUENCY")]
                     const STEP_PLANNER_CLOCK_FREQUENCY: u32 = 40_000;
@@ -189,6 +377,22 @@ impl HwiContract for Contract {
             #[const_env::env_item("TRINAMIC_UART_BAUD_RATE")]
             const TRINAMIC_UART_BAUD_RATE: u32 = 9600;
             type TrinamicUartDevice = device::TrinamicUart;
+
+            /// The sense resistor of the TMC2208 / TMC2209 step sticks (0R11), as Klipper's
+            /// default `sense_resistor`
+            #[const_env::env_item("TRINAMIC_RSENSE_OHMS")]
+            const TRINAMIC_RSENSE_OHMS: f32 = 0.11;
+
+            /// mA RMS, as Klipper's `run_current` of the Sapphire Pro: 0.7 A on X, Y and Z, 0.4 A
+            /// on the extruder. Without it the drivers keep the current of their VREF pin
+            const TRINAMIC_RUN_CURRENT_MA: hwa::math::TVector<u16> = const {
+                hwa::make_vector!(env = "TRINAMIC_RUN_CURRENT_MA", x=700, y=700, z=700, e=400)
+            };
+
+            /// The standstill current, a fraction of the run current: none less, as Klipper without
+            /// a `hold_current` (Marlin's `HOLD_MULTIPLIER` is 0.5: cooler motors at rest)
+            #[const_env::env_item("TRINAMIC_HOLD_MULTIPLIER")]
+            const TRINAMIC_HOLD_MULTIPLIER: f32 = 1.0;
         }
     }
 
@@ -213,8 +417,20 @@ impl HwiContract for Contract {
             #[const_env::env_item("HOT_END_THERM_NOMINAL_RESISTANCE")]
             const HOT_END_THERM_NOMINAL_RESISTANCE: f32 = 100000.0;
 
+            /// The pull-up of TH1 on the board: R56, 4.7 kΩ to +3V3 (schematic and BOM of the MKS
+            /// Robin Nano V1.2_004; R53, 100 Ω, in series to PC1 and C40, 10 µF, to ground). Not the
+            /// internal pull-up of the MCU: an analog input has none
             #[const_env::env_item("HOT_END_THERM_PULL_UP_RESISTANCE")]
             const HOT_END_THERM_PULL_UP_RESISTANCE: f32 = 4700.0;
+
+            /// The PID of the Sapphire Pro hot-end, as tuned by Klipper (its `SAVE_CONFIG`: the
+            /// same units as Marlin's `M301`). Tune it again with `M303 E0 S210 C8`
+            #[const_env::env_item("HOT_END_PID_KP")]
+            const HOT_END_PID_KP: f32 = 13.284;
+            #[const_env::env_item("HOT_END_PID_KI")]
+            const HOT_END_PID_KI: f32 = 0.447;
+            #[const_env::env_item("HOT_END_PID_KD")]
+            const HOT_END_PID_KD: f32 = 98.636;
         }
     }
     cfg_if::cfg_if! {
@@ -234,8 +450,23 @@ impl HwiContract for Contract {
             #[const_env::env_item("HOT_BED_THERM_NOMINAL_RESISTANCE")]
             const HOT_BED_THERM_NOMINAL_RESISTANCE: f32 = 100000.0;
 
+            /// The pull-up of TB on the board: R55, 4.7 kΩ to +3V3 (schematic and BOM of the MKS
+            /// Robin Nano V1.2_004; R52, 100 Ω, in series to PC0 and C39, 10 µF, to ground)
             #[const_env::env_item("HOT_BED_THERM_PULL_UP_RESISTANCE")]
             const HOT_BED_THERM_PULL_UP_RESISTANCE: f32 = 4700.0;
+
+            /// Klipper's `max_temp` of the bed of the Sapphire Pro
+            #[const_env::env_item("HOT_BED_MAX_TEMP")]
+            const HOT_BED_MAX_TEMP: f32 = 130.0;
+
+            /// The PID of the Sapphire Pro bed, as tuned by Klipper (`M304` units). Tune it again
+            /// with `M303 E-1 S60 C8`
+            #[const_env::env_item("HOT_BED_PID_KP")]
+            const HOT_BED_PID_KP: f32 = 69.370;
+            #[const_env::env_item("HOT_BED_PID_KI")]
+            const HOT_BED_PID_KI: f32 = 1.253;
+            #[const_env::env_item("HOT_BED_PID_KD")]
+            const HOT_BED_PID_KD: f32 = 959.913;
         }
     }
 
@@ -267,6 +498,14 @@ impl HwiContract for Contract {
 
     //#region Locking strategies for shared devices/controllers/adaptors [...]
     type EventBusMutexStrategy = types::EventBusMutexStrategy;
+
+    cfg_if::cfg_if! {
+        if #[cfg(feature = "with-serial-usb")] {
+            /// The USB port of the board: the CH340 on USART3 (see `io::serial_usb`)
+            type SerialUsbTx = types::SerialUsbTxMutexStrategy;
+            type SerialUsbRx = device::SerialUsbRx;
+        }
+    }
 
     cfg_if::cfg_if! {
         if #[cfg(feature = "with-serial-port-1")] {
@@ -302,6 +541,13 @@ impl HwiContract for Contract {
     cfg_if::cfg_if! {
         if #[cfg(feature = "with-ps-on")] {
             type PSOnMutexStrategy = types::PSOnMutexStrategy;
+        }
+    }
+
+    cfg_if::cfg_if! {
+        if #[cfg(feature = "with-eeprom")] {
+            /// The AT24C16 of the board (U4) on I2C1
+            type EepromMutexStrategy = types::EepromMutexStrategy;
         }
     }
 
@@ -419,8 +665,13 @@ impl HwiContract for Contract {
 
         //#region "RCC setup"
 
-        // 8 MHz crystal, PLL x9: 72 MHz. APB1 36 MHz (its maximum), APB2 72 MHz, ADC 12 MHz
+        // As Marlin (its MARLIN_F103Vx variant) and Klipper (STM32F103, 8 MHz crystal): the 8 MHz
+        // crystal (HSE, oscillator: not bypass), PLL x9: 72 MHz, the maximum of the STM32F103. AHB
+        // 72 MHz, APB1 36 MHz (its maximum), APB2 72 MHz and the ADC at 12 MHz as Marlin (Klipper:
+        // APB2 36 MHz, ADC 4.5 MHz). Embassy sets the flash to 2 wait states with the prefetch buffer
         let mut config = embassy_stm32::Config::default();
+        // The HSI stays on, as both leave it (the flash is only erased and programmed with it on)
+        config.rcc.hsi = true;
         config.rcc.hse = Some(embassy_stm32::rcc::Hse {
             freq: embassy_stm32::time::Hertz(8_000_000),
             mode: embassy_stm32::rcc::HseMode::Oscillator,
@@ -443,11 +694,12 @@ impl HwiContract for Contract {
 
         //#endregion
 
-        //#region "with-serial-port-1"
+        //#region "with-serial-usb or with-serial-port-1"
 
-        // USART3 (PB10: TX, PB11: RX): the CH340 behind the USB port of the board
+        // USART3 (PB10: TX, PB11: RX): the CH340 behind the USB port of the board. As the USB port
+        // (`with-serial-usb`) or as the serial port 1: one or the other
         cfg_if::cfg_if! {
-            if #[cfg(feature = "with-serial-port-1")] {
+            if #[cfg(any(feature = "with-serial-usb", feature = "with-serial-port-1"))] {
 
                 embassy_stm32::bind_interrupts!(struct SerialPort1IRQs {
                     USART3 => embassy_stm32::usart::InterruptHandler<embassy_stm32::peripherals::USART3>;
@@ -456,23 +708,42 @@ impl HwiContract for Contract {
                 });
 
                 let mut cfg = embassy_stm32::usart::Config::default();
-                cfg.baudrate = Self::SERIAL_PORT1_BAUD_RATE;
+                #[cfg(feature = "with-serial-usb")]
+                let baud_rate = SERIAL_USB_BAUD_RATE;
+                #[cfg(not(feature = "with-serial-usb"))]
+                let baud_rate = Self::SERIAL_PORT1_BAUD_RATE;
+                cfg.baudrate = baud_rate;
                 cfg.data_bits = embassy_stm32::usart::DataBits::DataBits8;
                 cfg.stop_bits = embassy_stm32::usart::StopBits::STOP1;
                 cfg.parity = embassy_stm32::usart::Parity::ParityNone;
                 cfg.detect_previous_overrun = true;
 
-                let (serial_port_1_tx_device, serial_port_1_rx_device) = embassy_stm32::usart::Uart::new(
+                // UNAVOIDABLE-PANIC: the UART is configured from build constants (baud rate, 8N1) on the
+                // fixed clock of the board: it fails at every boot or never (a baud rate that clock cannot
+                // produce). The port is part of the board's types: there is no board without it to go on with
+                let (usb_port_tx_device, usb_port_rx_device) = embassy_stm32::usart::Uart::new(
                     p.USART3, p.PB11, p.PB10,
                     p.DMA1_CH2, p.DMA1_CH3, SerialPort1IRQs,
                     cfg,
                 ).expect("Ready").split();
+            }
+        }
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "with-serial-usb")] {
+                let serial_usb_tx = hwa::make_static_async_controller!(
+                    "SerialUsbTx",
+                    types::SerialUsbTxMutexStrategy,
+                    device::SerialUsbTx::new(usb_port_tx_device)
+                );
+                let serial_usb_rx_stream = device::SerialUsbRx::new(usb_port_rx_device);
+            }
+            else if #[cfg(feature = "with-serial-port-1")] {
                 let serial_port_1_tx = hwa::make_static_async_controller!(
                     "SerialPort1Tx",
                     types::SerialPort1TxMutexStrategy,
-                    hwa::SerialTxWrapper::new(serial_port_1_tx_device, Self::SERIAL_PORT1_BAUD_RATE)
+                    hwa::SerialTxWrapper::new(usb_port_tx_device, baud_rate)
                 );
-                let serial_port_1_rx_stream = device::SerialPort1Rx::new(serial_port_1_rx_device);
+                let serial_port_1_rx_stream = device::SerialPort1Rx::new(usb_port_rx_device);
             }
         }
 
@@ -497,6 +768,9 @@ impl HwiContract for Contract {
                 cfg.parity = embassy_stm32::usart::Parity::ParityNone;
                 cfg.detect_previous_overrun = true;
 
+                // UNAVOIDABLE-PANIC: the UART is configured from build constants (baud rate, 8N1) on the
+                // fixed clock of the board: it fails at every boot or never (a baud rate that clock cannot
+                // produce). The port is part of the board's types: there is no board without it to go on with
                 let (serial_port_2_tx_device, serial_port_2_rx_device) = embassy_stm32::usart::Uart::new(
                     p.USART1, p.PA10, p.PA9,
                     p.DMA1_CH4, p.DMA1_CH5, SerialPort2IRQs,
@@ -528,33 +802,65 @@ impl HwiContract for Contract {
 
         //#endregion
 
+        //#region "with-eeprom"
+
+        // The AT24C16 of the board (U4, 2 KB) on I2C1: PB6 SCL, PB7 SDA, with the 4.7K pull-ups of
+        // the board (R17, R18: the F1 has no internal pull-ups on them). At 100 kHz, what the
+        // AT24C16N-xx-2.7 guarantees at 3.3V (as Marlin). PB7 is also the FSMC NADV of the display:
+        // no conflict, the FSMC is never clocked (printhor does not drive the display)
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "with-eeprom")] {
+                embassy_stm32::bind_interrupts!(struct EepromIrqs {
+                    I2C1_EV => embassy_stm32::i2c::EventInterruptHandler<embassy_stm32::peripherals::I2C1>;
+                    I2C1_ER => embassy_stm32::i2c::ErrorInterruptHandler<embassy_stm32::peripherals::I2C1>;
+                    DMA1_CHANNEL6 => embassy_stm32::dma::InterruptHandler<embassy_stm32::peripherals::DMA1_CH6>;
+                    DMA1_CHANNEL7 => embassy_stm32::dma::InterruptHandler<embassy_stm32::peripherals::DMA1_CH7>;
+                });
+                let eeprom = {
+                    let mut cfg = embassy_stm32::i2c::Config::default();
+                    cfg.frequency = embassy_stm32::time::khz(100);
+                    let i2c = device::EepromI2c::new(
+                        p.I2C1, p.PB6, p.PB7, p.DMA1_CH6, p.DMA1_CH7, EepromIrqs, cfg,
+                    );
+                    hwa::make_static_async_controller!(
+                        "Eeprom",
+                        types::EepromMutexStrategy,
+                        device::Eeprom::new(i2c, hwa::eeprom::DEFAULT_I2C_24CXX_ADDRESS)
+                    )
+                };
+            }
+        }
+
+        //#endregion
+
         //#region "with-trinamic"
 
-        // TMC2209 in UART mode: the sockets of the V1.2 have no UART line, so the PDN_UART pin of
-        // each driver is wired to a free pin of the board (one wire per driver, every driver at
-        // address 0), as the single-wire software UART of the V3.1:
+        // TMC2208 / TMC2209 in UART mode: the sockets of the V1.2 have no UART line, so the
+        // PDN_UART pin of each driver is wired to the WiFi header (one wire per driver, every driver
+        // at address 0: MS1 and MS2 low, no jumpers), as the Two Trees Sapphire Pro (its Klipper
+        // configuration, `uart_pin`). A single-wire software UART, as on the V3.1:
         //
-        // | Driver | Pin  | Where on the board                       |
-        // |--------|------|------------------------------------------|
-        // | X      | PA6  | E1 socket, STEP (E1 is not supported)    |
-        // | Y      | PA1  | E1 socket, DIR                           |
-        // | Z      | PA3  | E1 socket, EN                            |
-        // | E0     | PE6  | MT_DET2 header (Marlin's second runout)   |
+        // | Driver | Pin  | WiFi header                                   |
+        // |--------|------|-----------------------------------------------|
+        // | X      | PA10 | RX (USART1: not the serial port 2 with it)    |
+        // | Y      | PA9  | TX (USART1)                                   |
+        // | Z      | PC7  | WIFI_IO1                                      |
+        // | E0     | PC13 | WIFI_IO0                                      |
         //
-        // None of them is a function of Marlin with one extruder: the E1 socket and the runout
-        // sensor of the second one (MT_DET1, PA4, is left to the filament runout sensor)
+        // PC13 sinks 3 mA at most (it is in the backup domain), and switches slowly: enough for a
+        // 9600 baud UART, whose line idles high
         cfg_if::cfg_if! {
             if #[cfg(feature = "with-trinamic")] {
                 let trinamic_uart = device::TrinamicUart::new(
                     Self::TRINAMIC_UART_BAUD_RATE,
                     #[cfg(feature = "with-x-axis")]
-                    comm::trinamic::AnyPinWrapper(embassy_stm32::gpio::Flex::new(p.PA6)),
+                    comm::trinamic::AnyPinWrapper(embassy_stm32::gpio::Flex::new(p.PA10)),
                     #[cfg(feature = "with-y-axis")]
-                    comm::trinamic::AnyPinWrapper(embassy_stm32::gpio::Flex::new(p.PA1)),
+                    comm::trinamic::AnyPinWrapper(embassy_stm32::gpio::Flex::new(p.PA9)),
                     #[cfg(feature = "with-z-axis")]
-                    comm::trinamic::AnyPinWrapper(embassy_stm32::gpio::Flex::new(p.PA3)),
+                    comm::trinamic::AnyPinWrapper(embassy_stm32::gpio::Flex::new(p.PC7)),
                     #[cfg(feature = "with-e-axis")]
-                    comm::trinamic::AnyPinWrapper(embassy_stm32::gpio::Flex::new(p.PE6)),
+                    comm::trinamic::AnyPinWrapper(embassy_stm32::gpio::Flex::new(p.PC13)),
                 );
             }
         }
@@ -573,6 +879,10 @@ impl HwiContract for Contract {
         // | Z      | PB5  | PB4  | PB8  | PA11 (Z-)         |
         // | E0     | PD6  | PD3  | PB3  | PC4 (Z+)          |
         // | E1     | PA6  | PA1  | PA3  | -                 |
+        //
+        // The end-stops X, Y and Z- with the pull-up of the input: the X and Y switches pull the
+        // line low when triggered (`X_ENDSTOP_INVERTED`, `Y_ENDSTOP_INVERTED`), and the BLTouch on
+        // Z- has an open-drain output, which only pulls it one way (Klipper's `^PA11`)
         cfg_if::cfg_if! {
             if #[cfg(feature = "with-motion")] {
 
@@ -586,11 +896,11 @@ impl HwiContract for Contract {
                     #[cfg(feature = "with-e-axis")]
                     e_enable_pin: embassy_stm32::gpio::Output::new(p.PB3, embassy_stm32::gpio::Level::High, embassy_stm32::gpio::Speed::VeryHigh),
                     #[cfg(all(feature = "with-endstops", feature = "with-x-axis"))]
-                    x_endstop_pin: embassy_stm32::gpio::Input::new(p.PA15, embassy_stm32::gpio::Pull::Down),
+                    x_endstop_pin: embassy_stm32::gpio::Input::new(p.PA15, embassy_stm32::gpio::Pull::Up),
                     #[cfg(all(feature = "with-endstops", feature = "with-y-axis"))]
-                    y_endstop_pin: embassy_stm32::gpio::Input::new(p.PA12, embassy_stm32::gpio::Pull::Down),
+                    y_endstop_pin: embassy_stm32::gpio::Input::new(p.PA12, embassy_stm32::gpio::Pull::Up),
                     #[cfg(all(feature = "with-endstops", feature = "with-z-axis"))]
-                    z_endstop_pin: embassy_stm32::gpio::Input::new(p.PA11, embassy_stm32::gpio::Pull::Down),
+                    z_endstop_pin: embassy_stm32::gpio::Input::new(p.PA11, embassy_stm32::gpio::Pull::Up),
                     #[cfg(all(feature = "with-endstops", feature = "with-e-axis"))]
                     e_endstop_pin: embassy_stm32::gpio::Input::new(p.PC4, embassy_stm32::gpio::Pull::Down),
                     #[cfg(feature = "with-x-axis")]
@@ -612,6 +922,16 @@ impl HwiContract for Contract {
                 };
             }
         }
+
+        //#endregion
+
+        //#region "The display"
+
+        // The touch screen (FSMC) is not driven by printhor: held in reset (PC6, TFT_RESET) with its
+        // backlight off (PD13, TFT_BACKLIGHT), as Klipper's `static_digital_output` of the Sapphire
+        // Pro. Not dropped: a dropped pin goes back to an input, and the screen would light up
+        core::mem::forget(embassy_stm32::gpio::Output::new(p.PC6, embassy_stm32::gpio::Level::Low, embassy_stm32::gpio::Speed::Low));
+        core::mem::forget(embassy_stm32::gpio::Output::new(p.PD13, embassy_stm32::gpio::Level::Low, embassy_stm32::gpio::Speed::Low));
 
         //#endregion
 
@@ -789,6 +1109,10 @@ impl HwiContract for Contract {
                 types::WatchDogMutexStrategy,
                 device::Watchdog::new(p.IWDG, Self::WATCHDOG_TIMEOUT_US)
             ),
+            #[cfg(feature = "with-serial-usb")]
+            serial_usb_tx,
+            #[cfg(feature = "with-serial-usb")]
+            serial_usb_rx_stream,
             #[cfg(feature = "with-serial-port-1")]
             serial_port_1_tx,
             #[cfg(feature = "with-serial-port-1")]
@@ -799,6 +1123,8 @@ impl HwiContract for Contract {
             serial_port_2_rx_stream,
             #[cfg(feature = "with-sd-card")]
             sd_card_block_device,
+            #[cfg(feature = "with-eeprom")]
+            eeprom,
             #[cfg(feature = "with-ps-on")]
             ps_on,
             #[cfg(feature = "with-motion")]

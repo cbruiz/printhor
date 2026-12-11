@@ -10,6 +10,7 @@ mod params;
 mod purpose;
 mod review;
 mod setup;
+mod tests;
 mod verify;
 
 pub use board::BoardPage;
@@ -19,6 +20,7 @@ pub use kinematics::KinematicsPage;
 pub use params::ParamsPage;
 pub use purpose::PurposePage;
 pub use review::ReviewPage;
+pub use tests::TestsPage;
 pub use verify::VerifyPage;
 
 use leptos::prelude::*;
@@ -171,6 +173,46 @@ pub fn NextButton(from: Step) -> impl IntoView {
     })
 }
 
+/// Whether the changes of the configuration reached the build (`Step::Review`) or the board
+/// (`Step::Flash`), with a "Mark done" for what was done by hand: the app clears it by itself when
+/// its helper builds or flashes (see `Studio::modified`)
+#[component]
+pub fn SyncStatus(step: Step) -> impl IntoView {
+    let studio = use_studio();
+    let status = move || {
+        let modified = studio.modified(step);
+        let (text, class) = match (modified, step) {
+            (true, Step::Review) => (t!("The configuration changed since the last build: build it with the helper below, or mark it done once you built it by hand."), "warn-text"),
+            (true, _) => (t!("The board does not run this configuration yet: flash it below, or mark it done once you flashed it by hand (an SD card, a drive, a probe)."), "warn-text"),
+            (false, Step::Review) => (t!("Up to date: no change since the last build."), "ok"),
+            (false, _) => (t!("Up to date: no change since the last flash."), "ok"),
+        };
+        let mark = modified.then(|| {
+            let (id, mark) = match step {
+                Step::Review => ("mark-built", t!("Mark done")),
+                _ => ("mark-flashed", t!("Mark done")),
+            };
+            view! {
+                <button
+                    class="btn btn-small"
+                    id=id
+                    on:click=move |_| match step {
+                        Step::Review => studio.mark_built_by_hand(),
+                        _ => studio.mark_flashed_by_hand(),
+                    }
+                >
+                    {mark}
+                </button>
+            }
+        });
+        view! {
+            <span class=format!("small {class}")>{text}</span>
+            {mark}
+        }
+    };
+    view! { <div class="sync-status" id=format!("sync-{}", step.id())>{status}</div> }
+}
+
 /// An entry of a section index
 #[derive(Clone, Debug, PartialEq)]
 pub struct IndexEntry {
@@ -178,6 +220,14 @@ pub struct IndexEntry {
     pub label: String,
     /// A count shown next to the label (changes, enabled features...)
     pub badge: Option<String>,
+    /// What the section does runs now (a spinner instead of the badge)
+    pub busy: bool,
+}
+
+impl IndexEntry {
+    pub fn new(id: impl Into<String>, label: String, badge: Option<String>) -> IndexEntry {
+        IndexEntry { id: id.into(), label, badge, busy: false }
+    }
 }
 
 /// The index of the sections of a long page: sticky beside them (above them on a phone), the
@@ -187,7 +237,7 @@ pub fn SectionIndex(step: Step, #[prop(into)] entries: Signal<Vec<IndexEntry>>) 
     let studio = use_studio();
     view! {
         <nav class="section-index" aria-label=t!("Sections")>
-            <For each=move || entries.get() key=|e| (e.id.clone(), e.label.clone(), e.badge.clone()) let:entry>
+            <For each=move || entries.get() key=|e| (e.id.clone(), e.label.clone(), e.badge.clone(), e.busy) let:entry>
                 {
                     let route = Route::section(step, &entry.id);
                     let anchor = format!("section-{}", entry.id);
@@ -202,7 +252,10 @@ pub fn SectionIndex(step: Step, #[prop(into)] entries: Signal<Vec<IndexEntry>>) 
                             }
                         >
                             <span>{entry.label.clone()}</span>
-                            {entry.badge.clone().map(|b| view! { <span class="count">{b}</span> })}
+                            {match entry.busy {
+                                true => view! { <span class="spinner" role="status" aria-label=t!("Running")></span> }.into_any(),
+                                false => entry.badge.clone().map(|b| view! { <span class="count">{b}</span> }).into_any(),
+                            }}
                         </a>
                     }
                 }
