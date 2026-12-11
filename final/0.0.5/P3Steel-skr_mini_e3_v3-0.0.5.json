@@ -1,0 +1,15 @@
+{
+  "name": "P3Steel-skr_mini_e3_v3-0.0.5",
+  "frame": "P3Steel",
+  "board": "skr_mini_e3_v3",
+  "version": "0.0.5",
+  "channel": "final",
+  "dir": "final/0.0.5",
+  "target": "thumbv6m-none-eabi",
+  "branch": "release/0.0.5",
+  "revision": "0.0.4-1-g0c247cd",
+  "commit": "0c247cd490da89f61eb451b0fe4df2cb08430215",
+  "built": "2026-12-02T22:48:15Z",
+  "size": 252988,
+  "sha256": "8d3989827dab2065676fcb3ef2bd67e95f238616671a9c9ca6f56e38a3e3376c"
+}
