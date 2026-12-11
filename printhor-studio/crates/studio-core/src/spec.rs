@@ -1111,6 +1111,7 @@ pub(crate) mod tests {
                 cfg_board: None,
                 usb: Some(crate::catalog::UsbDevice { vendor_id: 0xc0de, product_id: 0xcafe, reset_interface: false }),
                 machine_board: Some("TEST_BOARD".into()),
+                step_engine: None,
                 notes: vec![],
             }],
             features,

@@ -13,7 +13,7 @@ unit = "Hz"
 group = "motion_timing"
 min = 1000
 max = 500000
-help = "Frequency of the step ticker. Each motor takes one step (pin toggle) per tick at most, so the top speed of a motor is this frequency divided by its steps per mm (SKR Mini E3: 40 kHz / 80 steps/mm = 500 mm/s). Every tick costs CPU time, linearly: ~5.4 µs on the SKR Mini E3 (40 kHz takes 22 % of the CPU), ~2.2 µs on the SKR Pico; the MKS Robin Nano runs 200 kHz. See the *_perf.md notes of each board."
+help = "Frequency of the step ticker. Each motor takes one step (pin toggle) per tick at most, so the top speed of a motor is this frequency divided by its steps per mm (SKR Mini E3: 40 kHz / 80 steps/mm = 500 mm/s). Every tick costs CPU time, linearly: ~5.4 µs on the SKR Mini E3 (40 kHz takes 22 % of the CPU), ~2.2 µs on the SKR Pico; the MKS Robin Nano runs 200 kHz. With the hardware step engine (step-engine-dma), its timer clock divided by a whole number of counts: 1 MHz divided by a whole number on the SKR Mini E3 (40000, 50000, 62500, 100000...), 168 MHz divided by a whole number on the MKS Robin Nano V3.1. See the *_perf.md notes of each board."
 
 [params.STEP_PULSE_MODE]
 label = "Step pulse mode (step engine)"

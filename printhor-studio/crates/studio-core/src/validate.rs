@@ -383,6 +383,28 @@ fn check_motion(r: &ResolvedSpec, issues: &mut Vec<Issue>) {
     }
     let clock = r.scalar("STEP_PLANNER_CLOCK_FREQUENCY");
     let sampling = r.scalar("MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY");
+    // The hardware step engine splits a tick into whole counts of its timers
+    if let (Some(engine), Some(clock)) = (r.board.step_engine.filter(|_| r.has_feature("step-engine-dma")), clock)
+        && clock > 0.0
+        && !(clock.fract() == 0.0 && engine.takes(clock as u64))
+    {
+        let (below, above) = engine.nearest(clock);
+        let nearest = [below, above].into_iter().flatten().map(|hz| hz.to_string()).collect::<Vec<_>>().join(", ");
+        issues.push(
+            Issue::new(
+                Severity::Error,
+                "step-engine-clock",
+                crate::t!(
+                    "Step clock {clock} Hz: the step engine (step-engine-dma) splits a tick into whole counts of its {timer} MHz timers, so it takes {base} Hz divided by a whole number (nearest: {nearest} Hz), or the firmware does not build",
+                    clock = clock,
+                    timer = engine.timer_hz / 1_000_000,
+                    base = engine.base_hz(),
+                    nearest = nearest
+                ),
+            )
+            .param("STEP_PLANNER_CLOCK_FREQUENCY"),
+        );
+    }
     if let (Some(clock), Some(sampling)) = (clock, sampling) {
         if clock <= 0.0 || sampling <= 0.0 {
             issues.push(Issue::new(Severity::Error, "timing", crate::t!("the step clock and the sampling frequency must be positive")));
@@ -413,6 +435,9 @@ fn check_motion(r: &ResolvedSpec, issues: &mut Vec<Issue>) {
                 .param("U_SEGMENT_QUEUE_SIZE"),
             );
         }
+        // What the board keeps up with, all its motors together (0: no cap): above it, the step
+        // clock is not the limit
+        let max_rate = r.scalar("MAX_STEP_RATE").filter(|rate| *rate > 0.0);
         let units = r.vector("DEFAULT_UNITS_PER_WU");
         let micro_steps = r.vector("DEFAULT_MICRO_STEPS_PER_AXIS");
         let speeds = r.vector("DEFAULT_MAX_SPEED_PS");
@@ -427,7 +452,25 @@ fn check_motion(r: &ResolvedSpec, issues: &mut Vec<Issue>) {
                 // Core-XY: a diagonal move drives one motor at √2 times the speed
                 let factor = if core_xy && (axis == "x" || axis == "y") { std::f64::consts::SQRT_2 } else { 1.0 };
                 let rate = speed * steps_per_unit * factor;
-                if rate > clock {
+                if let Some(max_rate) = max_rate.filter(|max_rate| *max_rate < clock && rate > *max_rate) {
+                    issues.push(
+                        Issue::new(
+                            Severity::Warning,
+                            "step-rate",
+                            crate::t!(
+                                "{axis}: {speed} mm/s{diagonal} needs {rate} steps/s, above the {max_rate} steps/s the board keeps up with (all its motors together, MAX_STEP_RATE): \
+                                 the motor tops out at {top} mm/s, whatever the step clock",
+                                axis = axis.to_uppercase(),
+                                speed = speed,
+                                diagonal = if factor > 1.0 { crate::t!(" (Core-XY diagonal)") } else { String::new() },
+                                rate = format!("{rate:.0}"),
+                                max_rate = max_rate,
+                                top = format!("{:.0}", max_rate / (steps_per_unit * factor))
+                            ),
+                        )
+                        .param("MAX_STEP_RATE"),
+                    );
+                } else if rate > clock {
                     issues.push(
                         Issue::new(
                             Severity::Warning,
@@ -610,6 +653,54 @@ mod tests {
         spec.extra_features.clear();
         spec.overrides.insert("NUM_EXTRUDERS".into(), ParamValue::Scalar("3".into()));
         assert_eq!(errors(&spec), ["extruders"]);
+    }
+
+    /// The step engine of the SKR Mini E3 splits a tick into 64 counts of its 64 MHz timers: the
+    /// step clock is 1 MHz divided by a whole number. And its MAX_STEP_RATE, not the step clock,
+    /// limits a fast extruder
+    #[test]
+    fn step_engine_clock_and_max_step_rate() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../catalog/catalog.json");
+        let catalog = Catalog::from_json(&std::fs::read_to_string(path).expect("catalog.json")).expect("a valid catalog");
+        let engine = catalog.board("skr_mini_e3_v3").and_then(|b| b.step_engine).expect("the step engine of the SKR");
+        assert!(engine.takes(40_000) && engine.takes(50_000) && engine.takes(62_500) && engine.takes(100_000));
+        assert!(!engine.takes(80_000) && !engine.takes(0));
+        assert_eq!(engine.nearest(80_000.0), (Some(62_500), Some(100_000)));
+        assert_eq!(engine.nearest(50_000.0), (Some(50_000), Some(50_000)));
+
+        let mut spec = BuildSpec::new("skr_mini_e3_v3", "skr_mini_e3_v3");
+        // The motion of the profile (none of its fine-grained features is on in a bare spec)
+        spec.extra_features = ["with-motion", "with-motion-stepper", "with-x-axis", "with-y-axis", "with-z-axis", "with-e-axis", "with-trinamic"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let issues = |spec: &BuildSpec| validate(&catalog, spec);
+        let clock_error = |spec: &BuildSpec| issues(spec).into_iter().find(|i| i.code == "step-engine-clock");
+        spec.overrides.insert("STEP_PLANNER_CLOCK_FREQUENCY".into(), ParamValue::Scalar("80000".into()));
+        // Without the step engine, any step clock
+        assert!(clock_error(&spec).is_none());
+        spec.extra_features.push("step-engine-dma".into());
+        let error = clock_error(&spec).expect("80 kHz refused by the step engine");
+        assert_eq!(error.severity, Severity::Error);
+        assert!(error.message.contains("62500, 100000"), "{}", error.message);
+        spec.overrides.insert("STEP_PLANNER_CLOCK_FREQUENCY".into(), ParamValue::Scalar("100000".into()));
+        assert!(clock_error(&spec).is_none());
+
+        // An extruder at 800 steps/mm and 120 mm/s: 96000 steps/s, above the board's MAX_STEP_RATE
+        // (below the 100 kHz step clock)
+        let e = |value: &str| ParamValue::Vector([("e".to_string(), value.to_string())].into());
+        spec.overrides.insert("DEFAULT_UNITS_PER_WU".into(), e("50"));
+        spec.overrides.insert("DEFAULT_MICRO_STEPS_PER_AXIS".into(), e("16"));
+        spec.overrides.insert("DEFAULT_MAX_SPEED_PS".into(), e("120"));
+        spec.overrides.insert("MAX_STEP_RATE".into(), ParamValue::Scalar("28000".into()));
+        // The sampling frequency (not computed from the defaults on this board)
+        spec.overrides.insert("MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY".into(), ParamValue::Scalar("125".into()));
+        let warnings: Vec<Issue> = issues(&spec).into_iter().filter(|i| i.code == "step-rate").collect();
+        assert!(
+            warnings.iter().any(|w| w.message.starts_with("E:") && w.message.contains("MAX_STEP_RATE") && w.message.contains("tops out at 35 mm/s")),
+            "{warnings:?}"
+        );
+        assert!(!warnings.iter().any(|w| w.message.starts_with("E:") && w.message.contains("step clock (one step per tick)")), "{warnings:?}");
     }
 
     #[test]

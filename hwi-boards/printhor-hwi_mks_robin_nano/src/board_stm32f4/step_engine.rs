@@ -84,7 +84,11 @@ const _: () = assert!(
 );
 
 const TICK_HZ: u32 = <super::Contract as hwa::HwiContract>::STEP_PLANNER_CLOCK_FREQUENCY;
-const _: () = assert!(TIMER_HZ % TICK_HZ == 0, "STEP_PLANNER_CLOCK_FREQUENCY: a whole number of timer clocks per tick");
+const _: () = assert!(
+    TIMER_HZ % TICK_HZ == 0,
+    "STEP_PLANNER_CLOCK_FREQUENCY (step-engine-dma): 168 MHz divided by a whole number (40000, 50000, 80000, 100000, 200000...): \
+     a tick is a whole number of clocks of the timer"
+);
 
 /// Timer clocks of `ns` nanoseconds, rounded up
 const fn clocks_of(ns: u32) -> u32 {

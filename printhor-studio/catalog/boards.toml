@@ -48,6 +48,9 @@ conflicts = [{ features = ["step-engine-dma", "with-serial-port-1"], reason = "T
 cfg_board = "skr_mini_e3_v3"
 usb = { vendor_id = 0xc0de, product_id = 0xcafe }
 machine_board = "SKR_MINI_E3_V3"
+# TIM1 and TIM2 at the 64 MHz system clock, a count every 2⁻⁶ of a tick (step_engine.rs): the step
+# clock is 1 MHz divided by a whole number
+step_engine = { timer_hz = 64000000, counts_per_tick = 64 }
 profiles = [
     { id = "skr_mini_e3_v3", features = ["skr_mini_e3_v3_base"], label = "Base", description = "Motion (X, Y, Z, E), SD card and print jobs, TMC2209 drivers, BLTouch probe, PS-ON and EEPROM settings. No heaters." },
 ]
@@ -114,6 +117,8 @@ extruder_conflicts = { "with-chamber" = "The hot-end of the second extruder take
 cfg_board = "mks_robin_nano"
 usb = { vendor_id = 0xc0de, product_id = 0xcafe }
 machine_board = "MKS_ROBIN_NANO_V3.1"
+# TIM8 at the 168 MHz system clock, a whole number of its clocks per tick (step_engine.rs)
+step_engine = { timer_hz = 168000000 }
 profiles = [
     { id = "mks_robin_nano", features = ["mks_robin_nano_base"], label = "Base", description = "Motion (X, Y), arcs and Bézier curves, TMC2209 drivers, USB and two serial ports, SD card and print jobs." },
     { id = "mks_robin_nano_fdm", features = ["mks_robin_nano_fdm"], label = "FDM printer", description = "The base profile plus the hot-end, the hot-bed, the layer fan (FAN2) and the extra fan (FAN1)." },

@@ -109,7 +109,8 @@ const TICK_HZ: u32 = <super::Contract as hwa::HwiContract>::STEP_PLANNER_CLOCK_F
 const TICK_CLOCKS: u32 = TIMER_HZ / TICK_HZ;
 const _: () = assert!(
     TIMER_HZ % TICK_HZ == 0 && TICK_CLOCKS % COUNTS_PER_TICK == 0,
-    "STEP_PLANNER_CLOCK_FREQUENCY: a whole number of timer clocks per count (2⁻⁶ of a tick)"
+    "STEP_PLANNER_CLOCK_FREQUENCY (step-engine-dma): 1 MHz divided by a whole number (40000, 50000, 62500, 100000, 125000...): \
+     the 64 MHz timers count 2⁻⁶ of a tick, a whole number of their clocks"
 );
 
 /// The prescaler of both timers: a count every 2⁻⁶ of a tick

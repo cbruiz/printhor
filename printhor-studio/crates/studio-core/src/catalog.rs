@@ -89,6 +89,52 @@ fn one_extruder() -> u32 {
     1
 }
 
+/// The timers of the hardware step engine of a board (`step-engine-dma`): they split a tick of
+/// the step clock (`STEP_PLANNER_CLOCK_FREQUENCY`) into a whole number of counts, each a whole
+/// number of timer clocks, or the firmware does not build
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StepEngineClock {
+    /// The clock of its timers, Hz
+    pub timer_hz: u64,
+    /// The counts of a tick (its time unit: 64 on the SKR Mini E3, 2⁻⁶ of a tick). 1 when not given
+    #[serde(default = "one_count", skip_serializing_if = "is_one_count")]
+    pub counts_per_tick: u64,
+}
+
+fn one_count() -> u64 {
+    1
+}
+
+fn is_one_count(n: &u64) -> bool {
+    *n == 1
+}
+
+impl StepEngineClock {
+    /// The rate of a count at the slowest tick, Hz: the step clocks the engine takes are its
+    /// divisors
+    pub fn base_hz(&self) -> u64 {
+        self.timer_hz / self.counts_per_tick.max(1)
+    }
+
+    /// Whether the engine takes a step clock (Hz)
+    pub fn takes(&self, clock: u64) -> bool {
+        clock > 0 && self.timer_hz.is_multiple_of(self.counts_per_tick.max(1)) && self.base_hz().is_multiple_of(clock)
+    }
+
+    /// The step clocks the engine takes nearest to `clock` (Hz): the one below and the one above
+    pub fn nearest(&self, clock: f64) -> (Option<u64>, Option<u64>) {
+        let base = self.base_hz();
+        if base == 0 || !clock.is_finite() || clock <= 0.0 {
+            return (None, None);
+        }
+        // The divisors of the base around the clock: base / k, for k around base / clock
+        let k = (base as f64 / clock).floor().max(1.0) as u64;
+        let below = (k.max(1)..=base).find(|k| base.is_multiple_of(*k) && (base / k) as f64 <= clock).map(|k| base / k);
+        let above = (1..=k.min(base)).rev().find(|k| base.is_multiple_of(*k) && (base / k) as f64 >= clock).map(|k| base / k);
+        (below, above)
+    }
+}
+
 fn is_one_extruder(n: &u32) -> bool {
     *n == 1
 }
@@ -420,6 +466,9 @@ pub struct Board {
     /// of the serial console
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_board: Option<String>,
+    /// The timers of its hardware step engine (`step-engine-dma`), when it has one
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_engine: Option<StepEngineClock>,
     #[serde(default)]
     pub notes: Vec<String>,
 }

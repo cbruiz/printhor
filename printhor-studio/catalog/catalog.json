@@ -2,8 +2,8 @@
   "schema": 2,
   "source": {
     "version": "0.1.0",
-    "git_rev": "0a762823cb3fbbdeb08289975fb6ff6d9778ba42",
-    "dirty": true
+    "git_rev": "988afdbb32afef53b9584c488ca996a18afbae3a",
+    "dirty": false
   },
   "boards": [
     {
@@ -78,6 +78,10 @@
         "reset_interface": false
       },
       "machine_board": "SKR_MINI_E3_V3",
+      "step_engine": {
+        "timer_hz": 64000000,
+        "counts_per_tick": 64
+      },
       "notes": [
         "The BTT bootloader takes the first 8 KB: the firmware is linked at 0x08002000. The `without-bootloader` feature links it at 0x08000000 instead (it overwrites the bootloader).",
         "Unverified: the bootloader renaming `firmware.bin` to `FIRMWARE.CUR` once flashed is the BTT convention; the repository README does not mention it."
@@ -290,6 +294,9 @@
         "reset_interface": false
       },
       "machine_board": "MKS_ROBIN_NANO_V3.1",
+      "step_engine": {
+        "timer_hz": 168000000
+      },
       "notes": [
         "Linked behind the MKS bootloader, at 0x0800C000: the bootloader flashes `Robin_nano35.bin` or `Robin_nano43.bin` (by the display of the board: pick it on the Flash step) from the SD card and renames it to `.CUR`.",
         "If the bootloader was overwritten, restore it with a probe: `probe-rs download --chip STM32F407VETx --chip-erase --binary-format bin --base-address 0x08000000 --verify nano_v3_bootloader.bin` (hwi-boards/printhor-hwi_mks_robin_nano).",
@@ -2070,6 +2077,7 @@
         "with-motion-core": [
           "with-motion",
           "printhor-hwa-common/with-motion-core",
+          "printhor-hwi_native?/with-motion-core",
           "printhor-hwi_rp_2040?/with-motion-core",
           "printhor-hwi_skr_mini_e3?/with-motion-core",
           "printhor-hwi_mks_robin_nano?/with-motion-core",
@@ -2864,6 +2872,9 @@
         ],
         "with-motion-cartessian-kinematics": [
           "printhor-hwa-common/with-motion-cartessian-kinematics"
+        ],
+        "with-motion-core": [
+          "printhor-hwa-common/with-motion-core"
         ],
         "with-motion-core-xy-kinematics": [
           "printhor-hwa-common/with-motion-core-xy-kinematics"
@@ -5484,7 +5495,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 1071,
+          "line": 1098,
           "cfg": "feature = \"with-motion-anthropomorphic-kinematics\"",
           "default": {
             "a": "55.8614311",
@@ -5532,7 +5543,7 @@
         {
           "crate": "printhor-hwi_nucleo_64_arduino_cnc_hat",
           "file": "hwi-boards/printhor-hwi_nucleo_64_arduino_cnc_hat/src/board_stm32l4/mod.rs",
-          "line": 1122,
+          "line": 1125,
           "cfg": "all(not(feature = \"nucleo64-f410rb\"), feature = \"nucleo64-l476rg\", feature = \"with-motion-anthropomorphic-kinematics\")",
           "default": {
             "a": "55.8614311",
@@ -5737,7 +5748,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 1079,
+          "line": 1106,
           "cfg": "feature = \"with-motion-anthropomorphic-kinematics\"",
           "default": {
             "a": "250.0",
@@ -5785,7 +5796,7 @@
         {
           "crate": "printhor-hwi_nucleo_64_arduino_cnc_hat",
           "file": "hwi-boards/printhor-hwi_nucleo_64_arduino_cnc_hat/src/board_stm32l4/mod.rs",
-          "line": 1147,
+          "line": 1150,
           "cfg": "all(not(feature = \"nucleo64-f410rb\"), feature = \"nucleo64-l476rg\", feature = \"with-motion-anthropomorphic-kinematics\")",
           "default": {
             "a": "250.0",
@@ -9016,7 +9027,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/processing/gcode_processor.rs",
-          "line": 4052,
+          "line": 4072,
           "cfg": "all(feature = \"with-ps-on\", not(test))",
           "default": "500",
           "docs": "Wait after turning the power supply on (M80, or at boot with `with-ps-on-default-on`) before\nconfiguring the drivers (Marlin's `PSU_POWERUP_DELAY`). Overridable at build time"
@@ -9962,7 +9973,7 @@
       "label": "Step clock",
       "unit": "Hz",
       "advanced": false,
-      "help": "Frequency of the step ticker. Each motor takes one step (pin toggle) per tick at most, so the top speed of a motor is this frequency divided by its steps per mm (SKR Mini E3: 40 kHz / 80 steps/mm = 500 mm/s). Every tick costs CPU time, linearly: ~5.4 µs on the SKR Mini E3 (40 kHz takes 22 % of the CPU), ~2.2 µs on the SKR Pico; the MKS Robin Nano runs 200 kHz. See the *_perf.md notes of each board.",
+      "help": "Frequency of the step ticker. Each motor takes one step (pin toggle) per tick at most, so the top speed of a motor is this frequency divided by its steps per mm (SKR Mini E3: 40 kHz / 80 steps/mm = 500 mm/s). Every tick costs CPU time, linearly: ~5.4 µs on the SKR Mini E3 (40 kHz takes 22 % of the CPU), ~2.2 µs on the SKR Pico; the MKS Robin Nano runs 200 kHz. With the hardware step engine (step-engine-dma), its timer clock divided by a whole number of counts: 1 MHz divided by a whole number on the SKR Mini E3 (40000, 50000, 62500, 100000...), 168 MHz divided by a whole number on the MKS Robin Nano V3.1. See the *_perf.md notes of each board.",
       "min": 1000.0,
       "max": 500000.0,
       "config_default": null,
