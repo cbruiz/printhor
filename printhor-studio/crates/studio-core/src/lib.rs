@@ -1,7 +1,7 @@
 //! Printhor Studio core: the model and the logic shared by the web app (wasm32) and the native tools.
 //!
 //! - [catalog]: what a printhor checkout offers to configure (boards, features, parameters)
-//! - [cfg]: `cfg(...)` expressions of the sources, evaluated against a feature selection
+//! - [cfg](mod@cfg): `cfg(...)` expressions of the sources, evaluated against a feature selection
 //! - [console]: the serial console of a running printhor (replies, `M115`, `M503` checks)
 //! - [features]: cargo feature resolution across the firmware and the board crates
 //! - [spec]: the build specification (the saved configuration) and the build it describes

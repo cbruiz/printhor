@@ -723,7 +723,7 @@ fn ramp_state(v0: Real, v1: Real, x: Real, a: Real, j: Real) -> (Real, Real) {
     ramp_state_hinted(v0, v1, x, a, j, &mut None)
 }
 
-/// The constants of a rising ramp (see [ramp_state]), kept by [StateHint]
+/// The constants of a rising ramp (see `ramp_state`), kept by [StateHint]
 #[derive(Clone, Copy)]
 struct RampShape {
     key: (Real, Real, Real, Real),
@@ -748,7 +748,7 @@ struct StateHint {
     prev: Option<(u8, Real, Real)>,
 }
 
-/// [ramp_state], reusing the constants of the ramp and warm starting from the previous call along
+/// `ramp_state`, reusing the constants of the ramp and warm starting from the previous call along
 /// it (see `hint`, which it updates)
 fn ramp_state_hinted(v0: Real, v1: Real, x: Real, a: Real, j: Real, hint: &mut Option<StateHint>) -> (Real, Real) {
     count(1);
@@ -849,7 +849,7 @@ fn ramp_state_hinted(v0: Real, v1: Real, x: Real, a: Real, j: Real, hint: &mut O
     (v1 - j2 * tau * tau, j * tau)
 }
 
-/// Inverse of [ramp_state] in the speed: the displacement `x ∈ [0, R(v₀, v₁)]` of the rising
+/// Inverse of `ramp_state` in the speed: the displacement `x ∈ [0, R(v₀, v₁)]` of the rising
 /// ramp from `v₀` to `v₁` at which the speed is `v` (closed form: one square root)
 fn ramp_position(v0: Real, v1: Real, v: Real, a: Real, j: Real) -> Real {
     let dv = v1 - v0;

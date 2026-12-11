@@ -14,19 +14,11 @@ pub use printhor_hwa_common_macros::*;
 pub use printhor_hwa_utils::*;
 use strum::EnumCount;
 
-// `micromath` serves the f32 and f64 backends. With `fixed-point-128-impl` too (it takes precedence,
-// and `float-point-f32-impl` is a default feature), it is not used, which cargo would report as an
-// unused dependency
-#[cfg(all(
-    any(
-        feature = "fixed-point-128-impl",
-        all(feature = "fixed-point-i64-impl", not(feature = "float-point-f64-impl"))
-    ),
-    any(
-        feature = "float-point-f32-impl",
-        feature = "float-point-f64-impl",
-        feature = "float-point-f32-qfplib-impl"
-    )
+// `micromath` serves the f32 backend (the default) and the f64 one: with a fixed point one it is
+// not used, which cargo would report as an unused dependency
+#[cfg(any(
+    feature = "fixed-point-128-impl",
+    all(feature = "fixed-point-i64-impl", not(feature = "float-point-f64-impl"))
 ))]
 use micromath as _;
 // Likewise `printhor-qfplib`: empty on the host, and unused when a backend that takes precedence over
@@ -72,10 +64,10 @@ cfg_if::cfg_if! {
 
 mod contract;
 mod event_bus_channel;
-/// The step engine: a timer fed by circular DMA plays the step pulses (`isr_plan.md`, Phase 3)
+// The step engine: a timer fed by circular DMA plays the step pulses (`isr_plan.md`, Phase 3)
 #[cfg(feature = "with-motion")]
 pub mod step_engine;
-/// The step streams: a stream of step times per motor, on timers that run free
+// The step streams: a stream of step times per motor, on timers that run free
 #[cfg(feature = "with-motion")]
 pub mod step_streams;
 pub mod soft_uart;
@@ -489,7 +481,7 @@ mod test {
                 hwa::info!("Using fixed point 64bits (Q31.32) precision");
             }
             else {
-                // Assuming #[cfg(feature = "float-point-f32-impl")]
+                // `float-point-f32-impl`, also the default (no backend selected)
                 hwa::info!("Using floating point f32 precision");
             }
 

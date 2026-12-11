@@ -131,7 +131,7 @@ impl ToolOutputsSlot {
 
 /// What the executor writes to the hardware, besides the steps: the drivers (enable, direction)
 /// and the tool outputs. Written at once by the tick, or, while the step engine renders
-/// ([StepPlanExecutor::render_tick]), deferred to the entry of the step train where it happens
+/// (`StepPlanExecutor::render_tick`), deferred to the entry of the step train where it happens
 #[derive(Clone, Copy)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) enum Output {
@@ -652,7 +652,7 @@ impl StepPlanExecutor {
     }
 
     /// Writes an output, at once or, while the step engine renders, deferred to its entry (see
-    /// [Self::render_tick])
+    /// `render_tick`)
     #[inline]
     #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
     fn output(&mut self, output: Output) {
@@ -1436,7 +1436,7 @@ impl SoftTimer {
     /// - `speed_ratio`: The speed of the window relative to the programmed one, in thousandths
     ///   (laser dynamic power, see [StepPlan::speed_ratio]).
     /// - `fan_speed_ratio`: The speed of the window relative to the one of the full power of the
-    ///   layer fan in dynamic mode, in thousandths (see [StepPlan::fan_speed_ratio]).
+    ///   layer fan in dynamic mode, in thousandths (see `StepPlan::fan_speed_ratio`).
     ///
     /// # Example
     ///

@@ -30,19 +30,13 @@ cfg_if::cfg_if! {
         pub use real_f32::*;
         pub use constants_f32::*;
     }
-    else if #[cfg(feature="float-point-f32-impl")] {
+    else {
+        // `float-point-f32-impl`, also the default: f32 when no backend is selected
         mod f32_ops;
         mod real_f32;
         mod constants_f32;
         pub use real_f32::*;
         pub use constants_f32::*;
-    }
-    else {
-        compile_error!(
-            "printhor-hwa-common needs a math backend: enable one of the features \
-            `float-point-f32-impl`, `float-point-f32-qfplib-impl`, `float-point-f64-impl`, \
-            `fixed-point-i64-impl` or `fixed-point-128-impl`"
-        );
     }
 }
 mod f32_sqrt;

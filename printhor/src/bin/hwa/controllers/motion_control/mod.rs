@@ -22,13 +22,13 @@ mod motion_step_plan_executor;
 /// The module to drive the step pins.
 mod motion_step_actuator;
 
-/// The renderer of the step engine: the plans played by a hardware DDA (`step-engine-dma` on a
-/// board with a ring of periods: the MKS Robin Nano V3.1)
+// The renderer of the step engine: the plans played by a hardware DDA (`step-engine-dma` on a
+// board with a ring of periods: the MKS Robin Nano V3.1)
 #[cfg(any(step_train, test))]
 mod motion_step_engine;
 
-/// The step streams: the plans played as a stream of step times per motor (`step-engine-dma` on a
-/// board with timers that run free: the SKR Mini E3 V3)
+// The step streams: the plans played as a stream of step times per motor (`step-engine-dma` on a
+// board with timers that run free: the SKR Mini E3 V3)
 #[cfg(any(step_streams, test))]
 mod motion_step_streams;
 
@@ -46,9 +46,7 @@ pub(crate) fn engine_pend() {
 /// Motion execution metrics (feature `motion-metrics`, reported by `M800`)
 pub mod motion_metrics;
 
-/// The tool actions (fans, laser/spindle, coolant) queued with the motion.
-
-/// The plane of the arcs (G17/G18/G19) and the geometry of an arc (G2/G3).
+// The plane of the arcs (G17/G18/G19) and the geometry of an arc (G2/G3)
 mod arc;
 
 /// Bilinear mesh bed leveling (G29, M420)
@@ -76,7 +74,7 @@ pub use arc::*;
 
 pub(in crate::hwa) use motion_ring_buffer::RingBuffer;
 
-/// What a homing (`G28`) does, decided when it is planned (see [MotionPlanner::plan_homing]):
+/// What a homing (`G28`) does, decided when it is planned (see `MotionQueue::plan_homing`):
 /// the axes it homes and where it leaves the machine.
 ///
 /// `G28` alone (or with every axis) is the full homing. With some axes (Marlin's semantics, with

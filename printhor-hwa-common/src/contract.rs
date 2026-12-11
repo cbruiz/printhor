@@ -377,13 +377,13 @@ pub trait HwiContract: Sized {
             /// move (`G91`, `G1 Y10`): a homing with a motor inverted runs away from its end-stop.
             ///
             /// These are motors, not world axes: on Core-XY, X is the motor A (`X + Y`) and Y the
-            /// motor B (`X - Y`). See [hwa::kinematics::core_xy] for how to check the wiring.
+            /// motor B (`X - Y`). See `hwa::kinematics::core_xy` for how to check the wiring.
             const STEPPER_DIR_INVERTED: hwa::CoordSel = STEPPER_DIR_INVERTED_FROM_ENV;
 
             /// The extruders the board drives: an E driver each (and a hot-end heater and
             /// thermistor each, with `with-hot-end`). [hwa::NUM_EXTRUDERS] cannot exceed it. One
             /// by default: a board with more drives the steps of the extra E motors (see
-            /// [hwa::traits::StepActuatorTrait::select_extruder]) and maps their heaters
+            /// `hwa::traits::StepActuatorTrait::select_extruder`) and maps their heaters
             #[cfg(feature = "with-e-axis")]
             const MAX_EXTRUDERS: usize = 1;
 
@@ -1171,7 +1171,7 @@ pub trait HwiContract: Sized {
     /// fired) to its period minus one. A cycle-exact clock for the instrumentation of the step
     /// interrupt (`motion-metrics`, `mcu-bench`), at two register reads. Every Cortex-M board ticks
     /// with SysTick at the core clock: its reload value minus its current value (see
-    /// [cortex_m_systick]). Zero where the ticker is not such a counter (native)
+    /// `cortex_m_systick`). Zero where the ticker is not such a counter (native)
     #[cfg(feature = "with-motion")]
     #[inline(always)]
     fn ticker_elapsed_cycles() -> u32 {

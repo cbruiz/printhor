@@ -8,6 +8,8 @@ repository = "https://github.com/cbruiz/printhor"
 keywords = ["hardware", "abstraction"]
 license = "MIT"
 documentation = "https://docs.rs/printhor-hwi_boilerplate"
+# A template to copy for a new board: its placeholders (`compile_error!("Provide me")`) do not build
+publish = false
 
 [lib]
 

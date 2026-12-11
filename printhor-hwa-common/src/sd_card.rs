@@ -274,7 +274,7 @@ where
     }
 
     /// Closes the volume (M22: the card can then be removed). Refused while entries are open.
-    /// The card is not accessed (see [Self::close_volume])
+    /// The card is not accessed (see `close_volume`)
     pub fn unmount(&mut self) -> Result<(), SDCardError> {
         match self.vol {
             None => Ok(()),

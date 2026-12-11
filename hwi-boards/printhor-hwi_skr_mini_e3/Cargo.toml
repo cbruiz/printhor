@@ -34,7 +34,7 @@ default = [
 motion-in-ram = []
 # Versions/boards
 skr_mini_e3_v3 = ["embassy-time/tick-hz-1_000_000", "embassy-time/generic-queue-32", "embassy-stm32/stm32g0b1re", "embassy-stm32/time-driver-tim4"]
-with-defmt = ["defmt", "printhor-hwa-common/with-defmt", "printhor-hwa-utils/with-defmt", "embassy-stm32/defmt", "embassy-executor/defmt", "embassy-usb?/defmt"]
+with-defmt = ["defmt", "printhor-hwa-common/with-defmt", "printhor-hwa-utils/with-defmt", "embassy-stm32?/defmt", "embassy-executor/defmt", "embassy-usb?/defmt"]
 
 nightly = ["embassy-executor/nightly"]
 # Hardware device features
@@ -76,7 +76,7 @@ with-ps-on = ["printhor-hwa-common/with-ps-on"]
 with-endstops = ["printhor-hwa-common/with-endstops"]
 with-eeprom = ["printhor-hwa-common/with-eeprom"]
 with-display = [] # Broken
-without-bootloader = ["embassy-stm32/memory-x"]
+without-bootloader = ["embassy-stm32?/memory-x"]
 
 use-hsi = []
 
@@ -110,7 +110,9 @@ defmt = { version = "1.2.0", optional = true, default-features = false, features
 printhor-hwa-common = { version = "0.1.0", default-features = false, features = [], path = "../../printhor-hwa-common"}
 printhor-hwa-utils = { version = "0.1.0", default-features = false, features = [], path = "../../printhor-hwa-utils"}
 
-embassy-stm32 = { version = "0.6.0", default-features = false, features = ["rt", "unstable-pac"] }
+# The chip comes with the board feature (`skr_mini_e3_v3`), which takes it: without a board the build
+# script says so instead of the HAL failing with no chip
+embassy-stm32 = { version = "0.6.0", default-features = false, optional = true, features = ["rt", "unstable-pac"] }
 embassy-executor = { version = "0.10.0", default-features = false, features = ["executor-thread", "platform-cortex-m", "executor-interrupt"] }
 embassy-time = { version = "0.5.1", default-features = false, features = [] }
 embassy-usb = { version = "0.6.0", default-features = false, features = [], optional = true }

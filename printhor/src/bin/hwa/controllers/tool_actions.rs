@@ -111,7 +111,7 @@ pub fn fan_segment_scale(scale: Option<hwa::math::Real>, _u: &hwa::math::TVector
 /// v_end) · scale` (`scale` from [speed_ratio_scale]; `v_start`, `v_end` the profile speed at both
 /// ends of the window), saturated to the `u16` range. For the laser dynamic power the reference is
 /// the speed programmed for the move, for the layer fan in dynamic mode the speed of its full
-/// power (see [fan_speed_ratio_scale]). An addition, a product and a conversion per window
+/// power (see `fan_speed_ratio_scale`). An addition, a product and a conversion per window
 #[cfg(any(feature = "with-laser-or-spindle", feature = "with-fan-layer"))]
 #[inline]
 pub fn window_speed_ratio(scale: hwa::math::Real, v_start: hwa::math::Real, v_end: hwa::math::Real) -> u16 {

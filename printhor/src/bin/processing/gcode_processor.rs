@@ -979,7 +979,7 @@ impl GCodeProcessor {
     /// only (slicers send it).
     ///
     /// On an FDM machine with a laser or a spindle, that tool is the next one
-    /// ([LASER_SPINDLE_TOOL], `T1` with one extruder): once the queued moves end, the G-code
+    /// (`LASER_SPINDLE_TOOL`, `T1` with one extruder): once the queued moves end, the G-code
     /// positions are those of its tip, shifted by its offset (`M218`, from the probe: plus the
     /// probe offset `M851`; from the nozzle without a probe), so that
     /// `G0 X0 Y0 Z0` puts it at the origin. The machine does not move at the tool change (as
@@ -1614,7 +1614,7 @@ impl GCodeProcessor {
     /// The tool actions of `M106`: `S` in [0, 255] (full power without `S`, as Marlin) mapped to
     /// the PWM scale [0, 100] of the fan `P` (0, the layer fan, by default). `D` switches the
     /// dynamic power of the layer fan (`D1` on, `D0` off, see
-    /// [hwa::controllers::dynamic_fan_thousandths]): it persists until changed, so the plain `M106
+    /// `hwa::controllers::dynamic_fan_thousandths`): it persists until changed, so the plain `M106
     /// S` of a sliced file only change its power. `M106 D1` alone switches the mode without
     /// changing the power. `None`: an unknown fan index. The layer fan (P0) of a machine without it
     /// is ignored (sliced files always set it)
@@ -3160,15 +3160,16 @@ impl GCodeProcessor {
                 Ok(CodeExecutionSuccess::OK)
             }
             GCodeValue::M205(_param) => {
-                // X (or Y): the largest velocity change at a corner, as Marlin's classic jerk
+                // X (or Y): the largest velocity change at a corner, as Marlin's classic jerk. Each
+                // one only on a machine with that axis
                 #[cfg(feature = "with-motion")]
                 {
-                    let v: hwa::math::TVector<math::Real> = _param.into();
-                    if let Some(dv) = v
-                        .get_coord(hwa::CoordSel::X)
-                        .or(v.get_coord(hwa::CoordSel::Y))
-                        .filter(|dv| !(*dv < math::ZERO))
-                    {
+                    let dv: Option<math::Real> = None;
+                    #[cfg(feature = "with-x-axis")]
+                    let dv = dv.or(_param.x);
+                    #[cfg(feature = "with-y-axis")]
+                    let dv = dv.or(_param.y);
+                    if let Some(dv) = dv.filter(|dv| !(*dv < math::ZERO)) {
                         self.motion_planner.motion_config().set_corner_speed_change(dv);
                     }
                 }
@@ -3803,14 +3804,18 @@ impl GCodeProcessor {
                     let mut msg = LineBuf::<128>::new();
                     msg.push_str("echo:Soft endstops: ");
                     msg.push_str(if status.soft_endstops() { "On" } else { "Off" });
-                    for (label, v) in [("  Min:", &min), ("  Max:", &max)] {
+                    for (label, _v) in [("  Min:", &min), ("  Max:", &max)] {
                         msg.push_str(label);
-                        for (name, c) in [
-                            (" X", v.x),
-                            (" Y", v.y),
+                        // The axes of the machine (typed: a machine may have none of them)
+                        let words: &[(&str, Option<math::Real>)] = &[
+                            #[cfg(feature = "with-x-axis")]
+                            (" X", _v.x),
+                            #[cfg(feature = "with-y-axis")]
+                            (" Y", _v.y),
                             #[cfg(feature = "with-z-axis")]
-                            (" Z", v.z),
-                        ] {
+                            (" Z", _v.z),
+                        ];
+                        for &(name, c) in words {
                             msg.push_str(name);
                             msg.push_fixed2(c.unwrap_or(math::ZERO).to_f64() as f32);
                         }

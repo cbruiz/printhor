@@ -3,6 +3,8 @@ use crate::{hwa, processing};
 
 #[cfg(feature = "with-sd-card")]
 use crate::hwa::controllers::sd_card_controller::SDEntryType;
+// The timeout of a host channel reads the state of its parser
+#[cfg(any(feature = "with-serial-usb", feature = "with-serial-port-1", feature = "with-serial-port-2"))]
 use async_gcode::AsyncParserState;
 use embassy_time::{Duration, TimeoutError};
 
@@ -494,12 +496,10 @@ async fn execute_reading(
     }
 }
 
-/// Without host channels it is not used. Only `dead_code` is allowed: the whole `unused` group
-/// would also silence `unused_must_use`, which reports a future not awaited (such as a `reset`)
-#[allow(dead_code)]
 /// The parser state as its derived `Debug` writes it (`Start(true)`, `Segment`...), without it: the
 /// generic tuple formatting it needs (`debug_tuple` and its pad adapter) is ~0.8 KB on the
 /// Cortex-M0+, only for this message
+#[cfg(any(feature = "with-serial-usb", feature = "with-serial-port-1", feature = "with-serial-port-2"))]
 fn parser_state_name(state: AsyncParserState) -> &'static str {
     match state {
         AsyncParserState::Start(true) => "Start(true)",
@@ -513,6 +513,9 @@ fn parser_state_name(state: AsyncParserState) -> &'static str {
     }
 }
 
+/// A host channel silent for too long: a parser left halfway (a line cut short) is reset, and the
+/// host told (`err`)
+#[cfg(any(feature = "with-serial-usb", feature = "with-serial-port-1", feature = "with-serial-port-2"))]
 async fn manage_timeout<M>(
     processor: &mut processing::GCodeProcessor,
     subscriber: &mut hwa::EventBusSubscriber<'static, M>,

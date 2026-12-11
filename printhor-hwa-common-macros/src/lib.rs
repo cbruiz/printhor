@@ -731,7 +731,7 @@ fn real_from_literal(number: &syn::LitFloat) -> proc_macro2::TokenStream {
             }
         }
         else {
-            // assuming #[cfg(feature="float-point-f32-impl")]
+            // `float-point-f32-impl`, also the default (no backend selected)
             quote! {
                 hwa::math::Real::from_f32(#number)
             }

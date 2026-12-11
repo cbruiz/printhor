@@ -371,7 +371,7 @@ impl Ramp {
         dist: math::ZERO,
     };
 
-    /// Closed form of [1] eq. 3.19/3.20 (the acceleration profile is symmetric in time, hence the
+    /// Closed form of \[1\] eq. 3.19/3.20 (the acceleration profile is symmetric in time, hence the
     /// distance is the mean velocity times the duration — valid for both [`JerkShape`]s).
     fn new(v0: Real, v1: Real, a_max: Real, j: Real) -> Self {
         let dv = (v1 - v0).abs();

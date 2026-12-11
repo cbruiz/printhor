@@ -31,6 +31,7 @@ This one aims to provide a research environment, not strictly meant for producti
 This means that the main short-term goal is not to develop a production firmware for end users, but to provide an environment in which anyone can test and experiment with any concrete approach, to feed the community with good quality, state-of-the-art or innovative feature increments.
 
 **[Printhor Studio](https://cbruiz.github.io/printhor/studio/)** (Incubation) is a web app to configure, build and flash the firmware for your board: pick the board, the machine and its features, tune the parameters, and build it on your computer with a small local helper. See [printhor-studio/README.md](printhor-studio/README.md).
+
 **[Printhor Studio Beta](https://cbruiz.github.io/printhor/studio/beta)** (Incubation) is a web app to configure, build and flash the firmware for your board: pick the board, the machine and its features, tune the parameters, and build it on your computer with a small local helper. See [printhor-studio/README.md](printhor-studio/README.md).
 
 ## Documentation (work in progress)

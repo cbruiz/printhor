@@ -5,11 +5,15 @@ cfg_if::cfg_if! {
         /// The controllers are shared by both executors (the motion core's thread and the main
         /// one, see `Contract::launch_motion_core`): critical section mutexes, as the RP2040
         pub type AsyncSharedMutexType = hwa::AsyncCsMutexType;
+        // Only the power supply pin locks synchronously
+        #[cfg(feature = "with-ps-on")]
         pub type SyncSharedMutexType = hwa::SyncCsMutexType;
     }
     else {
         /// A single executor: no locking needed
         pub type AsyncSharedMutexType = hwa::AsyncNoopMutexType;
+        // Only the power supply pin locks synchronously
+        #[cfg(feature = "with-ps-on")]
         pub type SyncSharedMutexType = hwa::SyncNoopMutexType;
     }
 }

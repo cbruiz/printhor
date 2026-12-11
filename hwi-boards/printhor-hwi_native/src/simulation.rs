@@ -408,9 +408,12 @@ pub fn motor_position() -> [i64; NUM_AXES] {
 /// maximum, see `HOMING_TO_MAX` of the board contract) instead of at its step 0
 fn end_stop_at_max(axis: Axis) -> bool {
     cfg_if::cfg_if! {
-        if #[cfg(all(feature = "with-motion", not(any(
-            feature = "with-motion-delta-kinematics",
-            feature = "with-motion-anthropomorphic-kinematics"))))] {
+        // Only X and Y can home towards their maximum
+        if #[cfg(all(feature = "with-motion",
+            any(feature = "with-x-axis", feature = "with-y-axis"),
+            not(any(
+                feature = "with-motion-delta-kinematics",
+                feature = "with-motion-anthropomorphic-kinematics"))))] {
             use printhor_hwa_common::HwiContract;
             use printhor_hwa_common::math::CoordSel;
             let coord = match axis {

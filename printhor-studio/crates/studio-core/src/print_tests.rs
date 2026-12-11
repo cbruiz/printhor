@@ -987,10 +987,10 @@ pub struct Plan {
     pub results: Vec<TestResult>,
     /// The purge, the intro line (its bounding box: from, to)
     pub prime: [[f64; 2]; 2],
-    /// What turns the heaters and the fan off: what the machine has ([off_commands])
+    /// What turns the heaters and the fan off: what the machine has (`off_commands`)
     pub off: Vec<String>,
     /// What a cancel does after the quick stop, before turning everything off: the probe stowed,
-    /// Z raised and the bed presented ([park_commands])
+    /// Z raised and the bed presented (`park_commands`)
     pub park: Vec<String>,
 }
 

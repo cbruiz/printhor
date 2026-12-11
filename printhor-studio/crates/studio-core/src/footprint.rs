@@ -382,7 +382,7 @@ pub struct Cost {
     /// The build failed on this profile
     pub error: Option<String>,
     pub measured_on: String,
-    /// What the feature was measured with ([needs]: the motion stack of a bare profile, the bus of
+    /// What the feature was measured with (`needs`: the motion stack of a bare profile, the bus of
     /// the SD card...). A failure says a configuration with the feature fails only when it has these
     /// too: without them it is another build
     pub with: Vec<String>,
@@ -839,6 +839,12 @@ pub const EXTRA_AXES: [&str; 9] =
 /// and counted as nothing in an estimate
 pub const NEGLIGIBLE: [&str; 3] = ["bypass-hotend", "bypass-hotbed", "with-log"];
 
+/// The features that move code to RAM (the hot paths of the motion): their cost is the code they
+/// move, so it grows with the other features (input shaping, pressure advance, arcs...). Measured
+/// alone on the motion stack it is half of what it is on a printer: they are measured on each
+/// purpose too (see [plan])
+pub const CODE_TO_RAM: [&str; 1] = ["motion-in-ram"];
+
 /// The SD card bus features of the other bus (`with-sdio` on a board whose card is on SPI): not
 /// built on the board
 fn other_sd_bus(board: &crate::catalog::Board, feature: &str) -> bool {
@@ -867,12 +873,13 @@ fn reference_board(catalog: &Catalog, board: &crate::catalog::Board) -> bool {
 /// base) is measured: the estimate of its other profiles counts their features on it. Starting
 /// from the profile alone:
 /// - the motion stack every machine has, as one block ([machine::STEPPER_MOTION]);
-/// - each feature the board takes code for ([board_dependent]), with what it needs and what it
-///   enables (its block, see [needs]), measured alone too: the base of its cost. The ones that only
+/// - each feature the board takes code for (`board_dependent`), with what it needs and what it
+///   enables (its block, see `needs`), measured alone too: the base of its cost. The ones that only
 ///   depend on the target (the motion features, the kinematics, the precision, one extra axis), on
 ///   one board of each target only. Not the diagnostics (development aids);
 /// - each purpose the board supports, with its default kinematics: a measured combination close
-///   to most configurations (an estimate from it does not add up what features share);
+///   to most configurations (an estimate from it does not add up what features share). Also with
+///   each feature that moves code to RAM ([CODE_TO_RAM]), whose cost grows with the code;
 /// - on the board of the target that measures the board-independent features, each sizing
 ///   parameter at a second value (with the motion stack: what most of them size).
 pub fn plan(catalog: &Catalog, profile_id: &str) -> Vec<Job> {
@@ -956,6 +963,16 @@ pub fn plan(catalog: &Catalog, profile_id: &str) -> Vec<Job> {
         combo.retain(|f| Some(f.as_str()) != Kinematics::Cartesian.feature());
         if combo.len() > 1 {
             push(&mut jobs, &combo);
+            // What moves code to RAM costs as much as the code it moves, which grows with the
+            // features: on the purpose too, not only on the motion stack (an estimate from the
+            // purpose then starts from it)
+            for feature in CODE_TO_RAM {
+                if machine::board_implements(catalog, board, feature) && !locked.has(FIRMWARE_CRATE, feature) {
+                    let mut with = combo.clone();
+                    with.push(feature.to_string());
+                    push(&mut jobs, &with);
+                }
+            }
         }
     }
     // Sizing parameters, on the reference board of the target, with the motion stack: the
@@ -1160,6 +1177,34 @@ mod tests {
         let jobs = plan(&catalog, "mks_robin_nano_v1_2");
         assert!(!jobs.is_empty());
         assert!(!jobs.iter().any(|j| j.measurement.features.iter().any(|f| f == "with-serial-usb")));
+    }
+
+    /// The motion in RAM costs the code it moves: on the SKR it is measured on each purpose too,
+    /// and the estimate of a printer with it starts from that build (on the motion stack alone it
+    /// is half: the P3Steel firmware, 2026-12-11, estimated 25 % below its RAM)
+    #[test]
+    fn code_moved_to_ram_is_measured_on_each_purpose() {
+        let catalog = real_catalog();
+        let skr = catalog.board("skr_mini_e3_v3").unwrap();
+        let jobs = plan(&catalog, &skr.profiles[0].id);
+        let mut purposes = 0;
+        for purpose in Purpose::ALL {
+            if !machine::purpose_support(&catalog, skr, purpose).is_supported() {
+                continue;
+            }
+            let mut spec = BuildSpec::new(&skr.id, &skr.profiles[0].id);
+            spec.set_purpose(&catalog, purpose);
+            let mut with: Vec<String> = spec.extra_features.iter().filter(|f| Some(f.as_str()) != Kinematics::Cartesian.feature()).cloned().collect();
+            with.push("motion-in-ram".into());
+            with.sort();
+            assert!(jobs.iter().any(|j| j.measurement.features == with), "{purpose:?} with the motion in RAM");
+            purposes += 1;
+        }
+        assert!(purposes > 1);
+        // Nowhere else
+        for board in catalog.boards.iter().filter(|b| b.id != skr.id) {
+            assert!(!plan(&catalog, &board.profiles[0].id).iter().any(|j| j.measurement.features.iter().any(|f| f == "motion-in-ram")), "{}", board.id);
+        }
     }
 
     /// A feature only some board crates implement is not measured on the others (`motion-in-ram`:

@@ -41,12 +41,12 @@ pub enum ExecPlan {
     Tools(hwa::CommChannel, u32),
 }
 
-/// What [MotionPlanner::consume_current_plan] leaves to the executor of the plan
+/// What [MotionQueue::consume_current_plan] leaves to the executor of the plan
 pub struct ConsumedPlan {
     /// The entries left in the queue
     pub moves_left: u8,
     /// Tool actions to apply right after the consumed entry (see
-    /// [MotionPlanner::schedule_tool_action])
+    /// [MotionQueue::schedule_tool_action])
     pub tools: hwa::controllers::ToolActions,
     /// The order number of the consumed entry
     pub order_num: u32,

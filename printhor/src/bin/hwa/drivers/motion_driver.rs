@@ -238,7 +238,7 @@ impl MotionDriver {
     ///    triggers every motor stops at once.
     /// 3. X and Y move together (straight line) to the safe homing point: the bed center minus the
     ///    probe XY offset, so that the *probe* is over the center (see
-    ///    [MotionConfig::get_native_safe_homing_point]).
+    ///    [hwa::controllers::MotionConfig::get_native_safe_homing_point]).
     /// 4. Z sample (see [Self::sample_z]): raise `PROBE_DEPLOY_CLEARANCE_MM`, deploy the probe,
     ///    fast descent until it triggers, back-off and slow (fine) approach, stow the probe and
     ///    raise `Z_AFTER_HOMING_MM`. There, the nozzle is `-probe_offset.z` above the bed plane,

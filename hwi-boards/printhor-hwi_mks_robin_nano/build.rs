@@ -4,6 +4,16 @@
 //! wherever this crate is (the repository or the crates.io registry)
 
 fn main() {
+    // The family alone (`mks_robin_nano` of the firmware) has no chip: said here, at the start of
+    // the build, instead of the HAL failing far from it
+    let has = |feature: &str| std::env::var_os(feature).is_some();
+    if !has("CARGO_FEATURE_MKS_ROBIN_NANO_V3_1") && !has("CARGO_FEATURE_MKS_ROBIN_NANO_V1_2") {
+        panic!(
+            "MKS Robin Nano: select the board, `mks_robin_nano_v3_1` or `mks_robin_nano_v1_2`, alone or with \
+             its usual options (the firmware profiles `mks_robin_nano_base` or `mks_robin_nano_fdm` of the V3.1, \
+             `mks_robin_nano_v1_2_base` or `mks_robin_nano_v1_2_fdm` of the V1.2)"
+        );
+    }
     let board_dir = if std::env::var_os("CARGO_FEATURE_MKS_ROBIN_NANO_V1_2").is_some() {
         "mks_robin_nano_1_2"
     } else {

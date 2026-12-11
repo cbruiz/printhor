@@ -2,15 +2,15 @@
 //! the code, and is its own key in the translation tables (`i18n/<code>.json`, one per language,
 //! `{"English text": "translation"}`). A text without a translation shows in English.
 //!
-//! - [t!]: a text (or a template with `{name}` placeholders) in the current language;
-//! - [n!]: marks a text translated later (`&'static str` labels in tables), with [tr] where shown;
+//! - [t!](crate::t!): a text (or a template with `{name}` placeholders) in the current language;
+//! - [n!](crate::n!): marks a text translated later (`&'static str` labels in tables), with [tr] where shown;
 //! - [tr]: the translation of a text known at run time (catalog labels and help).
 //!
 //! The current language is per thread ([set_lang], [with_lang]): the web app sets it once, the
 //! helper for the request it answers. A test checks that every text marked in the sources and every
 //! text of the catalog has a translation in every table, and that no table keeps unused entries.
 //!
-//! Adding a language: a variant in [Lang], its table in `i18n/`, and its arm in [table].
+//! Adding a language: a variant in [Lang], its table in `i18n/`, and its arm in `table`.
 
 use std::cell::Cell;
 use std::collections::HashMap;

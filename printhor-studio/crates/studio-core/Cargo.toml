@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+# Tools of the checkout (the name `studio-core` on crates.io belongs to another project)
+publish = false
 
 [dependencies]
 serde.workspace = true

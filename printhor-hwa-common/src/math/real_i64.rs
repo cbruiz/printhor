@@ -655,7 +655,7 @@ impl Real {
     /// Four-quadrant arctangent of self (y) and other (x) in radians, in [-π, π]. 0 at the origin.
     ///
     /// CORDIC vectoring (division-free): the vector (|x|, |y|), its larger coordinate brought to
-    /// 2^59 (the steps grow it by 1.65·√2), turned to the X axis by the steps of [ATAN_61]
+    /// 2^59 (the steps grow it by 1.65·√2), turned to the X axis by the steps of `ATAN_61`
     pub fn atan2(self, other: Real) -> Self {
         let (y, x) = (self.to_bits(), other.to_bits());
         if x == 0 && y == 0 {
@@ -707,9 +707,9 @@ impl Real {
         x.atan2(c)
     }
 
-    /// The exponential: saturated above 21.48 (see [EXP_MAX_RAW]), zero below -22.87.
+    /// The exponential: saturated above 21.48 (see `EXP_MAX_RAW`), zero below -22.87.
     ///
-    /// x = k·ln 2 + r, |r| ≤ ln 2 / 2: exp x = 2^k·exp r, exp r a polynomial ([EXP_61])
+    /// x = k·ln 2 + r, |r| ≤ ln 2 / 2: exp x = 2^k·exp r, exp r a polynomial (`EXP_61`)
     pub fn exp(self) -> Self {
         let bits = self.to_bits();
         if bits > EXP_MAX_RAW {
@@ -728,7 +728,7 @@ impl Real {
     /// Natural logarithm (zero for a value not above zero: there is no -∞ nor NaN).
     ///
     /// x = m·2^e, m in [√½, √2): ln x = e·ln 2 + ln m, ln m = 2·atanh z, z = (m - 1)/(m + 1) in
-    /// [-0.1716, 0.1716], a polynomial ([LN_61])
+    /// [-0.1716, 0.1716], a polynomial (`LN_61`)
     pub fn ln(self) -> Self {
         let bits = self.to_bits();
         if bits <= 0 {

@@ -79,7 +79,7 @@ with-laser-or-spindle = ["printhor-hwa-common/with-laser-or-spindle"]
 with-coolant = ["printhor-hwa-common/with-coolant"]
 with-defmt = [
     "defmt", "printhor-hwa-common/with-defmt",
-    "printhor-hwa-utils/with-defmt", "embassy-stm32/defmt", "embassy-executor/defmt",
+    "printhor-hwa-utils/with-defmt", "embassy-stm32?/defmt", "embassy-executor/defmt",
 ]
 with-trinamic = ["printhor-hwa-common/with-trinamic"]
 with-ps-on = ["printhor-hwa-common/with-ps-on"]
@@ -115,7 +115,9 @@ cortex-m = { version = "0.7.10", features = ["inline-asm", "critical-section-sin
 cortex-m-rt = { version = "0.7.7", default-features = false }
 embedded-alloc = { version = "0.7.0", default-features = false, features = ["llff"] }
 
-embassy-stm32 = { version = "0.6.0", default-features = false, features = ["rt", "memory-x", "exti", "unstable-pac"] }
+# The chip comes with the board feature (`nucleo64-l476rg` or `nucleo64-f410rb`), which takes it:
+# without a board the build script says so instead of the HAL failing with no chip
+embassy-stm32 = { version = "0.6.0", default-features = false, optional = true, features = ["rt", "memory-x", "exti", "unstable-pac"] }
 embassy-executor = { version = "0.10.0", default-features = false, features = ["platform-cortex-m", "executor-interrupt"] }
 embassy-time = { version = "0.5.1", default-features = false, features = [] }
 

@@ -4,6 +4,14 @@
 //! (`skr_mini_e3_v3/ram_code.x`, firmware feature `motion-in-ram`): `DEP_PRINTHOR_HWI_SKR_MINI_E3_RAM_CODE_X`
 
 fn main() {
+    // The family alone (`skr_mini_e3` of the firmware) has no chip: said here, at the start of the
+    // build, instead of the HAL failing far from it
+    if std::env::var_os("CARGO_FEATURE_SKR_MINI_E3_V3").is_none() {
+        panic!(
+            "SKR Mini E3: select the board, `skr_mini_e3_v3`, alone or with its usual options (the \
+             firmware profile `skr_mini_e3_v3_base`)"
+        );
+    }
     let dir = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("skr_mini_e3_v3");
     let memory_x = dir.join("memory.x");
     println!("cargo::metadata=memory_x={}", memory_x.display());

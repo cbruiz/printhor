@@ -13,4 +13,5 @@ cfg_if::cfg_if! {
         compile_error!("MKS Robin Nano: select the board, `mks_robin_nano_v3_1` or `mks_robin_nano_v1_2`");
     }
 }
+#[cfg(any(feature = "mks_robin_nano_v1_2", feature = "mks_robin_nano_v3_1"))]
 pub use board::Contract;
