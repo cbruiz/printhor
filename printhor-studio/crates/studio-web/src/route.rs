@@ -16,10 +16,12 @@ pub enum Step {
     Flash,
     /// Tests and calibrations against the running board (G-code over the serial console)
     Verify,
+    /// Calibration prints (first layer, flow, pressure advance, retraction...) streamed to the board
+    Tests,
 }
 
 impl Step {
-    pub const ALL: [Step; 8] = [
+    pub const ALL: [Step; 9] = [
         Step::Board,
         Step::Purpose,
         Step::Kinematics,
@@ -28,6 +30,7 @@ impl Step {
         Step::Review,
         Step::Flash,
         Step::Verify,
+        Step::Tests,
     ];
 
     /// The steps of the configuration (the first line of the wizard bar); the others come after
@@ -43,7 +46,8 @@ impl Step {
             Step::Parameters => t!("Parameters"),
             Step::Review => t!("Review & build"),
             Step::Flash => t!("Flash"),
-            Step::Verify => t!("Verify and calibrate"),
+            Step::Verify => t!("Verify and adjust"),
+            Step::Tests => t!("Calibration tests"),
         }
     }
 
@@ -58,6 +62,7 @@ impl Step {
             Step::Review => "review",
             Step::Flash => "flash",
             Step::Verify => "verify",
+            Step::Tests => "tests",
         }
     }
 
@@ -228,6 +233,7 @@ mod tests {
         assert!(Step::ALL[2..].iter().all(|s| s.needs() == Need::Purpose));
         assert_eq!(Step::Parameters.next(), Some(Step::Review));
         assert_eq!(Step::Flash.next(), Some(Step::Verify));
+        assert_eq!(Step::Verify.next(), Some(Step::Tests));
         assert_eq!(Step::ALL.last().and_then(Step::next), None);
     }
 }

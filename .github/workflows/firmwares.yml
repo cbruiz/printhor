@@ -1,6 +1,6 @@
 # Compiled firmwares: one job per build description in firmwares/*.conf (see firmwares/README.md).
 #
-# Each job builds <FRAME>-<BOARD>-<VERSION>[-beta|-dev] (.bin, .elf, .txt, .json) and leaves them as
+# Each job builds <FRAME>-<BOARD>-<VERSION>[-beta|-dev] (.bin, .txt, .json) and leaves them as
 # an artifact of the run. The channel follows a segment of the branch name (`tools/cicd_build_firmware.sh
 # --channel`, the single rule): `beta` → beta, `release` → final (no suffix), `dev` or `dev-…` → dev
 # (`beta/0.0.6`, `cbruiz/release/0.0.6`, `dev/0.0.5`, `cbruiz/dev-motion`).
@@ -118,11 +118,14 @@ jobs:
           else
             mkdir -p site
           fi
+          # No ELF is published (Printhor Studio flashes the .bin at the application base of the board):
+          # those of the builds published before go too
+          find site -name '*.elf' -type f -delete
           for meta in dist/*.json; do
             name=$(jq -r .name "$meta")
             dir=site/$(jq -r .dir "$meta")
             mkdir -p "$dir"
-            cp "dist/$name.bin" "dist/$name.elf" "dist/$name.txt" "$meta" "$dir/"
+            cp "dist/$name.bin" "dist/$name.txt" "$meta" "$dir/"
           done
           # The index: every build published, newest first
           find site -mindepth 3 -name '*.json' -print0 | xargs -0 jq -s \
@@ -130,7 +133,7 @@ jobs:
           cat > site/README.md <<'EOF'
           # Printhor firmware builds
 
-          Published by `.github/workflows/firmwares.yml`: `<channel>/<version>/<frame>-<board>-<version>[-beta|-dev].{bin,elf,txt,json}`
+          Published by `.github/workflows/firmwares.yml`: `<channel>/<version>/<frame>-<board>-<version>[-beta|-dev].{bin,txt,json}`
           and `index.json`. Printhor Studio reads them ("Use a prebuilt firmware"). Do not edit by hand.
           EOF
           cd site

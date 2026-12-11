@@ -13,10 +13,12 @@ fn lit(v: i64) -> Real {
 /// Position tolerance (world units) of the active backend.
 const fn pos_tol() -> f64 {
     cfg_if::cfg_if! {
-        if #[cfg(feature = "fixed-point-128-impl")] {
+        if #[cfg(real_backend = "fp128")] {
             1e-6
-        } else if #[cfg(feature = "float-point-f64-impl")] {
+        } else if #[cfg(real_backend = "f64")] {
             1.5
+        } else if #[cfg(real_backend = "i64")] {
+            1e-5
         } else {
             1e-2
         }

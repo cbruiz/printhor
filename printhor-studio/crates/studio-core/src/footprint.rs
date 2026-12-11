@@ -28,6 +28,16 @@ use crate::validate::{Issue, REQUIREMENTS, Severity};
 pub struct Size {
     pub flash: u32,
     pub ram: u32,
+    /// Bytes from the application base to the end of the code (see
+    /// [crate::image::SizeReport::code_bytes]): `None` in the measurements made before it was
+    /// recorded
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<u32>,
+}
+
+/// The difference of two sizes of code, when both are known
+fn code_diff(size: Option<u32>, base: Option<u32>) -> Option<i64> {
+    Some(i64::from(size?) - i64::from(base?))
 }
 
 /// One measured build
@@ -88,6 +98,10 @@ pub struct Footprint {
     pub source: SourceInfo,
     /// The cargo profile of the builds (`release-opt`)
     pub cargo_profile: String,
+    /// A fingerprint of the sources measured (the revision and the uncommitted changes): the
+    /// measurements of other sources are not mixed with these (see `studio-footprint`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
     pub measurements: Vec<Measurement>,
 }
 
@@ -101,6 +115,9 @@ impl Footprint {
         let mut out = String::from("{\n");
         out.push_str(&format!("\"source\": {},\n", serde_json::to_string(&self.source).expect("serializes")));
         out.push_str(&format!("\"cargo_profile\": {},\n", serde_json::to_string(&self.cargo_profile).expect("serializes")));
+        if let Some(tree) = &self.tree {
+            out.push_str(&format!("\"tree\": {},\n", serde_json::to_string(tree).expect("serializes")));
+        }
         out.push_str("\"measurements\": [\n");
         let lines: Vec<String> =
             self.measurements.iter().map(|m| serde_json::to_string(m).expect("serializes")).collect();
@@ -159,7 +176,7 @@ impl Footprint {
             let Some(m) = self.find(p, &names, &BTreeMap::new()) else { continue };
             if let Some(error) = &m.error {
                 if rank == 0 {
-                    return Some(Cost { flash: 0, ram: 0, approximate: false, error: Some(error.clone()), measured_on: p.clone(), with });
+                    return Some(Cost { flash: 0, ram: 0, code: None, approximate: false, error: Some(error.clone()), measured_on: p.clone(), with });
                 }
                 continue;
             }
@@ -168,6 +185,7 @@ impl Footprint {
             return Some(Cost {
                 flash: if first { size.flash as i64 - base.flash as i64 } else { 0 },
                 ram: if first { size.ram as i64 - base.ram as i64 } else { 0 },
+                code: if first { code_diff(size.code, base.code) } else { Some(0) },
                 approximate: rank > 0,
                 error: None,
                 measured_on: p.clone(),
@@ -183,6 +201,17 @@ impl Footprint {
         if machine::STEPPER_MOTION.contains(&feature) {
             return self.stack_cost(catalog, profile, feature);
         }
+        let cost = self.measured_cost(catalog, profile, feature);
+        // The extra axes cost the same: only one is measured (see [plan])
+        match cost {
+            None if EXTRA_AXES.contains(&feature) && feature != EXTRA_AXES[0] => {
+                self.measured_cost(catalog, profile, EXTRA_AXES[0]).map(|c| Cost { approximate: true, ..c })
+            }
+            cost => cost,
+        }
+    }
+
+    fn measured_cost(&self, catalog: &Catalog, profile: &str, feature: &str) -> Option<Cost> {
         let candidates = related_profiles(catalog, profile);
         for (rank, p) in candidates.iter().enumerate() {
             let required = needs(catalog, p, feature);
@@ -194,7 +223,7 @@ impl Footprint {
                 // A failure elsewhere says little about this profile
                 if rank == 0 {
                     let with = required.iter().map(|f| f.to_string()).collect();
-                    return Some(Cost { flash: 0, ram: 0, approximate: false, error: Some(error.clone()), measured_on: p.clone(), with });
+                    return Some(Cost { flash: 0, ram: 0, code: None, approximate: false, error: Some(error.clone()), measured_on: p.clone(), with });
                 }
                 continue;
             }
@@ -207,6 +236,7 @@ impl Footprint {
             return Some(Cost {
                 flash: size.flash as i64 - base.flash as i64,
                 ram: size.ram as i64 - base.ram as i64,
+                code: code_diff(size.code, base.code),
                 approximate: rank > 0,
                 error: None,
                 measured_on: p.clone(),
@@ -220,12 +250,12 @@ impl Footprint {
     /// of RAM per unit of the value
     pub fn param_slope(&self, catalog: &Catalog, profile: &str, param: &str) -> Option<Slope> {
         for (rank, p) in related_profiles(catalog, profile).iter().enumerate() {
-            let Some(base) = self.base(p) else { continue };
-            let Some(m) = self.measurements.iter().find(|m| {
-                &m.profile == p && m.features.is_empty() && m.overrides.len() == 1 && m.overrides.contains_key(param)
-            }) else {
+            // Measured with the motion stack (see [plan]): against the same build without the override
+            let Some(m) = self.measurements.iter().find(|m| &m.profile == p && m.overrides.len() == 1 && m.overrides.contains_key(param)) else {
                 continue;
             };
+            let names: Vec<&str> = m.features.iter().map(String::as_str).collect();
+            let Some(base) = self.find(p, &names, &BTreeMap::new()).and_then(|b| b.size) else { continue };
             let (Some(size), Some(value), Some(default)) = (
                 m.size,
                 m.overrides.get(param).and_then(|v| parse_number(v)),
@@ -240,6 +270,7 @@ impl Footprint {
             return Some(Slope {
                 flash: (size.flash as f64 - base.flash as f64) / units,
                 ram: (size.ram as f64 - base.ram as f64) / units,
+                code: code_diff(size.code, base.code).map(|code| code as f64 / units),
                 approximate: rank > 0,
             });
         }
@@ -255,10 +286,17 @@ impl Footprint {
 ///   configuration of the studio has it;
 /// - the SD card with its bus (`with-spi` + `sd-card-uses-spi`, or SDIO) and the bus with the card:
 ///   they only build together, as the studio sets them.
+///
+/// And the features it enables itself (`with-print-job`: the SD card; `with-probe`: the homing and
+/// the endstops): its cost is then what it adds on its own, and an estimate that has them too does
+/// not count them twice
 fn needs(catalog: &Catalog, profile: &str, feature: &str) -> Vec<String> {
     let Some(board) = catalog.board_of_profile(profile) else { return vec![] };
-    let locked = board.profile(profile).and_then(|p| features::resolve(&catalog.crates, FIRMWARE_CRATE, &p.features).ok());
+    let profile_features = board.profile(profile).map(|p| p.features.clone()).unwrap_or_default();
+    let locked = features::resolve(&catalog.crates, FIRMWARE_CRATE, &profile_features).ok();
     let mut required: Vec<&str> = REQUIREMENTS.iter().find(|(f, _)| *f == feature).map(|(_, r)| r.to_vec()).unwrap_or_default();
+    let enabled = enabled_features(catalog, &profile_features, &[feature.to_string()]);
+    required.extend(enabled.iter().map(String::as_str));
     // The motion stack only builds as a whole (no motion without an axis, no axis without the
     // motion): a feature of it needs the rest of it
     required.extend(machine::STEPPER_MOTION);
@@ -275,6 +313,46 @@ fn needs(catalog: &Catalog, profile: &str, feature: &str) -> Vec<String> {
         .filter(|r| *r != feature && !locked.as_ref().is_some_and(|l| l.has(FIRMWARE_CRATE, r)))
         .map(str::to_string)
         .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Whether the cost of a feature is measured (see [plan]): the motion stack as a whole, and the
+/// features of the measured groups
+fn measurable(catalog: &Catalog, feature: &str) -> bool {
+    machine::STEPPER_MOTION.contains(&feature)
+        || catalog.feature(feature).is_some_and(|f| measured_group(f.group) || f.name == "anthropomorphic-quad-robot")
+}
+
+/// The measurable features a build ends up with beyond its profile: the ones it names and the ones
+/// they enable (`with-print-job` the SD card, `with-probe` the homing and the endstops), sorted. The
+/// Cartesian kinematics (printhor's default) is left out: explicit or not, the same build. What the
+/// measured builds and a configuration are compared by
+fn enabled_features(catalog: &Catalog, profile_features: &[String], features: &[String]) -> Vec<String> {
+    let cartesian = Kinematics::Cartesian.feature();
+    let mut all = profile_features.to_vec();
+    all.extend(features.iter().cloned());
+    let (Ok(locked), Ok(resolved)) = (
+        features::resolve(&catalog.crates, FIRMWARE_CRATE, profile_features),
+        features::resolve(&catalog.crates, FIRMWARE_CRATE, &all),
+    ) else {
+        // Unknown to this catalog: the features as named
+        let mut out: Vec<String> = features.iter().filter(|f| Some(f.as_str()) != cartesian).cloned().collect();
+        out.sort();
+        out.dedup();
+        return out;
+    };
+    let mut out: Vec<String> = catalog
+        .features
+        .iter()
+        .map(|f| f.name.as_str())
+        .filter(|f| resolved.has(FIRMWARE_CRATE, f) && !locked.has(FIRMWARE_CRATE, f))
+        .filter(|f| Some(*f) != cartesian && measurable(catalog, f))
+        .map(str::to_string)
+        .collect();
+    // Named but not in the catalog of features (still told apart)
+    out.extend(features.iter().filter(|f| catalog.feature(f).is_none() && !machine::STEPPER_MOTION.contains(&f.as_str())).cloned());
     out.sort();
     out.dedup();
     out
@@ -297,12 +375,14 @@ fn related_profiles(catalog: &Catalog, profile: &str) -> Vec<String> {
 pub struct Cost {
     pub flash: i64,
     pub ram: i64,
+    /// Of the code ([Size::code]), when both builds tell it
+    pub code: Option<i64>,
     /// Measured on another profile (`measured_on`)
     pub approximate: bool,
     /// The build failed on this profile
     pub error: Option<String>,
     pub measured_on: String,
-    /// What the feature was measured with ([needs]: the motion stack of a bare profile, the bus of
+    /// What the feature was measured with (`needs`: the motion stack of a bare profile, the bus of
     /// the SD card...). A failure says a configuration with the feature fails only when it has these
     /// too: without them it is another build
     pub with: Vec<String>,
@@ -321,6 +401,7 @@ impl Cost {
 pub struct Slope {
     pub flash: f64,
     pub ram: f64,
+    pub code: Option<f64>,
     pub approximate: bool,
 }
 
@@ -340,6 +421,8 @@ pub struct Part {
     pub name: String,
     pub flash: i64,
     pub ram: i64,
+    /// Of the code ([Size::code]), when the measurements tell it
+    pub code: Option<i64>,
     pub approximate: bool,
     /// A short explanation (e.g. `48 × 192 B`)
     pub detail: String,
@@ -350,6 +433,9 @@ pub struct Part {
 pub struct Estimate {
     pub flash: u64,
     pub ram: u64,
+    /// Bytes from the application base to the end of the code ([Size::code]), when every
+    /// measurement it adds up tells it
+    pub code: Option<u64>,
     pub flash_capacity: u32,
     pub ram_capacity: u32,
     /// A measured build matched the configuration
@@ -389,6 +475,23 @@ impl Estimate {
     pub fn ram_free(&self) -> i64 {
         self.ram_capacity as i64 - self.ram as i64
     }
+
+    /// A real build as an estimate (exact, nothing estimated): for [real_issues]
+    pub fn built(flash: u64, ram: u64, flash_capacity: u32, ram_capacity: u32) -> Estimate {
+        Estimate {
+            flash,
+            ram,
+            code: None,
+            flash_capacity,
+            ram_capacity,
+            exact: true,
+            approximate: false,
+            parts: Vec::new(),
+            unknown: Vec::new(),
+            failing: Vec::new(),
+            requested: Vec::new(),
+        }
+    }
 }
 
 /// Flash use above which a warning is shown
@@ -402,44 +505,59 @@ pub const PARAM_NOTE_RAM: i64 = 1024;
 
 /// The estimate of a configuration, `None` without measurements of its profile
 pub fn estimate(footprint: &Footprint, r: &ResolvedSpec) -> Option<Estimate> {
-    let profile = r.profile.id.as_str();
     let profile_features = features::resolve(&r.catalog.crates, FIRMWARE_CRATE, &r.profile.features).ok()?;
-    // The Cartesian kinematics is printhor's default: explicit, it changes nothing
-    let cartesian = crate::machine::Kinematics::Cartesian.feature();
-    let mut requested: Vec<String> = r
+    // The profile measured: this one, else the one of the board the measurements are made on (see
+    // [plan]), its features then counted as features of the configuration
+    let measured = if footprint.has_profile(&r.profile.id) {
+        r.profile
+    } else {
+        r.board.profiles.iter().find(|p| footprint.has_profile(&p.id))?
+    };
+    let profile = measured.id.as_str();
+    let mut named: Vec<String> = r
         .spec
         .extra_features
         .iter()
         .chain(r.requested.iter().filter(|f| !r.is_chosen(f) && !r.board.board_features.contains(f)))
         .filter(|f| !profile_features.has(FIRMWARE_CRATE, f))
-        .filter(|f| Some(f.as_str()) != cartesian)
         .cloned()
         .collect();
-    requested.sort();
-    requested.dedup();
-    // The measured build with the most of the requested features
-    let base = footprint
-        .measurements
-        .iter()
-        .filter(|m| m.profile == profile && m.overrides.is_empty() && m.size.is_some())
-        .filter(|m| m.features.iter().all(|f| requested.contains(f)))
-        .max_by_key(|m| m.features.len())?;
-    let size = base.size?;
+    if measured.id != r.profile.id {
+        named.extend(r.profile.features.iter().cloned());
+    }
+    // With what they enable: the measured builds are compared by it
+    let requested = enabled_features(r.catalog, &measured.features, &named);
+    let base = nearest_build(footprint, r.catalog, profile, &requested)?;
+    let size = base.measurement.size?;
+    let base_features = &base.measurement.features;
     let mut parts = vec![Part {
         kind: PartKind::Base,
-        name: base.features.join(", "),
+        name: base_features.join(", "),
         flash: size.flash as i64,
         ram: size.ram as i64,
+        code: size.code.map(i64::from),
         approximate: false,
-        detail: if base.features.is_empty() {
-            crate::t!("{profile} (measured)", profile = crate::i18n::tr(&r.profile.label))
+        detail: if base_features.is_empty() {
+            crate::t!("{profile} (measured)", profile = crate::i18n::tr(&measured.label))
         } else {
-            crate::t!("{profile} + {features} (measured)", profile = crate::i18n::tr(&r.profile.label), features = base.features.join(", "))
+            crate::t!("{profile} + {features} (measured)", profile = crate::i18n::tr(&measured.label), features = base_features.join(", "))
         },
     }];
     let mut unknown = Vec::new();
     let mut failing = Vec::new();
-    for feature in requested.iter().filter(|f| !base.features.contains(f)) {
+    // What the measured build has and the configuration has not: its measured cost taken away
+    for (feature, cost) in &base.surplus {
+        parts.push(Part {
+            kind: PartKind::Feature,
+            name: format!("\u{2212}{feature}"),
+            flash: -cost.flash,
+            ram: -cost.ram,
+            code: cost.code.map(|code| -code),
+            approximate: true,
+            detail: crate::t!("in the measured build, not in this configuration"),
+        });
+    }
+    for feature in requested.iter().filter(|f| !base.enabled.contains(f) && !NEGLIGIBLE.contains(&f.as_str())) {
         match footprint.feature_cost(r.catalog, profile, feature) {
             // The checks report a feature the board does not build (`broken_features`): not again
             Some(Cost { error: Some(_), .. }) if r.board.broken_features.contains_key(feature) => {}
@@ -455,6 +573,7 @@ pub fn estimate(footprint: &Footprint, r: &ResolvedSpec) -> Option<Estimate> {
                 name: feature.clone(),
                 flash: cost.flash,
                 ram: cost.ram,
+                code: cost.code,
                 approximate: cost.approximate,
                 detail: if cost.approximate { crate::t!("measured on {profile}", profile = cost.measured_on) } else { String::new() },
             }),
@@ -464,11 +583,12 @@ pub fn estimate(footprint: &Footprint, r: &ResolvedSpec) -> Option<Estimate> {
     // Features of the profile switched off: their measured cost (on another profile) taken away
     for feature in r.spec.removed_features.iter().filter(|f| profile_features.has(FIRMWARE_CRATE, f) && !r.has_feature(f)) {
         match footprint.feature_cost(r.catalog, profile, feature) {
-            Some(Cost { error: None, flash, ram, measured_on, .. }) => parts.push(Part {
+            Some(Cost { error: None, flash, ram, code, measured_on, .. }) => parts.push(Part {
                 kind: PartKind::Feature,
                 name: format!("\u{2212}{feature}"),
                 flash: -flash,
                 ram: -ram,
+                code: code.map(|code| -code),
                 approximate: true,
                 detail: crate::t!("switched off (measured on {profile})", profile = measured_on),
             }),
@@ -491,6 +611,7 @@ pub fn estimate(footprint: &Footprint, r: &ResolvedSpec) -> Option<Estimate> {
             name: name.clone(),
             flash: (slope.flash * units).round() as i64,
             ram: (slope.ram * units).round() as i64,
+            code: slope.code.map(|code| (code * units).round() as i64),
             approximate: slope.approximate,
             detail: format!("{} \u{2192} {}: {:+} \u{d7} {} B", fmt_num(default), fmt_num(value), fmt_num(units), fmt_num(slope.ram.round())),
         });
@@ -500,20 +621,19 @@ pub fn estimate(footprint: &Footprint, r: &ResolvedSpec) -> Option<Estimate> {
     for m in footprint.measurements.iter().filter(|m| {
         m.profile == profile && m.overrides.is_empty() && m.features.len() > 1 && m.error.is_some()
     }) {
-        let mut measured = m.features.clone();
-        measured.sort();
-        measured.dedup();
-        if measured == requested {
+        if enabled_features(r.catalog, &measured.features, &m.features) == requested {
             failing.push((m.features.join(" + "), m.error.clone().unwrap_or_default()));
         }
     }
     let flash: i64 = parts.iter().map(|p| p.flash).sum();
     let ram: i64 = parts.iter().map(|p| p.ram).sum();
+    let code: Option<i64> = parts.iter().map(|p| p.code).sum();
     let approximate = parts.iter().any(|p| p.approximate);
     let exact = parts.len() == 1 && unknown.is_empty() && failing.is_empty();
     Some(Estimate {
         flash: flash.max(0) as u64,
         ram: ram.max(0) as u64,
+        code: code.map(|code| code.max(0) as u64),
         flash_capacity: r.board.memory.app_capacity(),
         ram_capacity: r.board.memory.ram_size,
         exact,
@@ -525,6 +645,50 @@ pub fn estimate(footprint: &Footprint, r: &ResolvedSpec) -> Option<Estimate> {
     })
 }
 
+/// The measured build an estimate starts from (see [nearest_build])
+struct NearestBuild<'a> {
+    measurement: &'a Measurement,
+    /// Its features, with what they enable ([enabled_features])
+    enabled: Vec<String>,
+    /// The features it has and the configuration has not, with their measured cost
+    surplus: Vec<(String, Cost)>,
+}
+
+/// The measured build of a profile closest to a configuration (`requested`: its features beyond the
+/// profile, with what they enable): the fewest features to add or take away, adding before taking
+/// away (an estimate rather above than below), then the biggest build. A build with a feature to
+/// take away whose cost is not known is passed over. Measuring each feature alone and adding the
+/// costs counts twice what features share (both heaters, the SD card and the print jobs): a
+/// measured combination (each purpose is measured) close to the configuration avoids most of it
+#[allow(clippy::type_complexity)]
+fn nearest_build<'a>(footprint: &'a Footprint, catalog: &Catalog, profile: &str, requested: &[String]) -> Option<NearestBuild<'a>> {
+    let profile_features = catalog.board_of_profile(profile)?.profile(profile)?.features.clone();
+    let mut candidates: Vec<(usize, usize, usize, &Measurement, Vec<String>)> = footprint
+        .measurements
+        .iter()
+        .filter(|m| m.profile == profile && m.overrides.is_empty() && m.size.is_some())
+        .map(|m| {
+            let enabled = enabled_features(catalog, &profile_features, &m.features);
+            // The negligible switches do not tell the builds apart
+            let counts = |f: &&String| !NEGLIGIBLE.contains(&f.as_str());
+            let missing = requested.iter().filter(|f| !enabled.contains(f)).filter(counts).count();
+            let surplus = enabled.iter().filter(|f| !requested.contains(f)).filter(counts).count();
+            (missing + surplus, surplus, usize::MAX - enabled.len(), m, enabled)
+        })
+        .collect();
+    candidates.sort_by_key(|c| (c.0, c.1, c.2));
+    candidates.into_iter().find_map(|(_, _, _, measurement, enabled)| {
+        let mut surplus = Vec::new();
+        for feature in enabled.iter().filter(|f| !requested.contains(f) && !NEGLIGIBLE.contains(&f.as_str())) {
+            match footprint.feature_cost(catalog, profile, feature) {
+                Some(cost) if cost.error.is_none() => surplus.push((feature.clone(), cost)),
+                _ => return None,
+            }
+        }
+        Some(NearestBuild { measurement, enabled, surplus })
+    })
+}
+
 fn fmt_num(v: f64) -> String {
     if (v - v.round()).abs() < 1e-9 { format!("{v:.0}") } else { format!("{v:.2}") }
 }
@@ -532,6 +696,40 @@ fn fmt_num(v: f64) -> String {
 /// Bytes as KB with one decimal
 pub fn kb(bytes: i64) -> String {
     format!("{:.1} KB", bytes as f64 / 1024.0)
+}
+
+/// The warnings of the size of a real build (`e` holds its sizes): as [issues], said of the build
+pub fn real_issues(e: &Estimate) -> Vec<Issue> {
+    let mut out = issues(e);
+    for issue in out.iter_mut() {
+        let message = match issue.code.as_str() {
+            "flash-overflow" => crate::t!(
+                "The firmware built takes {flash} of flash: it does not fit the {capacity} the board has for it",
+                flash = kb(e.flash as i64),
+                capacity = kb(e.flash_capacity as i64)
+            ),
+            "flash-high" => crate::t!(
+                "The firmware built takes {flash} of flash, {percent} % of the {capacity} available",
+                flash = kb(e.flash as i64),
+                percent = format!("{:.0}", e.flash_ratio() * 100.0),
+                capacity = kb(e.flash_capacity as i64)
+            ),
+            "ram-overflow" => crate::t!(
+                "The static RAM of the firmware built is {ram}: more than the {capacity} of the board",
+                ram = kb(e.ram as i64),
+                capacity = kb(e.ram_capacity as i64)
+            ),
+            "ram-high" => crate::t!(
+                "The static RAM of the firmware built is {ram} of {capacity}: only {free} left for the stacks",
+                ram = kb(e.ram as i64),
+                capacity = kb(e.ram_capacity as i64),
+                free = kb(e.ram_free())
+            ),
+            _ => continue,
+        };
+        issue.message = message;
+    }
+    out
 }
 
 /// The warnings and notes of an estimate
@@ -633,48 +831,122 @@ pub fn probe_value(ty: &str, default: f64, max: Option<f64>) -> Option<f64> {
     }
 }
 
-/// Every build to measure for a profile: alone, with each feature that can be added, with each
-/// purpose and kinematics, and with each sizing parameter at a second value
+/// The axes beyond X, Y, Z and E: alike, only the first is measured (the others cost the same)
+pub const EXTRA_AXES: [&str; 9] =
+    ["with-a-axis", "with-b-axis", "with-c-axis", "with-i-axis", "with-j-axis", "with-k-axis", "with-u-axis", "with-v-axis", "with-w-axis"];
+
+/// Switches of measured features that cost nothing measurable (0 B when measured): not measured,
+/// and counted as nothing in an estimate
+pub const NEGLIGIBLE: [&str; 3] = ["bypass-hotend", "bypass-hotbed", "with-log"];
+
+/// The features that move code to RAM (the hot paths of the motion): their cost is the code they
+/// move, so it grows with the other features (input shaping, pressure advance, arcs...). Measured
+/// alone on the motion stack it is half of what it is on a printer: they are measured on each
+/// purpose too (see [plan])
+pub const CODE_TO_RAM: [&str; 1] = ["motion-in-ram"];
+
+/// The SD card bus features of the other bus (`with-sdio` on a board whose card is on SPI): not
+/// built on the board
+fn other_sd_bus(board: &crate::catalog::Board, feature: &str) -> bool {
+    let all = ["with-sdio", "sd-card-uses-sdio", "sd-card-uses-spi"];
+    all.contains(&feature) && !board.sd_card_bus.features().contains(&feature)
+}
+
+/// Whether a feature takes code of the board (it switches on something in a board crate,
+/// `printhor-hwi_*`): its cost depends on the board. The cost of the others (the motion features,
+/// the kinematics, the precision...) only depends on the target, and is measured once per target
+fn board_dependent(catalog: &Catalog, feature: &str) -> bool {
+    catalog
+        .crates
+        .get(FIRMWARE_CRATE)
+        .and_then(|c| c.features.get(feature))
+        .is_some_and(|entries| entries.iter().any(|e| e.starts_with("printhor-hwi_")))
+}
+
+/// Whether the board-independent features of a target are measured on this board: the first board
+/// of the catalog with that target
+fn reference_board(catalog: &Catalog, board: &crate::catalog::Board) -> bool {
+    catalog.boards.iter().find(|b| b.target == board.target).is_some_and(|b| b.id == board.id)
+}
+
+/// Every build to measure for a profile. Only the first profile of a board (the bare board, a clean
+/// base) is measured: the estimate of its other profiles counts their features on it. Starting
+/// from the profile alone:
+/// - the motion stack every machine has, as one block ([machine::STEPPER_MOTION]);
+/// - each feature the board takes code for (`board_dependent`), with what it needs and what it
+///   enables (its block, see `needs`), measured alone too: the base of its cost. The ones that only
+///   depend on the target (the motion features, the kinematics, the precision, one extra axis), on
+///   one board of each target only. Not the diagnostics (development aids);
+/// - each purpose the board supports, with its default kinematics: a measured combination close
+///   to most configurations (an estimate from it does not add up what features share). Also with
+///   each feature that moves code to RAM ([CODE_TO_RAM]), whose cost grows with the code;
+/// - on the board of the target that measures the board-independent features, each sizing
+///   parameter at a second value (with the motion stack: what most of them size).
 pub fn plan(catalog: &Catalog, profile_id: &str) -> Vec<Job> {
     let Some(board) = catalog.board_of_profile(profile_id) else { return vec![] };
     let Some(profile) = board.profile(profile_id) else { return vec![] };
+    if board.profiles.first().is_none_or(|first| first.id != profile_id) {
+        return vec![];
+    }
+    let reference = reference_board(catalog, board);
     let job = |m: Measurement| Job { board: board.id.clone(), measurement: m };
     let mut jobs = vec![job(Measurement::new(profile_id, &[]))];
     let Ok(locked) = features::resolve(&catalog.crates, FIRMWARE_CRATE, &profile.features) else { return jobs };
+    let mut seen: BTreeSet<Vec<String>> = jobs.iter().map(|j| j.measurement.features.clone()).collect();
+    let mut push = |jobs: &mut Vec<Job>, features: &[String]| {
+        let m = Measurement::new(profile_id, features);
+        if seen.insert(m.features.clone()) {
+            jobs.push(job(m));
+        }
+    };
+    // The motion stack the profile lacks, as a whole
+    let stack = Footprint::missing_stack(catalog, profile_id);
+    if !stack.is_empty() {
+        push(&mut jobs, &stack);
+    }
     // Features: the ones that can be added, without a clash with the profile
     for feature in &catalog.features {
-        let robot = feature.name == "anthropomorphic-quad-robot";
-        if !(measured_group(feature.group) || robot) || locked.has(FIRMWARE_CRATE, &feature.name) {
-            continue;
-        }
-        // The motion stack is measured as a whole (below), never a feature of it alone
-        if machine::STEPPER_MOTION.contains(&feature.name.as_str()) {
+        if !measured_group(feature.group)
+            || feature.group == FeatureGroup::Diagnostics
+            || locked.has(FIRMWARE_CRATE, &feature.name)
+            || machine::STEPPER_MOTION.contains(&feature.name.as_str())
+            || (EXTRA_AXES.contains(&feature.name.as_str()) && feature.name != EXTRA_AXES[0])
+            || NEGLIGIBLE.contains(&feature.name.as_str())
+            || board.broken_features.contains_key(&feature.name)
+            // Forwarded to the board crates, but not implemented by this one (`motion-in-ram`: the
+            // SKR Mini E3 only)
+            || !machine::board_implements(catalog, board, &feature.name)
+            || other_sd_bus(board, &feature.name)
+            || Some(feature.name.as_str()) == Kinematics::Cartesian.feature()
+            || !(reference || board_dependent(catalog, &feature.name))
+        {
             continue;
         }
         let mut all = profile.features.clone();
         all.push(feature.name.clone());
         let Ok(resolved) = features::resolve(&catalog.crates, FIRMWARE_CRATE, &all) else { continue };
+        // The conflicts of printhor, and the board's own (pins or timers it shares: the serial USB
+        // of the MKS Robin Nano V1.2 is its serial port 1)
         let clash = catalog.features.iter().any(|f| {
             resolved.has(FIRMWARE_CRATE, &f.name) && f.conflicts.iter().any(|c| resolved.has(FIRMWARE_CRATE, c))
-        });
-        if !clash {
-            // With what it needs, which is measured alone too (the base of its cost)
-            let needed = needs(catalog, profile_id, &feature.name);
-            if !needed.is_empty() && !jobs.iter().any(|j| j.measurement.features == Measurement::new(profile_id, &needed).features) {
-                jobs.push(job(Measurement::new(profile_id, &needed)));
-            }
-            let mut with = needed;
-            with.push(feature.name.clone());
-            jobs.push(job(Measurement::new(profile_id, &with)));
+        }) || board.conflicts.iter().any(|c| c.features.iter().all(|f| resolved.has(FIRMWARE_CRATE, f)));
+        if clash {
+            continue;
         }
+        // With what it needs, which is measured alone too (the base of its cost)
+        let needed = needs(catalog, profile_id, &feature.name);
+        // What the board does not build (the SD card bus without the card slot)
+        if needed.iter().any(|f| board.broken_features.contains_key(f)) {
+            continue;
+        }
+        if !needed.is_empty() {
+            push(&mut jobs, &needed);
+        }
+        let mut with = needed;
+        with.push(feature.name.clone());
+        push(&mut jobs, &with);
     }
-    // The motion stack the profile lacks, as a whole
-    let stack = Footprint::missing_stack(catalog, profile_id);
-    if !stack.is_empty() && !jobs.iter().any(|j| j.measurement.features == Measurement::new(profile_id, &stack).features) {
-        jobs.push(job(Measurement::new(profile_id, &stack)));
-    }
-    // Purposes and kinematics, as combinations
-    let mut seen: BTreeSet<Vec<String>> = jobs.iter().map(|j| j.measurement.features.clone()).collect();
+    // Each purpose, with its default kinematics
     for purpose in Purpose::ALL {
         if !machine::purpose_support(catalog, board, purpose).is_supported() {
             continue;
@@ -686,32 +958,34 @@ pub fn plan(catalog: &Catalog, profile_id: &str) -> Vec<Job> {
         if spec.profile != profile_id || !spec.removed_features.is_empty() {
             continue;
         }
-        let mut combos = vec![spec.extra_features.clone()];
-        for kinematics in purpose.kinematics().iter().copied().filter(|k| *k != Kinematics::Delta) {
-            if machine::kinematics_support(catalog, &spec, kinematics).is_supported() {
-                let mut with = spec.clone();
-                with.set_kinematics(catalog, kinematics);
-                combos.push(with.extra_features.clone());
-            }
-        }
-        for mut combo in combos {
-            // The Cartesian kinematics is printhor's default: explicit or not, the same build
-            combo.retain(|f| Some(f.as_str()) != Kinematics::Cartesian.feature());
-            combo.sort();
-            if combo.len() > 1 && seen.insert(combo.clone()) {
-                jobs.push(job(Measurement::new(profile_id, &combo)));
+        let mut combo = spec.extra_features.clone();
+        // The Cartesian kinematics is printhor's default: explicit or not, the same build
+        combo.retain(|f| Some(f.as_str()) != Kinematics::Cartesian.feature());
+        if combo.len() > 1 {
+            push(&mut jobs, &combo);
+            // What moves code to RAM costs as much as the code it moves, which grows with the
+            // features: on the purpose too, not only on the motion stack (an estimate from the
+            // purpose then starts from it)
+            for feature in CODE_TO_RAM {
+                if machine::board_implements(catalog, board, feature) && !locked.has(FIRMWARE_CRATE, feature) {
+                    let mut with = combo.clone();
+                    with.push(feature.to_string());
+                    push(&mut jobs, &with);
+                }
             }
         }
     }
-    // Sizing parameters
-    let spec = BuildSpec::new(&board.id, profile_id);
-    if let Ok(r) = spec.resolve(catalog) {
+    // Sizing parameters, on the reference board of the target, with the motion stack: the
+    // parameters of that build (on a bare board profile, the queues of the motion only exist with it)
+    let mut spec = BuildSpec::new(&board.id, profile_id);
+    spec.extra_features = stack.clone();
+    if let (true, Ok(r)) = (reference, spec.resolve(catalog)) {
         for param in r.params().into_iter().filter(|p| p.footprint) {
             let ParamKind::Scalar { ty } = &param.kind else { continue };
             let Some(ParamValue::Scalar(default_text)) = r.default_value(param) else { continue };
             let Some(default) = parse_number(&default_text) else { continue };
             let Some(probe) = probe_value(ty, default, param.max) else { continue };
-            let mut m = Measurement::new(profile_id, &[]);
+            let mut m = Measurement::new(profile_id, &stack);
             m.overrides.insert(param.name.clone(), fmt_num(probe));
             m.defaults.insert(param.name.clone(), default_text);
             jobs.push(job(m));
@@ -732,7 +1006,7 @@ mod tests {
     fn measured(profile: &str, features: &[&str], flash: u32, ram: u32) -> Measurement {
         let features: Vec<String> = features.iter().map(|s| s.to_string()).collect();
         let mut m = Measurement::new(profile, &features);
-        m.size = Some(Size { flash, ram });
+        m.size = Some(Size { flash, ram, code: None });
         m
     }
 
@@ -740,12 +1014,13 @@ mod tests {
         let mut queue = measured("skr_pico_v1_fdm", &[], 250_000, 36_000);
         queue.overrides.insert("U_SEGMENT_QUEUE_SIZE".into(), "32".into());
         queue.defaults.insert("U_SEGMENT_QUEUE_SIZE".into(), "16".into());
-        queue.size = Some(Size { flash: 250_000, ram: 36_000 + 16 * 200 });
+        queue.size = Some(Size { flash: 250_000, ram: 36_000 + 16 * 200, code: None });
         let mut failed = Measurement::new("skr_pico_v1_fdm", &["with-laser-or-spindle".to_string()]);
         failed.error = Some("error[E0425]: cannot find value".into());
         Footprint {
             source: SourceInfo::default(),
             cargo_profile: "release-opt".into(),
+            tree: None,
             measurements: vec![
                 measured("skr_mini_e3_v3", &[], 240_000, 35_000),
                 measured("skr_mini_e3_v3", &["with-laser-or-spindle"], 243_000, 35_200),
@@ -793,6 +1068,30 @@ mod tests {
         assert_eq!(e.ram, 36_500 + 50 + 24 * 200);
         let notes = issues(&e);
         assert!(notes.iter().any(|i| i.code == "param-ram" && i.param.as_deref() == Some("U_SEGMENT_QUEUE_SIZE")), "{notes:?}");
+    }
+
+    /// Where the code ends adds up as the image does, when every measurement added tells it
+    #[test]
+    fn the_end_of_the_code_is_estimated_when_measured() {
+        let catalog = real_catalog();
+        let mut spec = BuildSpec::new("skr_pico_v1", "skr_pico_v1_fdm");
+        spec.extra_features = vec!["with-input-shaping".into(), "with-motion-core-xy-kinematics".into(), "with-pressure-advance".into()];
+        spec.overrides.insert("U_SEGMENT_QUEUE_SIZE".into(), ParamValue::Scalar("48".into()));
+        let r = spec.resolve(&catalog).unwrap();
+        let mut footprint = sample();
+        for m in &mut footprint.measurements {
+            if let Some(size) = &mut m.size {
+                // The queue is RAM only: the same code
+                size.code = Some(if m.overrides.is_empty() { size.flash - 20_000 } else { 230_000 });
+            }
+        }
+        // Base 238 500, pressure advance +1500, the queue nothing
+        assert_eq!(estimate(&footprint, &r).unwrap().code, Some(240_000));
+        // A measurement without it: unknown
+        let pa = footprint.measurements.iter_mut().find(|m| m.features == ["with-pressure-advance"]).unwrap();
+        pa.size.as_mut().unwrap().code = None;
+        assert_eq!(estimate(&footprint, &r).unwrap().code, None);
+        assert_eq!(estimate(&sample(), &r).unwrap().code, None);
     }
 
     #[test]
@@ -860,6 +1159,70 @@ mod tests {
         assert_eq!(needs(&catalog, "skr_mini_e3_v3", "with-x-axis"), ["with-motion", "with-motion-stepper", "with-y-axis", "with-z-axis"]);
     }
 
+    /// printhor refuses the volumetric extrusion without the E axis (`compile_error!` in
+    /// motion_config.rs, the "Requires with-e-axis" of its Cargo.toml): it is measured with it
+    /// (without it, the build failed: studio-footprint, 2026-12-08)
+    #[test]
+    fn the_volumetric_extrusion_is_measured_with_the_extruder() {
+        let catalog = real_catalog();
+        let needed = needs(&catalog, "skr_mini_e3_v3", "with-volumetric-extrusion");
+        assert!(needed.contains(&"with-e-axis".to_string()), "{needed:?}");
+    }
+
+    /// A feature that clashes on the board with one of its profile is not measured on it (it does
+    /// not build): the serial USB of the MKS Robin Nano V1.2 is its serial port 1, in its profile
+    #[test]
+    fn a_feature_clashing_on_the_board_is_not_measured() {
+        let catalog = real_catalog();
+        let jobs = plan(&catalog, "mks_robin_nano_v1_2");
+        assert!(!jobs.is_empty());
+        assert!(!jobs.iter().any(|j| j.measurement.features.iter().any(|f| f == "with-serial-usb")));
+    }
+
+    /// The motion in RAM costs the code it moves: on the SKR it is measured on each purpose too,
+    /// and the estimate of a printer with it starts from that build (on the motion stack alone it
+    /// is half: the P3Steel firmware, 2026-12-11, estimated 25 % below its RAM)
+    #[test]
+    fn code_moved_to_ram_is_measured_on_each_purpose() {
+        let catalog = real_catalog();
+        let skr = catalog.board("skr_mini_e3_v3").unwrap();
+        let jobs = plan(&catalog, &skr.profiles[0].id);
+        let mut purposes = 0;
+        for purpose in Purpose::ALL {
+            if !machine::purpose_support(&catalog, skr, purpose).is_supported() {
+                continue;
+            }
+            let mut spec = BuildSpec::new(&skr.id, &skr.profiles[0].id);
+            spec.set_purpose(&catalog, purpose);
+            let mut with: Vec<String> = spec.extra_features.iter().filter(|f| Some(f.as_str()) != Kinematics::Cartesian.feature()).cloned().collect();
+            with.push("motion-in-ram".into());
+            with.sort();
+            assert!(jobs.iter().any(|j| j.measurement.features == with), "{purpose:?} with the motion in RAM");
+            purposes += 1;
+        }
+        assert!(purposes > 1);
+        // Nowhere else
+        for board in catalog.boards.iter().filter(|b| b.id != skr.id) {
+            assert!(!plan(&catalog, &board.profiles[0].id).iter().any(|j| j.measurement.features.iter().any(|f| f == "motion-in-ram")), "{}", board.id);
+        }
+    }
+
+    /// A feature only some board crates implement is not measured on the others (`motion-in-ram`:
+    /// the SKR Mini E3 only, off by default there, so measured as a feature it can add; on the
+    /// others printhor refuses it, and the build failed)
+    #[test]
+    fn a_board_feature_is_measured_where_the_board_implements_it() {
+        let catalog = real_catalog();
+        let measures = |profile: &str| plan(&catalog, profile).iter().any(|j| j.measurement.features.iter().any(|f| f == "motion-in-ram"));
+        let skr = catalog.board("skr_mini_e3_v3").unwrap();
+        let base = features::resolve(&catalog.crates, FIRMWARE_CRATE, &skr.profiles[0].features).unwrap();
+        assert!(!base.has(FIRMWARE_CRATE, "motion-in-ram"), "off in the base of the SKR");
+        assert!(measures(&skr.profiles[0].id), "measured on the SKR, as a feature it can add");
+        for board in catalog.boards.iter().filter(|b| b.id != "skr_mini_e3_v3") {
+            assert!(!measures(&board.profiles[0].id), "{}", board.id);
+        }
+    }
+
     #[test]
     fn a_failure_on_the_motion_stack_applies_to_every_machine_with_it() {
         // The bare SKR Mini E3 profile: the I2C measured on the motion stack (as the plan does)
@@ -872,6 +1235,7 @@ mod tests {
         let footprint = Footprint {
             source: SourceInfo::default(),
             cargo_profile: "release-opt".into(),
+            tree: None,
             measurements: vec![measured("skr_mini_e3_v3", &[], 206_512, 29_968), failed],
         };
         let cost = footprint.feature_cost(&catalog, "skr_mini_e3_v3", "with-i2c").unwrap();
@@ -900,7 +1264,7 @@ mod tests {
         let stack: Vec<String> = machine::STEPPER_MOTION.iter().map(|s| s.to_string()).collect();
         let stack: Vec<&str> = stack.iter().map(String::as_str).collect();
         ms.push(measured("skr_mini_e3_v3", &stack, 260_000, 24_000));
-        let footprint = Footprint { source: SourceInfo::default(), cargo_profile: "release-opt".into(), measurements: ms };
+        let footprint = Footprint { source: SourceInfo::default(), cargo_profile: "release-opt".into(), tree: None, measurements: ms };
         // Counted once, on its first feature
         let costs: Vec<i64> = machine::STEPPER_MOTION.iter().map(|f| footprint.feature_cost(&catalog, "skr_mini_e3_v3", f).unwrap().flash).collect();
         assert_eq!(costs.iter().sum::<i64>(), 60_000);
@@ -924,6 +1288,7 @@ mod tests {
         let footprint = Footprint {
             source: SourceInfo::default(),
             cargo_profile: "release-opt".into(),
+            tree: None,
             measurements: vec![measured("skr_mini_e3_v3", &[], 206_512, 29_968), alone],
         };
         let mut spec = BuildSpec::new("skr_mini_e3_v3", "skr_mini_e3_v3");
@@ -940,6 +1305,7 @@ mod tests {
         let mut e = Estimate {
             flash: 500_000,
             ram: 125_000,
+            code: None,
             flash_capacity: 516_096,
             ram_capacity: 131_072,
             exact: false,
@@ -965,35 +1331,67 @@ mod tests {
         assert_eq!(probe_value("usize", 0.0, None), Some(1024.0));
     }
 
+    /// The warnings of a real build tell it is the build, not an estimate
+    #[test]
+    fn the_warnings_of_a_real_build() {
+        let fits = Estimate::built(200_000, 30_000, 256 * 1024, 128 * 1024);
+        assert!(real_issues(&fits).is_empty());
+        let big = Estimate::built(300_000, 30_000, 256 * 1024, 128 * 1024);
+        let issues = real_issues(&big);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].code, "flash-overflow");
+        assert!(issues[0].message.contains("built") && !issues[0].message.contains("about"), "{}", issues[0].message);
+    }
+
     #[test]
     fn the_plan_of_a_profile() {
         let catalog = real_catalog();
-        let jobs = plan(&catalog, "skr_pico_v1_fdm");
-        let has = |features: &[&str]| jobs.iter().any(|j| j.measurement.features == features && j.measurement.overrides.is_empty());
-        assert!(has(&[]));
-        assert!(has(&["float-point-f64-impl"]), "precisions are measured as additions");
-        assert!(!has(&["with-serial-usb"]), "already in the profile");
-        assert!(!jobs.iter().any(|j| j.measurement.features.iter().any(|f| f.starts_with("integration-test"))));
-        // Pressure advance is measured with the E axis where the profile lacks it, on the motion
-        // stack of a bare profile
-        let pico = plan(&catalog, "rp-2040");
         let with = |extra: &[&str]| {
             let mut f: Vec<String> = machine::STEPPER_MOTION.iter().chain(extra).map(|s| s.to_string()).collect();
             f.sort();
             f
         };
-        assert!(pico.iter().any(|j| j.measurement.features == with(&["with-e-axis", "with-pressure-advance"])));
-        assert!(pico.iter().any(|j| j.measurement.features == with(&["with-e-axis"])));
-        // On a profile with the motion (the SKR Pico FDM): with the E axis alone, as before
-        assert!(needs(&catalog, "skr_pico_v1_fdm", "with-pressure-advance").is_empty(), "the FDM profile has the E axis");
-        // No combination switches features of the profile off, nor names the default kinematics
-        assert!(!jobs.iter().any(|j| j.measurement.features.len() > 1 && j.measurement.features.iter().any(|f| f == "with-motion-cartessian-kinematics")));
-        // The sizing parameters at a second value
-        let queue = jobs.iter().find(|j| j.measurement.overrides.contains_key("U_SEGMENT_QUEUE_SIZE")).unwrap();
-        assert_eq!(queue.measurement.overrides["U_SEGMENT_QUEUE_SIZE"], "48");
-        assert_eq!(queue.measurement.defaults["U_SEGMENT_QUEUE_SIZE"], "24");
+        // Only the first profile of a board (the bare board) is measured
+        assert!(plan(&catalog, "skr_pico_v1_fdm").is_empty());
+        // The SKR Mini E3: the first board of its target, everything
+        let skr = plan(&catalog, "skr_mini_e3_v3");
+        let has = |jobs: &[Job], features: &[String]| jobs.iter().any(|j| j.measurement.features == features && j.measurement.overrides.is_empty());
+        assert!(has(&skr, &[]) && has(&skr, &with(&[])), "the clean base, then the motion stack");
+        assert!(has(&skr, &with(&["float-point-f64-impl"])), "precisions are measured as additions");
+        assert!(!has(&skr, &with(&["with-serial-usb"])), "already in the profile");
+        // Pressure advance with the E axis, both measured
+        assert!(has(&skr, &with(&["with-e-axis", "with-pressure-advance"])) && has(&skr, &with(&["with-e-axis"])));
+        // A feature with what it enables: the print jobs with the SD card (and its bus), the probe with
+        // the homing and the endstops; and those alone (the base of its cost)
+        let sd = ["sd-card-uses-spi", "with-sd-card", "with-spi"];
+        assert!(has(&skr, &with(&sd)) && has(&skr, &with(&[&sd[..], &["with-print-job"]].concat())));
+        assert!(has(&skr, &with(&["with-endstops", "with-homing"])) && has(&skr, &with(&["with-endstops", "with-homing", "with-probe"])));
+        // Not measured: the diagnostics, the other bus of the SD card, the features the board does
+        // not build, the negligible switches, the extra axes but one
+        for feature in ["debug-motion", "with-sdio", "with-i2c", "with-b-axis", "integration-test"] {
+            assert!(!skr.iter().any(|j| j.measurement.features.iter().any(|f| f == feature)), "{feature}");
+        }
+        // (a negligible switch is in the measured machines that have it, not on its own)
+        assert!(!has(&skr, &with(&["bypass-hotend"])));
+        assert!(has(&skr, &with(&["with-a-axis"])));
+        // No combination names the default kinematics
+        assert!(!skr.iter().any(|j| j.measurement.features.len() > 1 && j.measurement.features.iter().any(|f| f == "with-motion-cartessian-kinematics")));
+        // The sizing parameters at a second value, with the motion stack
+        let packet = skr.iter().find(|j| j.measurement.overrides.contains_key("SERIAL_USB_PACKET_SIZE")).unwrap();
+        assert_eq!(packet.measurement.features, with(&[]));
+        // The queues of the motion too: the bare board has none, the motion stack measured brings them
+        for queue in ["SEGMENT_QUEUE_SIZE", "U_SEGMENT_QUEUE_SIZE"] {
+            let job = skr.iter().find(|j| j.measurement.overrides.contains_key(queue));
+            assert!(job.is_some_and(|j| j.measurement.features == with(&[])), "{queue}");
+        }
+        // The SKR Pico (same target): only what takes code of the board, no parameters
+        let pico = plan(&catalog, "skr_pico_v1");
+        let names = |jobs: &[Job], feature: &str| jobs.iter().any(|j| j.measurement.features.iter().any(|f| f == feature));
+        assert!(has(&pico, &[]) && names(&pico, "with-hot-end"));
+        assert!(!names(&pico, "with-arcs") && !names(&pico, "with-sd-card"), "board-independent, or not on the board");
+        assert!(pico.iter().all(|j| j.measurement.overrides.is_empty()));
         // Every job resolves
-        for j in &jobs {
+        for j in skr.iter().chain(&pico) {
             assert!(j.measurement.spec(&catalog).unwrap().resolve(&catalog).is_ok(), "{:?}", j.measurement);
         }
     }
@@ -1005,7 +1403,9 @@ mod real_measurements {
     use crate::machine::Purpose;
 
     /// Every supported purpose of every board, with the measurements of the checkout: no feature of
-    /// its default configuration is reported as failed to build
+    /// its default configuration is reported as failed to build. A build that does not fit the
+    /// flash is a real limit of the board (the nucleo64-f410rb, 128 KB, as a printer), not a false
+    /// failure
     #[test]
     fn no_false_build_failures_on_the_default_machines() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../catalog/");
@@ -1023,7 +1423,7 @@ mod real_measurements {
                     spec.set_purpose(&catalog, purpose);
                     let Ok(r) = spec.resolve(&catalog) else { continue };
                     if let Some(e) = estimate(&footprint, &r) {
-                        for (feature, error) in e.failing {
+                        for (feature, error) in e.failing.into_iter().filter(|(_, error)| !error.starts_with("does not fit")) {
                             failures.push(format!("{} {:?}: {feature}: {error}", profile.id, purpose));
                         }
                     }

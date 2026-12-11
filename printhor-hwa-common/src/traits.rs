@@ -61,6 +61,14 @@ cfg_if::cfg_if! {
                 self.set_enabled(channels, false)
             }
 
+            /// The E motor the steps of E go to from now on (`T<n>`, 0 to `NUM_EXTRUDERS` - 1):
+            /// called with the motion stopped, so the step pulses are not slower with more
+            /// extruders (the board keeps the pin of the selected motor where the one of E is).
+            /// [Self::set_enabled] and [Self::set_forward_direction] of E apply to every E
+            /// motor: the selected one is already enabled and pointing the right way
+            #[cfg(all(feature = "with-e-axis", multi_extruder))]
+            fn select_extruder(&mut self, index: u8);
+
             fn set_enabled(&mut self, _channels: hwa::CoordSel, _enabled: bool);
             fn set_forward_direction(&mut self, _channels: hwa::CoordSel, _mask: hwa::CoordSel);
             fn step_toggle(&mut self, _channels: hwa::CoordSel);
@@ -84,6 +92,12 @@ cfg_if::cfg_if! {
             fn select_stepper_of_axis(&mut self, _channel: hwa::CoordSel) -> Result<(), ()> {
                 Ok(())
             }
+            /// The driver addressed as E from now on (`NUM_EXTRUDERS` > 1): the one of the
+            /// extruder `index` (0 to `NUM_EXTRUDERS` - 1), each extruder its own driver. Only to
+            /// configure them, one after the other (the steps go to the selected motor, see
+            /// [StepActuatorTrait::select_extruder])
+            #[cfg(all(feature = "with-e-axis", multi_extruder))]
+            fn select_extruder_driver(&mut self, index: u8) -> Result<(), ()>;
             /// Gets the TMC Adddress of given coordinate axis
             fn get_tmc_address(&self, _channel: hwa::CoordSel) -> Result<u8, ()>;
             fn read_until_idle(&mut self, buffer: &mut [u8]) -> impl core::future::Future<Output=Result<usize, hwa::uart::SerialError>>;
@@ -97,7 +111,7 @@ cfg_if::cfg_if! {
 
 cfg_if::cfg_if! {
     if #[cfg(any(
-        feature = "with-hot-end", feature = "with-hot-bed",
+        feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber",
         feature = "with-fan-layer", feature="with-fan-extra-1", feature = "with-coolant",
         feature = "with-laser-or-spindle", feature = "with-probe"
     ))] {
@@ -106,7 +120,7 @@ cfg_if::cfg_if! {
 }
 
 cfg_if::cfg_if! {
-    if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))] {
+    if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
 
         /// A work in progress unified trait for `ADC`s
         pub trait UnifiedAdc16 {
@@ -114,12 +128,19 @@ cfg_if::cfg_if! {
             type VRefPin;
             type SamplePin;
 
-            fn read_vref(&mut self) -> impl core::future::Future<Output = Result<u16, ()>> {
+            /// The voltage of the ADC reference (VDDA or VREF+: the full scale of a sample), in
+            /// millivolts, measured through the internal reference of the MCU and its factory
+            /// calibration (see [crate::reference_mv_from_vrefint]). `Err(())` when the board cannot
+            /// measure it (no internal reference, or no calibration of it): the nominal one of the
+            /// contract is then assumed (`*_ADC_V_REF_DEFAULT_MV`). The resistance of a thermistor
+            /// does not depend on it (it is ratiometric): only the voltages reported do.
+            fn read_reference_mv(&mut self) -> impl core::future::Future<Output = Result<u16, ()>> {
                 async {
                     Err(())
                 }
             }
 
+            /// A 12-bit sample (0 to 4095) of the pin, averaged as the board does
             fn read_adc(&mut self, pin: &mut Self::SamplePin) -> impl core::future::Future<Output = u16>;
         }
     }
@@ -145,6 +166,18 @@ cfg_if::cfg_if! {
             /// Forgets the card state, so that the next access initializes the card again (a card
             /// inserted, replaced or not ready when the firmware started). No-op by default.
             fn reset_card(&mut self) {}
+            /// Whether an access failed since the last call (and forgets it): the card may have
+            /// been taken out, or replaced. The volume opened on it is then stale, and is opened
+            /// again (see `SDStateManager::recover`). `false` by default.
+            fn take_fault(&mut self) -> bool {
+                false
+            }
+            /// While offline, every access fails at once, without reaching the card nor noting a
+            /// fault. The volume is closed offline: embedded-sdmmc would write the FSInfo sector of
+            /// a FAT32 volume, and the card may be another one by then (see
+            /// `SDStateManager::close_volume`). Not defaulted: a device that ignored it could write
+            /// the FSInfo of a card taken out on the one put in its place
+            fn set_offline(&mut self, offline: bool);
         }
     }
 }

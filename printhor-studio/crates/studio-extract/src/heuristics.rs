@@ -12,15 +12,12 @@ pub fn feature_group(name: &str, board_features: &[String]) -> FeatureGroup {
         "nightly", "default", "pulsed",
     ];
     const DIAGNOSTICS: [&str; 2] = ["motion-metrics", "numerical-robusticity-check"];
-    const THERMAL: [&str; 7] = [
-        "with-hot-end", "with-hot-bed", "bypass-hotend", "bypass-hotbed", "adc-is-async", "enable_vrefint-with-delay",
-        "without-vref-int",
-    ];
+    const THERMAL: [&str; 5] = ["with-hot-end", "with-hot-bed", "with-chamber", "bypass-hotend", "bypass-hotbed"];
     const TOOLS: [&str; 4] = ["with-laser-or-spindle", "with-fan-layer", "with-fan-extra-1", "with-coolant"];
     const STORAGE: [&str; 4] = ["with-sd-card", "sd-card-uses-spi", "with-print-job", "with-eeprom"];
     const COMMUNICATION: [&str; 7] =
         ["with-serial-usb", "with-serial-port-1", "with-serial-port-2", "with-spi", "with-i2c", "with-defmt", "with-log"];
-    const PERIPHERALS: [&str; 4] = ["with-trinamic", "with-probe", "with-ps-on", "with-endstops"];
+    const PERIPHERALS: [&str; 5] = ["with-trinamic", "with-probe", "with-ps-on", "with-ps-on-default-on", "with-endstops"];
     const COMPATIBILITY: [&str; 2] = ["marlin-compat", "grbl-compat"];
 
     let is_axis = |n: &str| {
@@ -63,7 +60,8 @@ pub fn feature_group(name: &str, board_features: &[String]) -> FeatureGroup {
     } else if name.starts_with("with-motion")
         || [
             "with-arcs", "with-beziers", "with-mesh-leveling", "with-pressure-advance", "with-input-shaping",
-            "with-joint-space-corners", "step-isr-in-ram",
+            "with-volumetric-extrusion", "with-firmware-retraction", "with-joint-space-corners", "step-isr-in-ram",
+            "motion-in-ram",
         ]
         .contains(&name)
     {
@@ -88,13 +86,13 @@ pub fn param_group(name: &str) -> ParamGroup {
         ParamGroup::Units
     } else if has(&["WORLD_", "PROBE_OFFSET", "HOME_OFFSET"]) {
         ParamGroup::Geometry
-    } else if has(&["HOMING", "PROBE", "ENDSTOP"]) || name.starts_with("Z_AFTER") {
+    } else if has(&["HOMING", "PROBE", "ENDSTOP", "MESH_LEVELING"]) || name.starts_with("Z_AFTER") {
         ParamGroup::Homing
     } else if has(&["HOT_END", "HOT_BED", "THERM"]) {
         ParamGroup::Thermal
     } else if has(&[
         "SPEED", "ACCEL", "JERK", "UNITS_PER", "MICRO_STEPS", "FEED_RATE", "CORNER", "INPUT_SHAPING", "PRESSURE_ADVANCE",
-        "FILAMENT",
+        "FILAMENT", "RETRACT", "RECOVER",
     ]) {
         ParamGroup::Dynamics
     } else if has(&["TRINAMIC", "SERVO", "INVERT_"]) || name.starts_with("TMC_") {
@@ -222,6 +220,9 @@ mod tests {
         assert_eq!(param_unit("HOMING_STEP_FREQUENCY_SCALE"), None);
         assert_eq!(param_unit("DEFAULT_INPUT_SHAPING_FREQ_X"), Some("Hz"));
         assert_eq!(param_group("DEFAULT_PRESSURE_ADVANCE_K"), ParamGroup::Dynamics);
+        assert_eq!(param_group("DEFAULT_RETRACT_LENGTH_MM"), ParamGroup::Dynamics);
+        assert_eq!(param_group("DEFAULT_RECOVER_EXTRA_MM"), ParamGroup::Dynamics);
+        assert_eq!(param_group("MESH_LEVELING_POINTS_X"), ParamGroup::Homing);
     }
 
     #[test]
@@ -240,5 +241,6 @@ mod tests {
         assert_eq!(feature_group("debug-motion", &boards), FeatureGroup::Diagnostics);
         assert_eq!(feature_group("fixed-point-128-impl", &boards), FeatureGroup::Precision);
         assert_eq!(feature_group("with-hot-end", &boards), FeatureGroup::Thermal);
+        assert_eq!(feature_group("with-chamber", &boards), FeatureGroup::Thermal);
     }
 }

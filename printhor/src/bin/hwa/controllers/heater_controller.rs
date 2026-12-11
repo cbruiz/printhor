@@ -345,8 +345,6 @@ where
 {
     /// Shared Analog-Digital Converter (ADC) controller used to measure temperature.
     adc: hwa::controllers::GenericAdcController<HA>,
-    /// Precomputed ratio of volts per ADC unit, used for voltage to temperature conversion.
-    v_ratio: f32,
     beta: f32,
     r_nominal: f32,
     r_pull_up: f32,
@@ -356,6 +354,8 @@ where
     target_temp: f32,
     /// Last measured resistance value in Ohms, cached for quick access.
     current_resistance: f32,
+    /// The last sample of the ADC (12 bits), for `M802`
+    current_sample: u16,
     current_channel: CommChannel,
     /// Order number of the most recently registered temperature-await request.
     pending_order_num: u32,
@@ -408,13 +408,13 @@ where
     ) -> Self {
         Self {
             adc,
-            v_ratio: 1.0f32,
             pwm,
             beta,
             r_nominal,
             r_pull_up,
             target_temp: 0.0f32,
             current_resistance: 0.0f32,
+            current_sample: 0,
             current_channel: CommChannel::Internal,
             pending_order_num: 0,
             wait_cooling: false,
@@ -719,6 +719,14 @@ where
         (self.r_nominal, self.beta, self.r_pull_up)
     }
 
+    /// What the ADC measured last (`M802`): the sample (12 bits), its voltage and the reference
+    /// (the full scale) in millivolts, and whether the board measured the reference (at boot) or
+    /// it is the nominal one
+    pub fn adc_reading(&self) -> (u16, f32, f32, bool) {
+        let sample = self.current_sample;
+        (sample, self.adc.millivolts(sample), self.adc.reference_mv(), self.adc.reference_measured())
+    }
+
     // Sets the applied power in scale between 0 and 100
     pub fn set_power(&mut self, power: u8) {
         self.power = (power.min(100) as f32) / 100.0;
@@ -735,6 +743,7 @@ where
     /// Returns the measured resistance of the thermistor.
     pub async fn read_temp(&mut self) -> f32 {
         let value = self.adc.read_sample().await;
+        self.current_sample = value;
         (
             self.state_machine.current_temperature,
             self.current_resistance,
@@ -754,9 +763,9 @@ where
             // Out of the 12-bit range: not a valid reading (sensor error)
             return (f32::NAN, f32::NAN);
         }
-        let sample_v = f32::from(sample) * self.v_ratio;
-        let measured_resistance: f32 =
-            (sample_v * self.r_pull_up) / ((4095.0f32 * self.v_ratio) - sample_v);
+        // Ratiometric: the pull-up is fed from the reference of the ADC, which cancels out
+        let sample = f32::from(sample);
+        let measured_resistance: f32 = (sample * self.r_pull_up) / (4095.0f32 - sample);
 
         let log_mr_by_r_nominal: f32 = accurate_ln(measured_resistance / self.r_nominal);
         (

@@ -371,7 +371,7 @@ impl Ramp {
         dist: math::ZERO,
     };
 
-    /// Closed form of [1] eq. 3.19/3.20 (the acceleration profile is symmetric in time, hence the
+    /// Closed form of \[1\] eq. 3.19/3.20 (the acceleration profile is symmetric in time, hence the
     /// distance is the mean velocity times the duration — valid for both [`JerkShape`]s).
     fn new(v0: Real, v1: Real, a_max: Real, j: Real) -> Self {
         let dv = (v1 - v0).abs();
@@ -395,12 +395,13 @@ impl Ramp {
 }
 
 /// The ramps of one profile computation: `a_max`, the (effective) jerk and the constants every
-/// ramp needs, computed once (each division is a soft-float call on a Cortex-M0+).
+/// ramp needs, computed once (each division is a soft-float call on a Cortex-M0+). Not `1/j`: the
+/// jerk reaches 10⁶, and its reciprocal would keep a few significant bits in the fixed point
+/// backends (14 at 240000 mm/s³ in Q31.32): the quotients by `j` are divisions
 struct RampK {
     a: Real,
     j: Real,
     inv_a: Real,
-    inv_j: Real,
     /// Duration of a jerk phase reaching `a_max`: `a/j`
     tj: Real,
     /// Smallest velocity change that reaches `a_max`: `a²/j`
@@ -409,9 +410,8 @@ struct RampK {
 
 impl RampK {
     fn new(a: Real, j: Real) -> Self {
-        let inv_j = j.recip();
-        let tj = a * inv_j;
-        Self { a, j, inv_a: a.recip(), inv_j, tj, dv_b: a * tj }
+        let tj = a / j;
+        Self { a, j, inv_a: a.recip(), tj, dv_b: a * tj }
     }
 
     /// As [Ramp::new]
@@ -423,7 +423,7 @@ impl RampK {
         if dv >= self.dv_b {
             self.ramp_capped(v0, v1, dv)
         } else {
-            self.ramp_jerk(v0, v1, (dv * self.inv_j).sqrt().unwrap_or(math::ZERO))
+            self.ramp_jerk(v0, v1, (dv / self.j).sqrt().unwrap_or(math::ZERO))
         }
     }
 
@@ -454,47 +454,59 @@ impl RampK {
     fn solve_peak(&self, s: Real, v_i: Real, v_o: Real, v_cap: Real) -> (Real, Ramp, Ramp) {
         let (v_lo, v_mn) = if v_i > v_o { (v_i, v_o) } else { (v_o, v_i) };
         let (j, tj) = (self.j, self.tj);
-        // y² = x² + c
-        let c = (v_lo - v_mn) * self.inv_j;
+        // j·y² = j·x² + c: speeds (their quotients by j, x² and y², are tiny: a few significant
+        // bits in the fixed point backends). The products by j come first, (j·x)·x
+        let c = v_lo - v_mn;
         let symmetric = !(c > math::ZERO);
+        // y = √(j·y²)·(1/√j) (1/√j keeps 22 bits in Q31.32 even at 10⁶ mm/s³)
+        let inv_sqrt_j = match symmetric {
+            true => math::ZERO,
+            false => j.sqrt().map(Real::recip).unwrap_or(math::ZERO),
+        };
         let p = math::THREE * v_lo + v_mn;
-        let q = s * self.inv_j * math::HALF;
-        // Root of x³ + p'·x = q (p' = p/2j): below q/p' = s/p and below ∛q (the smallest of both),
-        // and above q/(p' + x_up²). Started at the middle (a few % from that root at worst)
-        let mut x_up = if p > math::ZERO { s / p } else { Real::from_f32(f32::MAX) };
-        if !(x_up * x_up * x_up <= q) {
-            x_up = x_up.min(cbrt_approx(q) * Real::from_f32(1.001));
-        }
-        let x_lo = q / (p * self.inv_j * math::HALF + x_up * x_up);
+        let two_j = j + j;
+        // Root of 2j·x³ + p·x = s: below s/p and below ∛(s/2j) (the smallest of both), and above
+        // s/(p + 2j·x_up²). Started at the middle (a few % from that root at worst)
+        let x_up = match p > math::ZERO {
+            true => {
+                let b = s / p;
+                match two_j * b * b * b <= s {
+                    true => b,
+                    false => b.min(cbrt_approx(s / two_j) * Real::from_f32(1.001)),
+                }
+            }
+            false => cbrt_approx(s / two_j) * Real::from_f32(1.001),
+        };
+        let x_lo = s / (p + two_j * x_up * x_up);
         let mut x = (x_up + x_lo) * math::HALF;
         let tol_s = s * peak_velocity_rel_tol();
         for _ in 0..PEAK_VELOCITY_MAX_ITER {
             #[cfg(test)]
             PEAK_SOLVER_ITERATIONS.with(|c| c.set(c.get() + 1));
-            let x2 = x * x;
-            let jx2 = j * x2;
+            let jx = j * x;
+            let jx2 = jx * x;
             let v = v_lo + jx2;
             // Ramp from v_lo: distance and d/dx
             let (d1, d1p) = if x < tj {
                 ((v_lo + v) * x, math::TWO * v_lo + math::THREE * jx2)
             } else {
                 let t = tj + jx2 * self.inv_a;
-                ((v_lo + v) * math::HALF * t, j * x * (tj + math::TWO * v * self.inv_a))
+                ((v_lo + v) * math::HALF * t, jx * (tj + math::TWO * v * self.inv_a))
             };
             // Ramp from v_mn. d/dx = d/dy · x/y: the step f/f' is scaled by y (one division)
             let (f, num, den) = if symmetric {
                 let f = d1 + d1 - s;
                 (f, f, d1p + d1p)
             } else {
-                let y2 = x2 + c;
-                let y = y2.sqrt().unwrap_or(math::ZERO);
+                let jy2 = jx2 + c;
+                let y = jy2.sqrt().unwrap_or(math::ZERO) * inv_sqrt_j;
                 if y < tj {
                     let f = d1 + (v_mn + v) * y - s;
-                    (f, f * y, d1p * y + (math::TWO * v_mn + math::THREE * j * y2) * x)
+                    (f, f * y, d1p * y + (math::TWO * v_mn + math::THREE * jy2) * x)
                 } else {
-                    let t = tj + j * y2 * self.inv_a;
+                    let t = tj + jy2 * self.inv_a;
                     let f = d1 + (v_mn + v) * math::HALF * t - s;
-                    (f, f, d1p + j * x * (tj + math::TWO * v * self.inv_a))
+                    (f, f, d1p + jx * (tj + math::TWO * v * self.inv_a))
                 }
             };
             // Within the tolerance, or a negligible step (its error is quadratically small). From
@@ -591,24 +603,27 @@ fn blend_velocity(b: &[Real; 6], tau: Real) -> Real {
     b[0] + tau * (b[1] + tau * tau * (b[3] + tau * (b[4] + tau * b[5])))
 }
 
-/// Minimum velocity of the blend over `[0, 1]` (sampled)
-fn blend_min_velocity(b: &[Real; 6]) -> Real {
+/// `true` when no sample of the blend velocity at `τ_k = k/n` (`k = 0..=n`) is below `v_floor`:
+/// the sampled minimum is not below it. Stops at the first sample below it (a velocity reversal is
+/// usually found within the first ones), with the same decision as the minimum of all of them
+fn blend_samples_above(b: &[Real; 6], v_floor: Real) -> bool {
+    if !(b[0] >= v_floor) {
+        return false;
+    }
     let inv_n = Real::from_lit(BLEND_ADMISSIBILITY_SAMPLES, 0).recip();
-    let mut v_min = b[0];
     // τ_k = k/n is exact both multiplied and accumulated (n is a power of two)
     let mut tau = math::ZERO;
     for _ in 0..BLEND_ADMISSIBILITY_SAMPLES {
         tau += inv_n;
-        let v = blend_velocity(b, tau);
-        if v < v_min {
-            v_min = v;
+        if blend_velocity(b, tau) < v_floor {
+            return false;
         }
     }
-    v_min
+    true
 }
 
 /// `true` when the blend velocity never drops below `v_floor` on `[0, 1]` (sampled criterion of
-/// [`blend_min_velocity`]).
+/// [`blend_samples_above`]).
 ///
 /// Fast path: the velocity is a quintic, and by the convex-hull property of its Bernstein
 /// (Bézier) form it is bounded below by its smallest control point. With `b_2 == 0` the control
@@ -622,7 +637,7 @@ fn blend_velocity_above(b: &[Real; 6], v_floor: Real) -> bool {
     let c4 = b[0] + b[1] * math::FOUR * math::FIFTH + b[3] * math::FOUR * math::TENTH + b[4] * math::FIFTH;
     let c5 = b[0] + b[1] + b[3] + b[4] + b[5];
     let c_min = b[0].min(c1).min(c2).min(c3).min(c4).min(c5);
-    c_min >= v_floor || blend_min_velocity(b) >= v_floor
+    c_min >= v_floor || blend_samples_above(b, v_floor)
 }
 
 /// Duration and velocity coefficients of the polynomial blend, or `None` when no positive
@@ -740,6 +755,7 @@ impl HybridMotionProfile {
     /// * `constraints` — Kinematic limits `{v_max, a_max, j_max}`.
     /// * `_error_correction` — Kept for API compatibility: the rounding residual of the final
     ///   position is now always absorbed in the cruise phase.
+    #[cfg_attr(feature = "motion-in-ram", inline(never))]
     pub fn compute(
         s_o: math::Real,
         v_i: math::Real,
@@ -1272,6 +1288,7 @@ impl core::fmt::Debug for HybridMotionProfile {
 #[cfg(test)]
 pub mod test {
     use super::{JerkShape, ProfileKind};
+    use super::{BLEND_ADMISSIBILITY_SAMPLES, blend_coefficients, blend_samples_above, blend_velocity, rel_tol};
     use crate::{hwa, motion, processing};
     use hwa::math;
     use math::Real;
@@ -1800,5 +1817,52 @@ pub mod test {
             Real::from_f32(5.0), Real::from_f32(5.0), &c, JerkShape::Smooth,
         ).unwrap();
         assert!(p.end_time() < Real::from_f32(5.0), "{:?}", p);
+    }
+
+    /// The sampled admissibility check stops at the first sample below the floor: the same decision
+    /// as the minimum of every sample (the criterion it replaced), velocity reversals or not
+    #[test]
+    fn test_blend_samples_early_exit_is_exact() {
+        fn min_of_samples(b: &[Real; 6]) -> Real {
+            let inv_n = Real::from_lit(BLEND_ADMISSIBILITY_SAMPLES, 0).recip();
+            let mut v_min = b[0];
+            let mut tau = math::ZERO;
+            for _ in 0..BLEND_ADMISSIBILITY_SAMPLES {
+                tau += inv_n;
+                let v = blend_velocity(b, tau);
+                if v < v_min {
+                    v_min = v;
+                }
+            }
+            v_min
+        }
+        let mut seed: u64 = 0x9E3779B97F4A7C15;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut above, mut below) = (0, 0);
+        for _ in 0..20000 {
+            let s = 0.01 + 30.0 * rnd() * rnd();
+            let v_i = 200.0 * rnd() * rnd();
+            let v_o = 200.0 * rnd() * rnd();
+            let a_i = 4000.0 * (rnd() - 0.5) * rnd();
+            let a_o = 4000.0 * (rnd() - 0.5) * rnd();
+            let r = |x: f64| Real::from_f32(x as f32);
+            let Some((_, b)) = blend_coefficients(r(s), r(v_i), r(v_o), r(a_i), r(a_o)) else {
+                continue;
+            };
+            let floor = -((r(v_i) + r(v_o)) * rel_tol());
+            let expected = min_of_samples(&b) >= floor;
+            assert_eq!(blend_samples_above(&b, floor), expected, "{:?}", (s, v_i, v_o, a_i, a_o));
+            match expected {
+                true => above += 1,
+                false => below += 1,
+            }
+        }
+        // Both outcomes are exercised
+        assert!(above > 1000 && below > 1000, "{} {}", above, below);
     }
 }

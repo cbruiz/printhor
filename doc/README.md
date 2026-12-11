@@ -43,7 +43,8 @@ and the status of each feature are in the [root README](../README.md).
 
 ## The motion and the heaters
 
-* [Coordinate system](COORDINATE_SYSTEM.md): the axes, the logical, native and motor frames, how
+* [Coordinate system](COORDINATE_SYSTEM.md): the axes (Y on a moving bed printer, and how to tell
+  an inverted motor from an end-stop on the other side), the logical, native and motor frames, how
   the homing ties the G-code coordinates to the end-stops (offset to origin, world size, `M206`,
   `M851`), the units convention of the parameters (`_WU` World Units, `_FU` Frame Units), the
   world center and the soft end-stops, with a worked example.
@@ -51,6 +52,7 @@ and the status of each feature are in the [root README](../README.md).
   blend every move is executed along, and how the look-ahead chains them.
 * [Input shaping](INPUT_SHAPING.md): `M593`, feature `with-input-shaping`.
 * [Pressure advance](PRESSURE_ADVANCE.md): `M900` (and `M572`), feature `with-pressure-advance`.
+* [Mesh bed leveling](MESH_LEVELING.md): `G29`, `M420`, feature `with-mesh-leveling`.
 * [PID autotune](PID_AUTOTUNE.md): `M303`, the relay experiment and the Ziegler–Nichols rules.
 
 ### The motion in a nutshell

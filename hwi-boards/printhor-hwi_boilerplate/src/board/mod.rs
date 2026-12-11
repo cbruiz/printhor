@@ -10,6 +10,8 @@ mod types;
 
 pub(crate) mod io;
 
+// UNAVOIDABLE-PANIC(template): placeholders of a new board port (the global allocator), to be
+// written for its MCU. The template is not built by the CI
 struct Allocator;
 unsafe impl core::alloc::GlobalAlloc for Allocator {
     unsafe fn alloc(&self, _layout: core::alloc::Layout) -> *mut u8 {
@@ -366,10 +368,14 @@ impl HwiContract for Contract {
 
         //#region "RCC setup"
 
+        // UNAVOIDABLE-PANIC(template): placeholders of a new board port (its peripherals), to be
+        // written for its MCU. The template is not built by the CI
         let p = todo!("Peripherals init");
 
         //#enregion
 
+        // UNAVOIDABLE-PANIC(template): placeholders of a new board port (its peripherals), to be
+        // written for its MCU. The template is not built by the CI
         let watchdog = todo!("Provide me");
 
         //#region "with-serial-usb"
@@ -379,6 +385,8 @@ impl HwiContract for Contract {
 
                 hwa::info!("Creating USB Driver");
 
+                // UNAVOIDABLE-PANIC(template): placeholders of a new board port (its peripherals), to be
+                // written for its MCU. The template is not built by the CI
                 let mut usb_serial_device = io::serial_usb::SerialUsbDevice::new(
                     todo!("Provide me")
                 );
@@ -435,6 +443,8 @@ impl HwiContract for Contract {
 
         //#endregion
 
+        // UNAVOIDABLE-PANIC(template): the todo!() of the context below are placeholders of a new board
+        // port (its devices), to be written for its MCU. The template is not built by the CI
         hwa::HwiContext {
             sys_watch_dog : hwa::make_static_async_controller!(
                 "WatchDogController",
@@ -538,6 +548,8 @@ impl HwiContract for Contract {
 
             type HighPriorityCore = hwa::NoDevice;
 
+            // UNAVOIDABLE-PANIC(template): placeholders of a new board port (its peripherals), to be
+            // written for its MCU. The template is not built by the CI
             fn launch_high_priotity<S: 'static + Sized + Send>(_core: Self::HighPriorityCore, _token: embassy_executor::SpawnToken<S>) -> Result<(),()>
             {
                 todo!()

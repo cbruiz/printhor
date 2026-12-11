@@ -26,6 +26,8 @@ mod step_actuator {
     }
 
     impl hwa::traits::StepActuatorTrait for RecordingActuator {
+        #[cfg(all(feature = "with-e-axis", multi_extruder))]
+        fn select_extruder(&mut self, _index: u8) {}
         fn set_enabled(&mut self, channels: CoordSel, enabled: bool) {
             self.calls.push((channels, enabled));
             self.enabled.set(channels, enabled);
@@ -57,9 +59,10 @@ mod step_actuator {
     #[test]
     fn per_axis_enable_and_disable_only_touch_their_axis() {
         use hwa::traits::StepActuatorTrait;
+        // Enables, then disables, an axis
+        type Toggle = fn(&mut RecordingActuator);
         #[allow(unused_mut)]
-        let mut cases: Vec<(CoordSel, fn(&mut RecordingActuator), fn(&mut RecordingActuator))> =
-            Vec::new();
+        let mut cases: Vec<(CoordSel, Toggle, Toggle)> = Vec::new();
         #[cfg(feature = "with-x-axis")]
         cases.push((
             CoordSel::X,
@@ -122,7 +125,7 @@ mod step_actuator {
     }
 }
 
-#[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+#[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
 mod unified_adc {
     use super::*;
 
@@ -137,12 +140,12 @@ mod unified_adc {
         }
     }
 
-    /// ADCs without an internal reference report the VREF read as unsupported.
+    /// ADCs without an internal reference report the reference read as unsupported.
     #[futures_test::test]
-    async fn default_vref_read_is_unsupported() {
+    async fn default_reference_read_is_unsupported() {
         use hwa::traits::UnifiedAdc16;
         let mut adc = AdcWithoutVref;
-        assert_eq!(adc.read_vref().await, Err(()));
+        assert_eq!(adc.read_reference_mv().await, Err(()));
         assert_eq!(adc.read_adc(&mut 1234u16).await, 1234);
     }
 }
@@ -154,6 +157,10 @@ mod trinamic {
     struct SingleUart;
 
     impl hwa::traits::TrinamicUartTrait for SingleUart {
+        #[cfg(all(feature = "with-e-axis", multi_extruder))]
+        fn select_extruder_driver(&mut self, _index: u8) -> Result<(), ()> {
+            Ok(())
+        }
         fn get_tmc_address(&self, _channel: hwa::CoordSel) -> Result<u8, ()> {
             Ok(0)
         }

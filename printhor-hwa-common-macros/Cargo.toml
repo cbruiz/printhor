@@ -1,6 +1,6 @@
 [package]
 name = "printhor-hwa-common-macros"
-version = "0.0.5"
+version = "0.1.0"
 edition = "2024"
 authors = ["Carlos Barrales Ruiz <cbruiz@gmail.com>"]
 description = "Printhor hardware abstraction layer: procedural macros"
@@ -14,6 +14,7 @@ documentation = "https://docs.rs/printhor-hwa-common-macros"
 default = ["std"]
 float-point-f32-impl = ["printhor-hwa-common/float-point-f32-impl"]
 float-point-f64-impl = ["printhor-hwa-common/float-point-f64-impl"]
+fixed-point-i64-impl = ["printhor-hwa-common/fixed-point-i64-impl"]
 fixed-point-128-impl = ["printhor-hwa-common/fixed-point-128-impl"]
 std = []
 
@@ -26,8 +27,8 @@ cfg-if = "1"
 # Path only (no version): `cargo publish` drops them. They depend on this crate, so with a version
 # none of the three crates could be published first
 [dev-dependencies]
-# A math backend is needed to build it (the `float-point-*` features of this crate select another one)
-printhor-hwa-common = { default-features = false, features = ["float-point-f32-impl"], path = "../printhor-hwa-common" }
+# f32 unless a `float-point-*`/`fixed-point-*` feature of this crate selects another math backend
+printhor-hwa-common = { default-features = false, path = "../printhor-hwa-common" }
 printhor-hwa-utils = { default-features = false, path = "../printhor-hwa-utils" }
 
 [lib]

@@ -1,0 +1,8 @@
+[build]
+target = "thumbv6m-none-eabi"
+
+# qemu's BBC micro:bit (nRF51822, Cortex-M0): the semihosting prints the results and gives the exit
+# status (0: every check passed)
+[target.thumbv6m-none-eabi]
+runner = "qemu-system-arm -M microbit -nographic -semihosting-config enable=on,target=native -kernel"
+rustflags = ["-C", "link-arg=-Tlink.x"]

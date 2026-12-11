@@ -105,13 +105,15 @@ impl SerialUsbDevice {
 
     pub fn spawn(&mut self, spawner: embassy_executor::Spawner) {
         if let Some(builder) = self.builder.take() {
+            // The builder is taken: each task is spawned once (its pool is never busy). Should it
+            // be, an unrecoverable failure of the start-up: the port stays silent
             match serial_usb_task(builder.build()) {
                 Ok(token) => spawner.spawn(token),
-                Err(_) => panic!("Unable to spawn USB task"),
+                Err(_) => hwa::raise_init_failure("USB task"),
             }
             match reset_interface::reset_task() {
                 Ok(token) => spawner.spawn(token),
-                Err(_) => panic!("Unable to spawn USB reset task"),
+                Err(_) => hwa::raise_init_failure("USB reset task"),
             }
         }
     }

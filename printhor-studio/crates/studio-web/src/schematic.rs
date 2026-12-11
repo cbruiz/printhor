@@ -182,7 +182,7 @@ fn scene(g: &MachineGeometry) -> Scene {
     let mut items = Vec::new();
     let size = g.size;
     // World coordinates: the world origin, (0, 0, 0) in world units, where the offset to origin
-    // points to. The world size box (the operating area) is drawn from it, the homing point (the
+    // starts (towards the end-stops). The world size box (the operating area) is drawn from it, the homing point (the
     // end-stops at the minimum) is at the offset to origin, and the logical origin (X0 Y0 Z0 of the
     // G-code, the origin of every Frame Units value) at the home offset
     let world_origin: P3 = [0.0; 3];
@@ -545,6 +545,51 @@ fn scene(g: &MachineGeometry) -> Scene {
         );
     }
 
+    // --- The laser/spindle of an FDM machine and its offset (M218): the tool selected with T1
+    // (one extruder), whose tip the G-code positions are then. From the probe (where it triggers),
+    // or from the nozzle tip without a probe
+    if let (Some(o), Some(Purpose::Fdm) | None) = (g.laser_spindle_offset, g.purpose) {
+        let probe = g.probe_offset.filter(|_| !robot);
+        let from = probe.map_or(tip, |po| add(tip, po));
+        let p = add(from, o);
+        let s = l;
+        let target = |axis: Option<&str>| Some(param_or(targets::LASER_SPINDLE_OFFSET, axis, offsets_panel()));
+        let corner_x = [p[0], from[1], from[2]];
+        let corner_y = [p[0], p[1], from[2]];
+        for (axis, a, b, value) in [(0, from, corner_x, o[0]), (1, corner_x, corner_y, o[1]), (2, corner_y, p, o[2])] {
+            if value.abs() < 1e-9 {
+                continue;
+            }
+            let title = t!("Laser/spindle tool offset {axis}: {value} mm", axis = XYZ[axis].to_uppercase(), value = fmt_mm(value));
+            items.push(Item::new("sx-offset", title.clone(), target(Some(XYZ[axis]))).with([dashed(a, b)]));
+            let label_at = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0];
+            items.push(
+                Item::new("sx-offset", title, target(Some(XYZ[axis])))
+                    .with([text(label_at, format!("\u{394}{} {}", XYZ[axis], fmt_mm(value)), "start")])
+                    .shown_from_zoom(2.0),
+            );
+        }
+        // The module, up to the carriage, and its tip (the focus of the laser, the end of the bit)
+        let top = gantry_z.max(p[2] + 0.1 * s);
+        items.push(
+            Item::new(
+                "sx-laser",
+                match probe {
+                    Some(_) => t!("Laser/spindle: its tip X {x} Y {y} Z {z} mm from the probe (laser/spindle tool offset, M218). Selected with T1, the G-code positions are those of its tip", x = fmt_mm(o[0]), y = fmt_mm(o[1]), z = fmt_mm(o[2])),
+                    None => t!("Laser/spindle: its tip X {x} Y {y} Z {z} mm from the nozzle tip (laser/spindle tool offset, M218). Selected with T1, the G-code positions are those of its tip", x = fmt_mm(o[0]), y = fmt_mm(o[1]), z = fmt_mm(o[2])),
+                },
+                target(None),
+            )
+            .with(cuboid([p[0] - 0.025 * s, p[1] - 0.02 * s, p[2] + 0.03 * s], [p[0] + 0.025 * s, p[1] + 0.02 * s, top], "sx-solid"))
+            .with([line(p, [p[0], p[1], p[2] + 0.03 * s]), Shape::Dot { at: p, radius: 0.25 }]),
+        );
+        items.push(
+            Item::new("sx-laser", t!("Laser/spindle tool offset (X / Y / Z, mm)"), target(None))
+                .with([text([p[0] + 0.03 * s, p[1], p[2] + 0.05 * s], t!("laser/spindle {x} / {y} / {z}", x = fmt_mm(o[0]), y = fmt_mm(o[1]), z = fmt_mm(o[2])), "start")])
+                .hidden_from_zoom(2.0),
+        );
+    }
+
     // --- The Z probe point: where the probe touches the bed to home Z
     if let (Some(zp), false) = (g.z_probe_point, robot) {
         let at = fu([zp[0], zp[1], pmin[2] - logical_origin[2]]);
@@ -583,7 +628,7 @@ fn scene(g: &MachineGeometry) -> Scene {
             let at = [min[0], endstop(1) + out(g.endstop_max[1]), top];
             let word = if g.endstop_max[1] { "max" } else { "min" };
             items.push(
-                Item::new("sx-endstop", if g.endstop_max[1] { t!("Y end-stop at the maximum (click to switch)") } else { t!("Y end-stop at the minimum (click to switch)") }, Some(param_or(targets::Y_HOME_TO_MAX, Some("y"), Route::section(Step::Parameters, "homing"))))
+                Item::new("sx-endstop", if g.endstop_max[1] { t!("Y end-stop at the maximum: the nozzle over the back edge of the bed, a moving bed at the front (click to switch)") } else { t!("Y end-stop at the minimum: the nozzle over the front edge of the bed, a moving bed at the back (click to switch)") }, Some(param_or(targets::Y_HOME_TO_MAX, Some("y"), Route::section(Step::Parameters, "homing"))))
                     .with(centered_cuboid(at, [e * 0.6; 3], "sx-solid"))
                     .with([text(add(at, [-e * 1.4, 0.0, e * 1.2]), format!("Y {word}"), "end")]),
             );
@@ -629,15 +674,16 @@ fn scene(g: &MachineGeometry) -> Scene {
         items.push(locator);
     }
 
-    // --- The offset to origin: a vector from the homing point to the world origin
+    // --- The offset to origin: a vector from the world origin (the corner of the operating area) to
+    // the homing point (the end-stops)
     if g.min.iter().any(|v| v.abs() > 1e-9) {
         items.push(
             Item::new(
                 "sx-homing",
-                t!("Offset to origin, from the homing point (where the end-stops at the minimum are) to the world origin: X {x} Y {y} Z {z}", x = fmt_mm(g.min[0]), y = fmt_mm(g.min[1]), z = fmt_mm(g.min[2])),
+                t!("Offset to origin, from the world origin (the corner of the operating area) to the homing point (where the end-stops at the minimum are): X {x} Y {y} Z {z}", x = fmt_mm(g.min[0]), y = fmt_mm(g.min[1]), z = fmt_mm(g.min[2])),
                 Some(param_or(targets::HOMING_POINT, None, geometry_panel())),
             )
-            .with([Shape::Arrow { a: homing, b: world_origin }, Shape::Dot { at: homing, radius: 0.25 }]),
+            .with([Shape::Arrow { a: world_origin, b: homing }, Shape::Dot { at: homing, radius: 0.25 }]),
         );
     }
 
@@ -718,15 +764,19 @@ fn scene(g: &MachineGeometry) -> Scene {
             .iter()
             .find(|(a, _)| a == name)
             .map(|(_, p)| param_or(p, None, Route::section(Step::Parameters, "drivers")));
+        let title = match i {
+            1 => t!("Y axis, positive direction: the nozzle towards the back of the bed (a moving bed comes towards you). Motor direction: {direction} (Stepper drivers)", direction = inverted),
+            _ => t!("{axis} axis, positive direction. Motor direction: {direction} (Stepper drivers)", axis = name.to_uppercase(), direction = inverted),
+        };
         items.push(
-            Item::new(class, t!("{axis} axis, positive direction. Motor direction: {direction} (Stepper drivers)", axis = name.to_uppercase(), direction = inverted), target)
+            Item::new(class, title, target)
                 .with([Shape::Arrow { a: origin, b: tip_at }, text(label_at, name.to_uppercase(), "middle")]),
         );
     }
     items.push(
         Item::new(
             "sx-origin",
-            t!("World origin (0, 0, 0 in world units), where the offset to origin points to. ENU: X+ right, Y+ back, Z+ up, seen from the front"),
+            t!("World origin (0, 0, 0 in world units), where the offset to origin starts (towards the end-stops). ENU, seen from the front: X+ right, Y+ the nozzle towards the back of the bed, Z+ up"),
             Some(param_or(targets::HOMING_POINT, None, geometry_panel())),
         )
             .with([Shape::Dot { at: origin, radius: 0.32 }, Shape::Text { at: origin, text: "0".into(), anchor: "end", dy: 1.3 }]),

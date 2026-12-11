@@ -22,7 +22,7 @@ mod servo_controller;
 mod trinamic_controller;
 
 cfg_if::cfg_if! {
-    if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))] {
+    if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
         mod adc_controller;
         pub use adc_controller::GenericAdcController;
         pub mod heater_controller;
@@ -34,7 +34,7 @@ cfg_if::cfg_if! {
 }
 
 cfg_if::cfg_if! {
-    if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed",
+    if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber",
         feature = "with-fan-layer", feature = "with-fan-extra-1", feature = "with-laser-or-spindle",
         feature = "with-coolant"))] {
         mod pwm_controller;
@@ -59,3 +59,9 @@ pub use servo_controller::GenericServoController;
 
 #[cfg(feature = "with-probe")]
 pub use servo_controller::ProbeTrait;
+
+#[cfg(feature = "with-probe")]
+pub use servo_controller::{PROBE_SETTLE_US, PROBE_SW_MODE_SETTLE_US};
+
+#[cfg(all(test, feature = "with-probe", feature = "with-motion"))]
+pub use servo_controller::take_deployed_while_moving;

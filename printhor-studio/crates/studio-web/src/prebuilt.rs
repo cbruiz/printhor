@@ -1,12 +1,16 @@
 //! Prebuilt firmwares: the builds the repository publishes (see `studio_core::prebuilt`). The
-//! header button opens a dialog to pick one by version, channel and artifact (frame and board).
+//! header button opens a dialog to pick one by purpose, version, channel and artifact (frame and
+//! board). The final builds are always offered; the beta and development ones only when asked.
 //! Loading it works as a build of the helper: its configuration replaces the one being edited (every
-//! step shows its settings), and its ELF is ready on the Flash step.
+//! step shows its settings), and its BIN image is ready on the Flash step (placed at the
+//! application base of the board, its static RAM as its build description tells it).
 
+use leptos::portal::Portal;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use std::sync::Arc;
-use studio_core::prebuilt::{Channel, PrebuiltEntry, PrebuiltIndex, parse_info, spec_from_info};
+use studio_core::machine::Purpose;
+use studio_core::prebuilt::{Channel, PrebuiltEntry, PrebuiltFilter, PrebuiltIndex, parse_info, spec_from_info};
 
 use crate::app::{LoadedFile, Studio, use_studio};
 use crate::route::{Route, Step};
@@ -20,8 +24,12 @@ pub struct LoadedPrebuilt {
     pub base: String,
     /// The fingerprint of the configuration it was loaded with: a later change makes it stale
     pub fingerprint: String,
-    /// The name of its ELF, as loaded for flashing
-    pub elf_name: String,
+    /// The name of its BIN image, as loaded for flashing
+    pub file_name: String,
+    /// Its static RAM, as its build description tells it (not the builds published before)
+    pub static_ram: Option<u32>,
+    /// Where its code ends, as its build description tells it (not the builds published before)
+    pub code: Option<u32>,
     /// What could not be carried over exactly
     pub notes: Vec<String>,
 }
@@ -30,7 +38,7 @@ impl LoadedPrebuilt {
     /// Whether it is the firmware of the configuration being edited, loaded for flashing
     pub fn is_current(&self, studio: Studio) -> bool {
         studio.spec.with(|s| s.as_ref().is_some_and(|s| s.fingerprint() == self.fingerprint))
-            && studio.firmware.with(|f| f.as_ref().is_some_and(|f| f.name == self.elf_name))
+            && studio.firmware.with(|f| f.as_ref().is_some_and(|f| f.name == self.file_name))
     }
 }
 
@@ -55,8 +63,12 @@ pub fn PrebuiltButton() -> impl IntoView {
         >
             {t!("\u{2b07} Use a prebuilt firmware")}
         </button>
+        // In the body, not in the header: its stacking context (and, on a phone, the transform of the
+        // pager it is in) would put the dialog under the footer bar
         <Show when=move || open.get()>
-            <PrebuiltDialog open=open />
+            <Portal>
+                <PrebuiltDialog open=open />
+            </Portal>
         </Show>
     }
 }
@@ -66,6 +78,10 @@ fn PrebuiltDialog(open: RwSignal<bool>) -> impl IntoView {
     let studio = use_studio();
     let base = storage::prebuilt_base_url();
     let state = RwSignal::new(IndexState::Loading);
+    // The final builds are always offered; the beta and development ones only when asked
+    let beta = RwSignal::new(false);
+    let dev = RwSignal::new(false);
+    let purpose = RwSignal::new(None::<Purpose>);
     let version = RwSignal::new(String::new());
     let channel = RwSignal::new(None::<Channel>);
     let artifact = RwSignal::new(String::new());
@@ -76,24 +92,44 @@ fn PrebuiltDialog(open: RwSignal<bool>) -> impl IntoView {
         IndexState::Ready(index) => Some(index),
         _ => None,
     };
-    // The choices follow each other: a version, then a channel it has, then a build of both
-    let pick_channel = move |index: &PrebuiltIndex, version: &str| {
-        let channels = index.channels(version);
+    let filter = move || PrebuiltFilter { beta: beta.get(), dev: dev.get(), purpose: purpose.get() };
+    let filter_untracked =
+        move || PrebuiltFilter { beta: beta.get_untracked(), dev: dev.get_untracked(), purpose: purpose.get_untracked() };
+    // The choices follow each other: the purpose (among the channels shown), a version of it, a
+    // channel that version has, then a build of all of them. Each keeps its value while valid
+    let reconcile = move |index: &PrebuiltIndex| {
+        let purposes = index.purposes(&filter_untracked());
+        if !purpose.get_untracked().is_some_and(|p| purposes.contains(&p)) {
+            // The purpose of the machine being configured first
+            let current = studio.spec.with_untracked(|s| s.as_ref().and_then(|s| s.purpose));
+            let pick = current.filter(|p| purposes.contains(p)).or(purposes.first().copied());
+            purpose.set(pick);
+        }
+        let filter = filter_untracked();
+        let versions = index.versions(&filter);
+        if !versions.contains(&version.get_untracked()) {
+            version.set(versions.first().cloned().unwrap_or_default());
+        }
+        let v = version.get_untracked();
+        let channels = index.channels(&v, &filter);
         if !channel.get_untracked().is_some_and(|c| channels.contains(&c)) {
             channel.set(channels.first().copied());
         }
-    };
-    let pick_artifact = move |index: &PrebuiltIndex, version: &str, ch: Option<Channel>| {
-        let Some(ch) = ch else {
+        let Some(ch) = channel.get_untracked() else {
             artifact.set(String::new());
             return;
         };
-        let builds = index.builds(version, ch);
+        let builds = index.builds(&v, ch, &filter);
         if !builds.iter().any(|b| b.name == artifact.get_untracked()) {
             // The board being configured first
             let board = studio.spec.with_untracked(|s| s.as_ref().map(|s| s.board.clone())).unwrap_or_default();
             let pick = builds.iter().find(|b| b.board == board).or(builds.first());
             artifact.set(pick.map(|b| b.name.clone()).unwrap_or_default());
+        }
+    };
+    let refresh = move || {
+        if let Some(index) = index_of_untracked(state) {
+            reconcile(&index);
         }
     };
     let fetch_index = {
@@ -104,10 +140,7 @@ fn PrebuiltDialog(open: RwSignal<bool>) -> impl IntoView {
             spawn_local(async move {
                 match glue::fetch(&url).await.and_then(|json| PrebuiltIndex::from_json(&json).map_err(|e| e.to_string())) {
                     Ok(index) => {
-                        let first = index.versions().into_iter().next().unwrap_or_default();
-                        version.set(first.clone());
-                        pick_channel(&index, &first);
-                        pick_artifact(&index, &first, channel.get_untracked());
+                        reconcile(&index);
                         state.set(IndexState::Ready(Arc::new(index)));
                     }
                     Err(e) => state.set(IndexState::Failed(e)),
@@ -119,7 +152,8 @@ fn PrebuiltDialog(open: RwSignal<bool>) -> impl IntoView {
 
     let selected = move || {
         let index = index()?;
-        index.find(&artifact.get(), channel.get()?, &version.get()).cloned()
+        let entry = index.find(&artifact.get(), channel.get()?, &version.get())?;
+        filter().accepts(entry).then(|| entry.clone())
     };
     let close = move || {
         if !busy.get_untracked() {
@@ -148,37 +182,75 @@ fn PrebuiltDialog(open: RwSignal<bool>) -> impl IntoView {
         }
     };
 
+    let select_purpose = move |ev: leptos::ev::Event| {
+        let code = event_target_value(&ev);
+        purpose.set(Purpose::from_id(&code));
+        refresh();
+    };
     let select_version = move |ev: leptos::ev::Event| {
-        let v = event_target_value(&ev);
-        version.set(v.clone());
-        if let Some(index) = index() {
-            pick_channel(&index, &v);
-            pick_artifact(&index, &v, channel.get_untracked());
-        }
+        version.set(event_target_value(&ev));
+        refresh();
     };
     let select_channel = move |ev: leptos::ev::Event| {
-        let ch = Channel::from_code(&event_target_value(&ev));
-        channel.set(ch);
-        if let Some(index) = index() {
-            pick_artifact(&index, &version.get_untracked(), ch);
+        channel.set(Channel::from_code(&event_target_value(&ev)));
+        refresh();
+    };
+    let toggle = move |flag: RwSignal<bool>| {
+        move |ev: leptos::ev::Event| {
+            flag.set(event_target_checked(&ev));
+            refresh();
         }
     };
 
+    let channel_options = move || {
+        view! {
+            <div class="prebuilt-channels">
+                <label class="switch-label" title=t!("Also offer the beta builds: candidates to the next release")>
+                    <input type="checkbox" class="switch" id="prebuilt-beta" prop:checked=move || beta.get() on:change=toggle(beta) />
+                    {t!("Beta builds")}
+                </label>
+                <label class="switch-label" title=t!("Also offer the development builds: the latest changes, not tested on the machines")>
+                    <input type="checkbox" class="switch" id="prebuilt-dev" prop:checked=move || dev.get() on:change=toggle(dev) />
+                    {t!("Development builds")}
+                </label>
+            </div>
+        }
+    };
     let form = move || {
-        let index = index()?;
-        let versions = index
-            .versions()
-            .into_iter()
-            .map(|v| {
-                let selected = v == version.get_untracked();
-                view! { <option value=v.clone() selected=selected>{v.clone()}</option> }
-            })
-            .collect_view();
+        index()?;
+        let purposes = move || {
+            let index = index_of(state)?;
+            let filter = PrebuiltFilter { purpose: None, ..filter() };
+            Some(
+                index
+                    .purposes(&filter)
+                    .into_iter()
+                    .map(|p| {
+                        let selected = move || purpose.get() == Some(p);
+                        view! { <option value=p.id() selected=selected>{p.label()}</option> }
+                    })
+                    .collect_view(),
+            )
+        };
+        let versions = move || {
+            let index = index_of(state)?;
+            Some(
+                index
+                    .versions(&filter())
+                    .into_iter()
+                    .map(|v| {
+                        let value = v.clone();
+                        let selected = move || version.get() == value;
+                        view! { <option value=v.clone() selected=selected>{v.clone()}</option> }
+                    })
+                    .collect_view(),
+            )
+        };
         let channels = move || {
             let index = index_of(state)?;
             Some(
                 index
-                    .channels(&version.get())
+                    .channels(&version.get(), &filter())
                     .into_iter()
                     .map(|c| {
                         let selected = move || channel.get() == Some(c);
@@ -192,7 +264,7 @@ fn PrebuiltDialog(open: RwSignal<bool>) -> impl IntoView {
             let ch = channel.get()?;
             Some(
                 index
-                    .builds(&version.get(), ch)
+                    .builds(&version.get(), ch, &filter())
                     .into_iter()
                     .map(|b| {
                         let name = b.name.clone();
@@ -203,21 +275,32 @@ fn PrebuiltDialog(open: RwSignal<bool>) -> impl IntoView {
                     .collect_view(),
             )
         };
+        let empty = move || index_of(state).is_some_and(|index| index.versions(&filter()).is_empty());
         Some(view! {
-            <div class="prebuilt-form">
-                <label>
-                    <span>{t!("Version")}</span>
-                    <select id="prebuilt-version" on:change=select_version>{versions}</select>
-                </label>
-                <label>
-                    <span>{t!("Status")}</span>
-                    <select id="prebuilt-channel" on:change=select_channel>{channels}</select>
-                </label>
-                <label>
-                    <span>{t!("Build")}</span>
-                    <select id="prebuilt-artifact" on:change=move |ev| artifact.set(event_target_value(&ev))>{artifacts}</select>
-                </label>
-            </div>
+            {channel_options}
+            <Show
+                when=move || !empty()
+                fallback=|| view! { <p class="muted small" id="prebuilt-none">{t!("No build matches these options: show the beta or development builds.")}</p> }
+            >
+                <div class="prebuilt-form">
+                    <label>
+                        <span>{t!("Purpose")}</span>
+                        <select id="prebuilt-purpose" on:change=select_purpose>{purposes}</select>
+                    </label>
+                    <label>
+                        <span>{t!("Version")}</span>
+                        <select id="prebuilt-version" on:change=select_version>{versions}</select>
+                    </label>
+                    <label>
+                        <span>{t!("Status")}</span>
+                        <select id="prebuilt-channel" on:change=select_channel>{channels}</select>
+                    </label>
+                    <label>
+                        <span>{t!("Build")}</span>
+                        <select id="prebuilt-artifact" on:change=move |ev| artifact.set(event_target_value(&ev))>{artifacts}</select>
+                    </label>
+                </div>
+            </Show>
         })
     };
     let details = move || {
@@ -230,6 +313,8 @@ fn PrebuiltDialog(open: RwSignal<bool>) -> impl IntoView {
                 <dd><code>{entry.name.clone()}</code></dd>
                 <dt>{t!("Frame")}</dt>
                 <dd>{entry.frame.clone()}</dd>
+                <dt>{t!("Purpose")}</dt>
+                <dd>{entry.purpose.label()}</dd>
                 <dt>{t!("Board")}</dt>
                 <dd>{board_label(studio, &entry.board)}</dd>
                 <dt>{t!("Built")}</dt>
@@ -305,6 +390,13 @@ fn index_of(state: RwSignal<IndexState>) -> Option<Arc<PrebuiltIndex>> {
     }
 }
 
+fn index_of_untracked(state: RwSignal<IndexState>) -> Option<Arc<PrebuiltIndex>> {
+    match state.get_untracked() {
+        IndexState::Ready(index) => Some(index),
+        _ => None,
+    }
+}
+
 /// The name of a board in the catalog, else its id
 fn board_label(studio: Studio, id: &str) -> String {
     studio
@@ -313,14 +405,17 @@ fn board_label(studio: Studio, id: &str) -> String {
         .unwrap_or_else(|| id.to_string())
 }
 
-/// Fetches a build (its description and its ELF), and loads it as a build of the configuration
+/// Fetches a build (its description and its BIN image), and loads it as a build of the configuration
 async fn load_prebuilt(studio: Studio, base: &str, entry: PrebuiltEntry) -> Result<(), String> {
     let catalog = studio.catalog.get_untracked().ok_or_else(|| t!("The catalog is not loaded yet."))?;
     let text = glue::fetch(&entry.url(base, "txt")).await?;
     let info = parse_info(&text).map_err(|e| e.to_string())?;
     let imported = spec_from_info(&catalog, &info).map_err(|e| e.to_string())?;
-    let elf = glue::fetch_bytes(&entry.url(base, "elf")).await?;
-    studio_core::image::Firmware::from_elf(&elf).map_err(|e| t!("The firmware is not valid: {error}", error = e))?;
+    let board = catalog.board(&imported.spec.board).ok_or_else(|| t!("The catalog has no board `{id}`.", id = imported.spec.board.clone()))?;
+    let bin = glue::fetch_bytes(&entry.url(base, "bin")).await?;
+    let firmware = studio_core::image::Firmware::from_bin(&bin, &board.memory, info.static_ram)
+        .map_err(|e| t!("The firmware is not valid: {error}", error = e))?
+        .with_code_size(&board.memory, info.code);
 
     let mut notes = Vec::new();
     if catalog.source.version != entry.version {
@@ -342,7 +437,7 @@ async fn load_prebuilt(studio: Studio, base: &str, entry: PrebuiltEntry) -> Resu
 
     let mut spec = imported.spec;
     spec.name = entry.name.clone();
-    let elf_name = format!("{}.elf", entry.name);
+    let file_name = format!("{}.bin", entry.name);
     // As a build: the configuration, its firmware, nothing of an earlier build
     studio.helper.build.set(None);
     studio.helper.log.set(Vec::new());
@@ -351,11 +446,16 @@ async fn load_prebuilt(studio: Studio, base: &str, entry: PrebuiltEntry) -> Resu
         entry: entry.clone(),
         base: base.to_string(),
         fingerprint: spec.fingerprint(),
-        elf_name: elf_name.clone(),
+        file_name: file_name.clone(),
+        static_ram: info.static_ram,
+        code: info.code,
         notes,
     }));
+    let fingerprint = spec.fingerprint();
     studio.spec.set(Some(spec));
-    studio.firmware.set(Some(LoadedFile { name: elf_name, bytes: Arc::new(elf) }));
+    // Its real size prevails over the estimate while the configuration is this one
+    studio.record_build(fingerprint.clone(), &file_name, Some(&firmware));
+    studio.firmware.set(Some(LoadedFile { name: file_name, bytes: Arc::new(bin), fingerprint: Some(fingerprint) }));
     studio.navigate(Route::section(Step::Review, "build"));
     studio.notify(t!("Firmware {name} loaded: it is ready on the Flash step", name = entry.name));
     Ok(())
@@ -367,14 +467,14 @@ pub fn PrebuiltResult() -> impl IntoView {
     let studio = use_studio();
     move || {
         let loaded = studio.prebuilt.get()?;
-        if !studio.firmware.with(|f| f.as_ref().is_some_and(|f| f.name == loaded.elf_name)) {
+        if !studio.firmware.with(|f| f.as_ref().is_some_and(|f| f.name == loaded.file_name)) {
             return None;
         }
         let current = loaded.is_current(studio);
         let entry = loaded.entry.clone();
         let bin_url = entry.url(&loaded.base, "bin");
+        let file_name = loaded.file_name.clone();
         let txt_url = entry.url(&loaded.base, "txt");
-        let elf_name = loaded.elf_name.clone();
         let notes = loaded.notes.iter().map(|n| view! { <li>{n.clone()}</li> }).collect_view();
         Some(view! {
             <div class="build-run prebuilt-result" id="prebuilt-result">
@@ -390,7 +490,7 @@ pub fn PrebuiltResult() -> impl IntoView {
                 {(!loaded.notes.is_empty()).then(|| view! { <ul class="small note prebuilt-notes">{notes}</ul> })}
                 <div class="build-result">
                     <p class="ok small">
-                        {t!("Firmware")} " " <code>{elf_name.clone()}</code> " \u{b7} " {t!("loaded for flashing")}
+                        {t!("Firmware")} " " <code>{file_name}</code> " \u{b7} " {t!("loaded for flashing")}
                     </p>
                     <div class="row-actions">
                         <a
@@ -403,16 +503,6 @@ pub fn PrebuiltResult() -> impl IntoView {
                         >
                             {t!("Continue to Flash")}
                         </a>
-                        <button
-                            class="btn"
-                            on:click=move |_| {
-                                if let Some(file) = studio.firmware.get_untracked() {
-                                    glue::download(&elf_name, &file.bytes, "application/octet-stream");
-                                }
-                            }
-                        >
-                            {t!("Download ELF")}
-                        </button>
                         <a class="btn" href=bin_url target="_blank" rel="noopener">{t!("BIN image")}</a>
                         <a class="btn" href=txt_url target="_blank" rel="noopener">{t!("Build description")}</a>
                     </div>

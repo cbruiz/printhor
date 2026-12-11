@@ -4,6 +4,19 @@
 #![cfg_attr(not(feature = "native"), no_main)]
 #![doc = include_str!("../../design/architecture.md")]
 
+// More than one extruder (`NUM_EXTRUDERS`): the E motors and hot-ends of the board
+#[cfg(all(multi_extruder, not(feature = "with-e-axis")))]
+compile_error!("NUM_EXTRUDERS: more than one extruder needs the E axis (`with-e-axis`)");
+#[cfg(feature = "with-e-axis")]
+const _: () = assert!(
+    hwa::NUM_EXTRUDERS <= <hwa::Contract as hwa::HwiContract>::MAX_EXTRUDERS,
+    "NUM_EXTRUDERS: more extruders than the board drives (the native simulator 4, the MKS Robin Nano V3.1 2, the others 1)"
+);
+
+// The chamber needs a spare heater output and thermistor, mapped by the board
+#[cfg(all(feature = "with-chamber", not(any(feature = "native", feature = "mks_robin_nano"))))]
+compile_error!("with-chamber: this board has no chamber heater and thermistor mapped (the native simulator and the MKS Robin Nano V3.1 have them)");
+
 extern crate alloc;
 extern crate core;
 pub mod helpers;
@@ -38,18 +51,12 @@ pub async fn printhor_main(spawner: embassy_executor::Spawner, keep_feeding: boo
         hwa::Contract::FIRMWARE_VERSION
     );
 
-    let wdt = match sys_start(spawner).await {
-        Ok(wdt) => wdt,
-        Err(_) => {
-            // Never panics: the main task stays parked (on boards with an independent watchdog,
-            // not feeding it resets the board)
-            hwa::error!("Error starting system. Halted");
-            core::future::pending::<()>().await;
-            return;
-        }
-    };
+    let wdt = sys_start(spawner).await;
 
-    // The core of the main function is just to periodically feed watchdog
+    // The core of the main function is just to periodically feed watchdog: a wake-up every two
+    // seconds, the executor asleep meanwhile. Also after an unrecoverable failure of the start-up
+    // (see [sys_start]), where the firmware stays halted, refusing every command: a reset by the
+    // watchdog would only repeat the failure (and lose its alert)
     if keep_feeding {
         let mut ticker = embassy_time::Ticker::every(embassy_time::Duration::from_secs(2));
         loop {
@@ -61,9 +68,12 @@ pub async fn printhor_main(spawner: embassy_executor::Spawner, keep_feeding: boo
     }
 }
 
-async fn sys_start(
-    spawner: embassy_executor::Spawner,
-) -> Result<hwa::types::WatchDogController, ()> {
+/// Sets up the board and the machine and spawns its tasks. Never fails: what cannot be set up is
+/// an unrecoverable failure of the start-up (see [hwa::raise_init_failure]), which the rest of the
+/// start-up goes on without. At its end, such a failure is published
+/// ([hwa::EventFlags::SYS_BOOT_FAILURE]) and shown on the display (`M117`), and the control task
+/// refuses every command
+async fn sys_start(spawner: embassy_executor::Spawner) -> hwa::types::WatchDogController {
     //#region "Init contract"
 
     let context = hwa::Contract::init(spawner).await;
@@ -104,7 +114,7 @@ async fn sys_start(
     //#region "Setup defer channel (if hotends or motion are enabled)"
 
     cfg_if::cfg_if! {
-        if #[cfg(any(feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed"))] {
+        if #[cfg(any(feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
             type DeferChannelMutexType = <hwa::Contract as HwiContract>::DeferChannelMutexType;
             let _defer_channel: hwa::GenericDeferChannel<DeferChannelMutexType> = {
                 hwa::GenericDeferChannel::new(hwa::make_static_ref!(
@@ -152,7 +162,7 @@ async fn sys_start(
 
     //#region "Init controllers and spawn Tasks"
 
-    if init_controllers_and_spawn_tasks(
+    let processor = init_controllers_and_spawn_tasks(
         spawner,
         event_bus.clone(),
         #[cfg(any(
@@ -166,42 +176,71 @@ async fn sys_start(
         context,
         sys_watch_dog.clone(),
     )
-    .await
-    .is_ok()
-    {
-        event_bus
-            .publish_event(hwa::EventStatus::not_containing(
-                hwa::EventFlags::SYS_BOOTING,
-            ))
-            .await;
+    .await;
 
-        cfg_if::cfg_if! {
-            if #[cfg(feature = "with-motion")] {
-                // An alarm raised meanwhile (e.g. a heater fault at startup) does not stop the boot:
-                // the system starts in alarm mode, recoverable with M999
-                helpers::wait_for_flags(&event_bus, hwa::EventFlags::MOV_QUEUE_EMPTY, true).await;
-            }
+    event_bus
+        .publish_event(hwa::EventStatus::not_containing(hwa::EventFlags::SYS_BOOTING))
+        .await;
+
+    // The stepper task started (it empties the queue of moves). An alarm raised meanwhile (e.g. a
+    // heater fault at startup) does not stop the boot: the system starts in alarm mode,
+    // recoverable with M999. Not waited for after a failure (the stepper may be the task that
+    // could not be spawned), and bounded: a stepper that never starts is a failure too
+    #[cfg(feature = "with-motion")]
+    if !hwa::init_failed() {
+        let started = helpers::wait_for_flags(&event_bus, hwa::EventFlags::MOV_QUEUE_EMPTY, true);
+        if embassy_time::with_timeout(embassy_time::Duration::from_secs(10), started).await.is_err() {
+            hwa::raise_init_failure("motion (the stepper did not start)");
         }
-
-        hwa::info!(
-            "Tasks spawned. Allocated {} bytes for shared state. Firing SYS_READY.",
-            hwa::Contract::stack_reservation_current_size(),
-        );
-        event_bus
-            .publish_event(hwa::EventStatus::containing(hwa::EventFlags::SYS_READY))
-            .await;
-        Ok(sys_watch_dog)
-    } else {
-        event_bus
-            .publish_event(hwa::EventStatus::containing(
-                hwa::EventFlags::SYS_BOOT_FAILURE,
-            ))
-            .await;
-        hwa::error!("Unable start. Any task launch failed");
-        Err(())
     }
 
+    match hwa::init_failure() {
+        None => hwa::info!(
+            "Tasks spawned. Allocated {} bytes for shared state. Firing SYS_READY.",
+            hwa::Contract::stack_reservation_current_size(),
+        ),
+        // Before SYS_READY, which the control task waits for: it refuses every command from the
+        // first one. The other tasks run (e.g. the thermal protection), idle
+        Some(what) => report_init_failure(&event_bus, &processor, what).await,
+    }
+    event_bus
+        .publish_event(hwa::EventStatus::containing(hwa::EventFlags::SYS_READY))
+        .await;
+    sys_watch_dog
+
     //#endregion
+}
+
+/// Reports an unrecoverable failure of the start-up (`what` failed, see [hwa::raise_init_failure]):
+/// published on the event bus ([hwa::EventFlags::SYS_BOOT_FAILURE], never cleared) and shown on the
+/// display (`M117`). The commands are refused by the control task, but the reset (`M79`)
+pub(crate) async fn report_init_failure(
+    event_bus: &hwa::types::EventBus,
+    processor: &processing::GCodeProcessor,
+    what: &str,
+) {
+    event_bus
+        .publish_event(hwa::EventStatus::containing(hwa::EventFlags::SYS_BOOT_FAILURE))
+        .await;
+    hwa::error!("Unable to start ({} failed): halted, every command is refused", what);
+    // Bounded: the display may be on the port that failed (e.g. the USB, its task not spawned),
+    // whose writes would wait forever
+    let alert = ["Init failed: ", what, ". Halted"];
+    let _ = embassy_time::with_timeout(embassy_time::Duration::from_secs(1), processor.display_message(&alert)).await;
+}
+
+/// Spawns a task of the start-up. One that cannot be spawned is an unrecoverable failure of the
+/// start-up (see [hwa::raise_init_failure]): the others are spawned all the same (the control task
+/// too, which then answers every command with that error)
+fn spawn_task<S>(
+    spawner: embassy_executor::Spawner,
+    what: &'static str,
+    task: Result<embassy_executor::SpawnToken<S>, embassy_executor::SpawnError>,
+) {
+    match task {
+        Ok(token) => spawner.spawn(token),
+        Err(_) => hwa::raise_init_failure(what),
+    }
 }
 
 async fn init_controllers_and_spawn_tasks(
@@ -217,7 +256,7 @@ async fn init_controllers_and_spawn_tasks(
     _motion_broadcast_channel: hwa::types::MotionBroadcastChannel,
     _context: hwa::HwiContext<hwa::Contract>,
     _wd: hwa::types::WatchDogController,
-) -> Result<(), ()> {
+) -> processing::GCodeProcessor {
     //#region "Init printer controller (if with-print-job is set)"
 
     cfg_if::cfg_if! {
@@ -248,7 +287,7 @@ async fn init_controllers_and_spawn_tasks(
                 probe_controller
                     .lock()
                     .await
-                    .probe_pin_up(hwa::drivers::motion_driver::PROBE_SETTLE_US)
+                    .probe_pin_up(hwa::controllers::PROBE_SETTLE_US)
                     .await;
             }
         }
@@ -300,6 +339,80 @@ async fn init_controllers_and_spawn_tasks(
         }
     }
 
+    // The hot-ends of the other extruders (`NUM_EXTRUDERS` > 1): as the first one, the thermistor
+    // of each on the ADC pin and its heater on the PWM channel the board gives
+    cfg_if::cfg_if! {
+        if #[cfg(all(feature = "with-hot-end", multi_extruder))] {
+            type C = hwa::Contract;
+            let mut extruder: usize = 0;
+            let heaters = _context.extra_hot_end_pins.map(|(adc_pin, pwm_channel)| {
+                extruder += 1;
+                // The thermistor (beta, nominal resistance, pull-up) and the PID of T1 to T3; those
+                // of the first hot-end past them
+                let (beta, r25, pull_up, pid) = match extruder {
+                    1 => (
+                        <C as HwiContract>::HOT_END_1_THERM_BETA,
+                        <C as HwiContract>::HOT_END_1_THERM_NOMINAL_RESISTANCE,
+                        <C as HwiContract>::HOT_END_1_THERM_PULL_UP_RESISTANCE,
+                        (<C as HwiContract>::HOT_END_1_PID_KP, <C as HwiContract>::HOT_END_1_PID_KI, <C as HwiContract>::HOT_END_1_PID_KD),
+                    ),
+                    2 => (
+                        <C as HwiContract>::HOT_END_2_THERM_BETA,
+                        <C as HwiContract>::HOT_END_2_THERM_NOMINAL_RESISTANCE,
+                        <C as HwiContract>::HOT_END_2_THERM_PULL_UP_RESISTANCE,
+                        (<C as HwiContract>::HOT_END_2_PID_KP, <C as HwiContract>::HOT_END_2_PID_KI, <C as HwiContract>::HOT_END_2_PID_KD),
+                    ),
+                    3 => (
+                        <C as HwiContract>::HOT_END_3_THERM_BETA,
+                        <C as HwiContract>::HOT_END_3_THERM_NOMINAL_RESISTANCE,
+                        <C as HwiContract>::HOT_END_3_THERM_PULL_UP_RESISTANCE,
+                        (<C as HwiContract>::HOT_END_3_PID_KP, <C as HwiContract>::HOT_END_3_PID_KI, <C as HwiContract>::HOT_END_3_PID_KD),
+                    ),
+                    _ => (
+                        <C as HwiContract>::HOT_END_THERM_BETA,
+                        <C as HwiContract>::HOT_END_THERM_NOMINAL_RESISTANCE,
+                        <C as HwiContract>::HOT_END_THERM_PULL_UP_RESISTANCE,
+                        (<C as HwiContract>::HOT_END_PID_KP, <C as HwiContract>::HOT_END_PID_KI, <C as HwiContract>::HOT_END_PID_KD),
+                    ),
+                };
+                hwa::AsyncMutex::<hwa::types::ControllerMutexType, hwa::types::ExtraHotEndHeater>::new(
+                    hwa::controllers::HeaterController::new(
+                        hwa::types::ExtraHotEndAdcController::new(
+                            _context.extra_hot_end_adc.clone(),
+                            adc_pin.take(),
+                            <C as HwiContract>::HOT_END_ADC_V_REF_DEFAULT_SAMPLE,
+                        ),
+                        hwa::types::ExtraHotEndPwmController::new(_context.extra_hot_end_pwm.clone(), pwm_channel.take()),
+                        beta,
+                        r25,
+                        pull_up,
+                        _defer_channel.clone(),
+                        hwa::DeferAction::ExtraHotEndTemperature(extruder as u8),
+                        hwa::EventFlags::hot_end_temp_ok(extruder),
+                        hwa::controllers::HeaterConfig {
+                            max_temp: <C as HwiContract>::HOT_END_MAX_TEMP,
+                            min_temp: <C as HwiContract>::HOT_END_MIN_TEMP,
+                            protection_hysteresis: <C as HwiContract>::HOT_END_THERMAL_PROTECTION_HYSTERESIS,
+                            protection_period_s: <C as HwiContract>::HOT_END_THERMAL_PROTECTION_PERIOD_S,
+                            watch_increase: <C as HwiContract>::HOT_END_WATCH_TEMP_INCREASE,
+                            watch_period_s: <C as HwiContract>::HOT_END_WATCH_TEMP_PERIOD_S,
+                            temp_window: <C as HwiContract>::HOT_END_TEMP_WINDOW,
+                            pid,
+                        },
+                    ),
+                )
+            });
+            let heaters: &'static hwa::types::ExtraHotEndMutexes =
+                hwa::make_static_ref!("ExtraHotEndControllers", hwa::types::ExtraHotEndMutexes, heaters);
+            let extra_hot_end_controllers: hwa::types::ExtraHotEndControllers = heaters
+                .each_ref()
+                .map(|h| hwa::StaticAsyncController::new(hwa::types::ExtraHotEndControllerMutexStrategy::new(h)));
+            for h in extra_hot_end_controllers.iter() {
+                h.lock().await.init(<C as HwiContract>::HOT_END_ADC_V_REF_DEFAULT_MV).await;
+            }
+        }
+    }
+
     //#endregion
 
     //#region "Init HotBed controller (if with-hot-bed is set)"
@@ -343,6 +456,52 @@ async fn init_controllers_and_spawn_tasks(
             );
             hot_bed_controller.lock().await
                 .init(<hwa::Contract as HwiContract>::HOT_BED_ADC_V_REF_DEFAULT_MV).await;
+        }
+    }
+
+    //#endregion
+
+    //#region "Init Chamber controller (if with-chamber is set)"
+
+    cfg_if::cfg_if! {
+        if #[cfg(feature = "with-chamber")] {
+            let chamber_controller: hwa::types::ChamberController = hwa::make_static_async_controller!(
+                "ChamberController",
+                hwa::types::ChamberControllerMutexStrategy,
+                hwa::controllers::HeaterController::new(
+                    hwa::types::ChamberAdcController::new(
+                        _context.chamber_adc,
+                        _context.chamber_adc_pin.take(),
+                        <hwa::Contract as HwiContract>::CHAMBER_ADC_V_REF_DEFAULT_SAMPLE,
+                    ),
+                    hwa::types::ChamberPwmController::new(
+                        _context.chamber_pwm,
+                        _context.chamber_pwm_channel.take(),
+                    ),
+                    <hwa::Contract as HwiContract>::CHAMBER_THERM_BETA,
+                    <hwa::Contract as HwiContract>::CHAMBER_THERM_NOMINAL_RESISTANCE,
+                    <hwa::Contract as HwiContract>::CHAMBER_THERM_PULL_UP_RESISTANCE,
+                    _defer_channel.clone(),
+                    hwa::DeferAction::ChamberTemperature,
+                    hwa::EventFlags::CHAMBER_TEMP_OK,
+                    hwa::controllers::HeaterConfig {
+                        max_temp: <hwa::Contract as HwiContract>::CHAMBER_MAX_TEMP,
+                        min_temp: <hwa::Contract as HwiContract>::CHAMBER_MIN_TEMP,
+                        protection_hysteresis: <hwa::Contract as HwiContract>::CHAMBER_THERMAL_PROTECTION_HYSTERESIS,
+                        protection_period_s: <hwa::Contract as HwiContract>::CHAMBER_THERMAL_PROTECTION_PERIOD_S,
+                        watch_increase: <hwa::Contract as HwiContract>::CHAMBER_WATCH_TEMP_INCREASE,
+                        watch_period_s: <hwa::Contract as HwiContract>::CHAMBER_WATCH_TEMP_PERIOD_S,
+                        temp_window: <hwa::Contract as HwiContract>::CHAMBER_TEMP_WINDOW,
+                        pid: (
+                            <hwa::Contract as HwiContract>::CHAMBER_PID_KP,
+                            <hwa::Contract as HwiContract>::CHAMBER_PID_KI,
+                            <hwa::Contract as HwiContract>::CHAMBER_PID_KD,
+                        ),
+                    },
+                )
+            );
+            chamber_controller.lock().await
+                .init(<hwa::Contract as HwiContract>::CHAMBER_ADC_V_REF_DEFAULT_MV).await;
         }
     }
 
@@ -535,8 +694,12 @@ async fn init_controllers_and_spawn_tasks(
         probe_controller,
         #[cfg(feature = "with-hot-end")]
         hot_end_controller.clone(),
+        #[cfg(all(feature = "with-hot-end", multi_extruder))]
+        extra_hot_end_controllers,
         #[cfg(feature = "with-hot-bed")]
         hot_bed_controller.clone(),
+        #[cfg(feature = "with-chamber")]
+        chamber_controller.clone(),
         #[cfg(feature = "with-fan-layer")]
         fan_layer_controller.clone(),
         #[cfg(feature = "with-fan-extra-1")]
@@ -548,6 +711,14 @@ async fn init_controllers_and_spawn_tasks(
         #[cfg(feature = "with-eeprom")]
         _context.eeprom,
     );
+
+    //#endregion
+
+    //#region "Power supply on at boot (with-ps-on and with-ps-on-default-on)"
+
+    // Before the tasks: they start with the power on, as if an M80 had come first
+    #[cfg(all(feature = "with-ps-on", feature = "with-ps-on-default-on"))]
+    processor.power_on_at_boot().await;
 
     //#endregion
 
@@ -600,13 +771,11 @@ async fn init_controllers_and_spawn_tasks(
 
     cfg_if::cfg_if! {
         if #[cfg(feature = "with-print-job")] {
-            spawner.spawn(
-                tasks::task_print_job::task_print_job(
-                    processor.clone(),
-                    printer_controller.clone(),
-                    sd_card_controller.clone(),
-                ).map_err(|_| ())?
-            );
+            spawn_task(spawner, "print job task", tasks::task_print_job::task_print_job(
+                processor.clone(),
+                printer_controller.clone(),
+                sd_card_controller.clone(),
+            ));
         }
     }
 
@@ -617,13 +786,11 @@ async fn init_controllers_and_spawn_tasks(
     cfg_if::cfg_if! {
         if #[cfg(feature = "with-motion")] {
             #[cfg(not(feature = "with-motion-core"))]
-            spawner.spawn(
-                tasks::task_stepper::task_stepper(
-                    event_bus.clone(),
-                    processor.motion_planner.clone(),
-                    _wd,
-                ).map_err(|_| ())?
-            );
+            spawn_task(spawner, "stepper task", tasks::task_stepper::task_stepper(
+                event_bus.clone(),
+                processor.motion_planner.clone(),
+                _wd,
+            ));
 
             // The stepper task and the motion commands (planning) on the motion core, with the
             // step ticker: the rest stays on this core (see tasks::task_motion_core)
@@ -633,27 +800,29 @@ async fn init_controllers_and_spawn_tasks(
                 let stepper_motion_planner = processor.motion_planner.clone();
                 let motion_processor = processor.clone();
                 hwa::Contract::launch_motion_core(_context.motion_core, move |core_spawner| {
-                    match tasks::task_stepper::task_stepper(stepper_event_bus, stepper_motion_planner, _wd) {
-                        Ok(token) => core_spawner.spawn(token),
-                        Err(_) => hwa::error!("Unable to spawn the stepper task on the motion core"),
-                    }
-                    match tasks::task_motion_core::task_motion_core(motion_processor) {
-                        Ok(token) => core_spawner.spawn(token),
-                        Err(_) => hwa::error!("Unable to spawn the motion commands task on the motion core"),
-                    }
+                    // Before the executor polls any task: before the stepper empties the queue
+                    // (MOV_QUEUE_EMPTY, waited for by the start-up)
+                    spawn_task(core_spawner, "stepper task (motion core)",
+                        tasks::task_stepper::task_stepper(stepper_event_bus, stepper_motion_planner, _wd));
+                    spawn_task(core_spawner, "motion commands task (motion core)",
+                        tasks::task_motion_core::task_motion_core(motion_processor));
                 });
             }
 
             cfg_if::cfg_if! {
                 if #[cfg(feature = "with-motion-broadcast")] {
-                    hwa::Contract::launch_high_priotity(
-                        _context.high_priority_core,
-                        tasks::task_motion_broadcast::task_motion_broadcast(
-                            _motion_broadcast_channel,
-                            motion_config,
-                            _context.motion_sender
-                        ).map_err(|_| ())?
-                    ).map_err(|_| ())?;
+                    match tasks::task_motion_broadcast::task_motion_broadcast(
+                        _motion_broadcast_channel,
+                        motion_config,
+                        _context.motion_sender
+                    ) {
+                        Ok(token) => {
+                            if hwa::Contract::launch_high_priotity(_context.high_priority_core, token).is_err() {
+                                hwa::raise_init_failure("motion broadcast (its core)");
+                            }
+                        }
+                        Err(_) => hwa::raise_init_failure("motion broadcast task"),
+                    }
                 }
             }
         }
@@ -664,19 +833,15 @@ async fn init_controllers_and_spawn_tasks(
     //#region "Spawn the Trinamic drivers task (if with-motion and with-trinamic are set)"
 
     #[cfg(all(feature = "with-motion", feature = "with-trinamic"))]
-    spawner.spawn(tasks::task_trinamic::task_trinamic(processor.clone()).map_err(|_| ())?);
+    spawn_task(spawner, "Trinamic task", tasks::task_trinamic::task_trinamic(processor.clone()));
 
     //#endregion
 
     //#region "Spawn temperature task (if with-hot-end or with-hot-bed are set)"
 
     cfg_if::cfg_if! {
-        if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))] {
-            spawner.spawn(
-                tasks::task_temperature::task_temperature(
-                    processor.clone(),
-                ).map_err(|_| ())?
-            );
+        if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
+            spawn_task(spawner, "temperature task", tasks::task_temperature::task_temperature(processor.clone()));
         }
     }
 
@@ -686,11 +851,9 @@ async fn init_controllers_and_spawn_tasks(
 
     cfg_if::cfg_if! {
         if #[cfg(any(
-            feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed"
+            feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"
         ))] {
-            spawner.spawn(
-                tasks::task_defer::task_defer(processor.clone(), _defer_channel).map_err(|_| ())?
-            );
+            spawn_task(spawner, "defer task", tasks::task_defer::task_defer(processor.clone(), _defer_channel));
         }
     }
 
@@ -698,8 +861,7 @@ async fn init_controllers_and_spawn_tasks(
 
     //#region "Spawn control task"
 
-    spawner
-        .spawn(tasks::task_control::task_control(
+    spawn_task(spawner, "control task", tasks::task_control::task_control(
             processor.clone(),
             processing::GCodeMultiplexedInputStream::new(
                 #[cfg(feature = "with-serial-usb")]
@@ -713,7 +875,7 @@ async fn init_controllers_and_spawn_tasks(
             printer_controller.clone(),
             #[cfg(feature = "with-sd-card")]
             sd_card_controller.clone(),
-        ).map_err(|_| ())?);
+        ));
 
     //#endregion
 
@@ -721,21 +883,19 @@ async fn init_controllers_and_spawn_tasks(
 
     cfg_if::cfg_if! {
         if #[cfg(any(test, feature = "integration-test"))] {
-            spawner.spawn(
-                tasks::task_integration::task_integration(
-                    processor.clone(),
-                    #[cfg(feature = "with-sd-card")]
-                    sd_card_controller.clone(),
-                    #[cfg(feature = "with-print-job")]
-                    printer_controller.clone()
-                ).map_err(|_| ())?
-            );
+            spawn_task(spawner, "integration task", tasks::task_integration::task_integration(
+                processor.clone(),
+                #[cfg(feature = "with-sd-card")]
+                sd_card_controller.clone(),
+                #[cfg(feature = "with-print-job")]
+                printer_controller.clone()
+            ));
         }
     }
 
     //#endregion
 
-    Ok(())
+    processor
 }
 
 //#region "Panic handling"

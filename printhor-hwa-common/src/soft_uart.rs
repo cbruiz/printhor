@@ -264,13 +264,10 @@ where
         // wait for start bit
         while self.rxtx.is_high() {
             Timer::after_ticks(self.bit_period.as_ticks() >> 4).await;
-            match &self.timeout_ms {
-                Some(timeout_ms) => {
-                    if _reference_instant.elapsed() > *timeout_ms {
-                        return Err(Self::Error::Timeout);
-                    }
-                }
-                None => {}
+            if let Some(timeout_ms) = &self.timeout_ms
+                && _reference_instant.elapsed() > *timeout_ms
+            {
+                return Err(Self::Error::Timeout);
             }
         }
         _reference_instant = embassy_time::Instant::now();
@@ -347,7 +344,7 @@ mod tests {
         }
 
         fn is_high(&mut self) -> bool {
-            self.state.unwrap() == true
+            self.state.unwrap()
         }
 
         fn set_high(&mut self) {
@@ -368,23 +365,23 @@ mod tests {
         let mut pin = MyPinImpl::new();
         pin.set_output();
         pin.set_high();
-        assert_eq!(pin.is_high(), true);
-        assert_eq!(pin.is_low(), false);
+        assert!(pin.is_high());
+        assert!(!pin.is_low());
 
         pin.set_low();
-        assert_eq!(pin.is_high(), false);
-        assert_eq!(pin.is_low(), true);
+        assert!(!pin.is_high());
+        assert!(pin.is_low());
 
         pin.set_input();
-        assert_eq!(pin.is_high(), false);
-        assert_eq!(pin.is_low(), true);
+        assert!(!pin.is_high());
+        assert!(pin.is_low());
 
         pin.set_output();
         pin.set_high();
 
         pin.set_open_drain();
-        assert_eq!(pin.is_high(), true);
-        assert_eq!(pin.is_low(), false);
+        assert!(pin.is_high());
+        assert!(!pin.is_low());
     }
 
     /*

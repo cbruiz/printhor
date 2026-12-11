@@ -54,6 +54,7 @@ impl Issue {
 pub const REQUIREMENTS: &[(&str, &[&str])] = &[
     ("with-input-shaping", &["with-x-axis", "with-y-axis"]),
     ("with-pressure-advance", &["with-e-axis"]),
+    ("with-volumetric-extrusion", &["with-e-axis"]),
     ("with-motion-core", &["with-motion"]),
 ];
 
@@ -65,8 +66,10 @@ pub fn validate(catalog: &Catalog, spec: &BuildSpec) -> Vec<Issue> {
     };
     let mut issues = Vec::new();
     check_features(&resolved, &mut issues);
+    check_extruders(&resolved, &mut issues);
     check_overrides(&resolved, &mut issues);
     check_motion(&resolved, &mut issues);
+    check_extrusion(&resolved, &mut issues);
     issues.sort_by_key(|i| i.severity);
     issues
 }
@@ -76,7 +79,8 @@ pub fn has_errors(issues: &[Issue]) -> bool {
 }
 
 fn check_features(r: &ResolvedSpec, issues: &mut Vec<Issue>) {
-    for feature in &r.spec.extra_features {
+    // A retired feature is not an error: it is left out (see `RETIRED_FEATURES`)
+    for feature in r.spec.extra_features.iter().filter(|f| !crate::spec::RETIRED_FEATURES.contains(&f.as_str())) {
         if r.catalog.feature(feature).is_none() && !r.catalog.crates[FIRMWARE_CRATE].features.contains_key(feature) {
             issues.push(Issue::new(Severity::Error, "unknown-feature", crate::t!("unknown feature `{feature}`", feature = feature)).feature(feature));
         }
@@ -114,9 +118,41 @@ fn check_features(r: &ResolvedSpec, issues: &mut Vec<Issue>) {
             crate::t!("a numeric precision is required: one of {precisions}", precisions = precisions.join(", ")),
         ));
     }
+    // Qfplib-M0: written for a Cortex-M0/M0+ (the build fails on other cores), under the GPL v2
+    if let Some(precision) = r.precision()
+        && precision.gpl()
+    {
+        if !precision.runs_on(r.board) {
+            issues.push(
+                Issue::new(
+                    Severity::Error,
+                    "precision-core",
+                    crate::t!(
+                        "{precision} is written for a Cortex-M0/M0+: it does not build for the {mcu} of this board. \
+                         Choose 32-bit float.",
+                        precision = precision.label(),
+                        mcu = r.board.mcu
+                    ),
+                )
+                .feature(precision.feature()),
+            );
+        }
+        issues.push(
+            Issue::new(
+                Severity::Info,
+                "precision-licence",
+                crate::t!(
+                    "{precision}: Qfplib-M0 is licensed under the GPL v2, unlike printhor (MIT). A firmware built \
+                     with it is GPL v2 as a whole: share its sources under the GPL v2 if you distribute it.",
+                    precision = precision.label()
+                ),
+            )
+            .feature(precision.feature()),
+        );
+    }
     // 64-bit float and 128-bit fixed point: emulated in software on a microcontroller
     if let Some(precision) = r.precision()
-        && precision != crate::machine::Precision::F32
+        && precision.demanding()
         && !r.board.is_high_performance()
     {
         issues.push(
@@ -279,12 +315,96 @@ fn check_overrides(r: &ResolvedSpec, issues: &mut Vec<Issue>) {
     }
 }
 
+/// The extruders (`NUM_EXTRUDERS`): at most the ones the board drives, and the extra ones take the
+/// outputs of other features (the firmware build would stop on them)
+fn check_extruders(r: &ResolvedSpec, issues: &mut Vec<Issue>) {
+    let extruders = r.extruders();
+    if extruders <= 1 {
+        return;
+    }
+    let max = r.board.max_extruders;
+    if extruders > max as usize {
+        issues.push(
+            Issue::new(
+                Severity::Error,
+                "extruders",
+                crate::t!("{n} extruders: this board drives {max} at most", n = extruders, max = max),
+            )
+            .param("NUM_EXTRUDERS"),
+        );
+        return;
+    }
+    for (feature, reason) in &r.board.extruder_conflicts {
+        if r.has_feature(feature) {
+            issues.push(
+                Issue::new(
+                    Severity::Error,
+                    "extruder-conflict",
+                    crate::t!(
+                        "`{feature}` and a second extruder exclude each other on this board: {reason}",
+                        feature = feature,
+                        reason = crate::i18n::tr(reason)
+                    ),
+                )
+                .param("NUM_EXTRUDERS")
+                .feature(feature),
+            );
+        }
+    }
+}
+
+/// The default volumetric flow limit within what `M200 L` takes: the firmware does not build
+/// otherwise (a compile-time check)
+fn check_extrusion(r: &ResolvedSpec, issues: &mut Vec<Issue>) {
+    if !r.has_feature("with-volumetric-extrusion") {
+        return;
+    }
+    if let (Some(limit), Some(max)) = (r.scalar("DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT"), r.scalar("VOLUMETRIC_EXTRUDER_LIMIT_MAX"))
+        && limit > max
+    {
+        issues.push(
+            Issue::new(
+                Severity::Error,
+                "flow-limit",
+                crate::t!(
+                    "Volumetric flow limit {limit} mm\u{b3}/s above the highest one M200 L takes ({max} mm\u{b3}/s): raise that maximum, or the firmware does not build",
+                    limit = crate::settings::gcode_number(limit),
+                    max = crate::settings::gcode_number(max)
+                ),
+            )
+            .param("DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT"),
+        );
+    }
+}
+
 fn check_motion(r: &ResolvedSpec, issues: &mut Vec<Issue>) {
     if !r.has_feature("with-motion") {
         return;
     }
     let clock = r.scalar("STEP_PLANNER_CLOCK_FREQUENCY");
     let sampling = r.scalar("MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY");
+    // The hardware step engine splits a tick into whole counts of its timers
+    if let (Some(engine), Some(clock)) = (r.board.step_engine.filter(|_| r.has_feature("step-engine-dma")), clock)
+        && clock > 0.0
+        && !(clock.fract() == 0.0 && engine.takes(clock as u64))
+    {
+        let (below, above) = engine.nearest(clock);
+        let nearest = [below, above].into_iter().flatten().map(|hz| hz.to_string()).collect::<Vec<_>>().join(", ");
+        issues.push(
+            Issue::new(
+                Severity::Error,
+                "step-engine-clock",
+                crate::t!(
+                    "Step clock {clock} Hz: the step engine (step-engine-dma) splits a tick into whole counts of its {timer} MHz timers, so it takes {base} Hz divided by a whole number (nearest: {nearest} Hz), or the firmware does not build",
+                    clock = clock,
+                    timer = engine.timer_hz / 1_000_000,
+                    base = engine.base_hz(),
+                    nearest = nearest
+                ),
+            )
+            .param("STEP_PLANNER_CLOCK_FREQUENCY"),
+        );
+    }
     if let (Some(clock), Some(sampling)) = (clock, sampling) {
         if clock <= 0.0 || sampling <= 0.0 {
             issues.push(Issue::new(Severity::Error, "timing", crate::t!("the step clock and the sampling frequency must be positive")));
@@ -315,6 +435,9 @@ fn check_motion(r: &ResolvedSpec, issues: &mut Vec<Issue>) {
                 .param("U_SEGMENT_QUEUE_SIZE"),
             );
         }
+        // What the board keeps up with, all its motors together (0: no cap): above it, the step
+        // clock is not the limit
+        let max_rate = r.scalar("MAX_STEP_RATE").filter(|rate| *rate > 0.0);
         let units = r.vector("DEFAULT_UNITS_PER_WU");
         let micro_steps = r.vector("DEFAULT_MICRO_STEPS_PER_AXIS");
         let speeds = r.vector("DEFAULT_MAX_SPEED_PS");
@@ -329,7 +452,25 @@ fn check_motion(r: &ResolvedSpec, issues: &mut Vec<Issue>) {
                 // Core-XY: a diagonal move drives one motor at √2 times the speed
                 let factor = if core_xy && (axis == "x" || axis == "y") { std::f64::consts::SQRT_2 } else { 1.0 };
                 let rate = speed * steps_per_unit * factor;
-                if rate > clock {
+                if let Some(max_rate) = max_rate.filter(|max_rate| *max_rate < clock && rate > *max_rate) {
+                    issues.push(
+                        Issue::new(
+                            Severity::Warning,
+                            "step-rate",
+                            crate::t!(
+                                "{axis}: {speed} mm/s{diagonal} needs {rate} steps/s, above the {max_rate} steps/s the board keeps up with (all its motors together, MAX_STEP_RATE): \
+                                 the motor tops out at {top} mm/s, whatever the step clock",
+                                axis = axis.to_uppercase(),
+                                speed = speed,
+                                diagonal = if factor > 1.0 { crate::t!(" (Core-XY diagonal)") } else { String::new() },
+                                rate = format!("{rate:.0}"),
+                                max_rate = max_rate,
+                                top = format!("{:.0}", max_rate / (steps_per_unit * factor))
+                            ),
+                        )
+                        .param("MAX_STEP_RATE"),
+                    );
+                } else if rate > clock {
                     issues.push(
                         Issue::new(
                             Severity::Warning,
@@ -370,32 +511,52 @@ fn check_motion(r: &ResolvedSpec, issues: &mut Vec<Issue>) {
 pub const STM32G0B1_ERRATA_URL: &str =
     "https://www.st.com/resource/en/errata_sheet/es0548-stm32g0b1xbxcxe-device-errata-stmicroelectronics.pdf";
 
-/// On an STM32G0B1 (two flash banks), a firmware that goes past the first bank: the prefetch fails
-/// on every branch across the banks (erratum ES0548 2.2.10), a significant loss of performance.
-/// `flash_bytes` is the size of the image written at the application offset
-pub fn flash_bank_issue(board: &crate::catalog::Board, flash_bytes: u64) -> Option<Issue> {
+/// On an STM32G0B1 (two flash banks), a firmware whose code goes past the first bank: the prefetch
+/// fails on a branch across the banks (erratum ES0548 2.2.10), so the firmware keeps it off (see
+/// `board_stm32g0`, `__etext`), a significant loss of performance. Only the code counts: the
+/// constant data and the initial values of `.data` after it can take the second bank freely.
+///
+/// `flash_bytes` is the size of the image and `code_bytes` where its code ends (`.text`), both from
+/// the application base; `None` when unknown (a raw binary whose build did not tell it, an estimate
+/// without that measurement): then an image past the first bank only gets a note
+pub fn flash_bank_issue(board: &crate::catalog::Board, flash_bytes: u64, code_bytes: Option<u64>) -> Option<Issue> {
     if !board.mcu.to_ascii_uppercase().starts_with("STM32G0B1") {
         return None;
     }
     let bank = u64::from(board.memory.flash_size / 2);
-    let end = u64::from(board.memory.app_offset) + flash_bytes;
-    if end <= bank {
-        return None;
-    }
-    let mut issue = Issue::new(
-        Severity::Warning,
-        "flash-bank",
-        crate::t!(
-            "The firmware ends {over} KB past the first flash bank of the {mcu} ({bank} KB): code running \
-             across both banks loses a significant part of its performance, since the prefetch fails when \
-             branching across the flash banks (erratum ES0548, section 2.2.10 \u{201c}Prefetch failure when \
-             branching across flash memory banks\u{201d}). Make the firmware smaller: fewer features, or the \
-             size-optimized cargo profile.",
-            over = (end - bank).div_ceil(1024),
-            mcu = board.mcu,
-            bank = bank / 1024
+    let past = |bytes: u64| (u64::from(board.memory.app_offset) + bytes).checked_sub(bank).filter(|over| *over > 0);
+    let mut issue = match code_bytes {
+        Some(code) => Issue::new(
+            Severity::Warning,
+            "flash-bank",
+            crate::t!(
+                "The code of the firmware ends {over} KB past the first flash bank of the {mcu} ({bank} KB): the \
+                 firmware then keeps the flash prefetch off, since it fails when branching across the flash banks \
+                 (erratum ES0548, section 2.2.10 \u{201c}Prefetch failure when branching across flash memory \
+                 banks\u{201d}), and loses a significant part of its performance. Make the code smaller: fewer \
+                 features, or the size-optimized cargo profile. Only the code counts: the constant data can take \
+                 the second bank.",
+                over = past(code)?.div_ceil(1024),
+                mcu = board.mcu,
+                bank = bank / 1024
+            ),
         ),
-    );
+        None => Issue::new(
+            Severity::Info,
+            "flash-bank",
+            crate::t!(
+                "The image ends {over} KB past the first flash bank of the {mcu} ({bank} KB), and where its code \
+                 ends is not known. Only the code counts: when it reaches the second bank the firmware keeps the \
+                 flash prefetch off, since it fails when branching across the flash banks (erratum ES0548, \
+                 section 2.2.10), and loses a significant part of its performance; constant data there costs \
+                 nothing. The firmware tells it at boot: \u{201c}Flash prefetch on\u{201d} or \u{201c}Flash \
+                 prefetch off\u{201d}.",
+                over = past(flash_bytes)?.div_ceil(1024),
+                mcu = board.mcu,
+                bank = bank / 1024
+            ),
+        ),
+    };
     issue.url = Some(STM32G0B1_ERRATA_URL.to_string());
     Some(issue)
 }
@@ -474,6 +635,72 @@ mod tests {
         let mut spec = BuildSpec::new("test", "test_board");
         spec.overrides.insert("MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY".into(), ParamValue::Scalar("40000".into()));
         assert!(codes(&validate(&catalog, &spec), Severity::Error).contains(&"timing".to_string()));
+    }
+
+    /// `NUM_EXTRUDERS`: at most the board's, and the second extruder takes the chamber's outputs
+    /// on the MKS Robin Nano V3.1
+    #[test]
+    fn extruders_of_the_board() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../catalog/catalog.json");
+        let catalog = Catalog::from_json(&std::fs::read_to_string(path).expect("catalog.json")).expect("a valid catalog");
+        let mut spec = BuildSpec::new("mks_robin_nano_v3_1", "mks_robin_nano_fdm");
+        let errors = |spec: &BuildSpec| codes(&validate(&catalog, spec), Severity::Error);
+        assert!(errors(&spec).is_empty(), "{:?}", errors(&spec));
+        spec.overrides.insert("NUM_EXTRUDERS".into(), ParamValue::Scalar("2".into()));
+        assert!(errors(&spec).is_empty(), "{:?}", errors(&spec));
+        spec.extra_features = vec!["with-chamber".into()];
+        assert_eq!(errors(&spec), ["extruder-conflict"]);
+        spec.extra_features.clear();
+        spec.overrides.insert("NUM_EXTRUDERS".into(), ParamValue::Scalar("3".into()));
+        assert_eq!(errors(&spec), ["extruders"]);
+    }
+
+    /// The step engine of the SKR Mini E3 splits a tick into 64 counts of its 64 MHz timers: the
+    /// step clock is 1 MHz divided by a whole number. And its MAX_STEP_RATE, not the step clock,
+    /// limits a fast extruder
+    #[test]
+    fn step_engine_clock_and_max_step_rate() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../catalog/catalog.json");
+        let catalog = Catalog::from_json(&std::fs::read_to_string(path).expect("catalog.json")).expect("a valid catalog");
+        let engine = catalog.board("skr_mini_e3_v3").and_then(|b| b.step_engine).expect("the step engine of the SKR");
+        assert!(engine.takes(40_000) && engine.takes(50_000) && engine.takes(62_500) && engine.takes(100_000));
+        assert!(!engine.takes(80_000) && !engine.takes(0));
+        assert_eq!(engine.nearest(80_000.0), (Some(62_500), Some(100_000)));
+        assert_eq!(engine.nearest(50_000.0), (Some(50_000), Some(50_000)));
+
+        let mut spec = BuildSpec::new("skr_mini_e3_v3", "skr_mini_e3_v3");
+        // The motion of the profile (none of its fine-grained features is on in a bare spec)
+        spec.extra_features = ["with-motion", "with-motion-stepper", "with-x-axis", "with-y-axis", "with-z-axis", "with-e-axis", "with-trinamic"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let issues = |spec: &BuildSpec| validate(&catalog, spec);
+        let clock_error = |spec: &BuildSpec| issues(spec).into_iter().find(|i| i.code == "step-engine-clock");
+        spec.overrides.insert("STEP_PLANNER_CLOCK_FREQUENCY".into(), ParamValue::Scalar("80000".into()));
+        // Without the step engine, any step clock
+        assert!(clock_error(&spec).is_none());
+        spec.extra_features.push("step-engine-dma".into());
+        let error = clock_error(&spec).expect("80 kHz refused by the step engine");
+        assert_eq!(error.severity, Severity::Error);
+        assert!(error.message.contains("62500, 100000"), "{}", error.message);
+        spec.overrides.insert("STEP_PLANNER_CLOCK_FREQUENCY".into(), ParamValue::Scalar("100000".into()));
+        assert!(clock_error(&spec).is_none());
+
+        // An extruder at 800 steps/mm and 120 mm/s: 96000 steps/s, above the board's MAX_STEP_RATE
+        // (below the 100 kHz step clock)
+        let e = |value: &str| ParamValue::Vector([("e".to_string(), value.to_string())].into());
+        spec.overrides.insert("DEFAULT_UNITS_PER_WU".into(), e("50"));
+        spec.overrides.insert("DEFAULT_MICRO_STEPS_PER_AXIS".into(), e("16"));
+        spec.overrides.insert("DEFAULT_MAX_SPEED_PS".into(), e("120"));
+        spec.overrides.insert("MAX_STEP_RATE".into(), ParamValue::Scalar("28000".into()));
+        // The sampling frequency (not computed from the defaults on this board)
+        spec.overrides.insert("MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY".into(), ParamValue::Scalar("125".into()));
+        let warnings: Vec<Issue> = issues(&spec).into_iter().filter(|i| i.code == "step-rate").collect();
+        assert!(
+            warnings.iter().any(|w| w.message.starts_with("E:") && w.message.contains("MAX_STEP_RATE") && w.message.contains("tops out at 35 mm/s")),
+            "{warnings:?}"
+        );
+        assert!(!warnings.iter().any(|w| w.message.starts_with("E:") && w.message.contains("step clock (one step per tick)")), "{warnings:?}");
     }
 
     #[test]

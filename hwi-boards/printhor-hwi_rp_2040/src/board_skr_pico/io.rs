@@ -307,7 +307,8 @@ cfg_if::cfg_if! {
             const OVERSAMPLING: u32 = 16;
 
             /// The 12 bits ADC. The thermistors (4.7K pull-up to 3.3V, NTC to GND) are read
-            /// ratiometrically: the reference (ADC_VREF) is the same 3.3V
+            /// ratiometrically: the reference (ADC_VREF) is the same 3.3V. It is the nominal one in
+            /// `M802`: the RP2040 has no internal reference to measure it with
             pub struct AdcWrapper {
                 adc: embassy_rp::adc::Adc<'static, embassy_rp::adc::Async>,
             }

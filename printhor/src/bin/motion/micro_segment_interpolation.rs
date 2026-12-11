@@ -32,6 +32,11 @@ pub struct MicroSegmentInterpolator {
     /// An instance to hold and manage the stepping
     multi_timer: MultiTimer,
 
+        /// Axes whose steps are only counted: their timing is set by the input shaper (see
+    /// [Self::set_counts_only])
+    #[cfg(feature = "with-input-shaping")]
+    counts_only: CoordSel,
+
     /// The carried delta steps, for debugging
     #[cfg(any(test, feature = "assert-motion"))]
     pub delta: TVector<u32>,
@@ -74,6 +79,7 @@ impl MicroSegmentInterpolator {
     /// An offset beyond +½ is a half-step crossing the previous segment left behind (an ideal end
     /// on a half step, decided the other way by its rounding): its step is emitted at the first
     /// tick. One beyond -½ is a step taken ahead: the next one waits for its crossing.
+    #[cfg_attr(feature = "motion-in-ram", inline(never))]
     pub fn new_with_start_offset(
         v_dir_abs: TVector<Real>,
         distance: Real,
@@ -103,9 +109,19 @@ impl MicroSegmentInterpolator {
             last_step_pos: start_offset,
             start_offset,
             multi_timer: MultiTimer::new(),
+            #[cfg(feature = "with-input-shaping")]
+            counts_only: CoordSel::empty(),
             #[cfg(any(test, feature = "assert-motion"))]
             delta: TVector::zero(),
         }
+    }
+
+    /// The axes whose step timing is replaced by the input shaper (see
+    /// [super::InputShaper::advance]): their steps are still counted every window (the commanded
+    /// motion it shapes), but their DDA is not computed (it would be overwritten)
+    #[cfg(feature = "with-input-shaping")]
+    pub fn set_counts_only(&mut self, coords: CoordSel) {
+        self.counts_only = coords;
     }
 
     /// Advances the position to the given estimated position, distributing the steps of the
@@ -147,6 +163,7 @@ impl MicroSegmentInterpolator {
         self.advance(estimated_position, width, Some((v_start, v_end)), tick_us)
     }
 
+    #[cfg_attr(feature = "motion-in-ram", inline(never))]
     fn advance(
         &mut self,
         estimated_position: Real,
@@ -197,11 +214,10 @@ impl MicroSegmentInterpolator {
         mt.set_max_count(&step_increment);
         let v_dir_abs = self.v_dir_abs;
         let spm = self.u_steps_per_space_magnitude;
-        // Per-window constants, hoisted out of the per-axis computation
-        let ramp = velocities.map(|(v_start, v_end)| {
-            let tick_s = Real::from_lit(tick_us as i64, 6);
-            (v_start.max(math::ZERO) * tick_s, v_end.max(math::ZERO) * tick_s, RampWindow::new(n_ticks))
-        });
+        #[cfg(feature = "with-input-shaping")]
+        let counts_only = self.counts_only;
+        // Per-window constants of the ramps, computed once (when an axis needs one)
+        let mut ramp = None;
         step_increment.foreach(|coord, steps| {
             let coord: CoordSel = coord.into();
             let n = match steps {
@@ -211,9 +227,18 @@ impl MicroSegmentInterpolator {
                     return;
                 }
             };
-            let dda = match &ramp {
+            #[cfg(feature = "with-input-shaping")]
+            if counts_only.contains(coord) {
+                mt.set_channel_dda(coord, None);
+                return;
+            }
+            let dda = match velocities {
                 None => uniform_dda(n, numerator, tick_us),
-                Some((v_start_tick, v_end_tick, window)) => {
+                Some((v_start, v_end)) => {
+                    let (v_start_tick, v_end_tick, window) = ramp.get_or_insert_with(|| {
+                        let tick_s = Real::from_lit(tick_us as i64, 6);
+                        (v_start.max(math::ZERO) * tick_s, v_end.max(math::ZERO) * tick_s, RampWindow::new(n_ticks))
+                    });
                     let scale = v_dir_abs.get_coord(coord).unwrap_or(math::ZERO)
                         * spm.get_coord(coord).unwrap_or(math::ZERO);
                     window.dda(
@@ -315,34 +340,16 @@ pub fn split_start_deviation(offset_steps: Real) -> (Real, Real) {
     }
 }
 
-/// `2^32` (`1.0` in Q0.32)
-#[inline]
-fn q32() -> Real {
-    Real::from_f32(4294967296.0)
-}
-
-/// `2^-32`
-#[inline]
-fn q32_inv() -> Real {
-    Real::from_f32(1.0 / 4294967296.0)
-}
-
+/// `x` in Q0.32 (an unsigned rate or phase of the DDA), saturated
 #[inline]
 fn to_q32_u(x: Real) -> u32 {
-    (x * q32())
-        .round()
-        .to_i64()
-        .map(|v| v.clamp(0, u32::MAX as i64) as u32)
-        .unwrap_or(0)
+    x.to_q32().clamp(0, u32::MAX as i64) as u32
 }
 
+/// `x` in Q0.32 (a signed increment of the DDA), saturated
 #[inline]
 fn to_q32_i(x: Real) -> i32 {
-    (x * q32())
-        .round()
-        .to_i64()
-        .map(|v| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
-        .unwrap_or(0)
+    x.to_q32().clamp(i32::MIN as i64, i32::MAX as i64) as i32
 }
 
 /// `n` steps uniformly spread over `width_us` (first one at half a step period).
@@ -357,6 +364,8 @@ fn uniform_dda(n: u32, width_us: u32, tick_us: u32) -> (u32, u32, i32) {
 
 /// Per-window constants of the second-order DDA (computed once per window, shared by all axes).
 pub(crate) struct RampWindow {
+    /// Number of ticks `N`, as an integer: the range of the rate over the window
+    ticks: u32,
     /// Number of ticks `N`
     n: Real,
     /// `1/N`
@@ -372,6 +381,7 @@ impl RampWindow {
         let n = Real::from_lit(n_ticks.max(1) as i64, 0);
         let n_1 = n - math::ONE;
         Self {
+            ticks: n_ticks.max(1),
             n,
             inv_n: n.recip(),
             half_nn1: n * n_1 * math::HALF,
@@ -391,6 +401,9 @@ impl RampWindow {
     /// the number of half-step crossings, i.e. the step count of the window, and the steps happen
     /// when the (quadratically interpolated) position crosses them. If the ramp would need a
     /// negative rate (not physical) a uniform rate is used instead.
+    ///
+    /// The rate stays within `[0, 2³²)` over the `N` ticks (see [Self::rate_in_range]): the step
+    /// ticker adds the increment without saturating.
     pub(crate) fn dda(&self, p0: Real, p1: Real, advanced_before: Real, r0: Real, r1: Real) -> (u32, u32, i32) {
         let d = (p1 - p0).max(math::ZERO);
         let mut inc = (r1 - r0) * self.inv_n;
@@ -400,13 +413,31 @@ impl RampWindow {
         }
         let inc_q = to_q32_i(inc);
         // Start rate re-derived from the quantised increment so that Σ rate = d
-        let inc_r = Real::from_lit(inc_q as i64, 0) * q32_inv();
+        let inc_r = Real::from_q32(inc_q as i64);
         let rate_q = to_q32_u(((d - inc_r * self.half_nn1) * self.inv_n).max(math::ZERO));
 
         let frac0 = (p0 + math::HALF - advanced_before).max(math::ZERO);
         let phase_q = if frac0 >= math::ONE { u32::MAX } else { to_q32_u(frac0) };
         let _ = self.n;
-        (phase_q, rate_q, inc_q)
+        (phase_q, rate_q, self.rate_in_range(rate_q, inc_q))
+    }
+
+    /// The increment of a rate starting at `rate`, bounded so that the rate of every tick of the
+    /// window, `rate + inc·k` for `k` up to `N − 1`, stays within `[0, 2³²)`. Out of range only by
+    /// the rounding of the quantization (the rate ramps to zero, or past one step per tick): it was
+    /// saturated by the ticker before, it is now bounded here, once per window, in integers
+    fn rate_in_range(&self, rate: u32, inc: i32) -> i32 {
+        let k = self.ticks as i64 - 1;
+        let last = rate as i64 + inc as i64 * k;
+        if k <= 0 || (0..=u32::MAX as i64).contains(&last) {
+            inc
+        } else if last < 0 {
+            // The steepest descent that ends at zero or above
+            -((rate as i64 / k).min(i32::MAX as i64) as i32)
+        } else {
+            // The steepest rise that ends at 2³² − 1 or below
+            ((u32::MAX - rate) as i64 / k).min(i32::MAX as i64) as i32
+        }
     }
 }
 

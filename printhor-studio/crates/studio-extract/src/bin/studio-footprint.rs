@@ -1,5 +1,6 @@
 //! `studio-footprint [--printhor <dir>] [--catalog <file>] [-o <file>] [--profiles a,b] [--jobs N]
-//!                   [--target-dir <dir>] [--fresh] [--retry-failed] [--dry-run]`
+//!                   [--target-dir <dir>] [--fresh] [--resume] [--retry-failed] [--dry-run]`
+//! `studio-footprint --check [--catalog <file>] [-o <file>] [--tolerance <percent>] <build.txt>...`
 //!
 //! Measures the flash and the static RAM of printhor builds, for the estimates of Printhor Studio
 //! (`studio_core::footprint`). For every profile of the catalog it builds the jobs of
@@ -8,9 +9,18 @@
 //! directory of its own (default `<checkout>/target/studio-footprint/w<N>`), so the user's target
 //! directory is left alone, and builds of the same profile stay incremental.
 //!
-//! The results go to `catalog/footprint.json` (default) after every build. A second run skips what
-//! is there already (`--fresh` measures everything again, `--retry-failed` the builds that failed:
-//! after a fix in printhor).
+//! The results go to `catalog/footprint.json` (default) after every build. A second run on the same
+//! sources skips what is there already (`--fresh` measures everything again, `--retry-failed` the
+//! builds that failed: after a fix in printhor). The sources are told apart by a fingerprint of the
+//! revision and the uncommitted changes of the checkout: on other sources everything is measured
+//! again, since the measurements of different sources do not add up (a profile measured before a
+//! change, its features after it). `--resume` keeps them anyway (a change that does not touch the
+//! firmware).
+//!
+//! `--check` builds nothing: it compares the estimate of the studio with real builds, the ones of
+//! `tools/cicd_build_firmware.sh` (their `.txt`, which records the sizes; for older ones, which do
+//! not, an `.elf` next to it), and fails when the flash or the RAM estimated is off by more than the
+//! tolerance (default 3 %).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,7 +34,8 @@ use studio_core::image::Firmware;
 use studio_extract::{cargo, default_printhor_dir, studio_catalog_dir};
 
 const USAGE: &str = "usage: studio-footprint [--printhor <dir>] [--catalog <file>] [-o <file>] [--profiles a,b] \
-                     [--jobs N] [--target-dir <dir>] [--fresh] [--retry-failed] [--dry-run]";
+                     [--jobs N] [--target-dir <dir>] [--fresh] [--resume] [--retry-failed] [--dry-run]\n       \
+                     studio-footprint --check [--catalog <file>] [-o <file>] [--tolerance <percent>] <build.txt>...";
 
 struct State {
     footprint: Footprint,
@@ -41,6 +52,10 @@ fn main() -> ExitCode {
     let mut workers = 3usize;
     let mut target_dir: Option<PathBuf> = None;
     let mut fresh = false;
+    let mut resume = false;
+    let mut check = false;
+    let mut tolerance = 3.0f64;
+    let mut builds: Vec<PathBuf> = Vec::new();
     let mut dry_run = false;
     let mut retry_failed = false;
     let mut args = std::env::args().skip(1);
@@ -53,17 +68,24 @@ fn main() -> ExitCode {
             "--jobs" => workers = args.next().and_then(|s| s.parse().ok()).unwrap_or(workers).max(1),
             "--target-dir" => target_dir = args.next().map(PathBuf::from),
             "--fresh" => fresh = true,
+            "--resume" => resume = true,
+            "--check" => check = true,
+            "--tolerance" => tolerance = args.next().and_then(|s| s.parse().ok()).unwrap_or(tolerance),
             "--dry-run" => dry_run = true,
             "--retry-failed" => retry_failed = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
             }
+            other if check && !other.starts_with('-') => builds.push(PathBuf::from(other)),
             other => {
                 eprintln!("unexpected argument `{other}`\n{USAGE}");
                 return ExitCode::from(2);
             }
         }
+    }
+    if check {
+        return check_builds(&catalog_path, &output, &builds, tolerance);
     }
     let Some(printhor) = printhor.or_else(default_printhor_dir) else {
         eprintln!("no printhor checkout found: pass --printhor <dir>");
@@ -84,6 +106,15 @@ fn main() -> ExitCode {
     } else {
         std::fs::read_to_string(&output).ok().and_then(|j| Footprint::from_json(&j).ok()).unwrap_or_default()
     };
+    let tree = tree_fingerprint(&printhor);
+    if !fresh && !resume && !existing.measurements.is_empty() && (tree.is_none() || existing.tree != tree) {
+        eprintln!(
+            "the measurements are of other sources ({} now): measuring everything again (--resume keeps them)",
+            tree.as_deref().unwrap_or("unknown")
+        );
+        existing = Footprint::default();
+    }
+    existing.tree = tree;
     existing.source = catalog.source.clone();
     existing.cargo_profile = studio_core::spec::CargoProfile::default().name().to_string();
     // Measurements the plan no longer has (for the profiles measured now) are dropped
@@ -179,6 +210,102 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Compares the estimates with real builds (see the module documentation)
+fn check_builds(catalog_path: &Path, footprint_path: &Path, builds: &[PathBuf], tolerance: f64) -> ExitCode {
+    use studio_core::{footprint::estimate, prebuilt};
+    let read = |path: &Path| std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()));
+    let (catalog, footprint) = match (
+        read(catalog_path).and_then(|j| Catalog::from_json(&j).map_err(|e| e.to_string())),
+        read(footprint_path).and_then(|j| Footprint::from_json(&j).map_err(|e| e.to_string())),
+    ) {
+        (Ok(c), Ok(f)) => (c, f),
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if builds.is_empty() {
+        eprintln!("no build to check: pass the .txt of the builds of tools/cicd_build_firmware.sh");
+        return ExitCode::from(2);
+    }
+    let pct = |estimated: u64, real: u32| (estimated as f64 - real as f64) / f64::from(real.max(1)) * 100.0;
+    let mut failed = false;
+    println!("{:<44} {:>9} {:>9} {:>7}   {:>7} {:>7} {:>7}", "build", "flash", "estimate", "error", "RAM", "estim.", "error");
+    for txt in builds {
+        let result = (|| -> Result<(String, Size, u64, u64), String> {
+            let info = prebuilt::parse_info(&read(txt)?).map_err(|e| e.to_string())?;
+            let imported = prebuilt::spec_from_info(&catalog, &info).map_err(|e| e.to_string())?;
+            let r = imported.spec.resolve(&catalog).map_err(|e| e.to_string())?;
+            let e = estimate(&footprint, &r).ok_or("no measurements of its board")?;
+            // The sizes the build recorded in its .txt; for the .txt of older builds, which lack
+            // them, the ELF next to it (tools/cicd_build_firmware.sh publishes no ELF)
+            let real = match (info.size, info.static_ram) {
+                (Some(flash), Some(ram)) => Size { flash, ram, code: info.code },
+                _ => {
+                    let elf = txt.with_extension("elf");
+                    let fw = Firmware::from_elf(&std::fs::read(&elf).map_err(|e| format!("{}: {e}", elf.display()))?)
+                        .map_err(|e| e.to_string())?;
+                    let report = fw.size_report(&r.board.memory);
+                    Size { flash: report.flash_bytes, ram: report.ram_bytes, code: report.code_bytes }
+                }
+            };
+            let name = txt.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            Ok((name, real, e.flash, e.ram))
+        })();
+        match result {
+            Ok((name, real, flash, ram)) => {
+                let (ef, er) = (pct(flash, real.flash), pct(ram, real.ram));
+                let off = ef.abs() > tolerance || er.abs() > tolerance;
+                failed |= off;
+                println!(
+                    "{name:<44} {:>9} {:>9} {:>+6.1}%   {:>7} {:>7} {:>+6.1}%{}",
+                    real.flash,
+                    flash,
+                    ef,
+                    real.ram,
+                    ram,
+                    er,
+                    if off { "  <- off" } else { "" }
+                );
+            }
+            Err(e) => {
+                failed = true;
+                println!("{:<44} cannot be estimated: {e}", txt.display());
+            }
+        }
+    }
+    if failed {
+        eprintln!("some estimates are off by more than {tolerance} %");
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// The revision of the checkout and a hash of its uncommitted changes (the studio itself left out:
+/// it is not in the firmware), `None` out of git
+fn tree_fingerprint(checkout: &Path) -> Option<String> {
+    let git = |args: &[&str]| -> Option<Vec<u8>> {
+        let out = Command::new("git").current_dir(checkout).args(args).output().ok()?;
+        out.status.success().then_some(out.stdout)
+    };
+    let rev = String::from_utf8(git(&["rev-parse", "HEAD"])?).ok()?.trim().to_string();
+    let exclude = ":(exclude)printhor-studio";
+    let mut changes = git(&["diff", "HEAD", "--", ".", exclude])?;
+    // The untracked files of the sources, with their content
+    let untracked = git(&["ls-files", "--others", "--exclude-standard", "--", ".", exclude])?;
+    for file in String::from_utf8_lossy(&untracked).lines() {
+        changes.extend_from_slice(file.as_bytes());
+        changes.extend(std::fs::read(checkout.join(file)).unwrap_or_default());
+    }
+    if changes.is_empty() {
+        return Some(rev);
+    }
+    // FNV-1a
+    let hash = changes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
+    Some(format!("{rev}+{hash:016x}"))
+}
+
 fn describe(m: &Measurement) -> String {
     let mut what = m.profile.clone();
     for f in &m.features {
@@ -251,7 +378,7 @@ fn measure(catalog: &Catalog, printhor: &Path, target_dir: &Path, job: &Job) -> 
     match Firmware::from_elf(&bytes) {
         Ok(fw) => {
             let report = fw.size_report(&r.board.memory);
-            m.size = Some(Size { flash: report.flash_bytes, ram: report.ram_bytes });
+            m.size = Some(Size { flash: report.flash_bytes, ram: report.ram_bytes, code: report.code_bytes });
             m
         }
         Err(e) => fail(m, format!("not a firmware: {e}")),

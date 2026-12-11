@@ -96,8 +96,19 @@ pub const AXIS_COLUMNS: [&str; 13] = ["x", "y", "z", "e", "a", "b", "c", "i", "j
 const MIN_MAX: Option<(&str, &str)> = Some((crate::n!("min"), crate::n!("max")));
 const SIGNAL: Option<(&str, &str)> = Some((crate::n!("normal"), crate::n!("inverted")));
 const DIRECTION: Option<(&str, &str)> = Some((crate::n!("normal"), crate::n!("inverted")));
-const HEATERS: &[(&str, &str)] = &[("hot_end", crate::n!("Hot end")), ("hot_bed", crate::n!("Hot bed"))];
-const PORTS: &[(&str, &str)] = &[("port1", crate::n!("Serial port 1")), ("port2", crate::n!("Serial port 2"))];
+/// The heaters: the hot-end of each extruder (T1... with more than one), the bed and the chamber
+const HEATERS: &[(&str, &str)] = &[
+    ("hot_end", crate::n!("Hot end")),
+    ("hot_end_1", crate::n!("Hot end T1")),
+    ("hot_end_2", crate::n!("Hot end T2")),
+    ("hot_end_3", crate::n!("Hot end T3")),
+    ("hot_bed", crate::n!("Hot bed")),
+    ("chamber", crate::n!("Chamber")),
+];
+/// The USB port: its baud rate and buffer, where it is a USB to serial converter (the CH340 of the
+/// MKS Robin Nano V1.2)
+const PORTS: &[(&str, &str)] =
+    &[("port1", crate::n!("Serial port 1")), ("port2", crate::n!("Serial port 2")), ("usb", crate::n!("USB port"))];
 
 /// The id of the panel collecting the parameters no other panel lists
 pub const OTHER: &str = "other";
@@ -106,7 +117,7 @@ pub const PANELS: &[Panel] = &[
     Panel {
         id: "geometry",
         title: crate::n!("Machine geometry"),
-        intro: crate::n!("The offset to origin (from the homing point to the world origin), the world size (the operating area, from the world origin), the home offset (the logical origin X0 Y0 Z0, from the world origin), the world center and the margin after the area (soft bounds). _WU values are World Units (magnitudes of the machine); _FU values are Frame Units (coordinates relative to the logical origin)."),
+        intro: crate::n!("The offset to origin (from the world origin to the homing point, where the end-stops are), the world size (the operating area, from the world origin), the home offset (the logical origin X0 Y0 Z0, from the world origin), the world center and the margin after the area (soft bounds). _WU values are World Units (magnitudes of the machine); _FU values are Frame Units (coordinates relative to the logical origin)."),
         columns: Columns::Axes,
         rows: &[
             Row::Vector("DEFAULT_WORLD_ORIGIN_WU"),
@@ -149,10 +160,18 @@ pub const PANELS: &[Panel] = &[
     Panel {
         id: "offsets",
         title: crate::n!("Offsets"),
-        intro: crate::n!("Frame Units (FU): coordinates and displacements relative to the frame. The tool to probe offset is where the probe is relative to the tool tip (the nozzle, laser or spindle): Marlin's NOZZLE_TO_PROBE_OFFSET, settable at runtime with M851 and stored with M500. And the Z probe point: where the probe touches the bed to home Z."),
+        intro: crate::n!("Frame Units (FU): coordinates and displacements relative to the frame. The tool to probe offset is where the probe is relative to the nozzle tip (the tool tip on a machine without a nozzle): Marlin's NOZZLE_TO_PROBE_OFFSET, settable at runtime with M851 and stored with M500. The laser/spindle tool offset, on an FDM printer with a laser or a spindle: where its tip is relative to the probe (to the nozzle tip without a probe), applied while that tool is selected (T1 with one extruder), settable with M218. And the Z probe point: where the probe touches the bed to home Z."),
         columns: Columns::Axes,
-        rows: &[Row::Vector("DEFAULT_PROBE_OFFSET_FU"), Row::Vector("DEFAULT_Z_PROBE_POINT_FU")],
+        rows: &[Row::Vector("DEFAULT_PROBE_OFFSET_FU"), Row::Vector("DEFAULT_LASER_SPINDLE_OFFSET_FU"), Row::Vector("DEFAULT_Z_PROBE_POINT_FU")],
         scalars: &["PROBE_DEPLOY_CLEARANCE_MM"],
+    },
+    Panel {
+        id: "mesh",
+        title: crate::n!("Bed mesh"),
+        intro: crate::n!("The grid of the bed that G29 probes and M420 applies (with-mesh-leveling), and the height its correction fades out at."),
+        columns: Columns::Axes,
+        rows: &[],
+        scalars: &["MESH_LEVELING_POINTS_X", "MESH_LEVELING_POINTS_Y", "MESH_LEVELING_INSET_MM", "MESH_LEVELING_FADE_HEIGHT_MM"],
     },
     Panel {
         id: "steps",
@@ -167,6 +186,26 @@ pub const PANELS: &[Panel] = &[
         scalars: &[],
     },
     Panel {
+        id: "timing",
+        title: crate::n!("Motion timing"),
+        intro: crate::n!("The step clock and the sampling of the motion profile: the CPU budget of the motion."),
+        columns: Columns::Axes,
+        rows: &[],
+        scalars: &[
+            "STEP_PLANNER_CLOCK_FREQUENCY",
+            "STEP_PULSE_MODE",
+            "STEP_PULSE_WIDTH_NS",
+            "STEP_DIR_HOLD_NS",
+            "STEP_ENGINE_RING_ENTRIES",
+            "MAX_STEP_RATE",
+            "MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY",
+            "SEGMENT_QUEUE_SIZE",
+            "U_SEGMENT_QUEUE_SIZE",
+            "MOTION_BROADCAST_CHANNEL_SIZE",
+            "ARC_CHORD_TOLERANCE_STEPS",
+        ],
+    },
+    Panel {
         id: "dynamics",
         title: crate::n!("Speed, acceleration and jerk"),
         intro: crate::n!("The limits of the motion planner (double S-curve): the top speed, acceleration and jerk of each axis."),
@@ -178,20 +217,6 @@ pub const PANELS: &[Panel] = &[
             Row::Vector("DEFAULT_MAX_JERK_PS"),
         ],
         scalars: &["DEFAULT_TRAVEL_SPEED_PS", "DEFAULT_CORNER_SPEED_CHANGE_PS", "CLAMP_MAX_FEED_RATE"],
-    },
-    Panel {
-        id: "timing",
-        title: crate::n!("Motion timing"),
-        intro: crate::n!("The step clock and the sampling of the motion profile: the CPU budget of the motion."),
-        columns: Columns::Axes,
-        rows: &[],
-        scalars: &[
-            "STEP_PLANNER_CLOCK_FREQUENCY",
-            "MOTION_PLANNER_MICRO_SEGMENT_FREQUENCY",
-            "SEGMENT_QUEUE_SIZE",
-            "U_SEGMENT_QUEUE_SIZE",
-            "MOTION_BROADCAST_CHANNEL_SIZE",
-        ],
     },
     Panel {
         id: "drivers",
@@ -223,49 +248,126 @@ pub const PANELS: &[Panel] = &[
     Panel {
         id: "heaters",
         title: crate::n!("Heaters and thermistors"),
-        intro: crate::n!("The thermistor of each heater (beta model) and its voltage divider."),
+        intro: crate::n!("The thermistor of each heater (beta model) and its voltage divider, its maximum, its PID (M301, M304, M309; tune it with M303 in Verify and adjust) and the fan of the hot-end heat sink. The hot-ends of the extra extruders take those of the first one unless set."),
         columns: Columns::Fixed(HEATERS),
         rows: &[
             Row::Cells {
                 label: crate::n!("Thermistor beta"),
-                cells: &[("hot_end", "HOT_END_THERM_BETA"), ("hot_bed", "HOT_BED_THERM_BETA")],
+                cells: &[
+                    ("hot_end", "HOT_END_THERM_BETA"),
+                    ("hot_end_1", "HOT_END_1_THERM_BETA"),
+                    ("hot_end_2", "HOT_END_2_THERM_BETA"),
+                    ("hot_end_3", "HOT_END_3_THERM_BETA"),
+                    ("hot_bed", "HOT_BED_THERM_BETA"),
+                    ("chamber", "CHAMBER_THERM_BETA"),
+                ],
                 choices: None,
                 notes: &[],
             },
             Row::Cells {
                 label: crate::n!("Nominal resistance (25 °C)"),
-                cells: &[("hot_end", "HOT_END_THERM_NOMINAL_RESISTANCE"), ("hot_bed", "HOT_BED_THERM_NOMINAL_RESISTANCE")],
+                cells: &[
+                    ("hot_end", "HOT_END_THERM_NOMINAL_RESISTANCE"),
+                    ("hot_end_1", "HOT_END_1_THERM_NOMINAL_RESISTANCE"),
+                    ("hot_end_2", "HOT_END_2_THERM_NOMINAL_RESISTANCE"),
+                    ("hot_end_3", "HOT_END_3_THERM_NOMINAL_RESISTANCE"),
+                    ("hot_bed", "HOT_BED_THERM_NOMINAL_RESISTANCE"),
+                    ("chamber", "CHAMBER_THERM_NOMINAL_RESISTANCE"),
+                ],
                 choices: None,
                 notes: &[],
             },
             Row::Cells {
                 label: crate::n!("Pull-up resistance"),
-                cells: &[("hot_end", "HOT_END_THERM_PULL_UP_RESISTANCE"), ("hot_bed", "HOT_BED_THERM_PULL_UP_RESISTANCE")],
+                cells: &[
+                    ("hot_end", "HOT_END_THERM_PULL_UP_RESISTANCE"),
+                    ("hot_end_1", "HOT_END_1_THERM_PULL_UP_RESISTANCE"),
+                    ("hot_end_2", "HOT_END_2_THERM_PULL_UP_RESISTANCE"),
+                    ("hot_end_3", "HOT_END_3_THERM_PULL_UP_RESISTANCE"),
+                    ("hot_bed", "HOT_BED_THERM_PULL_UP_RESISTANCE"),
+                    ("chamber", "CHAMBER_THERM_PULL_UP_RESISTANCE"),
+                ],
+                choices: None,
+                notes: &[],
+            },
+            Row::Cells {
+                label: crate::n!("PID Kp"),
+                cells: &[
+                    ("hot_end", "HOT_END_PID_KP"),
+                    ("hot_end_1", "HOT_END_1_PID_KP"),
+                    ("hot_end_2", "HOT_END_2_PID_KP"),
+                    ("hot_end_3", "HOT_END_3_PID_KP"),
+                    ("hot_bed", "HOT_BED_PID_KP"),
+                    ("chamber", "CHAMBER_PID_KP"),
+                ],
+                choices: None,
+                notes: &[],
+            },
+            Row::Cells {
+                label: crate::n!("PID Ki"),
+                cells: &[
+                    ("hot_end", "HOT_END_PID_KI"),
+                    ("hot_end_1", "HOT_END_1_PID_KI"),
+                    ("hot_end_2", "HOT_END_2_PID_KI"),
+                    ("hot_end_3", "HOT_END_3_PID_KI"),
+                    ("hot_bed", "HOT_BED_PID_KI"),
+                    ("chamber", "CHAMBER_PID_KI"),
+                ],
+                choices: None,
+                notes: &[],
+            },
+            Row::Cells {
+                label: crate::n!("PID Kd"),
+                cells: &[
+                    ("hot_end", "HOT_END_PID_KD"),
+                    ("hot_end_1", "HOT_END_1_PID_KD"),
+                    ("hot_end_2", "HOT_END_2_PID_KD"),
+                    ("hot_end_3", "HOT_END_3_PID_KD"),
+                    ("hot_bed", "HOT_BED_PID_KD"),
+                    ("chamber", "CHAMBER_PID_KD"),
+                ],
+                choices: None,
+                notes: &[],
+            },
+            Row::Cells {
+                label: crate::n!("Max temperature (MAXTEMP)"),
+                cells: &[("hot_end", "HOT_END_MAX_TEMP"), ("hot_bed", "HOT_BED_MAX_TEMP"), ("chamber", "CHAMBER_MAX_TEMP")],
                 choices: None,
                 notes: &[],
             },
             Row::Cells {
                 label: crate::n!("ADC reference"),
-                cells: &[("hot_end", "HOT_END_ADC_V_REF_DEFAULT_MV"), ("hot_bed", "HOT_BED_ADC_V_REF_DEFAULT_MV")],
+                cells: &[("hot_end", "HOT_END_ADC_V_REF_DEFAULT_MV"), ("hot_bed", "HOT_BED_ADC_V_REF_DEFAULT_MV"), ("chamber", "CHAMBER_ADC_V_REF_DEFAULT_MV")],
                 choices: None,
                 notes: &[],
             },
             Row::Cells {
                 label: crate::n!("ADC reference sample"),
-                cells: &[("hot_end", "HOT_END_ADC_V_REF_DEFAULT_SAMPLE"), ("hot_bed", "HOT_BED_ADC_V_REF_DEFAULT_SAMPLE")],
+                cells: &[("hot_end", "HOT_END_ADC_V_REF_DEFAULT_SAMPLE"), ("hot_bed", "HOT_BED_ADC_V_REF_DEFAULT_SAMPLE"), ("chamber", "CHAMBER_ADC_V_REF_DEFAULT_SAMPLE")],
                 choices: None,
                 notes: &[],
             },
         ],
-        scalars: &[],
+        scalars: &["HOT_END_FAN_TEMP", "HOT_END_FAN_POWER", "FAN_LAYER_FULL_POWER_SPEED_PS"],
     },
     Panel {
         id: "extrusion",
         title: crate::n!("Extrusion"),
-        intro: crate::n!("The filament and the pressure advance of the extruder."),
+        intro: crate::n!("The filament, the pressure advance and the firmware retraction (G10/G11) of the extruder."),
         columns: Columns::Axes,
         rows: &[],
-        scalars: &["DEFAULT_FILAMENT_DIAMETER_MM", "DEFAULT_PRESSURE_ADVANCE_K"],
+        scalars: &[
+            "NUM_EXTRUDERS",
+            "DEFAULT_FILAMENT_DIAMETER_MM",
+            "DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT",
+            "VOLUMETRIC_EXTRUDER_LIMIT_MAX",
+            "DEFAULT_PRESSURE_ADVANCE_K",
+            "DEFAULT_RETRACT_LENGTH_MM",
+            "DEFAULT_RETRACT_SPEED_PS",
+            "DEFAULT_RETRACT_Z_HOP_MM",
+            "DEFAULT_RECOVER_EXTRA_MM",
+            "DEFAULT_RECOVER_SPEED_PS",
+        ],
     },
     Panel {
         id: "shaping",
@@ -296,13 +398,17 @@ pub const PANELS: &[Panel] = &[
         rows: &[
             Row::Cells {
                 label: crate::n!("Baud rate"),
-                cells: &[("port1", "SERIAL_PORT1_BAUD_RATE"), ("port2", "SERIAL_PORT2_BAUD_RATE")],
+                cells: &[("port1", "SERIAL_PORT1_BAUD_RATE"), ("port2", "SERIAL_PORT2_BAUD_RATE"), ("usb", "SERIAL_USB_BAUD_RATE")],
                 choices: None,
                 notes: &[],
             },
             Row::Cells {
                 label: crate::n!("RX buffer"),
-                cells: &[("port1", "SERIAL_PORT1_RX_BUFFER_SIZE"), ("port2", "SERIAL_PORT2_RX_BUFFER_SIZE")],
+                cells: &[
+                    ("port1", "SERIAL_PORT1_RX_BUFFER_SIZE"),
+                    ("port2", "SERIAL_PORT2_RX_BUFFER_SIZE"),
+                    ("usb", "SERIAL_USB_RX_BUFFER_SIZE"),
+                ],
                 choices: None,
                 notes: &[],
             },

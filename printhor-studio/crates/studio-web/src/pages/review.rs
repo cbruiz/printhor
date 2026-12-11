@@ -14,7 +14,7 @@ use crate::prebuilt::PrebuiltResult;
 use crate::pages::flash::SdImagePicker;
 use crate::pages::setup::BuildSetupGuide;
 use studio_core::spec::Shell;
-use crate::pages::{IndexEntry, Issues, NextButton, PageHead, SectionIndex};
+use crate::pages::{IndexEntry, Issues, NextButton, PageHead, SectionIndex, SyncStatus};
 use crate::route::Step;
 
 #[component]
@@ -91,7 +91,7 @@ pub fn ReviewPage() -> impl IntoView {
     let entries = Signal::derive(|| {
         [("checks", t!("Checks")), ("footprint", t!("Flash and RAM")), ("build", t!("Build")), ("settings", t!("Runtime settings")), ("file", t!("Configuration file"))]
             .into_iter()
-            .map(|(id, label)| IndexEntry { id: id.into(), label, badge: None })
+            .map(|(id, label)| IndexEntry::new(id, label, None))
             .collect()
     });
 
@@ -119,6 +119,7 @@ pub fn ReviewPage() -> impl IntoView {
         <section class="panel" id="section-build" data-spy>
             <header class="panel-head"><h2>{t!("Build")}</h2></header>
             <div class="panel-body">
+            <SyncStatus step=Step::Review />
             <div class="build-options">
                 <label>
                     {t!("Cargo profile ")}

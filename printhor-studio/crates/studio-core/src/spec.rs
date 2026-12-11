@@ -196,6 +196,15 @@ pub fn auto_requirements(board: &Board) -> [(&'static [&'static str], &'static [
 /// exactly when what requires them is on, even if a profile lists them (the bus of the SD card)
 pub const AUTOMATIC_FEATURES: &[&str] = &["sd-card-uses-spi", "sd-card-uses-sdio"];
 
+/// Features printhor no longer has, which never changed the firmware: a configuration that still
+/// lists them (saved before, imported, the build description of a published firmware) builds
+/// without them, the same firmware (`adc-is-async`: every board reads its ADC asynchronously)
+pub const RETIRED_FEATURES: &[&str] = &["adc-is-async"];
+
+fn retired(feature: &str) -> bool {
+    RETIRED_FEATURES.contains(&feature)
+}
+
 /// The fine-grained features of a profile: its features expanded through the board and machine
 /// profiles of the firmware (`skr_pico_v1_fdm` → `skr_pico_v1_base` → `cartessian-fdm`
 /// → `with-arcs`...), without the board features (always on) and without the kinematics features
@@ -331,6 +340,14 @@ impl BuildSpec {
         self.overrides = kept;
     }
 
+    /// Takes out the features printhor no longer has ([RETIRED_FEATURES]): whether there were any
+    pub fn drop_retired_features(&mut self) -> bool {
+        let before = self.extra_features.len() + self.removed_features.len();
+        self.extra_features.retain(|f| !retired(f));
+        self.removed_features.retain(|f| !retired(f));
+        self.extra_features.len() + self.removed_features.len() != before
+    }
+
     /// A stable fingerprint of what the build depends on (the name excluded): a cache key
     pub fn fingerprint(&self) -> String {
         let mut normalized = self.clone();
@@ -341,6 +358,8 @@ impl BuildSpec {
         normalized.geometry = None;
         normalized.extra_features.sort();
         normalized.extra_features.dedup();
+        // The same firmware with or without them
+        normalized.drop_retired_features();
         let json = serde_json::to_string(&normalized).expect("a spec always serializes");
         // FNV-1a, 64 bits
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -365,7 +384,7 @@ impl BuildSpec {
             }
         };
         if board.board_features.is_empty() {
-            for feature in profile.features.iter().chain(self.extra_features.iter()) {
+            for feature in profile.features.iter().chain(self.extra_features.iter()).filter(|f| !retired(f)) {
                 push(&mut requested, feature);
             }
         } else {
@@ -375,7 +394,7 @@ impl BuildSpec {
             for feature in defaults.iter().filter(|f| !self.removed_features.contains(f)) {
                 push(&mut requested, feature);
             }
-            for feature in self.extra_features.iter().filter(|f| !AUTOMATIC_FEATURES.contains(&f.as_str())) {
+            for feature in self.extra_features.iter().filter(|f| !AUTOMATIC_FEATURES.contains(&f.as_str()) && !retired(f)) {
                 push(&mut requested, feature);
             }
             // The kinematics is always explicit: Cartesian (printhor's default) when none is chosen
@@ -458,13 +477,24 @@ impl<'a> ResolvedSpec<'a> {
             .collect()
     }
 
-    /// The parameters compiled in this build
+    /// The parameters compiled in this build: those of the hot-ends of the extruders it has
+    /// (`HOT_END_1_PID_KP` only with more than one)
     pub fn params(&self) -> Vec<&'a Param> {
-        self.catalog.params_for(self.board, &self.features)
+        let extruders = self.extruders();
+        self.catalog
+            .params_for(self.board, &self.features)
+            .into_iter()
+            .filter(|p| extruder_of(&p.name).is_none_or(|n| n < extruders))
+            .collect()
     }
 
-    /// The default of a parameter in this build, with vectors expanded to the build axes
+    /// The default of a parameter in this build, with vectors expanded to the build axes. One that
+    /// inherits another ([Param::inherits]: the hot-ends of the extra extruders) has the value of
+    /// that one in this build
     pub fn default_value(&self, param: &Param) -> Option<ParamValue> {
+        if let Some(other) = param.inherits.as_deref().filter(|other| *other != param.name) {
+            return self.catalog.param(other).and_then(|other| self.effective_value(other));
+        }
         let value = param.effective_default(self.board, &self.features)?;
         Some(self.expand(value))
     }
@@ -533,6 +563,14 @@ impl<'a> ResolvedSpec<'a> {
         }
     }
 
+    /// The extruders of this build (`NUM_EXTRUDERS`, `T0`...): 0 without an E axis
+    pub fn extruders(&self) -> usize {
+        match self.has_feature("with-e-axis") {
+            true => self.scalar("NUM_EXTRUDERS").filter(|n| n.is_finite() && *n >= 1.0).map_or(1, |n| n.round() as usize),
+            false => 0,
+        }
+    }
+
     /// The numeric values of a vector parameter in this build, by axis
     pub fn vector(&self, name: &str) -> BTreeMap<String, f64> {
         let Some(param) = self.catalog.param(name) else { return BTreeMap::new() };
@@ -577,7 +615,7 @@ impl<'a> ResolvedSpec<'a> {
             match (&param.kind, value) {
                 (ParamKind::Scalar { ty }, ParamValue::Scalar(text)) => {
                     check_value(ty, name, text)?;
-                    env.insert(name.clone(), text.trim().to_string());
+                    env.insert(name.clone(), env_literal(ty, text));
                 }
                 (ParamKind::Vector { ty }, ParamValue::Vector(values)) => {
                     for (axis, text) in values {
@@ -593,10 +631,10 @@ impl<'a> ResolvedSpec<'a> {
                         if axis == "all" {
                             for axis in self.axes() {
                                 env.entry(format!("{}_{}", name, axis.to_uppercase()))
-                                    .or_insert_with(|| text.trim().to_string());
+                                    .or_insert_with(|| env_literal(ty, text));
                             }
                         } else {
-                            env.insert(var, text.trim().to_string());
+                            env.insert(var, env_literal(ty, text));
                         }
                     }
                 }
@@ -721,6 +759,13 @@ impl<'a> ResolvedSpec<'a> {
 }
 
 /// Parses a numeric value as written in the sources (`40_000`, `3950.0`, `-17.3`)
+/// The extruder of a parameter of the hot-end of an extra extruder: 1 for `HOT_END_1_PID_KP`
+pub fn extruder_of(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("HOT_END_")?;
+    let (n, _) = rest.split_once('_')?;
+    n.parse().ok().filter(|n| *n >= 1)
+}
+
 pub fn parse_number(text: &str) -> Option<f64> {
     let cleaned: String = text.trim().chars().filter(|c| *c != '_').collect();
     let cleaned = cleaned
@@ -731,6 +776,19 @@ pub fn parse_number(text: &str) -> Option<f64> {
         .trim_end_matches("u32")
         .trim_end_matches("usize");
     cleaned.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// A value as the build reads it (`const_env` parses it as a literal of the type of the parameter): a
+/// number of a float type (`f32`, `f64`, `Real`) with its decimal point, `2000` as `2000.0`, which
+/// `const_env` would take as an integer and fail
+pub fn env_literal(ty: &str, text: &str) -> String {
+    let text = text.trim();
+    let float = matches!(ty.trim(), "f32" | "f64" | "Real");
+    let integer = {
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit() || c == '_')
+    };
+    if float && integer { format!("{text}.0") } else { text.to_string() }
 }
 
 /// Checks that a value fits the Rust type of a parameter
@@ -824,6 +882,17 @@ pub(crate) mod tests {
     use crate::catalog::*;
     use crate::cfg::CfgExpr;
 
+    /// The floats keep their decimal point: `const_env` reads `2000` as an integer
+    #[test]
+    fn float_parameters_are_exported_as_float_literals() {
+        assert_eq!(env_literal("f32", "2000"), "2000.0");
+        assert_eq!(env_literal("Real", "-30"), "-30.0");
+        assert_eq!(env_literal("f32", "25.01"), "25.01");
+        assert_eq!(env_literal("f32", "1e3"), "1e3");
+        assert_eq!(env_literal("u16", "700"), "700");
+        assert_eq!(env_literal("bool", "true"), "true");
+    }
+
     fn table(features: &[(&str, &[&str])], optional: &[&str]) -> CrateFeatures {
         CrateFeatures {
             features: features
@@ -859,6 +928,7 @@ pub(crate) mod tests {
             max: None,
             config_default: None,
             footprint: false,
+            inherits: None,
             definitions,
         }
     }
@@ -1020,6 +1090,8 @@ pub(crate) mod tests {
                 skip_defaults: vec![],
                 sd_card_bus: Default::default(),
                 broken_features: BTreeMap::new(),
+                max_extruders: 1,
+                extruder_conflicts: BTreeMap::new(),
                 profiles: vec![
                     Profile {
                         id: "test_board".into(),
@@ -1039,6 +1111,7 @@ pub(crate) mod tests {
                 cfg_board: None,
                 usb: Some(crate::catalog::UsbDevice { vendor_id: 0xc0de, product_id: 0xcafe, reset_interface: false }),
                 machine_board: Some("TEST_BOARD".into()),
+                step_engine: None,
                 notes: vec![],
             }],
             features,
@@ -1154,7 +1227,8 @@ pub(crate) mod tests {
         let speed = r.vector("DEFAULT_MAX_SPEED_PS");
         assert_eq!((speed["x"], speed["y"]), (450.0, 500.0));
         let env = r.env().unwrap();
-        assert_eq!(env["DEFAULT_MAX_SPEED_PS_X"], "450");
+        // A float, with its decimal point (const_env reads `450` as an integer)
+        assert_eq!(env["DEFAULT_MAX_SPEED_PS_X"], "450.0");
         // The other axes with their default: the build does not depend on the checkout's
         assert_eq!(env["DEFAULT_MAX_SPEED_PS_Y"], "500.0");
         assert_eq!(env["STEP_PLANNER_CLOCK_FREQUENCY"], "50000");

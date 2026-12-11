@@ -3,6 +3,8 @@ use crate::{hwa, processing};
 
 #[cfg(feature = "with-sd-card")]
 use crate::hwa::controllers::sd_card_controller::SDEntryType;
+// The timeout of a host channel reads the state of its parser
+#[cfg(any(feature = "with-serial-usb", feature = "with-serial-port-1", feature = "with-serial-port-2"))]
 use async_gcode::AsyncParserState;
 use embassy_time::{Duration, TimeoutError};
 
@@ -152,52 +154,18 @@ async fn start_writing(
     }
 }
 
-/// A line of the channel writing a file (M28): stored, or M29 (ends the file)
+/// A line of the channel writing a file (M28): stored, or M29 (ends the file). A line that could
+/// not be read is not stored: it is answered by the task loop, as any line with errors (the
+/// host resends it)
 #[cfg(feature = "with-sd-card")]
 async fn handle_raw_line(
     processor: &mut processing::GCodeProcessor,
     channel: hwa::CommChannel,
-    line: Result<core::ops::Range<usize>, processing::GCodeLineParserError>,
+    range: core::ops::Range<usize>,
     gcode_input_stream: &mut processing::GCodeMultiplexedInputStream,
     card_controller: &mut hwa::types::SDCardController,
     writing: &mut Option<SDWriting>,
 ) {
-    let range = match line {
-        Ok(range) => range,
-        Err(processing::GCodeLineParserError::LineNumberMismatch(last_line)) => {
-            hwa::warn!("[{:?}] Line number out of sequence: line not stored", channel);
-            let s = processing::LineBuf::<128>::from_fmt(format_args!(
-                "Error:Line Number is not Last Line Number+1, Last Line: {}\nResend: {}\n",
-                last_line as i32,
-                last_line.wrapping_add(1)
-            ));
-            processor.write(channel, s.as_str()).await;
-            processor.write_ok(channel).await;
-            return;
-        }
-        Err(processing::GCodeLineParserError::EOF) => return,
-        Err(processing::GCodeLineParserError::BadChecksum(_ln, _computed, _received)) => {
-            hwa::warn!(
-                "[{:?}] Checksum mismatch (received {}, computed {}): line not stored",
-                channel,
-                _received,
-                _computed
-            );
-            report_bad_checksum(processor, channel, gcode_input_stream).await;
-            return;
-        }
-        Err(processing::GCodeLineParserError::ParseError(_ln, _why)) => {
-            // Longer than a line can be, or unreadable: the host resends it
-            hwa::warn!("[{:?}] Parse error: {}: line not stored", channel, _why);
-            report_parse_error(processor, channel, gcode_input_stream).await;
-            return;
-        }
-        Err(_other) => {
-            hwa::warn!("[{:?}] Unexpected error: line not stored", channel);
-            report_parse_error(processor, channel, gcode_input_stream).await;
-            return;
-        }
-    };
     if range.is_empty() {
         // An empty line: nothing to store, and no answer (as when executing)
         return;
@@ -276,17 +244,35 @@ pub async fn task_control(
     let mut stream_start = StreamStartFilter::default();
     #[cfg(feature = "with-sd-card")]
     let mut writing: Option<SDWriting> = None;
+    // What acts on the stops of a host while a command runs (see [execute_reading]), the lines read
+    // meanwhile that wait for their turn, and the line read once it was answered
+    let mut stopper = processor.clone();
+    let mut stash = Stash::new();
+    let mut read_ahead = None;
 
     // The task loop
     loop {
-        let input = match do_with_timeout(Duration::from_secs(30), gcode_input_stream.next_gcode()).await {
+        let next = match (stash.take(), read_ahead.take()) {
+            (Some(next), _) => Ok(next),
+            (None, Some(next)) => next,
+            (None, None) => do_with_timeout(Duration::from_secs(30), gcode_input_stream.next_gcode()).await,
+        };
+        let input = match next {
             Err(e) => Err(e),
             #[cfg(feature = "with-sd-card")]
-            Ok((processing::InputEvent::Raw(line), channel)) => {
+            Ok((processing::InputEvent::Raw(Ok(range)), channel)) => {
                 stream_start.start(channel);
-                handle_raw_line(&mut processor, channel, line, &mut gcode_input_stream,
+                handle_raw_line(&mut processor, channel, range, &mut gcode_input_stream,
                     &mut card_controller, &mut writing).await;
                 continue;
+            }
+            // A line of a file being written (M28) that could not be read (EOF, checksum, line
+            // number, parse error): answered as the lines executed (it is not stored), the
+            // channel already started
+            #[cfg(feature = "with-sd-card")]
+            Ok((processing::InputEvent::Raw(Err(e)), channel)) => {
+                stream_start.start(channel);
+                Ok((Err(e), channel))
             }
             Ok((processing::InputEvent::GCode(result), channel)) => Ok((result, channel)),
         };
@@ -365,6 +351,12 @@ pub async fn task_control(
                 hwa::warn!("{:?} Got EOF", _channel);
                 //embassy_time::Timer::after_secs(1).await; // Avoid respawn too fast
             }
+            // An unrecoverable failure of the start-up (see `hwa::raise_init_failure`): every
+            // command is refused, with its cause, but the reset. A single load per command
+            Ok((Ok(gc), channel)) if hwa::init_failed() && !allowed_after_init_failure(&gc.value) => {
+                stream_start.start(channel);
+                refuse_after_init_failure(&mut processor, channel, &gc).await;
+            }
             #[cfg(feature = "with-sd-card")]
             Ok((Ok(gc), channel)) if matches!(gc.value, processing::GCodeValue::M28(_)) => {
                 stream_start.start(channel);
@@ -381,25 +373,149 @@ pub async fn task_control(
             Ok((Ok(gc), channel)) => {
                 stream_start.start(channel);
                 hwa::debug!("{:?} got {:?}", channel, gc);
-                let response = execute(
-                    &mut processor,
-                    channel,
-                    &gc,
-                    #[cfg(feature = "with-sd-card")]
-                    &mut card_controller,
-                    #[cfg(feature = "with-print-job")]
-                    &mut printer_controller,
-                )
-                .await;
-                report(response, &gc, channel, &mut processor).await;
+                // Pinned here, in place: moved into [execute_reading] it would be kept twice in its
+                // future (its argument and its pinned copy, ~2 KB each on the SKR)
+                let work = core::pin::pin!(async {
+                    let response = execute(
+                        &mut processor,
+                        channel,
+                        &gc,
+                        #[cfg(feature = "with-sd-card")]
+                        &mut card_controller,
+                        #[cfg(feature = "with-print-job")]
+                        &mut printer_controller,
+                    )
+                    .await;
+                    report(response, &gc, channel, &mut processor).await;
+                });
+                read_ahead = execute_reading(work, &mut stopper, &mut gcode_input_stream, &mut stash).await;
             }
         }
     }
 }
 
-/// Without host channels it is not used. Only `dead_code` is allowed: the whole `unused` group
-/// would also silence `unused_must_use`, which reports a future not awaited (such as a `reset`)
-#[allow(dead_code)]
+/// The host channels (with a port)
+const HOST_CHANNELS: usize = cfg!(feature = "with-serial-usb") as usize
+    + cfg!(feature = "with-serial-port-1") as usize
+    + cfg!(feature = "with-serial-port-2") as usize;
+
+/// The lines read while a command ran (see [execute_reading]), one per host channel at most: its
+/// host sends the next one after the `ok`. Executed after it, in turn; meanwhile, their channel is
+/// read no further
+struct Stash {
+    lines: [Option<(processing::InputEvent, hwa::CommChannel)>; HOST_CHANNELS],
+}
+
+impl Stash {
+    const fn new() -> Self {
+        Self {
+            lines: [const { None }; HOST_CHANNELS],
+        }
+    }
+
+    /// The slot of a host channel
+    fn slot(channel: hwa::CommChannel) -> Option<usize> {
+        match channel {
+            #[cfg(feature = "with-serial-usb")]
+            hwa::CommChannel::SerialUsb => Some(0),
+            #[cfg(feature = "with-serial-port-1")]
+            hwa::CommChannel::SerialPort1 => Some(cfg!(feature = "with-serial-usb") as usize),
+            #[cfg(feature = "with-serial-port-2")]
+            hwa::CommChannel::SerialPort2 => {
+                Some(cfg!(feature = "with-serial-usb") as usize + cfg!(feature = "with-serial-port-1") as usize)
+            }
+            _ => None,
+        }
+    }
+
+    /// The channels with a line waiting (see [processing::GCodeMultiplexedInputStream::next_gcode_except])
+    fn held(&self) -> u8 {
+        self.lines
+            .iter()
+            .flatten()
+            .fold(0, |held, (_, channel)| held | processing::GCodeMultiplexedInputStream::channel_bit(*channel))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.lines.iter().all(Option::is_none)
+    }
+
+    fn put(&mut self, line: (processing::InputEvent, hwa::CommChannel)) {
+        match Self::slot(line.1).and_then(|k| self.lines.get_mut(k)) {
+            Some(slot) => *slot = Some(line),
+            None => hwa::warn!("[task_control] A line of {:?} dropped", line.1),
+        }
+    }
+
+    /// The next line waiting, if any
+    fn take(&mut self) -> Option<(processing::InputEvent, hwa::CommChannel)> {
+        self.lines.iter_mut().find_map(Option::take)
+    }
+}
+
+/// Runs a command and answers it (`work`), reading the input meanwhile, as Marlin's emergency
+/// parser: the stops of a host (`M410`, `M112`) act at once, also while the command waits for the
+/// motion (a slot of a full queue, the motion to end) or probes (`G29`, `G30`). The command sees the
+/// abort, or the alarm, and ends (the moves it had not queued yet are discarded, see
+/// [crate::tasks::task_stepper::command_begins]). Any other line waits in `stash` for its turn.
+///
+/// Once answered, the line being read is read to its end, never dropped half read (the parsers keep
+/// what they read of a line across their awaits): it is the next one, `Some` (or the timeout of a
+/// host's silence). Unless lines wait in `stash`: then `None`, and the line being read of another
+/// channel, if any, is lost (two hosts at once)
+async fn execute_reading(
+    mut work: core::pin::Pin<&mut impl core::future::Future<Output = ()>>,
+    stopper: &mut processing::GCodeProcessor,
+    input: &mut processing::GCodeMultiplexedInputStream,
+    stash: &mut Stash,
+) -> Option<Result<(processing::InputEvent, hwa::CommChannel), TimeoutError>> {
+    use embassy_futures::select::{Either, select};
+    loop {
+        let mut reader = core::pin::pin!(input.next_gcode_except(stash.held()));
+        match select(work.as_mut(), reader.as_mut()).await {
+            Either::First(()) => {
+                if !stash.is_empty() {
+                    return None;
+                }
+                return Some(do_with_timeout(Duration::from_secs(30), reader).await);
+            }
+            Either::Second((processing::InputEvent::GCode(Ok(gc)), channel)) => {
+                match &gc.value {
+                    processing::GCodeValue::M112 => stopper.emergency_stop("Emergency stop (M112)").await,
+                    #[cfg(feature = "with-motion")]
+                    processing::GCodeValue::M410 => stopper.quick_stop().await,
+                    _ => {
+                        stash.put((processing::InputEvent::GCode(Ok(gc)), channel));
+                        continue;
+                    }
+                }
+                report(Ok(processing::CodeExecutionSuccess::OK), &gc, channel, stopper).await;
+            }
+            Either::Second(other) => stash.put(other),
+        }
+    }
+}
+
+/// The parser state as its derived `Debug` writes it (`Start(true)`, `Segment`...), without it: the
+/// generic tuple formatting it needs (`debug_tuple` and its pad adapter) is ~0.8 KB on the
+/// Cortex-M0+, only for this message
+#[cfg(any(feature = "with-serial-usb", feature = "with-serial-port-1", feature = "with-serial-port-2"))]
+fn parser_state_name(state: AsyncParserState) -> &'static str {
+    match state {
+        AsyncParserState::Start(true) => "Start(true)",
+        AsyncParserState::Start(false) => "Start(false)",
+        AsyncParserState::LineNumberOrSegment => "LineNumberOrSegment",
+        AsyncParserState::TextMode => "TextMode",
+        AsyncParserState::Segment => "Segment",
+        AsyncParserState::ErrorRecovery => "ErrorRecovery",
+        AsyncParserState::EoLOrTrailingComment => "EoLOrTrailingComment",
+        AsyncParserState::EndOfLine => "EndOfLine",
+    }
+}
+
+/// A host channel silent for too long: a parser left halfway (a line cut short) is reset, and the
+/// host told (`err`)
+#[cfg(any(feature = "with-serial-usb", feature = "with-serial-port-1", feature = "with-serial-port-2"))]
 async fn manage_timeout<M>(
     processor: &mut processing::GCodeProcessor,
     subscriber: &mut hwa::EventBusSubscriber<'static, M>,
@@ -443,9 +559,9 @@ async fn manage_timeout<M>(
             let mut z = processing::LineBuf::<192>::new();
             let _ = write!(
                 z,
-                "echo: Will reset channel: {:?} state was: {:?}\n",
+                "echo: Will reset channel: {:?} state was: {}\n",
                 comm_channel,
-                current_parser_state
+                parser_state_name(current_parser_state)
             );
             processor
                 .write(hwa::CommChannel::Internal, z.as_str())
@@ -608,11 +724,12 @@ pub async fn execute(
         }
         #[cfg(feature = "with-print-job")]
         processing::GCodeValue::M23(file) => {
-            let file_name = file.clone().unwrap_or_default();
+            // Borrowed: the name is copied (once) only for the print job task
+            let file_name = file.as_deref().unwrap_or("");
             // Only checks that it can be opened. Reduced to its closer before awaiting, so the
             // stream (~0.5 KB) is not part of the task state
             let opened = _card_controller
-                .new_stream(file_name.as_str())
+                .new_stream(file_name)
                 .await
                 .map(|stream| stream.into_closer());
             match opened {
@@ -623,14 +740,15 @@ pub async fn execute(
                     return Err(processing::CodeExecutionFailure::ERR);
                 }
             }
+            // A fallible copy: a failed allocation in the (small) heap would panic
+            let mut owned = alloc::string::String::new();
+            if owned.try_reserve_exact(file_name.len()).is_err() {
+                processor.write(channel, "error; M23: out of memory\n").await;
+                return Err(processing::CodeExecutionFailure::ERR);
+            }
+            owned.push_str(file_name);
             match _printer_controller
-                .set(hwa::controllers::PrinterControllerEvent::SetFile(
-                    channel,
-                    match file {
-                        None => alloc::string::String::new(),
-                        Some(str) => str.clone(),
-                    },
-                ))
+                .set(hwa::controllers::PrinterControllerEvent::SetFile(channel, owned))
                 .await
             {
                 Ok(()) => {
@@ -881,6 +999,27 @@ async fn report(
             processor.write_ok(channel).await;
         }
     }
+}
+
+/// Whether a command runs after an unrecoverable failure of the start-up: only the reset (`M79`), to
+/// restart without a power cycle (it needs no task of the motion: not run on the motion core)
+pub(crate) fn allowed_after_init_failure(value: &processing::GCodeValue) -> bool {
+    matches!(value, processing::GCodeValue::M79)
+}
+
+/// Refuses a command after an unrecoverable failure of the start-up: what failed, then the error and
+/// the `ok` of a failed command (hosts go on sending, and get the same answer)
+async fn refuse_after_init_failure(
+    processor: &mut processing::GCodeProcessor,
+    channel: hwa::CommChannel,
+    gc: &processing::GCodeCmd,
+) {
+    let line = processing::LineBuf::<128>::from_fmt(format_args!(
+        "echo: Printer halted: {} failed at start-up. Send M79 to restart\n",
+        hwa::init_failure().unwrap_or("the start-up")
+    ));
+    processor.write(channel, line.as_str()).await;
+    report(Err(processing::CodeExecutionFailure::InitFailure), gc, channel, processor).await;
 }
 
 /// Reports the failure of a command (without its `ok`), as a single write: the line is never

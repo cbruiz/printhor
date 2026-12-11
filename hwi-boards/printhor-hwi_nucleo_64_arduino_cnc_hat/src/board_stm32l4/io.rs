@@ -100,14 +100,22 @@ pub mod serial_port_2 {
 ///
 /// Conversions go through DMA (DMA1_CH1, with its own interrupt line), so the temperature task
 /// yields while the ADC converts instead of busy-waiting and stalling the other tasks of the
-/// executor (e.g. the homing step train).
+/// executor (e.g. the homing step train). 16x hardware oversampling.
+///
+/// The reference (VDDA, the full scale) is measured through the internal reference (VREFINT) and
+/// its factory calibration (at 3.0 V): `M802` reports the voltages of the board as they are.
 #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
 pub mod adc {
     use printhor_hwa_common as hwa;
+    use embassy_stm32::adc::AdcChannel;
 
     /// Long sample time: thermistor inputs are high impedance (pull-up + RC filter)
     const ADC1_SAMPLE_TIME: embassy_stm32::adc::SampleTime =
         embassy_stm32::adc::SampleTime::CYCLES247_5;
+
+    /// VREFINT needs 4 us at least: 640.5 cycles at the 80 MHz of the ADC clock (SYSCLK) are 8 us
+    const VREFINT_SAMPLE_TIME: embassy_stm32::adc::SampleTime =
+        embassy_stm32::adc::SampleTime::CYCLES640_5;
 
     embassy_stm32::bind_interrupts!(struct AdcDmaIrqs {
         DMA1_CHANNEL1 => embassy_stm32::dma::InterruptHandler<embassy_stm32::peripherals::DMA1_CH1>;
@@ -131,6 +139,8 @@ pub mod adc {
         ) -> Self {
             let mut config = embassy_stm32::adc::AdcConfig::default();
             config.resolution = Some(embassy_stm32::adc::Resolution::BITS12);
+            // 16x hardware oversampling with 4 bits shift: 12 bits result with less noise
+            config.averaging = Some(embassy_stm32::adc::Averaging::Samples16);
             Self {
                 adc: embassy_stm32::adc::Adc::new_with_config(adc_peripheral, config),
                 dma,
@@ -142,9 +152,28 @@ pub mod adc {
     where
         T: embassy_stm32::adc::Instance<Regs = embassy_stm32::pac::adc::Adc>,
         embassy_stm32::peripherals::DMA1_CH1: embassy_stm32::adc::RxDma<T>,
+        embassy_stm32::adc::VrefInt: embassy_stm32::adc::AdcChannel<T>,
     {
         type VRefPin = ();
         type SamplePin = embassy_stm32::adc::AnyAdcChannel<'static, T>;
+
+        fn read_reference_mv(&mut self) -> impl core::future::Future<Output = Result<u16, ()>> {
+            async move {
+                let vrefint = self.adc.enable_vrefint();
+                let calibration = vrefint.calibrated_value();
+                let mut channel = vrefint.degrade_adc();
+                let mut reading = [0u16; 1];
+                self.adc
+                    .read(
+                        self.dma.reborrow(),
+                        AdcDmaIrqs,
+                        [(&mut channel, VREFINT_SAMPLE_TIME)].into_iter(),
+                        &mut reading,
+                    )
+                    .await;
+                hwa::reference_mv_from_vrefint(calibration, embassy_stm32::adc::VREF_CALIB_MV, reading[0])
+            }
+        }
 
         fn read_adc(&mut self, pin: &mut Self::SamplePin) -> impl core::future::Future<Output = u16> {
             async move {
@@ -174,6 +203,9 @@ impl MotionI2c {
     pub async fn new(pwm: embassy_stm32::i2c::I2c<'static, embassy_stm32::mode::Async, embassy_stm32::i2c::Master>) -> Self {
 
         let address = pwm_pca9685::Address::from((false, false, false, false, false, false));
+        // UNAVOIDABLE-PANIC: Pca9685::new only fails on an invalid address, and this one is the fixed
+        // base address (0x40, every address pin low): it never fails, and there is no driver to return
+        // without it
         let pwm = pwm_pca9685::Pca9685::new(pwm, address).unwrap();
 
         const PRESCALE:u8 = 126;
@@ -191,11 +223,17 @@ impl MotionI2c {
 
         let world_center = crate::Contract::DEFAULT_WORLD_ORIGIN_WU;
         hwa::info!("[MotionI2c] I2C: Proyecting {:?}", world_center);
-        let space_center = crate::Contract.project_to_space(&world_center).unwrap();
-        hwa::info!("[MotionI2c] I2C: Got {:?}", space_center);
-        space_center.foreach_values(|_c, _v| {
-            instance.set_angle(_c, _v);
-        });
+        // Out of reach of the kinematics (a wrong configuration): an unrecoverable failure of the
+        // start-up, the servos left where they are
+        match crate::Contract.project_to_space(&world_center) {
+            Ok(space_center) => {
+                hwa::info!("[MotionI2c] I2C: Got {:?}", space_center);
+                space_center.foreach_values(|_c, _v| {
+                    instance.set_angle(_c, _v);
+                });
+            }
+            Err(_) => hwa::raise_init_failure("servos (the world origin cannot be projected)"),
+        }
         let cmd_timeout = embassy_time::Duration::from_millis(500);
 
         let got_timeout =

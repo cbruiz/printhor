@@ -1,7 +1,7 @@
 //! Printhor Studio core: the model and the logic shared by the web app (wasm32) and the native tools.
 //!
 //! - [catalog]: what a printhor checkout offers to configure (boards, features, parameters)
-//! - [cfg]: `cfg(...)` expressions of the sources, evaluated against a feature selection
+//! - [cfg](mod@cfg): `cfg(...)` expressions of the sources, evaluated against a feature selection
 //! - [console]: the serial console of a running printhor (replies, `M115`, `M503` checks)
 //! - [features]: cargo feature resolution across the firmware and the board crates
 //! - [spec]: the build specification (the saved configuration) and the build it describes
@@ -10,8 +10,11 @@
 //! - [layout]: the parameter panels of the UI and the order of their inputs
 //! - [validate]: checks before building (features, values, motion timing)
 //! - [verify]: the guided tests and calibrations against a running printhor
+//! - [mcu]: the MCU bench (motion metrics and micro-benchmarks) against the limits of the machine
 //! - [settings]: the runtime settings script (G-code + `M500`)
 //! - [image]: ELF → BIN / UF2, size report
+//! - [import]: the configuration of another firmware (Klipper's `printer.cfg`, Marlin's
+//!   `Configuration.h`), and its pins checked against the board
 //! - [footprint]: measured flash/RAM of builds, and the estimate of a configuration
 //! - [helper]: the protocol of the local build helper
 //! - [flash]: the flashing assistant steps
@@ -30,11 +33,16 @@ pub mod geometry;
 pub mod helper;
 pub mod i18n;
 pub mod image;
+pub mod import;
+pub mod laser_tests;
 pub mod layout;
 pub mod machine;
+pub mod mcu;
 pub mod prebuilt;
+pub mod print_tests;
 pub mod settings;
 pub mod spec;
+pub mod thermistor;
 pub mod validate;
 pub mod verify;
 

@@ -1,6 +1,6 @@
 [package]
 name = "printhor-hwi_rp_2040"
-version = "0.0.5"
+version = "0.1.0"
 edition = "2024"
 authors = ["Carlos Barrales Ruiz <cbruiz@gmail.com>"]
 description = "Printhor Hardware Abstraction for RP-2040 boards (Raspberry Pi Pico, BTT SKR Pico V1.0)"
@@ -22,7 +22,7 @@ targets = ["thumbv6m-none-eabi"]
 default = [
     "rp-2040",
     "float-point-f32-impl",
-    "with-defmt",
+    #"with-defmt",
     "with-serial-usb",
     "with-serial-port-1",
     "with-serial-port-2",
@@ -49,6 +49,9 @@ with-i2c = ["printhor-hwa-common/with-i2c", "pwm-pca9685/async", "dep:embedded-h
 with-hot-end = ["printhor-hwa-common/with-hot-end"]
 with-hot-bed = ["printhor-hwa-common/with-hot-bed"]
 with-motion = ["printhor-hwa-common/with-motion"]
+# The curves of the motion (G2/G3, G5): the chordal tolerance of this board (ARC_CHORD_TOLERANCE_STEPS)
+with-arcs = ["printhor-hwa-common/with-arcs"]
+with-beziers = ["printhor-hwa-common/with-beziers"]
 # SKR Pico: the motion planning and the stepping on core 1, the rest on core 0 (see README.md)
 with-motion-core = ["with-motion", "printhor-hwa-common/with-motion-core"]
 # The broadcast task runs on core 1 (its own executor) and sends the motion through I2C
@@ -92,7 +95,9 @@ verbose-timings = []
 sd-card-uses-spi = ["printhor-hwa-common/sd-card-spi"]
 
 float-point-f32-impl = ["printhor-hwa-common/float-point-f32-impl"]
+float-point-f32-qfplib-impl = ["printhor-hwa-common/float-point-f32-qfplib-impl"]
 float-point-f64-impl = ["printhor-hwa-common/float-point-f64-impl"]
+fixed-point-i64-impl = ["printhor-hwa-common/fixed-point-i64-impl"]
 fixed-point-128-impl = ["printhor-hwa-common/fixed-point-128-impl", "rust_decimal", "rust_decimal_macros"]
 
 [dependencies]
@@ -109,8 +114,8 @@ embassy-sync = { version = "0.8.0", default-features = false, features = [] }
 embassy-usb = { version = "0.6.0", optional = true, default-features = false, features = [] }
 
 portable-atomic = { version = "1.15.0", features = ["critical-section"] }
-printhor-hwa-common = { version = "0.0.5", default-features = false, features = [], path = "../../printhor-hwa-common" }
-printhor-hwa-utils = { version = "0.0.5", default-features = false, features = [], path = "../../printhor-hwa-utils" }
+printhor-hwa-common = { version = "0.1.0", default-features = false, features = [], path = "../../printhor-hwa-common" }
+printhor-hwa-utils = { version = "0.1.0", default-features = false, features = [], path = "../../printhor-hwa-utils" }
 async-gcode = { package = "printhor-async-gcode", version = "0.5.0", path = "../../libs/async-gcode", default-features = false, features=["parse-trailing-comment", "optional-value", "string-value"] }
 
 embedded-io-async = { version = "0.7.0", optional = true, default-features = false, features = [] }

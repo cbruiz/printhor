@@ -39,8 +39,13 @@ fn skr_mini_e3_v3_fdm_printer_defaults() {
     let Some(ParamValue::Vector(speed)) = get("DEFAULT_MAX_SPEED_PS") else { panic!("a vector default") };
     assert_eq!(speed.get("x").map(String::as_str), Some("500.0"));
     assert_eq!(speed.get("z").map(String::as_str), Some("100.0"));
-    // `[env]` of the checkout wins over the source default (4700 in the SKR code)
-    assert_eq!(get("HOT_END_THERM_PULL_UP_RESISTANCE"), Some(ParamValue::Scalar("4685.0".into())));
+    // The pull-up is the board's (its schematic: R17, 4.7 kΩ): `[env]` of the checkout leaves it
+    assert_eq!(get("HOT_END_THERM_PULL_UP_RESISTANCE"), Some(ParamValue::Scalar("4700.0".into())));
+    assert_eq!(get("HOT_BED_THERM_PULL_UP_RESISTANCE"), Some(ParamValue::Scalar("4700.0".into())));
+    assert_eq!(
+        scalar_default(&catalog, "mks_robin_nano_v1_2", "HOT_END_THERM_PULL_UP_RESISTANCE"),
+        Some(ParamValue::Scalar("4700.0".into()))
+    );
 }
 
 #[test]

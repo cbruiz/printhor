@@ -8,10 +8,15 @@ pub mod settings_store;
 pub use gcode_parser::{GCodeLineParser, GCodeLineParserError, ParseFailure};
 pub use gcode_processor::GCodeProcessor;
 pub use gcode_processor::LineBuf;
-#[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+#[cfg(laser_spindle_tool)]
+pub use gcode_processor::{LASER_SPINDLE_TOOL, laser_spindle_selected};
+#[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
 pub(crate) use gcode_processor::M105_CAPACITY;
 #[cfg(feature = "with-fan-extra-1")]
-pub use gcode_processor::FAN_EXTRA1_MANUAL_POWER;
+pub use gcode_processor::{fan_extra1_power, FAN_EXTRA1_AUTO_POWER, FAN_EXTRA1_MANUAL_POWER};
+/// The drivers wait it after the power on at boot (see `task_trinamic`)
+#[cfg(all(feature = "with-ps-on", feature = "with-ps-on-default-on", feature = "with-motion", feature = "with-trinamic"))]
+pub(crate) use gcode_processor::PSU_POWERUP_DELAY_MS;
 
 pub use gcode_multiplexed_io::{GCodeMultiplexedInputStream, InputEvent};
 #[cfg(any(
@@ -56,6 +61,9 @@ pub enum CodeExecutionFailure {
     NumericalError,
     /// The GCode is considered, but not yet implemented
     NotYetImplemented,
+    /// Refused: the start-up failed and the firmware cannot recover from it (see
+    /// `hwa::raise_init_failure`)
+    InitFailure,
 }
 
 pub type CodeExecutionResult = Result<CodeExecutionSuccess, CodeExecutionFailure>;
@@ -121,9 +129,16 @@ macro_rules! gcode_args {
 }
 
 gcode_args!(
-    /// `S` and `P` words. Used by G4 (S=seconds, P=milliseconds), M106 (S=power, P=fan index)
-    /// and M302 (S=min temp, P=allow cold extrusion)
+    /// `S` and `P` words. Used by G4 (S=seconds, P=milliseconds) and M302 (S=min temp, P=allow
+    /// cold extrusion)
     SP { s, p }
+);
+
+gcode_args!(
+    /// M106 words: `S`=power [0-255], `P`=fan index, `D`=dynamic power of the layer fan (`D1` on:
+    /// `S` is then its minimum, rising with the speed; `D0` off. It persists until changed, see
+    /// `hwa::controllers::adaptive_fan_thousandths`)
+    SPD { s, p, d }
 );
 
 gcode_args!(
@@ -143,6 +158,35 @@ gcode_args!(
 );
 
 gcode_args!(
+    /// M109 with more than one extruder: [SR] and `T`=extruder (the active one without it)
+    SRT { s, r, t }
+);
+
+gcode_args!(
+    /// M301 with more than one extruder: [PID] and `E`=extruder (0 without it)
+    EPID { e, p, i, d }
+);
+
+cfg_if::cfg_if! {
+    if #[cfg(multi_extruder)] {
+        /// The words of M104: `S`, and `T` (the extruder) with more than one
+        pub type HotEndS = ST;
+        /// The words of M109: `S` and `R`, and `T` (the extruder) with more than one
+        pub type HotEndSR = SRT;
+        /// The words of M301: the PID constants, and `E` (the extruder) with more than one
+        pub type HotEndPID = EPID;
+    }
+    else {
+        /// The words of M104: `S`, and `T` (the extruder) with more than one
+        pub type HotEndS = S;
+        /// The words of M109: `S` and `R`, and `T` (the extruder) with more than one
+        pub type HotEndSR = SR;
+        /// The words of M301: the PID constants, and `E` (the extruder) with more than one
+        pub type HotEndPID = PID;
+    }
+}
+
+gcode_args!(
     /// `P` and `R` words. Used by M73 (P=progress percentage, R=remaining minutes)
     PR { p, r }
 );
@@ -153,7 +197,7 @@ gcode_args!(
 );
 
 gcode_args!(
-    /// M303 PID autotune: `E`=heater index (-1 = bed), `S`=target temperature, `C`=cycles,
+    /// M303 PID autotune: `E`=heater index (-1 = bed, -2 = chamber), `S`=target temperature, `C`=cycles,
     /// `U`=use (apply) the result (a flag: `U` alone is `U1`)
     ESC { e, s, c, u }
 );
@@ -167,6 +211,12 @@ gcode_args!(
 gcode_args!(
     /// M207/M208 firmware retraction: `S`=length, `F`=feed rate (world units/min), `Z`=z-hop
     SFZ { s, f, z }
+);
+
+gcode_args!(
+    /// M420 bed leveling: `S`=apply the mesh (1) or not (0), `V`=report the mesh (a flag, also with
+    /// a value), `Z`=fade height (world units, 0: no fade)
+    SVZ { s, v, z }
 );
 
 gcode_args!(
@@ -195,12 +245,19 @@ gcode_args!(
     DFTXY { d, f, t, x, y }
 );
 
+#[cfg(laser_spindle_tool)]
+gcode_args!(
+    /// M218 tool offset: `T`=tool (the laser/spindle, its index by default), `X`, `Y`, `Z`=its tip
+    /// relative to the probe, or to the nozzle tip without a probe (world units)
+    TXYZ { t, x, y, z }
+);
+
 /// Arc move (G2/G3) in the selected plane (G17 XY, G18 ZX, G19 YZ).
 ///
 /// `I`, `J` and `K` are the center offsets along X, Y and Z relative to the start point (those of
 /// the axes of the plane: I/J, K/I or J/K). `R` is the radius (alternative form). The coordinate of
 /// the axis normal to the plane, when given, makes it a helix
-#[cfg(feature = "with-arcs")]
+#[cfg(all(feature = "with-arcs", feature = "with-motion"))]
 #[derive(Clone, Debug)]
 #[cfg_attr(test, derive(PartialEq))]
 pub struct ARC {
@@ -211,7 +268,7 @@ pub struct ARC {
     pub r: Option<Real>,
 }
 
-#[cfg(feature = "with-arcs")]
+#[cfg(all(feature = "with-arcs", feature = "with-motion"))]
 impl ARC {
     pub const fn new() -> Self {
         Self {
@@ -228,7 +285,7 @@ impl ARC {
 ///
 /// `I`/`J`: offset of the first control point relative to the start point. `P`/`Q`: offset of the
 /// second control point relative to the end point.
-#[cfg(feature = "with-beziers")]
+#[cfg(all(feature = "with-beziers", feature = "with-motion"))]
 #[derive(Clone, Debug)]
 #[cfg_attr(test, derive(PartialEq))]
 pub struct BEZIER {
@@ -239,7 +296,7 @@ pub struct BEZIER {
     pub q: Option<Real>,
 }
 
-#[cfg(feature = "with-beziers")]
+#[cfg(all(feature = "with-beziers", feature = "with-motion"))]
 impl BEZIER {
     pub const fn new() -> Self {
         Self {
@@ -751,16 +808,17 @@ pub enum GCodeValue {
     #[cfg(feature = "with-motion")]
     G1(EFSXYZ),
 
-    /// Clockwise arc move
-    #[cfg(feature = "with-arcs")]
+    /// Clockwise arc move. The arcs and the splines (G2, G3, G5) need the motion, as G0/G1: without
+    /// it they are not implemented, whatever `with-arcs`/`with-beziers` say
+    #[cfg(all(feature = "with-arcs", feature = "with-motion"))]
     G2(ARC),
 
     /// Counter-clockwise arc move
-    #[cfg(feature = "with-arcs")]
+    #[cfg(all(feature = "with-arcs", feature = "with-motion"))]
     G3(ARC),
 
     /// Cubic Bézier spline move
-    #[cfg(feature = "with-beziers")]
+    #[cfg(all(feature = "with-beziers", feature = "with-motion"))]
     G5(BEZIER),
 
     /// Dwell (S=seconds, P=milliseconds)
@@ -1009,25 +1067,25 @@ pub enum GCodeValue {
     /// Show memory usage
     M100,
 
-    /// Set HotEnd Temperature
+    /// Set HotEnd Temperature (`T`: the extruder, with more than one)
     #[cfg(feature = "with-hot-end")]
-    M104(S),
+    M104(HotEndS),
 
     /// Get HotEnd and/or HotBed Temperature
     M105,
 
-    /// Fan On (S=power [0-255], P=fan index: 0 the layer fan, 1 the extra fan). Queued with the
-    /// motion
+    /// Fan On (S=power [0-255], P=fan index: 0 the layer fan, 1 the extra fan, D=dynamic power of
+    /// the layer fan, 1 on and 0 off). Queued with the motion
     #[cfg(any(feature = "with-fan-layer", feature = "with-fan-extra-1"))]
-    M106(SP),
+    M106(SPD),
 
     /// Fan Off (the layer fan). Queued with the motion
     #[cfg(any(feature = "with-fan-layer", feature = "with-fan-extra-1"))]
     M107,
 
-    /// Wait for hotEnd temp
+    /// Wait for hotEnd temp (`T`: the extruder, with more than one)
     #[cfg(feature = "with-hot-end")]
-    M109(SR),
+    M109(HotEndSR),
 
     M110(N), // Settings
 
@@ -1056,6 +1114,11 @@ pub enum GCodeValue {
     /// Get Endstop Status
     M119,
 
+    /// Report the micro-step counter (MSCNT, 0-1023) of each Trinamic driver: compared before and
+    /// after a motion back to the same place, it tells whether every step reached the driver
+    #[cfg(all(feature = "with-motion", feature = "with-trinamic"))]
+    M122,
+
     /// Set servo/probe angle (P=servo index, only 0 supported, S=angle in degrees).
     /// With a BLTouch: S10 deploy, S90 stow, S120 self-test, S160 alarm release
     #[cfg(feature = "with-probe")]
@@ -1082,8 +1145,20 @@ pub enum GCodeValue {
     #[cfg(feature = "with-hot-bed")]
     M190(SR),
 
+    /// Set the chamber temperature
+    #[cfg(feature = "with-chamber")]
+    M141(S),
+
+    /// Wait for the chamber temperature
+    #[cfg(feature = "with-chamber")]
+    M191(SR),
+
+    /// Set the chamber PID constants
+    #[cfg(feature = "with-chamber")]
+    M309(PID),
+
     /// Volumetric extrusion (filament diameter, enable, flow limit)
-    #[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
+    #[cfg(all(feature = "with-motion", feature = "with-volumetric-extrusion"))]
     M200(DSLT),
 
     /// Set max acceleration per axis (world units/s²)
@@ -1113,11 +1188,11 @@ pub enum GCodeValue {
     M206(EXYZ),
 
     /// Set firmware retraction (S=length, F=feed rate, Z=z-hop)
-    #[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
+    #[cfg(feature = "with-firmware-retraction")]
     M207(SFZ),
 
     /// Set firmware recover (S=extra length, F=feed rate)
-    #[cfg(all(feature = "with-motion", feature = "with-e-axis"))]
+    #[cfg(feature = "with-firmware-retraction")]
     M208(SFZ),
 
     M209,
@@ -1130,6 +1205,8 @@ pub enum GCodeValue {
 
     M212,
 
+    /// Tool offset: only on an FDM machine with a laser or a spindle (see below)
+    #[cfg(not(laser_spindle_tool))]
     M218, // Settings
 
     /// Feed rate percentage: set (`S`), back up (`B`), restore (`R`) or report it
@@ -1141,16 +1218,16 @@ pub enum GCodeValue {
     #[cfg(feature = "with-motion")]
     M290, // Babystepping
 
-    /// Set hot-end PID constants
+    /// Set hot-end PID constants (`E`: the extruder, with more than one)
     #[cfg(feature = "with-hot-end")]
-    M301(PID),
+    M301(HotEndPID),
 
     /// Cold extrusion (S=min temperature, P1=allow cold extrusion)
     #[cfg(all(feature = "with-hot-end", feature = "with-e-axis"))]
     M302(SP),
 
     /// PID autotune
-    #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+    #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
     M303(ESC),
 
     /// Set hot-bed PID constants
@@ -1166,6 +1243,11 @@ pub enum GCodeValue {
     /// Wait for moves and finish
     #[cfg(feature = "with-motion")]
     M400,
+
+    /// Select the extruder (`T<n>`, 0 to `NUM_EXTRUDERS` - 1): its E motor extrudes from now on,
+    /// once the queued moves end. With one extruder, `T0` only
+    #[cfg(feature = "with-e-axis")]
+    T(u8),
 
     M404,
 
@@ -1213,7 +1295,7 @@ pub enum GCodeValue {
     /// Thermistor readings (diagnostic): per heater, the resistance the ADC measures (Ohms), the
     /// temperature it gives, and the model (nominal resistance at 25 °C, beta, pull-up). An open
     /// thermistor reads a huge resistance, a short one close to 0
-    #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))]
+    #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))]
     M802,
 
     M504,
@@ -1250,6 +1332,11 @@ pub enum GCodeValue {
     #[cfg(feature = "with-motion")]
     M851(EXYZ),
 
+    /// Set (`X Y Z`) or report the laser/spindle tool offset: its tip relative to the nozzle tip
+    /// (`T`, optional, its tool index), on an FDM machine with a laser or a spindle
+    #[cfg(laser_spindle_tool)]
+    M218(TXYZ),
+
     /// Report the status of position encoder modules.
     #[cfg(feature = "with-motion")]
     #[strum(serialize = "M862.1")]
@@ -1264,6 +1351,10 @@ pub enum GCodeValue {
     #[cfg(feature = "with-motion")]
     #[strum(serialize = "M862.3")]
     M862_3,
+
+    /// Bed leveling: apply the mesh or not (`S`), its fade height (`Z`), report it (`V`)
+    #[cfg(feature = "with-mesh-leveling")]
+    M420(SVZ),
 
     /// Set Lineal Advance Factor (accepted, without effect: see the `with-pressure-advance`
     /// feature)

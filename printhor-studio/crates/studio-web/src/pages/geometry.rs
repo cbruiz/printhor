@@ -55,7 +55,7 @@ impl Field {
     fn help(&self) -> Vec<String> {
         match self {
             Field::HomeOffset => vec![
-                t!("Where the logical origin of the machine is, the point X0 Y0 Z0 of the G-code: its x, y, z from the world origin (the point the offset to origin leads to). Every Frame Units (FU) value is relative to it: the world center, the Z probe point. Drawn as a second x, y, z locator (x' y' z'), on the world origin when it is 0."),
+                t!("Where the logical origin of the machine is, the point X0 Y0 Z0 of the G-code: its x, y, z from the world origin (the point the offset to origin starts from). Every Frame Units (FU) value is relative to it: the world center, the Z probe point. Drawn as a second x, y, z locator (x' y' z'), on the world origin when it is 0."),
                 t!("0: the logical origin is the world origin, the corner of the world size box. Applied at boot and by M502, settable at runtime with M206 and stored with M500."),
             ],
             Field::WorldSize => vec![
@@ -163,7 +163,7 @@ pub fn GeometryEditor() -> impl IntoView {
         <div class="geometry-enu">
             <strong>{t!("Coordinates: ENU")}</strong>
             " "
-            {t!("(East, North, Up; right-handed), seen from the front of the machine: X+ to the right (east), Y+ away from you to the back (north), Z+ up. So the travel minimum is on the left (X), at the front (Y) and below (Z), and the margin after the area on the right, at the back and above. The end-stops are where the travel ends: at its minimum (left, front, bottom) unless X or Y homes towards the maximum (End-stops and homing).")}
+            {t!("(East, North, Up; right-handed), seen from the front of the machine, as positions of the tool over the work: X+ to the right (east), Y+ towards the back of the bed (north), Z+ up, away from the bed. So the travel minimum is on the left (X), at the front edge of the bed (Y) and below (Z), and the margin after the area on the right, at the back and above. On a moving bed printer Y is still the nozzle over the bed: Y+ brings the bed towards you, and the Y minimum is the bed at the back. The end-stops are where the travel ends: at its minimum (left, front edge, bottom) unless X or Y homes towards the maximum (End-stops and homing).")}
         </div>
         <div class="geometry-enu">
             <strong>{t!("Units: WU and FU")}</strong>

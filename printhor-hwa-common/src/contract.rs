@@ -4,15 +4,90 @@ use core::future;
 #[allow(unused)]
 use hwa::traits;
 
-/// Whether X is homed towards its maximum (see [HwiContract::HOMING_TO_MAX])
+/// Whether the X end-stop is at the maximum of the travel, the right end: the nozzle is at the
+/// rightmost X when it triggers (see [HwiContract::HOMING_TO_MAX])
 #[cfg(feature = "with-x-axis")]
 #[const_env::env_item("X_HOME_TO_MAX")]
 const X_HOME_TO_MAX: bool = false;
 
-/// Whether Y is homed towards its maximum (see [HwiContract::HOMING_TO_MAX])
+/// Whether the Y end-stop is at the maximum of the travel: the nozzle is over the back edge of the
+/// bed when it triggers (on a moving bed printer, the bed is then at the front). An end-stop that
+/// triggers with the nozzle over the front edge of the bed (a moving bed at the back) is at the
+/// minimum (see [HwiContract::HOMING_TO_MAX])
 #[cfg(feature = "with-y-axis")]
 #[const_env::env_item("Y_HOME_TO_MAX")]
 const Y_HOME_TO_MAX: bool = false;
+
+/// `value`, or `first` when it is negative: a parameter of an extra hot-end not set takes that of
+/// the first one
+#[allow(dead_code)]
+const fn or_first(value: f32, first: f32) -> f32 {
+    if value < 0.0 { first } else { value }
+}
+
+/// The thermistor (beta, nominal resistance at 25 ºC, pull-up) and the PID (Kp, Ki, Kd) of the
+/// hot-end of the extruder T1: negative (not set), those of the first hot-end (see
+/// [HwiContract::HOT_END_1_THERM_BETA])
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_1_THERM_BETA")]
+const HOT_END_1_THERM_BETA: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_1_THERM_NOMINAL_RESISTANCE")]
+const HOT_END_1_THERM_NOMINAL_RESISTANCE: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_1_THERM_PULL_UP_RESISTANCE")]
+const HOT_END_1_THERM_PULL_UP_RESISTANCE: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_1_PID_KP")]
+const HOT_END_1_PID_KP: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_1_PID_KI")]
+const HOT_END_1_PID_KI: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_1_PID_KD")]
+const HOT_END_1_PID_KD: f32 = -1.0;
+/// The thermistor (beta, nominal resistance at 25 ºC, pull-up) and the PID (Kp, Ki, Kd) of the
+/// hot-end of the extruder T2: negative (not set), those of the first hot-end (see
+/// [HwiContract::HOT_END_2_THERM_BETA])
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_2_THERM_BETA")]
+const HOT_END_2_THERM_BETA: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_2_THERM_NOMINAL_RESISTANCE")]
+const HOT_END_2_THERM_NOMINAL_RESISTANCE: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_2_THERM_PULL_UP_RESISTANCE")]
+const HOT_END_2_THERM_PULL_UP_RESISTANCE: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_2_PID_KP")]
+const HOT_END_2_PID_KP: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_2_PID_KI")]
+const HOT_END_2_PID_KI: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_2_PID_KD")]
+const HOT_END_2_PID_KD: f32 = -1.0;
+/// The thermistor (beta, nominal resistance at 25 ºC, pull-up) and the PID (Kp, Ki, Kd) of the
+/// hot-end of the extruder T3: negative (not set), those of the first hot-end (see
+/// [HwiContract::HOT_END_3_THERM_BETA])
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_3_THERM_BETA")]
+const HOT_END_3_THERM_BETA: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_3_THERM_NOMINAL_RESISTANCE")]
+const HOT_END_3_THERM_NOMINAL_RESISTANCE: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_3_THERM_PULL_UP_RESISTANCE")]
+const HOT_END_3_THERM_PULL_UP_RESISTANCE: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_3_PID_KP")]
+const HOT_END_3_PID_KP: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_3_PID_KI")]
+const HOT_END_3_PID_KI: f32 = -1.0;
+#[cfg(feature = "with-hot-end")]
+#[const_env::env_item("HOT_END_3_PID_KD")]
+const HOT_END_3_PID_KD: f32 = -1.0;
 
 /// The default of [HwiContract::HOMING_TO_MAX], from `X_HOME_TO_MAX` and `Y_HOME_TO_MAX`
 #[allow(dead_code)]
@@ -30,16 +105,24 @@ const HOMING_TO_MAX_FROM_ENV: hwa::CoordSel = const {
     axes
 };
 
-/// Whether the DIR signal of each motor is inverted (see [HwiContract::STEPPER_DIR_INVERTED])
+/// Whether the DIR signal of the X motor is inverted (see [HwiContract::STEPPER_DIR_INVERTED]):
+/// right when `G1 X+` moves the head to the right
 #[cfg(feature = "with-x-axis")]
 #[const_env::env_item("INVERT_X_DIR")]
 const INVERT_X_DIR: bool = false;
+/// Whether the DIR signal of the Y motor is inverted (see [HwiContract::STEPPER_DIR_INVERTED]):
+/// right when `G1 Y+` moves the nozzle towards the back of the bed (a moving bed comes towards
+/// the front)
 #[cfg(feature = "with-y-axis")]
 #[const_env::env_item("INVERT_Y_DIR")]
 const INVERT_Y_DIR: bool = false;
+/// Whether the DIR signal of the Z motor is inverted (see [HwiContract::STEPPER_DIR_INVERTED]):
+/// right when `G1 Z+` moves the nozzle away from the bed
 #[cfg(feature = "with-z-axis")]
 #[const_env::env_item("INVERT_Z_DIR")]
 const INVERT_Z_DIR: bool = false;
+/// Whether the DIR signal of the extruder motor is inverted (see
+/// [HwiContract::STEPPER_DIR_INVERTED]): right when `G1 E+` pushes the filament into the hot-end
 #[cfg(feature = "with-e-axis")]
 #[const_env::env_item("INVERT_E_DIR")]
 const INVERT_E_DIR: bool = false;
@@ -112,7 +195,17 @@ pub trait HwiContract: Sized {
 
     cfg_if::cfg_if! {
         if #[cfg(feature = "with-e-axis")] {
-            const EXTRUDER_COUNT: &'static str = "1";
+            /// [hwa::NUM_EXTRUDERS], as `M115` reports it (`EXTRUDER_COUNT:`)
+            const EXTRUDER_COUNT: &'static str = match hwa::NUM_EXTRUDERS {
+                1 => "1",
+                2 => "2",
+                3 => "3",
+                4 => "4",
+                5 => "5",
+                6 => "6",
+                7 => "7",
+                _ => "8",
+            };
         }
         else {
             const EXTRUDER_COUNT: &'static str = "0";
@@ -223,9 +316,10 @@ pub trait HwiContract: Sized {
             /// - Robot kinematics (anthropomorphic, the legs of a quadruped): the frame coordinates
             ///   are relative to it, the kinematics receives `frame + center` (`G0 X0 Y0 Z0` is the
             ///   tool at the center, the rest pose).
-            /// - Cartesian and Core-XY: no position is computed from it (it is only reported at
-            ///   boot). By convention it is the center of the world size box, from the logical origin:
-            ///   `DEFAULT_WORLD_SIZE_FU / 2 - DEFAULT_HOME_OFFSET_FU`.
+            /// - Cartesian and Core-XY: the kinematics computes no position from it. It places the bed
+            ///   for the bed mesh (`G29`, `with-mesh-leveling`): the world size box around it, within
+            ///   which the probed area is. By convention it is the center of the world size box, from
+            ///   the logical origin: `DEFAULT_WORLD_SIZE_FU / 2 - DEFAULT_HOME_OFFSET_FU`.
             const DEFAULT_WORLD_CENTER_FU: hwa::math::TVector<hwa::math::Real>;
 
             /// Offset to origin in World Units ([hwa::HwiContract::WORLD_UNIT_MAGNITUDE]): the
@@ -256,8 +350,17 @@ pub trait HwiContract: Sized {
             /// downwards (its end-stop, or the probe). By default, from the build time
             /// environment variables `X_HOME_TO_MAX` and `Y_HOME_TO_MAX` (`false` by default).
             ///
-            /// The end-stops are always world (head) axes, also on Core-XY: the X end-stop is
-            /// triggered by the X of the head, whatever motors move it.
+            /// The end-stops are always world (tool) axes, also on Core-XY: the X end-stop is
+            /// triggered by the X of the head, whatever motors move it. Their side is where the
+            /// tool is over the work when they trigger, not which way a part of the machine moves
+            /// to reach them: on a moving bed printer, the usual Y end-stop triggers with the bed
+            /// at the back, the nozzle over the front edge of the bed, which is the minimum of Y.
+            ///
+            /// The homing moves the tool towards that side through the motors, so it depends on
+            /// their direction too: a homing that runs away from the end-stop is a motor turning
+            /// the wrong way ([hwa::HwiContract::STEPPER_DIR_INVERTED]), not an end-stop on the
+            /// other side. Moving the end-stop to the other side instead would mirror the axis
+            /// (every coordinate measured from the wrong end).
             const HOMING_TO_MAX: hwa::CoordSel = HOMING_TO_MAX_FROM_ENV;
 
             /// The motors whose DIR signal is inverted (as Marlin's `INVERT_X_DIR`...), on top of
@@ -267,9 +370,22 @@ pub trait HwiContract: Sized {
             /// `INVERT_E_DIR` (`false` by default). A board that inverts the signals by itself
             /// (from the same variables) overrides it with none.
             ///
+            /// Forward is the positive direction of the tool relative to the work (see
+            /// `doc/COORDINATE_SYSTEM.md`): `X+` the head to the right, `Y+` the nozzle towards the
+            /// back of the bed (so a moving bed comes towards the front), `Z+` the nozzle away from
+            /// the bed, `E+` extrusion. Check it before the first homing, with a short relative
+            /// move (`G91`, `G1 Y10`): a homing with a motor inverted runs away from its end-stop.
+            ///
             /// These are motors, not world axes: on Core-XY, X is the motor A (`X + Y`) and Y the
-            /// motor B (`X - Y`). See [hwa::kinematics::core_xy] for how to check the wiring.
+            /// motor B (`X - Y`). See `hwa::kinematics::core_xy` for how to check the wiring.
             const STEPPER_DIR_INVERTED: hwa::CoordSel = STEPPER_DIR_INVERTED_FROM_ENV;
+
+            /// The extruders the board drives: an E driver each (and a hot-end heater and
+            /// thermistor each, with `with-hot-end`). [hwa::NUM_EXTRUDERS] cannot exceed it. One
+            /// by default: a board with more drives the steps of the extra E motors (see
+            /// `hwa::traits::StepActuatorTrait::select_extruder`) and maps their heaters
+            #[cfg(feature = "with-e-axis")]
+            const MAX_EXTRUDERS: usize = 1;
 
             /// The end-stops whose signal is inverted, as Marlin's `X_MIN_ENDSTOP_INVERTING`...: the
             /// board reads a triggered end-stop as a high level (a normally open switch to the
@@ -282,23 +398,42 @@ pub trait HwiContract: Sized {
             const ENDSTOP_INVERTED: hwa::CoordSel = ENDSTOP_INVERTED_FROM_ENV;
 
             /// Default tool to probe offset (`M851`) in Frame Units: the probe position relative to
-            /// the tool tip (the nozzle, laser or spindle), as Marlin's `NOZZLE_TO_PROBE_OFFSET` (a
-            /// negative Z is a probe that triggers below the tool tip). Applied at boot and by
-            /// `M502`; `M500` persists a changed one. By default, 0 on every motion axis (all but E),
-            /// overridable at build time with `DEFAULT_PROBE_OFFSET_FU_<AXIS>` on every board.
+            /// the nozzle tip, as Marlin's `NOZZLE_TO_PROBE_OFFSET` (a negative Z is a probe that
+            /// triggers below the nozzle tip); on a machine without a nozzle, relative to its tool
+            /// tip (the laser or the spindle). Applied at boot and by `M502`; `M500` persists a
+            /// changed one. By default, 0 on every motion axis (all but E), overridable at build
+            /// time with `DEFAULT_PROBE_OFFSET_FU_<AXIS>` on every board.
             const DEFAULT_PROBE_OFFSET_FU: hwa::math::TVector<hwa::math::Real> = const {
                 hwa::make_vector_real!(env = "DEFAULT_PROBE_OFFSET_FU", all=0.0)
             };
 
-            /// The Z probe point in Frame Units: the X, Y where the probe touches the bed to home Z
-            /// (and where `G28` leaves the head), as Marlin's `Z_SAFE_HOMING_X_POINT` /
-            /// `Z_SAFE_HOMING_Y_POINT`: the head goes to this point minus the probe offset
-            /// ([hwa::HwiContract::DEFAULT_PROBE_OFFSET_FU]), within the travel. An axis without a
+            /// Default laser/spindle tool offset (`M218`) in Frame Units, on an FDM machine with a
+            /// laser or a spindle: the tip of that tool (the focus of the laser, the end of the
+            /// bit) relative to the probe, where it triggers (`with-probe`: from the nozzle tip, the
+            /// probe offset [Self::DEFAULT_PROBE_OFFSET_FU] plus this one), or relative to the
+            /// nozzle tip without a probe, as Marlin's `HOTEND_OFFSET` of a second tool (a negative
+            /// Z is a tip below the probe, or the nozzle tip). Both the laser or the spindle and the
+            /// probe are fixed to the carriage, the nozzle tip is not: a new nozzle, its probe Z
+            /// offset measured again, leaves this offset right. The laser/spindle is the tool after
+            /// the extruders (`T<NUM_EXTRUDERS>`, `T1` with one): once selected, the G-code
+            /// positions are those of its tip (`G0 X0 Y0 Z0` puts it at the origin); `T0` selects
+            /// the nozzle again. Applied at boot and by `M502`; `M500` persists a changed one. By
+            /// default, 0 on every motion axis, overridable at build time with
+            /// `DEFAULT_LASER_SPINDLE_OFFSET_FU_<AXIS>` on every board.
+            #[cfg(all(feature = "with-e-axis", feature = "with-laser-or-spindle"))]
+            const DEFAULT_LASER_SPINDLE_OFFSET_FU: hwa::math::TVector<hwa::math::Real> = const {
+                hwa::make_vector_real!(env = "DEFAULT_LASER_SPINDLE_OFFSET_FU", all=0.0)
+            };
+
+            /// The Z probe point in Frame Units: the X, Y where the probe touches the bed to home Z, as
+            /// Marlin's `Z_SAFE_HOMING_X_POINT` / `Z_SAFE_HOMING_Y_POINT`: the head goes to this point
+            /// minus the probe offset ([hwa::HwiContract::DEFAULT_PROBE_OFFSET_FU]), within the travel
+            /// (`G28` then parks it at the start of the X/Y travel). An axis without a
             /// value: the center of its travel (none by default). Overridable at build time with
             /// `DEFAULT_Z_PROBE_POINT_FU_X` / `_Y` on every board.
             #[cfg(feature = "with-probe")]
             const DEFAULT_Z_PROBE_POINT_FU: hwa::math::TVector<hwa::math::Real> = const {
-                hwa::make_vector_real!(env = "DEFAULT_Z_PROBE_POINT_FU", all=0.0)
+                hwa::make_vector_real!(env = "DEFAULT_Z_PROBE_POINT_FU")
             };
 
             /// Homing feed rate of each axis (World Units / second), as Marlin's
@@ -384,6 +519,40 @@ pub trait HwiContract: Sized {
             #[const_env::env_item("CLAMP_MAX_FEED_RATE")]
             const CLAMP_MAX_FEED_RATE: bool = true;
 
+            /// The most steps per second the board's stepping keeps up with, all the motors (and
+            /// the extruders) together (overridable at build time). The planner caps the speed of
+            /// every move so that the steps of its motors add up to this rate at most: a diagonal
+            /// gets half of it on each axis, as two motors whose steps fall apart cost the stepping
+            /// as much as one motor at twice the rate. Faster, the step engine falls behind its
+            /// train: the train stops and starts again (the motors stutter) and its interrupt, at
+            /// the highest priority, leaves the rest of the firmware without CPU (the host goes
+            /// unanswered) until the move ends. `0`: no cap, the per axis limits (`M203`) alone,
+            /// which the tick of the step ticker bounds (a step per tick)
+            #[const_env::env_item("MAX_STEP_RATE")]
+            const MAX_STEP_RATE: u32 = 0;
+
+            /// Max distance between a curve (G2/G3/G5) and the linear segments approximating it, in
+            /// steps of the finest XY axis (overridable at build time). The step lattice itself adds
+            /// up to ~0.71 steps (half a step per axis), so 0.2 keeps the path within one step of the
+            /// curve. The number of segments of the arcs below `1 / (8 · tolerance)` of radius (50 mm
+            /// at 0.2 step of 12.5 µm; above it, the 1 mm segments already fit) goes as
+            /// `1 / √tolerance`: the boards without FPU, whose planner cannot keep up with arc-fitted
+            /// G-code, take 1 step (~2.2 times fewer moves; 12.5 µm at 80 steps/mm, as PrusaSlicer's
+            /// `gcode_resolution`, still finer than Marlin's and Klipper's fixed 1 mm segments). The
+            /// path stays within `tolerance + 0.8` steps of the curve (integration test T29)
+            #[cfg(any(feature = "with-arcs", feature = "with-beziers"))]
+            #[const_env::env_item("ARC_CHORD_TOLERANCE_STEPS")]
+            const ARC_CHORD_TOLERANCE_STEPS: f32 = 0.2;
+
+            /// The speed of the head (mm/s) at which the layer fan in dynamic mode (`M106 D1`)
+            /// reaches full power (overridable at build time). Its `M106` power is the minimum, and
+            /// along the moves that extrude it rises linearly with the speed of the head, up to full
+            /// power at this speed and above. 200 mm/s: the top print speed of PrusaSlicer's
+            /// profiles for the MK3 (its infill)
+            #[cfg(feature = "with-fan-layer")]
+            #[const_env::env_item("FAN_LAYER_FULL_POWER_SPEED_PS")]
+            const FAN_LAYER_FULL_POWER_SPEED_PS: f32 = 200.0;
+
             /// Default max speed in Physical Units / second
             const DEFAULT_MAX_SPEED_PS: hwa::math::TVector<hwa::math::Real>;
             /// Default max speed in physical units by second
@@ -458,8 +627,15 @@ pub trait HwiContract: Sized {
     cfg_if::cfg_if! {
         if #[cfg(feature="with-hot-end")] {
 
+            /// The nominal reference of the ADC of the **HotEnd** thermistor, in millivolts: the voltage
+            /// that gives a sample of [HwiContract::HOT_END_ADC_V_REF_DEFAULT_SAMPLE] (3300 for 4095:
+            /// a 3.3 V full scale). Only used when the board cannot measure its reference through
+            /// the internal one of its MCU, and only for the voltages reported (`M802`): the
+            /// resistance of the thermistor is ratiometric
             const HOT_END_ADC_V_REF_DEFAULT_MV: u16;
 
+            /// The sample that [HwiContract::HOT_END_ADC_V_REF_DEFAULT_MV] gives (4095: the full scale
+            /// of 12 bits)
             const HOT_END_ADC_V_REF_DEFAULT_SAMPLE: u16;
 
             /// The `Beta` value of the thermistor for **HotEnd** (see thermistor specs).
@@ -481,8 +657,10 @@ pub trait HwiContract: Sized {
             #[doc = include_str!("../doc/thermal_sensors.md")]
             const HOT_END_THERM_PULL_UP_RESISTANCE: f32;
 
-            /// Max temperature (ºC) of the **HotEnd**. Reaching it shuts down every heater and raises
-            /// `SYS_ALARM` (MAXTEMP). Targets above `HOT_END_MAX_TEMP - 15` are rejected.
+            /// Max temperature (ºC) of the **HotEnd** (overridable at build time). Reaching it shuts
+            /// down every heater and raises `SYS_ALARM` (MAXTEMP). Targets above
+            /// `HOT_END_MAX_TEMP - 15` are rejected.
+            #[const_env::env_item("HOT_END_MAX_TEMP")]
             const HOT_END_MAX_TEMP: f32 = 310.0;
 
             /// Min temperature (ºC) of the **HotEnd**. A lower reading while heating is considered a
@@ -505,16 +683,55 @@ pub trait HwiContract: Sized {
             /// The temperature is considered reached (M109) when within this window (ºC)
             const HOT_END_TEMP_WINDOW: f32 = 3.0;
 
-            /// Default PID proportional constant (Marlin units: output in [0, 255] per ºC).
+            /// Default PID proportional constant (Marlin units: output in [0, 255] per ºC),
+            /// overridable at build time. `M301` changes it and `M500` stores it.
             ///
             /// Defaults: usual values for a 24 V hot-end. Tune them with `M303`.
+            #[const_env::env_item("HOT_END_PID_KP")]
             const HOT_END_PID_KP: f32 = 21.73;
 
-            /// Default PID integral constant (Marlin units: per second)
+            /// Default PID integral constant (Marlin units: per second), overridable at build time
+            #[const_env::env_item("HOT_END_PID_KI")]
             const HOT_END_PID_KI: f32 = 1.54;
 
-            /// Default PID derivative constant (Marlin units: seconds)
+            /// Default PID derivative constant (Marlin units: seconds), overridable at build time
+            #[const_env::env_item("HOT_END_PID_KD")]
             const HOT_END_PID_KD: f32 = 76.55;
+
+            /// The thermistor and the PID of the hot-end of the extruder T1 (`NUM_EXTRUDERS` > 1):
+            /// from the build-time variables of the same names, those of the first hot-end
+            /// ([HwiContract::HOT_END_THERM_BETA]...) when not set. The PID changes with `M301 E1`.
+            /// The hot-ends past T3 take those of the first
+            const HOT_END_1_THERM_BETA: f32 = or_first(HOT_END_1_THERM_BETA, Self::HOT_END_THERM_BETA);
+            const HOT_END_1_THERM_NOMINAL_RESISTANCE: f32 =
+                or_first(HOT_END_1_THERM_NOMINAL_RESISTANCE, Self::HOT_END_THERM_NOMINAL_RESISTANCE);
+            const HOT_END_1_THERM_PULL_UP_RESISTANCE: f32 =
+                or_first(HOT_END_1_THERM_PULL_UP_RESISTANCE, Self::HOT_END_THERM_PULL_UP_RESISTANCE);
+            const HOT_END_1_PID_KP: f32 = or_first(HOT_END_1_PID_KP, Self::HOT_END_PID_KP);
+            const HOT_END_1_PID_KI: f32 = or_first(HOT_END_1_PID_KI, Self::HOT_END_PID_KI);
+            const HOT_END_1_PID_KD: f32 = or_first(HOT_END_1_PID_KD, Self::HOT_END_PID_KD);
+
+            /// The thermistor and the PID of the hot-end of the extruder T2. See
+            /// [HwiContract::HOT_END_1_THERM_BETA]
+            const HOT_END_2_THERM_BETA: f32 = or_first(HOT_END_2_THERM_BETA, Self::HOT_END_THERM_BETA);
+            const HOT_END_2_THERM_NOMINAL_RESISTANCE: f32 =
+                or_first(HOT_END_2_THERM_NOMINAL_RESISTANCE, Self::HOT_END_THERM_NOMINAL_RESISTANCE);
+            const HOT_END_2_THERM_PULL_UP_RESISTANCE: f32 =
+                or_first(HOT_END_2_THERM_PULL_UP_RESISTANCE, Self::HOT_END_THERM_PULL_UP_RESISTANCE);
+            const HOT_END_2_PID_KP: f32 = or_first(HOT_END_2_PID_KP, Self::HOT_END_PID_KP);
+            const HOT_END_2_PID_KI: f32 = or_first(HOT_END_2_PID_KI, Self::HOT_END_PID_KI);
+            const HOT_END_2_PID_KD: f32 = or_first(HOT_END_2_PID_KD, Self::HOT_END_PID_KD);
+
+            /// The thermistor and the PID of the hot-end of the extruder T3. See
+            /// [HwiContract::HOT_END_1_THERM_BETA]
+            const HOT_END_3_THERM_BETA: f32 = or_first(HOT_END_3_THERM_BETA, Self::HOT_END_THERM_BETA);
+            const HOT_END_3_THERM_NOMINAL_RESISTANCE: f32 =
+                or_first(HOT_END_3_THERM_NOMINAL_RESISTANCE, Self::HOT_END_THERM_NOMINAL_RESISTANCE);
+            const HOT_END_3_THERM_PULL_UP_RESISTANCE: f32 =
+                or_first(HOT_END_3_THERM_PULL_UP_RESISTANCE, Self::HOT_END_THERM_PULL_UP_RESISTANCE);
+            const HOT_END_3_PID_KP: f32 = or_first(HOT_END_3_PID_KP, Self::HOT_END_PID_KP);
+            const HOT_END_3_PID_KI: f32 = or_first(HOT_END_3_PID_KI, Self::HOT_END_PID_KI);
+            const HOT_END_3_PID_KD: f32 = or_first(HOT_END_3_PID_KD, Self::HOT_END_PID_KD);
 
             /// Extrusion is prevented below this hot-end temperature (ºC). See M302.
             const EXTRUDE_MIN_TEMP: f32 = 170.0;
@@ -528,8 +745,15 @@ pub trait HwiContract: Sized {
     cfg_if::cfg_if! {
         if #[cfg(feature="with-hot-bed")] {
 
+            /// The nominal reference of the ADC of the **HotBed** thermistor, in millivolts: the voltage
+            /// that gives a sample of [HwiContract::HOT_BED_ADC_V_REF_DEFAULT_SAMPLE] (3300 for 4095:
+            /// a 3.3 V full scale). Only used when the board cannot measure its reference through
+            /// the internal one of its MCU, and only for the voltages reported (`M802`): the
+            /// resistance of the thermistor is ratiometric
             const HOT_BED_ADC_V_REF_DEFAULT_MV: u16;
 
+            /// The sample that [HwiContract::HOT_BED_ADC_V_REF_DEFAULT_MV] gives (4095: the full scale
+            /// of 12 bits)
             const HOT_BED_ADC_V_REF_DEFAULT_SAMPLE: u16;
 
             /// The `Beta` value of the thermistor for **HotBed** (see thermistor specs).
@@ -551,7 +775,9 @@ pub trait HwiContract: Sized {
             #[doc = include_str!("../doc/thermal_sensors.md")]
             const HOT_BED_THERM_PULL_UP_RESISTANCE: f32;
 
-            /// Max temperature (ºC) of the **HotBed** (MAXTEMP). See [HwiContract::HOT_END_MAX_TEMP]
+            /// Max temperature (ºC) of the **HotBed** (MAXTEMP, overridable at build time). See
+            /// [HwiContract::HOT_END_MAX_TEMP]
+            #[const_env::env_item("HOT_BED_MAX_TEMP")]
             const HOT_BED_MAX_TEMP: f32 = 150.0;
 
             /// Min temperature (ºC) of the **HotBed** (MINTEMP). See [HwiContract::HOT_END_MIN_TEMP]
@@ -572,14 +798,83 @@ pub trait HwiContract: Sized {
             /// See [HwiContract::HOT_END_TEMP_WINDOW]
             const HOT_BED_TEMP_WINDOW: f32 = 2.0;
 
-            /// See [HwiContract::HOT_END_PID_KP]
+            /// See [HwiContract::HOT_END_PID_KP] (`M304`, overridable at build time)
+            #[const_env::env_item("HOT_BED_PID_KP")]
             const HOT_BED_PID_KP: f32 = 462.1;
 
             /// See [HwiContract::HOT_END_PID_KI]
+            #[const_env::env_item("HOT_BED_PID_KI")]
             const HOT_BED_PID_KI: f32 = 85.47;
 
             /// See [HwiContract::HOT_END_PID_KD]
+            #[const_env::env_item("HOT_BED_PID_KD")]
             const HOT_BED_PID_KD: f32 = 624.59;
+        }
+    }
+    //#endregion
+
+    //#region "with-chamber feature"
+
+    cfg_if::cfg_if! {
+        if #[cfg(feature="with-chamber")] {
+
+            /// The nominal reference of the ADC of the **Chamber** thermistor, in millivolts: the voltage
+            /// that gives a sample of [HwiContract::CHAMBER_ADC_V_REF_DEFAULT_SAMPLE] (3300 for 4095:
+            /// a 3.3 V full scale). Only used when the board cannot measure its reference through
+            /// the internal one of its MCU, and only for the voltages reported (`M802`): the
+            /// resistance of the thermistor is ratiometric
+            const CHAMBER_ADC_V_REF_DEFAULT_MV: u16;
+
+            /// The sample that [HwiContract::CHAMBER_ADC_V_REF_DEFAULT_MV] gives (4095: the full scale
+            /// of 12 bits)
+            const CHAMBER_ADC_V_REF_DEFAULT_SAMPLE: u16;
+
+            /// The `Beta` value of the thermistor of the **Chamber** (see thermistor specs).
+            const CHAMBER_THERM_BETA: f32;
+
+            /// The nominal resistance (Ω at 25ºC) of the thermistor of the **Chamber**
+            const CHAMBER_THERM_NOMINAL_RESISTANCE: f32;
+
+            /// The pull-up of the thermistor of the **Chamber**. See
+            /// [HwiContract::HOT_BED_THERM_PULL_UP_RESISTANCE]
+            const CHAMBER_THERM_PULL_UP_RESISTANCE: f32;
+
+            /// Max temperature (ºC) of the **Chamber** (MAXTEMP, overridable at build time): its air,
+            /// not a heater block. See [HwiContract::HOT_END_MAX_TEMP]
+            #[const_env::env_item("CHAMBER_MAX_TEMP")]
+            const CHAMBER_MAX_TEMP: f32 = 80.0;
+
+            /// Min temperature (ºC) of the **Chamber** (MINTEMP). See [HwiContract::HOT_END_MIN_TEMP]
+            const CHAMBER_MIN_TEMP: f32 = 5.0;
+
+            /// See [HwiContract::HOT_END_THERMAL_PROTECTION_HYSTERESIS]
+            const CHAMBER_THERMAL_PROTECTION_HYSTERESIS: f32 = 2.0;
+
+            /// See [HwiContract::HOT_END_THERMAL_PROTECTION_PERIOD_S]
+            const CHAMBER_THERMAL_PROTECTION_PERIOD_S: u32 = 20;
+
+            /// See [HwiContract::HOT_END_WATCH_TEMP_INCREASE]. A chamber heats slowly: 2ºC per
+            /// minute (Marlin's `WATCH_CHAMBER_TEMP_*`)
+            const CHAMBER_WATCH_TEMP_INCREASE: f32 = 2.0;
+
+            /// See [HwiContract::HOT_END_WATCH_TEMP_PERIOD_S]
+            const CHAMBER_WATCH_TEMP_PERIOD_S: u32 = 60;
+
+            /// See [HwiContract::HOT_END_TEMP_WINDOW]
+            const CHAMBER_TEMP_WINDOW: f32 = 2.0;
+
+            /// See [HwiContract::HOT_END_PID_KP] (`M309`, overridable at build time). Marlin's
+            /// `DEFAULT_chamberKp`
+            #[const_env::env_item("CHAMBER_PID_KP")]
+            const CHAMBER_PID_KP: f32 = 37.04;
+
+            /// See [HwiContract::HOT_END_PID_KI]. Marlin's `DEFAULT_chamberKi`
+            #[const_env::env_item("CHAMBER_PID_KI")]
+            const CHAMBER_PID_KI: f32 = 1.40;
+
+            /// See [HwiContract::HOT_END_PID_KD]. Marlin's `DEFAULT_chamberKd`
+            #[const_env::env_item("CHAMBER_PID_KD")]
+            const CHAMBER_PID_KD: f32 = 655.17;
         }
     }
     //#endregion
@@ -589,7 +884,7 @@ pub trait HwiContract: Sized {
     type EventBusPubSubMutexType: hwa::AsyncRawMutex;
 
     cfg_if::cfg_if! {
-        if #[cfg(any(feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed"))] {
+        if #[cfg(any(feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
             type DeferChannelMutexType: hwa::AsyncRawMutex;
         }
     }
@@ -709,6 +1004,28 @@ pub trait HwiContract: Sized {
     }
 
     cfg_if::cfg_if! {
+    if #[cfg(all(feature = "with-hot-end", multi_extruder))] {
+            /// The hot-ends of the extruders past the first (`NUM_EXTRUDERS` > 1): one ADC and one
+            /// PWM for all of them (a pin and a channel each). Their limits are those of the first;
+            /// their thermistor model and PID, [HwiContract::HOT_END_1_THERM_BETA]... (those of the
+            /// first by default)
+            type ExtraHotEndAdc: hwa::AsyncMutexStrategy;
+            type ExtraHotEndAdcPin: hwa::RawHwiResource;
+            type ExtraHotEndPwm: hwa::SyncMutexStrategy;
+            type ExtraHotEndPwmChannel: hwa::RawHwiResource + Copy;
+        }
+    }
+
+    cfg_if::cfg_if! {
+    if #[cfg(feature = "with-chamber")] {
+            type ChamberAdc: hwa::AsyncMutexStrategy;
+            type ChamberAdcPin: hwa::RawHwiResource;
+            type ChamberPwm: hwa::SyncMutexStrategy;
+            type ChamberPwmChannel: hwa::RawHwiResource + Copy;
+        }
+    }
+
+    cfg_if::cfg_if! {
     if #[cfg(feature = "with-fan-layer")] {
             type FanLayerPwm: hwa::SyncMutexStrategy;
             type FanLayerPwmChannel: hwa::RawHwiResource + Copy;
@@ -809,6 +1126,75 @@ pub trait HwiContract: Sized {
     #[cfg(feature = "with-motion")]
     fn resume_ticker();
 
+    /// The step engine of the board (`step-engine-train`, see [crate::step_engine]): a timer fed by
+    /// a circular DMA plays the step pulses the firmware renders ahead of time. A handle (a ZST on
+    /// the boards) to the hardware the board set up at its init: its interrupt (the compare of
+    /// [crate::step_engine::Ccr::Event], at the highest priority) calls the firmware's
+    /// `step_engine_irq(event)` (`event`: the compare fired, not a pend). The step ticker ([Self::setup_ticker]) still runs the plans the engine
+    /// does not: the watched ones (homing, probing), whose end-stops are read at every tick
+    #[cfg(feature = "step-engine-train")]
+    type StepEngine: crate::step_engine::StepEngineHw;
+
+    /// The step streams of the board (`step-engine-streams`, see [crate::step_streams]): a stream
+    /// of step times per motor on timers that run free (DMA, or a compare interrupt per step). A
+    /// handle (a ZST on the boards) to the hardware the board set up at its init: its event
+    /// interrupt ([crate::step_streams::StreamHw::set_event]) calls the firmware's
+    /// `step_streams_irq()`. The step ticker ([Self::setup_ticker]) still runs the watched plans
+    /// (homing, probing), whose end-stops are read at every tick
+    #[cfg(feature = "step-engine-streams")]
+    type StepStreams: crate::step_streams::StreamHw;
+
+    /// Whether the step executor stops the step ticker when it has nothing to step (its queue ran
+    /// dry), from the tick itself, and starts it again when a plan is queued: no tick, no CPU,
+    /// while the machine waits. Then [Self::pause_ticker] and [Self::resume_ticker] are also called
+    /// from the step interrupt and from critical sections: they must not log nor block. `false` by
+    /// default: the ticker runs from [Self::resume_ticker] to [Self::pause_ticker]
+    #[cfg(feature = "with-motion")]
+    const TICKER_STOPS_WHEN_IDLE: bool = false;
+
+    /// Whether the step ticker toggles the step pins with [Self::step_toggle_direct] instead of the
+    /// step actuator ([hwa::traits::StepActuatorTrait::step_toggle]). `false` by default
+    #[cfg(feature = "with-motion")]
+    const STEP_TOGGLE_DIRECT: bool = false;
+
+    /// Toggles the step pins of the motors of `channels` at once, from the step ticker (its
+    /// interrupt, in a critical section), without the step actuator and its mutex: one write to
+    /// the port where every step pin is (its set/reset register, so that the other pins of the
+    /// port are not touched), instead of a toggle per pin. Only called when
+    /// [Self::STEP_TOGGLE_DIRECT]; the step pins still belong to the step actuator (claimed, set
+    /// up as outputs), which no longer writes them
+    #[cfg(feature = "with-motion")]
+    #[inline(always)]
+    fn step_toggle_direct(_channels: hwa::CoordSel) {}
+
+    /// The processor cycles elapsed in the current period of the step ticker: from 0 (the tick
+    /// fired) to its period minus one. A cycle-exact clock for the instrumentation of the step
+    /// interrupt (`motion-metrics`, `mcu-bench`), at two register reads. Every Cortex-M board ticks
+    /// with SysTick at the core clock: its reload value minus its current value (see
+    /// `cortex_m_systick`). Zero where the ticker is not such a counter (native)
+    #[cfg(feature = "with-motion")]
+    #[inline(always)]
+    fn ticker_elapsed_cycles() -> u32 {
+        cortex_m_systick::elapsed_cycles()
+    }
+
+    /// The period of the step ticker in processor cycles (SysTick: its reload value plus one).
+    /// Zero where the ticker is not such a counter (native)
+    #[cfg(feature = "with-motion")]
+    #[inline(always)]
+    fn ticker_period_cycles() -> u32 {
+        cortex_m_systick::period_cycles()
+    }
+
+    /// Sets the period of the step ticker in processor cycles, from now on: the step rate
+    /// benchmark of `M801` sweeps it, and sets back the one read with
+    /// [Self::ticker_period_cycles] before. No effect where the ticker is not such a counter
+    #[cfg(feature = "with-motion")]
+    #[inline(always)]
+    fn set_ticker_period_cycles(cycles: u32) {
+        cortex_m_systick::set_period_cycles(cycles)
+    }
+
     #[cfg(feature = "with-motion-broadcast")]
     type HighPriorityCore;
 
@@ -833,6 +1219,59 @@ pub trait HwiContract: Sized {
     fn launch_motion_core<F>(core: Self::MotionCore, init: F)
     where
         F: FnOnce(embassy_executor::Spawner) + Send + 'static;
+}
+
+/// The SysTick timer of the Cortex-M cores: every board with one ticks the step ticker with it, at
+/// the core clock (see [HwiContract::setup_ticker]). It is the default cycle clock of the ticker
+/// ([HwiContract::ticker_elapsed_cycles]). Its registers are architectural (the System Control
+/// Space of ARMv6-M and ARMv7-M): the same address on every such MCU, and each core of a dual core
+/// MCU (RP2040) reads its own. Elsewhere (native) the clock reads zero and can not be set
+#[cfg(feature = "with-motion")]
+pub mod cortex_m_systick {
+    #[cfg(all(target_arch = "arm", target_os = "none"))]
+    mod regs {
+        /// SYST_RVR: the reload value, the period minus one (24 bits)
+        pub const RVR: *mut u32 = 0xE000_E014 as *mut u32;
+        /// SYST_CVR: the current value, counting down to zero (24 bits). Any write clears it
+        pub const CVR: *mut u32 = 0xE000_E018 as *mut u32;
+    }
+
+    /// The cycles elapsed since the counter last reloaded: from 0 to the period minus one
+    #[inline(always)]
+    pub fn elapsed_cycles() -> u32 {
+        #[cfg(all(target_arch = "arm", target_os = "none"))]
+        // SAFETY: reads of SysTick registers, always mapped (System Control Space)
+        unsafe {
+            core::ptr::read_volatile(regs::RVR).wrapping_sub(core::ptr::read_volatile(regs::CVR))
+        }
+        #[cfg(not(all(target_arch = "arm", target_os = "none")))]
+        0
+    }
+
+    /// The period in cycles: the reload value plus one
+    #[inline(always)]
+    pub fn period_cycles() -> u32 {
+        #[cfg(all(target_arch = "arm", target_os = "none"))]
+        // SAFETY: a read of a SysTick register, always mapped (System Control Space)
+        unsafe {
+            core::ptr::read_volatile(regs::RVR) + 1
+        }
+        #[cfg(not(all(target_arch = "arm", target_os = "none")))]
+        0
+    }
+
+    /// Sets the period (cycles, 2 to 2²⁴) and restarts the count: the next tick comes a whole
+    /// new period later
+    #[inline(always)]
+    pub fn set_period_cycles(_cycles: u32) {
+        #[cfg(all(target_arch = "arm", target_os = "none"))]
+        // SAFETY: writes of SysTick registers, always mapped (System Control Space). The board
+        // owns the timer for the step ticker: only its period changes
+        unsafe {
+            core::ptr::write_volatile(regs::RVR, _cycles.clamp(2, 1 << 24) - 1);
+            core::ptr::write_volatile(regs::CVR, 0);
+        }
+    }
 }
 
 pub struct HwiContext<C>
@@ -904,6 +1343,31 @@ where
 
     #[cfg(feature = "with-hot-bed")]
     pub hot_bed_pwm_channel: C::HotBedPwmChannel,
+
+    /// The ADC of the thermistors of the extra hot-ends
+    #[cfg(all(feature = "with-hot-end", multi_extruder))]
+    pub extra_hot_end_adc: hwa::StaticAsyncController<C::ExtraHotEndAdc>,
+
+    /// The PWM of the heaters of the extra hot-ends
+    #[cfg(all(feature = "with-hot-end", multi_extruder))]
+    pub extra_hot_end_pwm: hwa::StaticSyncController<C::ExtraHotEndPwm>,
+
+    /// The thermistor (ADC pin) and the heater (PWM channel) of the hot-end of each extra
+    /// extruder (1 to `NUM_EXTRUDERS` - 1)
+    #[cfg(all(feature = "with-hot-end", multi_extruder))]
+    pub extra_hot_end_pins: [(C::ExtraHotEndAdcPin, C::ExtraHotEndPwmChannel); hwa::NUM_EXTRUDERS - 1],
+
+    #[cfg(feature = "with-chamber")]
+    pub chamber_adc: hwa::StaticAsyncController<C::ChamberAdc>,
+
+    #[cfg(feature = "with-chamber")]
+    pub chamber_adc_pin: C::ChamberAdcPin,
+
+    #[cfg(feature = "with-chamber")]
+    pub chamber_pwm: hwa::StaticSyncController<C::ChamberPwm>,
+
+    #[cfg(feature = "with-chamber")]
+    pub chamber_pwm_channel: C::ChamberPwmChannel,
 
     #[cfg(feature = "with-fan-layer")]
     pub fan_layer_pwm: hwa::StaticSyncController<C::FanLayerPwm>,

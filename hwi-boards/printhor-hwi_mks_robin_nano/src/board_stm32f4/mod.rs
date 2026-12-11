@@ -14,6 +14,17 @@ pub(crate) mod io;
 compile_error!("MKS Robin Nano V3.1: `with-motion-core` needs a dual-core MCU and the STM32F407 has a single core (only the SKR Pico implements it)");
 pub(crate) mod types;
 pub(crate) mod comm;
+#[cfg(feature = "step-engine-dma")]
+mod step_engine;
+
+/// The interrupt priorities of the motion (`step-engine-dma`)
+#[cfg(feature = "step-engine-dma")]
+mod irq_priority {
+    use embassy_stm32::interrupt::Priority;
+    /// The step engine's interrupt (TIM8_CC), level 0 with the step ticker (SysTick), which only
+    /// runs while the engine is stopped
+    pub const STEP_ENGINE: Priority = Priority::P0;
+}
 
 #[global_allocator]
 static HEAP: embedded_alloc::LlffHeap = embedded_alloc::LlffHeap::empty();
@@ -63,6 +74,11 @@ impl HwiContract for Contract {
     const MACHINE_PROCESSOR: &'static str = "STM32F407VET6";
 
     const PROCESSOR_SYS_CK_MHZ: u32 = 168_000_000;
+
+    /// Two extruders (`NUM_EXTRUDERS`): the E0 and E1 sockets, the second hot-end on HE1 + TH2
+    /// (instead of the chamber or the coolant)
+    #[cfg(feature = "with-e-axis")]
+    const MAX_EXTRUDERS: usize = 2;
 
     //#endregion
 
@@ -254,8 +270,10 @@ impl HwiContract for Contract {
             #[const_env::env_item("HOT_END_THERM_NOMINAL_RESISTANCE")]
             const HOT_END_THERM_NOMINAL_RESISTANCE: f32 = 100000.0;
 
+            /// 4685 Ω: what the builds of the repository took from its `.cargo/config.toml` until it
+            /// left the value to each board (a slight correction of the nominal 4.7 kΩ, 2024)
             #[const_env::env_item("HOT_END_THERM_PULL_UP_RESISTANCE")]
-            const HOT_END_THERM_PULL_UP_RESISTANCE: f32 = 4700.0;
+            const HOT_END_THERM_PULL_UP_RESISTANCE: f32 = 4685.0;
         }
     }
     cfg_if::cfg_if! {
@@ -275,8 +293,30 @@ impl HwiContract for Contract {
             #[const_env::env_item("HOT_BED_THERM_NOMINAL_RESISTANCE")]
             const HOT_BED_THERM_NOMINAL_RESISTANCE: f32 = 100000.0;
 
+            /// 4685 Ω: what the builds of the repository took from its `.cargo/config.toml` until it
+            /// left the value to each board (a slight correction of the nominal 4.7 kΩ, 2024)
             #[const_env::env_item("HOT_BED_THERM_PULL_UP_RESISTANCE")]
-            const HOT_BED_THERM_PULL_UP_RESISTANCE: f32 = 4700.0;
+            const HOT_BED_THERM_PULL_UP_RESISTANCE: f32 = 4685.0;
+        }
+    }
+    cfg_if::cfg_if! {
+        if #[cfg(feature="with-chamber")] {
+            // TH2: 4.7K pull-up to 3.3V (R57), NTC to GND, ratiometric as the others
+            #[const_env::env_item("CHAMBER_ADC_V_REF_DEFAULT_MV")]
+            const CHAMBER_ADC_V_REF_DEFAULT_MV: u16 = 3300;
+
+            #[const_env::env_item("CHAMBER_ADC_V_REF_DEFAULT_SAMPLE")]
+            const CHAMBER_ADC_V_REF_DEFAULT_SAMPLE: u16 = 4095;
+
+            /// NTC 100K B3950
+            #[const_env::env_item("CHAMBER_THERM_BETA")]
+            const CHAMBER_THERM_BETA: f32 = 3950.0;
+
+            #[const_env::env_item("CHAMBER_THERM_NOMINAL_RESISTANCE")]
+            const CHAMBER_THERM_NOMINAL_RESISTANCE: f32 = 100000.0;
+
+            #[const_env::env_item("CHAMBER_THERM_PULL_UP_RESISTANCE")]
+            const CHAMBER_THERM_PULL_UP_RESISTANCE: f32 = 4700.0;
         }
     }
 
@@ -288,7 +328,7 @@ impl HwiContract for Contract {
     type WatchDogMutexStrategy = types::WatchDogMutexStrategy;
 
     cfg_if::cfg_if! {
-        if #[cfg(any(feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed"))] {
+        if #[cfg(any(feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
             type DeferChannelMutexType = types::DeferChannelMutexType;
         }
     }
@@ -367,6 +407,19 @@ impl HwiContract for Contract {
         }
     }
 
+    /// TIM8 and the DMA streams writing the ports (see [step_engine])
+    #[cfg(feature = "step-engine-dma")]
+    type StepEngine = step_engine::MksStepEngine;
+
+    /// What the step engine keeps up with, all the motors together: X alone at 160 mm/s at 400
+    /// steps/mm. Measured on the bench (pulsed, 2026-12-09): the engine runs clean up to 80K
+    /// steps/s with the steps of two motors apart (86 % of the CPU), to 88K with one motor and to
+    /// 96K and more with two together (a diagonal at 45º); at 64K it takes 75 % at most, and the
+    /// host is answered within 3 ms
+    #[cfg(all(feature = "with-motion", feature = "step-engine-dma"))]
+    #[const_env::env_item("MAX_STEP_RATE")]
+    const MAX_STEP_RATE: u32 = 64000;
+
     cfg_if::cfg_if! {
         if #[cfg(all(feature = "with-motion", feature = "with-motion-broadcast"))] {
             type MotionBroadcastChannelMutexType = types::MotionBroadcastChannelMutexType;
@@ -437,6 +490,24 @@ impl HwiContract for Contract {
         if #[cfg(feature = "with-coolant")] {
             type CoolantPwm = types::CoolantPwmMutexStrategy;
             type CoolantPwmChannel = hwa::HwiResource<device::CoolantPwmChannel>;
+        }
+    }
+
+    cfg_if::cfg_if! {
+        if #[cfg(all(feature = "with-hot-end", multi_extruder))] {
+            type ExtraHotEndAdc = types::ExtraHotEndAdcMutexStrategy;
+            type ExtraHotEndAdcPin = hwa::HwiResource<device::ExtraHotEndAdcPin>;
+            type ExtraHotEndPwm = types::ExtraHotEndPwmMutexStrategy;
+            type ExtraHotEndPwmChannel = hwa::HwiResource<device::ExtraHotEndPwmChannel>;
+        }
+    }
+
+    cfg_if::cfg_if! {
+        if #[cfg(feature = "with-chamber")] {
+            type ChamberAdc = types::ChamberAdcMutexStrategy;
+            type ChamberAdcPin = hwa::HwiResource<device::ChamberAdcPin>;
+            type ChamberPwm = types::ChamberPwmMutexStrategy;
+            type ChamberPwmChannel = hwa::HwiResource<device::ChamberPwmChannel>;
         }
     }
 
@@ -640,6 +711,9 @@ impl HwiContract for Contract {
                 cfg.parity = embassy_stm32::usart::Parity::ParityNone;
                 cfg.detect_previous_overrun = true;
 
+                // UNAVOIDABLE-PANIC: the UART is configured from build constants (baud rate, 8N1) on the
+                // fixed clock of the board: it fails at every boot or never (a baud rate that clock cannot
+                // produce). The port is part of the board's types: there is no board without it to go on with
                 let (serial_port_1_tx_device, serial_port_1_rx_device) = embassy_stm32::usart::Uart::new(
                     p.USART1, p.PA10, p.PA9,
                     p.DMA2_CH7, p.DMA2_CH5, SerialPort1IRQs,
@@ -674,6 +748,9 @@ impl HwiContract for Contract {
                 cfg.parity = embassy_stm32::usart::Parity::ParityNone;
                 cfg.detect_previous_overrun = true;
 
+                // UNAVOIDABLE-PANIC: the UART is configured from build constants (baud rate, 8N1) on the
+                // fixed clock of the board: it fails at every boot or never (a baud rate that clock cannot
+                // produce). The port is part of the board's types: there is no board without it to go on with
                 let (serial_port_2_tx_device, serial_port_2_rx_device) = embassy_stm32::usart::Uart::new(
                     p.USART3, p.PB11, p.PB10,
                     p.DMA1_CH4, p.DMA1_CH1, SerialPort2IRQs,
@@ -714,7 +791,7 @@ impl HwiContract for Contract {
         }
 
         cfg_if::cfg_if! {
-            if #[cfg(feature = "with-spi")] {
+            if #[cfg(all(feature = "with-spi", not(feature = "step-engine-dma")))] {
                 embassy_stm32::bind_interrupts!(struct Spi1IRQs {
                     DMA2_STREAM3 => embassy_stm32::dma::InterruptHandler<embassy_stm32::peripherals::DMA2_CH3>;
                     DMA2_STREAM2 => embassy_stm32::dma::InterruptHandler<embassy_stm32::peripherals::DMA2_CH2>;
@@ -727,6 +804,25 @@ impl HwiContract for Contract {
                         types::Spi1MutexStrategyType,
                         device::Spi1::new(
                             p.SPI1, p.PA5, p.PA7, p.PA6, p.DMA2_CH3, p.DMA2_CH2, Spi1IRQs, cfg,
+                        )
+                    )
+                };
+            }
+            else if #[cfg(feature = "with-spi")] {
+                // The step engine takes DMA2 streams 3 and 2 (TIM8_CH2 and the GPIOE port): SPI1
+                // on its other streams, 5 (TX) and 0 (RX)
+                embassy_stm32::bind_interrupts!(struct Spi1IRQs {
+                    DMA2_STREAM5 => embassy_stm32::dma::InterruptHandler<embassy_stm32::peripherals::DMA2_CH5>;
+                    DMA2_STREAM0 => embassy_stm32::dma::InterruptHandler<embassy_stm32::peripherals::DMA2_CH0>;
+                });
+                let spi1 = {
+                    let mut cfg = embassy_stm32::spi::Config::default();
+                    cfg.frequency = embassy_stm32::time::Hertz(Self::SPI_FREQUENCY);
+                    hwa::make_static_async_controller!(
+                        "SPI1Controller",
+                        types::Spi1MutexStrategyType,
+                        device::Spi1::new(
+                            p.SPI1, p.PA5, p.PA7, p.PA6, p.DMA2_CH5, p.DMA2_CH0, Spi1IRQs, cfg,
                         )
                     )
                 };
@@ -786,6 +882,8 @@ impl HwiContract for Contract {
                     comm::trinamic::AnyPinWrapper(embassy_stm32::gpio::Flex::new(p.PD4)),
                     #[cfg(feature = "with-e-axis")]
                     comm::trinamic::AnyPinWrapper(embassy_stm32::gpio::Flex::new(p.PD9)),
+                    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+                    comm::trinamic::AnyPinWrapper(embassy_stm32::gpio::Flex::new(p.PD8)),
                 );
             }
         }
@@ -830,7 +928,18 @@ impl HwiContract for Contract {
                     z_dir_pin: embassy_stm32::gpio::Output::new(p.PB4, embassy_stm32::gpio::Level::Low, embassy_stm32::gpio::Speed::VeryHigh),
                     #[cfg(feature = "with-e-axis")]
                     e_dir_pin: embassy_stm32::gpio::Output::new(p.PD3, embassy_stm32::gpio::Level::Low, embassy_stm32::gpio::Speed::VeryHigh),
+                    // The E1 socket (`NUM_EXTRUDERS` 2)
+                    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+                    e1_step_pin: embassy_stm32::gpio::Output::new(p.PD15, embassy_stm32::gpio::Level::Low, embassy_stm32::gpio::Speed::VeryHigh),
+                    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+                    e1_dir_pin: embassy_stm32::gpio::Output::new(p.PA1, embassy_stm32::gpio::Level::Low, embassy_stm32::gpio::Speed::VeryHigh),
+                    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+                    e1_enable_pin: embassy_stm32::gpio::Output::new(p.PA3, embassy_stm32::gpio::Level::High, embassy_stm32::gpio::Speed::VeryHigh),
+                    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+                    active_extruder: 0,
                 };
+                #[cfg(feature = "step-engine-dma")]
+                step_engine::init(p.TIM8, p.DMA2_CH1, p.DMA2_CH3, p.DMA2_CH4, p.DMA2_CH7);
             }
         }
 
@@ -875,10 +984,10 @@ impl HwiContract for Contract {
         //#region "Heaters, fans and thermistors"
 
         // MKS Robin Nano V3.1: HE0 PE5 (TIM9_CH1), H-BED PA0 (TIM5_CH1), FAN2 PB1 (TIM3_CH4),
-        // FAN1 PC14 (no timer: on/off), TH1 PC1 and TB PC0 (ADC1).
+        // FAN1 PC14 (no timer: on/off), TH1 PC1, TB PC0 and TH2 PA2 (ADC1), HE1 PB0 (TIM3_CH3).
         // Low frequency PWM: it is fine for the heater MOSFETs (low switching losses) and fans.
         cfg_if::cfg_if!{
-            if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))] {
+            if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
                 use embassy_stm32::adc::AdcChannel;
                 let hotend_hotbed_adc = hwa::make_static_async_controller!(
                     "AdcHotendHotbedController",
@@ -927,9 +1036,10 @@ impl HwiContract for Contract {
         }
 
         // TIM3: FAN2 (PB1, CH4) for the layer fan, HE1 (PB0, CH3: the heater of the second
-        // extruder, not supported) for the coolant pump or valve. On/off: M7/M8 full on
+        // extruder, not supported) for the coolant pump or valve (on/off: M7/M8 full on) or the
+        // chamber heater
         cfg_if::cfg_if! {
-            if #[cfg(any(feature = "with-fan-layer", feature = "with-coolant"))] {
+            if #[cfg(any(feature = "with-fan-layer", feature = "with-coolant", feature = "with-chamber", all(feature = "with-hot-end", multi_extruder)))] {
                 let pwm_tim3 = hwa::make_static_sync_controller!(
                     "PwmTim3",
                     types::Tim3PwmMutexStrategy,
@@ -938,9 +1048,9 @@ impl HwiContract for Contract {
                         None,
                         None,
                         {
-                            #[cfg(feature = "with-coolant")]
+                            #[cfg(any(feature = "with-coolant", feature = "with-chamber", all(feature = "with-hot-end", multi_extruder)))]
                             { Some(embassy_stm32::timer::simple_pwm::PwmPin::new(p.PB0, embassy_stm32::gpio::OutputType::PushPull)) }
-                            #[cfg(not(feature = "with-coolant"))]
+                            #[cfg(not(any(feature = "with-coolant", feature = "with-chamber", all(feature = "with-hot-end", multi_extruder))))]
                             { None }
                         },
                         {
@@ -967,6 +1077,27 @@ impl HwiContract for Contract {
             if #[cfg(feature = "with-coolant")] {
                 let coolant_pwm = pwm_tim3.clone();
                 let coolant_pwm_channel = hwa::HwiResource::new(embassy_stm32::timer::Channel::Ch3);
+            }
+        }
+
+        // The hot-end of the second extruder (`NUM_EXTRUDERS` 2): TH2 (PA2) and HE1 (PB0, TIM3_CH3)
+        cfg_if::cfg_if! {
+            if #[cfg(all(feature = "with-hot-end", multi_extruder))] {
+                let extra_hot_end_adc = hotend_hotbed_adc.clone();
+                let extra_hot_end_pwm = pwm_tim3.clone();
+                let extra_hot_end_pins = [(
+                    hwa::HwiResource::new(p.PA2.degrade_adc()),
+                    hwa::HwiResource::new(embassy_stm32::timer::Channel::Ch3),
+                )];
+            }
+        }
+
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "with-chamber")] {
+                let chamber_adc = hotend_hotbed_adc.clone();
+                let chamber_adc_pin = hwa::HwiResource::new(p.PA2.degrade_adc());
+                let chamber_pwm = pwm_tim3.clone();
+                let chamber_pwm_channel = hwa::HwiResource::new(embassy_stm32::timer::Channel::Ch3);
             }
         }
 
@@ -1110,6 +1241,20 @@ impl HwiContract for Contract {
             hot_bed_pwm,
             #[cfg(feature = "with-hot-bed")]
             hot_bed_pwm_channel,
+            #[cfg(feature = "with-chamber")]
+            chamber_adc,
+            #[cfg(feature = "with-chamber")]
+            chamber_adc_pin,
+            #[cfg(feature = "with-chamber")]
+            chamber_pwm,
+            #[cfg(feature = "with-chamber")]
+            chamber_pwm_channel,
+            #[cfg(all(feature = "with-hot-end", multi_extruder))]
+            extra_hot_end_adc,
+            #[cfg(all(feature = "with-hot-end", multi_extruder))]
+            extra_hot_end_pwm,
+            #[cfg(all(feature = "with-hot-end", multi_extruder))]
+            extra_hot_end_pins,
             #[cfg(feature = "with-motion-broadcast")]
             high_priority_core: hwa::NoDevice,
         }
@@ -1159,19 +1304,31 @@ impl HwiContract for Contract {
                     syst.disable_counter();
                     syst.disable_interrupt();
                 }
+                // A tick pended meanwhile would still fire once
+                #[cfg(feature = "step-engine-dma")]
+                cortex_m::peripheral::SCB::clear_pendst();
+                #[cfg(not(feature = "step-engine-dma"))]
                 hwa::info!("Ticker Paused");
             }
 
             fn resume_ticker() {
-                hwa::debug!("Ticker Resumed");
                 unsafe {
                     let p = cortex_m::Peripherals::steal();
                     let mut syst = p.SYST;
+                    #[cfg(feature = "step-engine-dma")]
+                    syst.clear_current();
                     syst.enable_counter();
                     syst.enable_interrupt();
                 }
+                #[cfg(not(feature = "step-engine-dma"))]
                 hwa::info!("Ticker Resumed");
             }
+
+            /// With the step engine, the ticker only runs the watched plans (homing, probing) and
+            /// stops when it has nothing to step: also from the step interrupt and from critical
+            /// sections (pause and resume do not log then)
+            #[cfg(feature = "step-engine-dma")]
+            const TICKER_STOPS_WHEN_IDLE: bool = true;
         }
     }
 

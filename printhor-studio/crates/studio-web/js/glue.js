@@ -195,7 +195,7 @@ export async function local_network_permission() {
 
 // One port at a time. Commands go one by one: each waits for its "ok" (printhor answers every
 // command with zero or more lines, then "ok"), like a host program does
-// An urgent write (the STOP of Verify and calibrate) goes out at once, past the queue: every
+// An urgent write (the STOP of Verify and adjust) goes out at once, past the queue: every
 // command still waiting is dropped (`generation`), and serial_sync realigns the replies afterwards
 const serial = { port: null, reader: null, pipe: null, buffer: "", onLine: null, onClose: null, waiting: null, chain: Promise.resolve(), generation: 0, lastLine: 0 };
 
@@ -214,11 +214,60 @@ function describe_port(port) {
   return info.usbVendorId !== undefined ? `USB ${hex4(info.usbVendorId)}:${hex4(info.usbProductId)}` : "serial port";
 }
 
-/// Asks the user for a port (only the given USB device when vendor_id > 0). Returns its description
+// The port of the last connection (its USB vendor and product), to take it again without asking
+const PORT_KEY = "printhor-studio.serial-port";
+
+function port_identity(port) {
+  const info = port.getInfo();
+  return { vendor: info.usbVendorId ?? null, product: info.usbProductId ?? null };
+}
+
+/// Asks the user for a port (only the given USB device when vendor_id > 0), and remembers it.
+/// Returns its description
 export async function serial_pick(vendor_id, product_id) {
   const filters = vendor_id > 0 ? [{ usbVendorId: vendor_id, usbProductId: product_id }] : [];
   serial.port = await navigator.serial.requestPort(filters.length > 0 ? { filters } : {});
+  try {
+    localStorage.setItem(PORT_KEY, JSON.stringify(port_identity(serial.port)));
+  } catch (_) {}
   return describe_port(serial.port);
+}
+
+/// The remembered port, when the browser still lets this page use it and it is plugged in (one
+/// alike: with several, the user picks). null otherwise
+async function remembered_port() {
+  let remembered = null;
+  try {
+    remembered = JSON.parse(localStorage.getItem(PORT_KEY) || "null");
+  } catch (_) {}
+  if (!remembered || !navigator.serial?.getPorts) {
+    return null;
+  }
+  let ports = [];
+  try {
+    ports = await navigator.serial.getPorts();
+  } catch (_) {}
+  const same = ports.filter((p) => {
+    const id = port_identity(p);
+    return id.vendor === remembered.vendor && id.product === remembered.product;
+  });
+  return same.length === 1 ? same[0] : null;
+}
+
+/// The description of the remembered port (see remembered_port), or null
+export async function serial_remembered() {
+  const port = await remembered_port();
+  return port ? describe_port(port) : null;
+}
+
+/// Chooses the remembered port without asking. Its description, or null (ask then)
+export async function serial_reuse() {
+  const port = await remembered_port();
+  if (!port) {
+    return null;
+  }
+  serial.port = port;
+  return describe_port(port);
 }
 
 function line_received(line) {
@@ -502,6 +551,12 @@ export async function read_input_file(input) {
   return { name: file.name, bytes: new Uint8Array(await file.arrayBuffer()) };
 }
 
+/// Reads every file of an <input type=file multiple> as bytes: [{ name, bytes }]
+export async function read_input_files(input) {
+  const files = Array.from(input.files || []);
+  return await Promise.all(files.map(async (file) => ({ name: file.name, bytes: new Uint8Array(await file.arrayBuffer()) })));
+}
+
 export async function copy_text(text) {
   await navigator.clipboard.writeText(text);
 }
@@ -762,6 +817,152 @@ export function root_px(name) {
 
 export function is_narrow() {
   return window.matchMedia("(max-width: 760px)").matches;
+}
+
+/// The page runs on a phone (not on a tablet or a computer, whatever the size of the window): the
+/// app then uses its phone layout. The User-Agent Client Hints where the browser has them, else the
+/// user agent string
+export function is_phone() {
+  const ua = navigator.userAgent || "";
+  if (/iPad|Tablet/i.test(ua)) {
+    return false;
+  }
+  if (navigator.userAgentData && navigator.userAgentData.mobile === true) {
+    return true;
+  }
+  return /Mobi|iPhone|iPod|Android.+Mobile|Windows Phone/i.test(ua);
+}
+
+// ---- Swiping between the tabs of the phone layout ----
+//
+// A horizontal swipe on the app (`.app.phone`: its tab in `data-tab`, the number of tabs in
+// `data-tabs`) moves to the next or the previous tab. The panes follow the finger (`--swipe` on the
+// app: the fraction of its width moved, negative to the left), then the callback gets +1 (the next
+// tab) or -1 (the previous one) when the swipe went a third of the width or ended in a flick, else
+// the panes slide back. Vertical moves stay the browser's (the page scrolls), and a swipe that starts
+// on something that drags or scrolls sideways by itself is left to it: the 3D drawing (it rotates), a
+// slider, the field being edited, a row that scrolls sideways and is not at its end that way.
+
+/// Pixels the finger moves before the direction of the gesture is decided
+const SWIPE_SLOP = 10;
+/// The fraction of the width that changes the tab
+const SWIPE_DISTANCE = 0.3;
+/// A flick (px/ms over the last 100 ms) changes the tab from a shorter swipe
+const SWIPE_SPEED = 0.35;
+
+/// What, from `target` up to `root`, takes a horizontal drag of `dx` for itself
+function swipe_owner(target, root, dx) {
+  for (let e = target instanceof Element ? target : null; e && e !== root; e = e.parentElement) {
+    if (e.matches("svg.schematic-svg, input[type=range], [data-no-swipe]")) {
+      return e;
+    }
+    if (e === document.activeElement && e.matches("input, textarea, select, [contenteditable]")) {
+      return e;
+    }
+    const overflow = getComputedStyle(e).overflowX;
+    if ((overflow === "auto" || overflow === "scroll") && e.scrollWidth > e.clientWidth + 1) {
+      // A finger moving to the left scrolls it forward
+      const more = dx < 0 ? e.scrollLeft + e.clientWidth < e.scrollWidth - 1 : e.scrollLeft > 0;
+      if (more) {
+        return e;
+      }
+    }
+  }
+  return null;
+}
+
+export function watch_swipe(on_swipe) {
+  // A swipe the app does not take (one started while the page still glides after a flick: its moves
+  // are the browser's, they cannot be cancelled) never goes back in the history either: the browser
+  // pans the phone layout only up and down (`touch-action` in style.css)
+  // The gesture: the app, where it started, the last positions (the speed), whether it is a swipe
+  // (null: not decided yet)
+  let gesture = null;
+  const tabs = (root) => [Number(root.dataset.tab) || 0, Math.max(1, Number(root.dataset.tabs) || 2) - 1];
+  const release = () => {
+    if (gesture && gesture.swiping) {
+      gesture.root.classList.remove("swiping");
+      gesture.root.style.removeProperty("--swipe");
+    }
+    gesture = null;
+  };
+  document.addEventListener(
+    "touchstart",
+    (event) => {
+      release();
+      const root = event.target instanceof Element ? event.target.closest(".app.phone") : null;
+      if (!root || event.touches.length !== 1 || root.querySelector(".modal-backdrop") || has_text_selection()) {
+        return;
+      }
+      const touch = event.touches[0];
+      gesture = { root, target: event.target, x: touch.clientX, y: touch.clientY, dx: 0, samples: [[touch.clientX, event.timeStamp]], swiping: null };
+    },
+    { passive: true, capture: true },
+  );
+  document.addEventListener(
+    "touchmove",
+    (event) => {
+      if (!gesture) {
+        return;
+      }
+      if (event.touches.length !== 1) {
+        release();
+        return;
+      }
+      const touch = event.touches[0];
+      const dx = touch.clientX - gesture.x;
+      const dy = touch.clientY - gesture.y;
+      if (gesture.swiping === null) {
+        if (Math.hypot(dx, dy) < SWIPE_SLOP) {
+          return;
+        }
+        // Once the browser scrolls, its moves cannot be cancelled: the gesture is its own
+        gesture.swiping = event.cancelable && Math.abs(dx) > Math.abs(dy) * 1.2 && !swipe_owner(gesture.target, gesture.root, dx);
+        if (!gesture.swiping) {
+          gesture = null;
+          return;
+        }
+        gesture.root.classList.add("swiping");
+      }
+      event.preventDefault();
+      const [tab, last] = tabs(gesture.root);
+      const width = gesture.root.clientWidth || window.innerWidth;
+      // Past the first or the last tab: it resists
+      const beyond = (tab === 0 && dx > 0) || (tab === last && dx < 0);
+      gesture.dx = dx;
+      gesture.samples.push([touch.clientX, event.timeStamp]);
+      while (gesture.samples.length > 2 && event.timeStamp - gesture.samples[0][1] > 100) {
+        gesture.samples.shift();
+      }
+      gesture.root.style.setProperty("--swipe", String((beyond ? dx / 4 : dx) / width));
+    },
+    { passive: false, capture: true },
+  );
+  document.addEventListener(
+    "touchend",
+    () => {
+      if (!gesture || !gesture.swiping) {
+        gesture = null;
+        return;
+      }
+      const { root, dx, samples } = gesture;
+      const [tab, last] = tabs(root);
+      const width = root.clientWidth || window.innerWidth;
+      const [x0, t0] = samples[0];
+      const [x1, t1] = samples[samples.length - 1];
+      const speed = t1 > t0 ? (x1 - x0) / (t1 - t0) : 0;
+      const flick = Math.abs(speed) > SWIPE_SPEED && Math.sign(speed) === Math.sign(dx) && Math.abs(dx) > 24;
+      const direction = dx < 0 ? 1 : -1;
+      const next = tab + direction;
+      // The new tab first: the panes slide from where the finger left them
+      if ((Math.abs(dx) > width * SWIPE_DISTANCE || flick) && next >= 0 && next <= last) {
+        on_swipe(direction);
+      }
+      release();
+    },
+    { passive: true, capture: true },
+  );
+  document.addEventListener("touchcancel", release, { passive: true, capture: true });
 }
 
 /// Wheel zoom on the schematic: a non-passive listener (Leptos may attach its handlers passively),

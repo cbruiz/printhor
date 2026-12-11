@@ -20,7 +20,7 @@ pub fn build_date() -> Option<&'static str> {
     non_empty(option_env!("STUDIO_BUILD_DATE"))
 }
 
-/// One line: `Printhor Studio 0.1.0 · beta · 1a2b3c4d · 2026-12-01` (the parts known)
+/// One line: `Printhor Studio 0.2.0 · beta · 1a2b3c4d · 2026-12-01` (the parts known)
 pub fn line() -> String {
     let mut parts = vec![format!("Printhor Studio {APP_VERSION}")];
     if storage::is_beta() {

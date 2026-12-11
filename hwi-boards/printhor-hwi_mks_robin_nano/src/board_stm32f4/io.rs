@@ -73,11 +73,11 @@ pub mod serial_usb {
         pub fn spawn(&mut self, spawner: embassy_executor::Spawner) {
             self.builder
                 .take()
+                // The builder is taken: the task is spawned once (its pool is never busy). Should it
+                // be, an unrecoverable failure of the start-up: the port stays silent
                 .map(|builder| match serial_usb_task(builder.build()) {
                     Ok(token) => spawner.spawn(token),
-                    Err(_) => {
-                        panic!("Unable to spawn USB task")
-                    }
+                    Err(_) => hwa::raise_init_failure("USB task"),
                 });
         }
 
@@ -229,19 +229,53 @@ pub mod serial_port_2 {
 }
 
 cfg_if::cfg_if! {
-    if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed"))] {
-        /// ADC for the thermistors (TH1: PC1, TB: PC0).
+    if #[cfg(any(feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
+        /// ADC for the thermistors (TH1: PC1, TB: PC0, the chamber's TH2: PA2).
         ///
-        /// The F4 ADC (v2) has no one-shot DMA read in embassy-stm32, only continuous ring-buffered
-        /// modes. Each conversion takes (480 + 12) cycles / 21 MHz ~= 23 us, so averaging the 8 of
-        /// them back to back would hold the CPU ~190 us per heater, delaying every other task of
-        /// the executor (e.g. the homing step train). The task yields after each conversion, so
-        /// the CPU is never held more than one conversion.
+        /// The F4 ADC (v2) has no one-shot asynchronous read in embassy-stm32 (only continuous,
+        /// ring-buffered modes): each conversion is started here and awaited on its end of
+        /// conversion interrupt (`ADC`, lowest priority), so the CPU is free while it converts
+        /// ((480 + 12) cycles / 21 MHz ~= 23 us). The average of 16 conversions, rounded.
+        ///
+        /// The reference (VDDA, the full scale) is measured through the internal reference
+        /// (VREFINT, channel 17, sampled 23 us: at least 10 us) and its factory calibration
+        /// (VREFIN_CAL, at 3.3 V): `M802` reports the voltages of the board as they are.
         pub mod adc {
             use printhor_hwa_common as hwa;
+            use embassy_stm32::adc::AdcChannel;
+            use embassy_stm32::interrupt::InterruptExt;
+            use embassy_stm32::interrupt::typelevel::Interrupt;
 
             /// Number of conversions averaged per sample (the F4 ADC has no hardware oversampling)
-            const AVERAGED_SAMPLES: u32 = 8;
+            const AVERAGED_SAMPLES: u32 = 16;
+
+            /// Long sample time: the thermistor inputs are high impedance (4.7K pull-up + RC), and
+            /// VREFINT needs 10 us at least
+            const SAMPLE_TIME: embassy_stm32::adc::SampleTime = embassy_stm32::adc::SampleTime::CYCLES480;
+
+            /// VREFIN_CAL: what VREFINT read at 30 ºC with VDDA = 3.3 V (datasheet, "Internal
+            /// reference voltage calibration values")
+            const VREFINT_CAL_ADDRESS: usize = 0x1FFF_7A2A;
+            const VREFINT_CAL_MV: u32 = 3300;
+
+            static END_OF_CONVERSION: hwa::AtomicWaker = hwa::AtomicWaker::new();
+
+            /// The end of conversion interrupt of the ADCs: wakes the task that waits for it
+            pub struct EndOfConversion;
+
+            impl embassy_stm32::interrupt::typelevel::Handler<embassy_stm32::interrupt::typelevel::ADC> for EndOfConversion {
+                unsafe fn on_interrupt() {
+                    let r = embassy_stm32::pac::ADC1;
+                    if r.sr().read().eoc() {
+                        r.cr1().modify(|w| w.set_eocie(false));
+                        END_OF_CONVERSION.wake();
+                    }
+                }
+            }
+
+            embassy_stm32::bind_interrupts!(struct AdcIrqs {
+                ADC => EndOfConversion;
+            });
 
             pub struct AdcWrapper<T>
             where
@@ -250,37 +284,78 @@ cfg_if::cfg_if! {
                 adc: embassy_stm32::adc::Adc<'static, T>,
             }
 
-            impl<T> AdcWrapper<T>
-            where
-                T: embassy_stm32::adc::Instance<Regs = embassy_stm32::pac::adc::Adc>,
-            {
-                pub fn new(adc_peripheral: embassy_stm32::Peri<'static, T>) -> Self {
+            impl AdcWrapper<embassy_stm32::peripherals::ADC1> {
+                pub fn new(adc_peripheral: embassy_stm32::Peri<'static, embassy_stm32::peripherals::ADC1>) -> Self {
                     // The ADC prescaler is derived from PCLK2 to keep the kernel clock in range
                     let mut config = embassy_stm32::adc::AdcConfig::default();
                     config.resolution = Some(embassy_stm32::adc::Resolution::BITS12);
-                    Self {
-                        adc: embassy_stm32::adc::Adc::new_with_config(adc_peripheral, config),
+                    let adc = embassy_stm32::adc::Adc::new_with_config(adc_peripheral, config);
+                    let _ = AdcIrqs;
+                    embassy_stm32::interrupt::ADC.set_priority(embassy_stm32::interrupt::Priority::P15);
+                    embassy_stm32::interrupt::typelevel::ADC::unpend();
+                    unsafe { embassy_stm32::interrupt::typelevel::ADC::enable() };
+                    Self { adc }
+                }
+
+                /// One conversion of `channel` (0 to 18), awaiting its end of conversion interrupt
+                async fn convert(channel: u8) -> u16 {
+                    let r = embassy_stm32::pac::ADC1;
+                    r.sqr1().modify(|w| w.set_l(0));
+                    r.sqr3().modify(|w| w.set_sq(0, channel));
+                    match channel {
+                        0..=9 => r.smpr2().modify(|w| w.set_smp(usize::from(channel), SAMPLE_TIME)),
+                        _ => r.smpr1().modify(|w| w.set_smp(usize::from(channel.min(18) - 10), SAMPLE_TIME)),
                     }
+                    r.sr().modify(|w| {
+                        w.set_eoc(false);
+                        w.set_ovr(false);
+                        w.set_strt(false);
+                    });
+                    r.cr2().modify(|w| {
+                        w.set_adon(true);
+                        w.set_cont(false);
+                        w.set_dma(false);
+                        w.set_eocs(embassy_stm32::pac::adc::vals::Eocs::EACH_CONVERSION);
+                    });
+                    r.cr1().modify(|w| w.set_eocie(true));
+                    r.cr2().modify(|w| w.set_swstart(true));
+                    core::future::poll_fn(|cx| {
+                        END_OF_CONVERSION.register(cx.waker());
+                        match r.sr().read().eoc() {
+                            // Reading the data clears EOC
+                            true => core::task::Poll::Ready(r.dr().read().data()),
+                            false => core::task::Poll::Pending,
+                        }
+                    })
+                    .await
+                }
+
+                /// The rounded average of [AVERAGED_SAMPLES] conversions of `channel`
+                async fn average(channel: u8) -> u16 {
+                    let mut sum = 0u32;
+                    for _ in 0..AVERAGED_SAMPLES {
+                        sum += u32::from(Self::convert(channel).await);
+                    }
+                    ((sum + AVERAGED_SAMPLES / 2) / AVERAGED_SAMPLES) as u16
                 }
             }
 
-            impl<T> hwa::traits::UnifiedAdc16 for AdcWrapper<T>
-            where
-                T: embassy_stm32::adc::Instance<Regs = embassy_stm32::pac::adc::Adc>,
-            {
+            impl hwa::traits::UnifiedAdc16 for AdcWrapper<embassy_stm32::peripherals::ADC1> {
                 type VRefPin = ();
-                type SamplePin = embassy_stm32::adc::AnyAdcChannel<'static, T>;
+                type SamplePin = embassy_stm32::adc::AnyAdcChannel<'static, embassy_stm32::peripherals::ADC1>;
+
+                fn read_reference_mv(&mut self) -> impl core::future::Future<Output = Result<u16, ()>> {
+                    async move {
+                        let channel = AdcChannel::<embassy_stm32::peripherals::ADC1>::degrade_adc(self.adc.enable_vrefint()).get_hw_channel();
+                        // VREFINT starts up in 10 us
+                        embassy_time::Timer::after_micros(20).await;
+                        let calibration = unsafe { core::ptr::read_volatile(VREFINT_CAL_ADDRESS as *const u16) };
+                        hwa::reference_mv_from_vrefint(calibration, VREFINT_CAL_MV, Self::average(channel).await)
+                    }
+                }
 
                 fn read_adc(&mut self, pin: &mut Self::SamplePin) -> impl core::future::Future<Output = u16> {
-                    async move {
-                        // Long sample time: the thermistor inputs are high impedance (4.7K pull-up + RC)
-                        let mut sum = 0u32;
-                        for _ in 0..AVERAGED_SAMPLES {
-                            sum += self.adc.blocking_read(pin, embassy_stm32::adc::SampleTime::CYCLES480) as u32;
-                            hwa::yield_now().await;
-                        }
-                        (sum / AVERAGED_SAMPLES) as u16
-                    }
+                    Self::average(pin.get_hw_channel())
                 }
             }
         }

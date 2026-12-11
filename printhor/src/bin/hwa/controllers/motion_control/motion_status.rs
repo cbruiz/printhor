@@ -95,6 +95,17 @@ impl Position {
             Ok(space_pos) => {
                 self.is_set = true;
                 self.space_pos = space_pos;
+                // The motors follow the bed: its height under the tool is added to their Z
+                #[cfg(feature = "with-mesh-leveling")]
+                if let (Some(x), Some(y), Some(z), Some(sz)) = (
+                    self.world_pos.get_coord(CoordSel::X),
+                    self.world_pos.get_coord(CoordSel::Y),
+                    self.world_pos.get_coord(CoordSel::Z),
+                    self.space_pos.get_coord(CoordSel::Z),
+                ) {
+                    self.space_pos
+                        .set_coord(CoordSel::Z, Some(sz + super::bed_mesh::correction(x, y, z)));
+                }
             }
             Err(_) => {
                 hwa::error!("Unable to project world coordinate");
@@ -116,6 +127,9 @@ impl Position {
             Ok(world_pos) => {
                 self.is_set = true;
                 self.world_pos = world_pos;
+                // The logical Z: the height of the bed under the tool taken out
+                #[cfg(feature = "with-mesh-leveling")]
+                self.unlevel();
             }
             Err(_) => {
                 hwa::error!("Unable to project world coordinate");
@@ -129,6 +143,53 @@ impl Position {
         let mut pos = *self;
         pos.update_from_world_coordinates(updated_world_coordinates);
         pos
+    }
+
+    /// The Z of the world position as the motors see it (without the leveling) turned into the
+    /// logical one (see [super::bed_mesh::BedMesh::unlevel])
+    #[cfg(feature = "with-mesh-leveling")]
+    fn unlevel(&mut self) {
+        if let (Some(x), Some(y), Some(z)) = (
+            self.world_pos.get_coord(CoordSel::X),
+            self.world_pos.get_coord(CoordSel::Y),
+            self.world_pos.get_coord(CoordSel::Z),
+        ) {
+            self.world_pos
+                .set_coord(CoordSel::Z, Some(super::bed_mesh::unlevel(x, y, z)));
+        }
+    }
+
+    /// The world position of the motors, without the leveling (the height of the bed under the tool
+    /// added to the logical Z): where the tool physically is in the frame. The logical position
+    /// without the mesh (or with it not applied)
+    #[cfg(feature = "with-mesh-leveling")]
+    pub fn physical_world(&self) -> TVector<Real> {
+        let mut world = self.world_pos;
+        if let (Some(x), Some(y), Some(z)) = (
+            world.get_coord(CoordSel::X),
+            world.get_coord(CoordSel::Y),
+            world.get_coord(CoordSel::Z),
+        ) {
+            world.set_coord(CoordSel::Z, Some(z + super::bed_mesh::correction(x, y, z)));
+        }
+        world
+    }
+
+    /// The position whose motors are at the physical world position `physical` (see
+    /// [Self::physical_world]), completing it with this one: its logical Z follows the leveling
+    /// (the homing finds where the motors physically are)
+    #[cfg(feature = "with-mesh-leveling")]
+    pub fn complete_from_physical(&self, physical: &TVector<Real>) -> Self {
+        let mut world = self.physical_world();
+        world.assign_if_set(CoordSel::motion_relevant_axis(), physical);
+        if let (Some(x), Some(y), Some(z)) = (
+            world.get_coord(CoordSel::X),
+            world.get_coord(CoordSel::Y),
+            world.get_coord(CoordSel::Z),
+        ) {
+            world.set_coord(CoordSel::Z, Some(super::bed_mesh::unlevel(x, y, z)));
+        }
+        self.complete_and_project(&world)
     }
 }
 
@@ -270,16 +331,25 @@ impl MotionStatus {
         self.cfg.apply_mut(|m| m.feed_rate_wu_s = None);
     }
 
-    /// Firmware retraction state (G10/G11)
+    /// Whether the filament is retracted by the firmware (G10, until G11)
+    #[cfg(feature = "with-firmware-retraction")]
     pub fn is_retracted(&self) -> bool {
+        self.cfg.apply(|m| m.retracted.is_some())
+    }
+
+    /// What the firmware retraction in effect took (G10), recovered by G11
+    #[cfg(feature = "with-firmware-retraction")]
+    pub fn get_retracted(&self) -> Option<Retracted> {
         self.cfg.apply(|m| m.retracted)
     }
 
-    pub fn set_retracted(&self, retracted: bool) {
+    #[cfg(feature = "with-firmware-retraction")]
+    pub fn set_retracted(&self, retracted: Option<Retracted>) {
         self.cfg.apply_mut(|m| m.retracted = retracted);
     }
 
-    /// Marks the position as unknown, so that homing is required before any move
+    /// Marks the position as unknown, so that homing is required before any move. The firmware
+    /// retraction is kept, as Marlin: the filament is still retracted (only G10/G11 change it)
     pub fn invalidate_position(&self) {
         self.cfg.apply_mut(|m| {
             m.last_planned_position.is_set = false;
@@ -330,6 +400,17 @@ impl Clone for MotionStatus {
     }
 }
 
+/// What a firmware retraction (G10) took, as Marlin's: the recover (G11) gives it back, whatever
+/// M207 says by then
+#[cfg(feature = "with-firmware-retraction")]
+#[derive(Clone, Copy, Debug)]
+pub struct Retracted {
+    /// The filament length retracted (world units)
+    pub length: Real,
+    /// The Z lift (world units)
+    pub z_hop: Real,
+}
+
 /// Represents the motion status with optional real and planned positions,
 /// absolute positioning flag, and an optional laser flag when the `with-laser-or-spindle` feature is enabled.
 pub struct MotionStatusContent {
@@ -345,8 +426,9 @@ pub struct MotionStatusContent {
     pub logical_e_wu: Real,
     /// Modal feed rate in world units per second
     pub feed_rate_wu_s: Option<Real>,
-    /// Firmware retraction state
-    pub retracted: bool,
+    /// The firmware retraction in effect (G10), recovered by G11
+    #[cfg(feature = "with-firmware-retraction")]
+    pub retracted: Option<Retracted>,
     /// The axes whose position comes from a homing
     pub homed_axes: CoordSel,
     /// Soft end-stops enabled (M211)
@@ -374,7 +456,8 @@ impl MotionStatusContent {
             relative_extrusion: false,
             logical_e_wu: Real::zero(),
             feed_rate_wu_s: None,
-            retracted: false,
+            #[cfg(feature = "with-firmware-retraction")]
+            retracted: None,
             homed_axes: CoordSel::empty(),
             soft_endstops: true,
             plane: super::Plane::XY,

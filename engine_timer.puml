@@ -1,0 +1,157 @@
+@startuml engine_timer
+' The step engine of the SKR Mini E3 V3 (`step-engine-dma`, TimerEncoder): how a window of the
+' step queue becomes step pulses on TIM1 and TIM2. Sources:
+'   printhor/src/bin/hwa/controllers/motion_control/motion_step_engine.rs        (the renderer)
+'   printhor/src/bin/hwa/controllers/motion_control/motion_step_plan_executor.rs (render_ticks, tick)
+'   printhor/src/bin/hwa/controllers/motion_control/motion_step_plan.rs          (next_timed, the DDA)
+'   printhor-hwa-common/src/step_engine.rs                                       (TimerEncoder, the ring)
+'   hwi-boards/printhor-hwi_skr_mini_e3/src/board_stm32g0/step_engine.rs         (TIM1, TIM2, DMA2)
+' [CPU] marks the work the CPU does; [HW] what runs without it.
+
+skinparam monochrome true
+skinparam backgroundColor white
+skinparam sequenceMessageAlign left
+skinparam maxMessageSize 440
+skinparam responseMessageBelowArrow true
+skinparam noteTextAlignment left
+
+box "Embassy task (thread mode)"
+  participant "task_stepper\n(window producer)" as Task
+end box
+box "Shared state (one critical section per access)"
+  participant "StepPlanExecutor\n(SoftTimer::with)" as Exec
+end box
+box "TIM1_CC interrupt (highest priority)"
+  participant "StepEngine\n(renderer)" as Eng
+  participant "TimerEncoder\n+ RING (64 entries, RAM)" as Enc
+end box
+box "Hardware"
+  participant "DMA2_CH1\n(TIM1 burst)" as DmaM
+  participant "TIM1 (master, 16 bit)\nARR RCR CCR1 X\nCCR2 Z CCR4 event" as T1
+  participant "DMA2_CH2\n(TIM2 burst)" as DmaS
+  participant "TIM2 (slave, 32 bit)\nCCR2 E CCR3 Y" as T2
+  participant "TMC2209\nSTEP / DIR" as Drv
+end box
+
+== 1. A window is queued ==
+
+Task -> Exec : push_plan(StepPlan): one sampling window\n(8 ms at 125 Hz; per motor: phase, rate, rate_inc, steps)
+activate Exec
+Exec -> Exec : kick(): mode Idle -> Engine
+Exec -> Eng : StepEngineHw::pend() (TIM1_CC pended)
+deactivate Exec
+
+== 2. A train starts (serve(), not running: start()) ==
+
+activate Eng
+Eng -> Exec : with(): mode Engine? a watched plan next? (then 6.)
+Eng -> T1 : steps_to_timer(): compares forced to the pins' levels,\nSTEP pins to AF2 (timer outputs), then TOGGLE (edge) or PWM1 (pulsed)
+Eng -> Eng : refill(active 0, START_BUDGET = 8 entries, REFILL_WORK = 32 units)\nbefore the timers run: at least START_AHEAD of steps (see 3.)
+Eng -> Enc : write_stop(next): a STOP (MAX_CLOCKS, event) and its guard
+Eng -> T1 : hw.start(): the CPU loads entry 0 (UG: active registers)\nand entry 1 (preload), TIM2 too; DCR burst index to its first register
+Eng -> DmaM : arm(): circular, 6 half-words per entry (from slot of entry 2)
+Eng -> DmaS : arm(): circular, 2 words per entry
+Eng -> T1 : UDE on both timers, CEN: TIM2 first, then TIM1
+Eng -> Eng : refill(active, the rest of the 32 units) while the first entries play
+deactivate Eng
+
+== 3. refill(): the DDA rendered ahead of time, written as ring entries ==
+
+note over Eng, Enc
+  [CPU] Always inside the TIM1_CC interrupt: a start, a refill mark, or a spurious event.
+  Bounded: REFILL_WORK = 32 units (an entry written, or a tick rendered; 4 quiet ticks = 1 unit).
+end note
+
+loop while budget, work, and room ahead of the DMA (up to active + LEN - 2)
+  opt every QUOTA = 8 units
+    Eng -> DmaS : active(): the entry playing, from NDTR (2 words per entry)
+    Eng -> Exec : apply_due(): the outputs of the entries already playing
+    Eng -> Enc : quota(): room = ends[next - 1] - ends[active]\n(< 2 x MAX_CLOCKS: long gaps written in entries of 4 ticks)
+  end
+  alt a closed piece waits
+    Eng -> Enc : encode_entry() -> TimerEncoder::encode(ring, next, period, event)
+    note right of Enc
+      master[slot] = ARR = clocks - 1, RCR = 0,
+        CCR1 X, CCR2 Z, CCR3 0, CCR4 = EVENT_OFFSET | NEVER
+      slave[slot]  = CCR2 E, CCR3 Y
+      edge: 1 = toggle at clock 1, NEVER = no step
+      pulsed: PULSE_CLOCKS = pulse, 0 = no step
+      ends[slot] = the running clock
+
+      [CPU per entry] One entry per period between two steps
+      of ANY motor: entries ~ the steps of all motors together.
+    end note
+  else no piece waits: render ticks
+    Eng -> Exec : render(max): with() { render_ticks(max) }
+    activate Exec
+    loop each 25 us tick (40 kHz), until one steps or defers an output (or max)
+      Exec -> Exec : tick::<true>(): state, window, tool delays\n-> StepPlan::next_timed(): per lane\nphase += rate (carry = step), rate += rate_inc
+      opt a lane carries (a step)
+        Exec -> Exec : ChannelStatus::fraction(): where in the tick (2^-6)\n(a 32-bit division: the M0+ has no divider)
+      end
+      opt the window is done
+        Exec -> Exec : try_consume(): the next StepPlan of the queue
+        Exec --> Task : notify(): a slot is free
+      end
+    end
+    note right of Exec
+      [CPU per tick] The DDA and the tick's framing of the
+      Phase 1 SysTick tick, for EVERY tick of the move, with
+      steps or not (~15 % of the CPU at 40 kHz, few steps)
+    end note
+    Exec --> Eng : the quiet ticks, the tick that steps (CoordSel),\nrender_at[4], its outputs (before / after its steps)
+    deactivate Exec
+    Eng -> Eng : quiet_ticks(): the open piece grows (flush_long splits it)
+    Eng -> Eng : render_tick() -> place_step(motor, sub_tick(at)):\nclose() the open piece at the step (min_clocks; LEAD_CLOCKS\nafter an event), and open a piece with this step
+    Eng -> Eng : attach(): outputs (DIR, enables, tools) to the FIFO,\nstamped with the entry whose event writes them
+  end
+end
+Eng -> Enc : write_stop(next): STOP and guard after the last entry written
+
+== 4. The hardware plays the ring ==
+
+loop every entry n (ARR + 1 clocks of 64 MHz)
+  T1 -> T1 : update: the preload registers become active (entry n starts)
+  T1 -> T2 : TRGO -> ITR0, reset mode: CNT = 0\n(TIM2 shares TIM1's period)
+  T1 -> DmaM : update DMA request (DMAMUX 25)
+  DmaM -> T1 : burst through DMAR: entry n + 1 -> ARR, RCR, CCR1..CCR4 (preload)
+  T2 -> DmaS : update DMA request (DMAMUX 31)
+  DmaS -> T2 : burst through DMAR: entry n + 1 -> CCR2, CCR3 (preload)
+  opt the motors that step in entry n
+    T1 -> Drv : CCR1 / CCR2 match: X / Z STEP\n(toggle at clock 1, or a PWM pulse from clock 0)
+    T2 -> Drv : CCR2 / CCR3 match: E / Y STEP
+  end
+  alt entry n carries an event (its outputs, a refill mark every 8 entries, the STOP)
+    T1 -> Eng : CCR4 match at EVENT_OFFSET (256 clocks): CC4IF -> TIM1_CC (event)
+  else CCR4 = NEVER (0xFFFF, above ARR)
+    T1 -> Eng : CC4IF rises at the overflow all the same: TIM1_CC (no event)\n(spurious: 110 128 interrupts for 148 829 entries in the batch)
+  end
+end
+note over DmaM, T2
+  [HW] No CPU per step: the DMA only copies the words the CPU wrote.
+  The ring holds 64 entries (~64 steps: ~2.3 ms at 28 K steps/s), not a window.
+end note
+
+== 5. The engine's interrupt: serve() ==
+
+activate Eng
+Eng -> Eng : TIM1_CC(): read and clear CC4IF, step_engine_irq(event)
+Eng -> DmaS : active(): the entry playing (NDTR)
+Eng -> Exec : apply_due(): with() { apply_output() } up to the entry playing
+Exec -> Drv : DIR pins, enables, tools: written by the CPU\n(LEAD_CLOCKS = 25 us before the step that needs them)
+alt active reached next (the STOP or its guard)
+  Eng -> T1 : hw.stop(): CEN off, the burst in flight ends, UDE off, DMA off
+  Eng -> Eng : an underrun if pieces were left; start() again (2.)\nwith RESTART_BUDGET = 32 entries, or idle (mode Idle, notify)
+else a mark's worth of the ring is free (MARK_EVERY = 8 entries)
+  Eng -> Eng : refill(active, 32 units) (3.)
+else
+  Eng -> Eng : return (the spurious interrupt: only apply_due)
+end
+deactivate Eng
+
+== 6. Watched plans (homing, probing) ==
+
+Eng -> Exec : start(): next_is_watched(): steps_to_gpio(), mode Tick,\nthe SysTick ticker resumes (it reads the end-stops on every tick)
+Exec -> Eng : the plans over, the ticker hands them back: pend() (2.)
+
+@enduml

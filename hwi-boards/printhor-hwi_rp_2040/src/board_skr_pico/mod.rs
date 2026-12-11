@@ -286,6 +286,9 @@ impl HwiContract for Contract {
             #[const_env::env_item("HOT_END_THERM_NOMINAL_RESISTANCE")]
             const HOT_END_THERM_NOMINAL_RESISTANCE: f32 = 100000.0;
 
+            /// The pull-up of TH0 on the board: R25, 4.7 kΩ to ADC_VREF (schematic of the BTT SKR Pico
+            /// V1.0; R59 and R26, 2.37 kΩ, in series to GPIO27, C29, 0.1 µF, to ground and a BAV99
+            /// clamp). Not the internal pull-up of the MCU: an analog input has none
             #[const_env::env_item("HOT_END_THERM_PULL_UP_RESISTANCE")]
             const HOT_END_THERM_PULL_UP_RESISTANCE: f32 = 4700.0;
         }
@@ -307,6 +310,8 @@ impl HwiContract for Contract {
             #[const_env::env_item("HOT_BED_THERM_NOMINAL_RESISTANCE")]
             const HOT_BED_THERM_NOMINAL_RESISTANCE: f32 = 100000.0;
 
+            /// The pull-up of THB on the board: R11, 4.7 kΩ to ADC_VREF (schematic of the BTT SKR Pico
+            /// V1.0; R58 and R12, 2.37 kΩ, in series to GPIO26, C24, 0.1 µF, to ground)
             #[const_env::env_item("HOT_BED_THERM_PULL_UP_RESISTANCE")]
             const HOT_BED_THERM_PULL_UP_RESISTANCE: f32 = 4700.0;
         }
@@ -483,6 +488,9 @@ impl HwiContract for Contract {
 
         //#region "Clocks"
 
+        // UNAVOIDABLE-PANIC: the system clock is a build constant (PROCESSOR_SYS_CK_MHZ): a frequency
+        // the PLL cannot make fails at every boot, before anything else runs. Another clock would change
+        // every timing of the firmware without notice
         let p = embassy_rp::init(embassy_rp::config::Config::new(
             embassy_rp::clocks::ClockConfig::system_freq(Self::PROCESSOR_SYS_CK_MHZ)
                 .expect("A valid system clock"),
@@ -1010,7 +1018,7 @@ impl HwiContract for Contract {
                     executor.run(move |spawner| {
                         match motion_core_heartbeat() {
                             Ok(token) => spawner.spawn(token),
-                            Err(_) => hwa::error!("Unable to spawn the motion core heartbeat"),
+                            Err(_) => hwa::raise_init_failure("motion core heartbeat task"),
                         }
                         init(spawner)
                     })

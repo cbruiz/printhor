@@ -108,7 +108,7 @@ pub fn store_helper(address: &str, token: &str) {
 
 const VERIFY_DONE: &str = "printhor-studio.verify-done";
 
-/// The sections of Verify and calibrate marked done, by machine (the name of its configuration)
+/// The sections of Verify and adjust marked done, by machine (the name of its configuration)
 pub fn load_verify_done(machine: &str) -> std::collections::BTreeSet<String> {
     let all: BTreeMap<String, std::collections::BTreeSet<String>> =
         get(VERIFY_DONE).and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
@@ -125,6 +125,75 @@ pub fn store_verify_done(machine: &str, done: &std::collections::BTreeSet<String
     }
     if let Ok(json) = serde_json::to_string(&all) {
         set(VERIFY_DONE, &json);
+    }
+}
+
+const PRINT_TESTS: &str = "printhor-studio.print-tests";
+
+/// The settings of the calibration tests of a machine: the common ones and those of each test changed
+/// from its defaults (by the id of the test)
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct PrintTests {
+    pub common: Option<studio_core::print_tests::Common>,
+    pub setups: BTreeMap<String, studio_core::print_tests::TestSetup>,
+    /// The tests the user marked done (by id)
+    #[serde(default)]
+    pub done: std::collections::BTreeSet<String>,
+    /// The settings of the laser focus test, changed from its defaults (`with-laser-or-spindle`)
+    #[serde(default)]
+    pub laser: Option<studio_core::laser_tests::LaserSetup>,
+}
+
+/// The settings of the calibration tests, by machine (the name of its configuration)
+pub fn load_print_tests(machine: &str) -> PrintTests {
+    let all: BTreeMap<String, PrintTests> = get(PRINT_TESTS).and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
+    all.get(machine).cloned().unwrap_or_default()
+}
+
+pub fn store_print_tests(machine: &str, tests: &PrintTests) {
+    let mut all: BTreeMap<String, PrintTests> = get(PRINT_TESTS).and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
+    all.insert(machine.to_string(), tests.clone());
+    if let Ok(json) = serde_json::to_string(&all) {
+        set(PRINT_TESTS, &json);
+    }
+}
+
+const BED_SCREWS: &str = "printhor-studio.bed-screws";
+
+/// The leveling screws of the bed of a machine (the name of its configuration): their thread, the
+/// way their knobs turn and where they are
+pub fn load_bed_screws(machine: &str) -> studio_core::verify::BedScrews {
+    let all: BTreeMap<String, studio_core::verify::BedScrews> = get(BED_SCREWS).and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
+    all.get(machine).cloned().unwrap_or_default()
+}
+
+pub fn store_bed_screws(machine: &str, screws: &studio_core::verify::BedScrews) {
+    let mut all: BTreeMap<String, studio_core::verify::BedScrews> = get(BED_SCREWS).and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
+    all.insert(machine.to_string(), screws.clone());
+    if let Ok(json) = serde_json::to_string(&all) {
+        set(BED_SCREWS, &json);
+    }
+}
+
+const SYNCED: &str = "printhor-studio.synced";
+
+/// What the last build and the board have of a configuration: the fingerprints
+/// (`BuildSpec::fingerprint`) of the configuration last built and of the one last flashed; empty
+/// when unknown (never built, a firmware of another origin)
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Synced {
+    pub built: String,
+    pub flashed: String,
+}
+
+/// [Synced] by configuration (its name; empty for one not saved yet)
+pub fn load_synced() -> BTreeMap<String, Synced> {
+    get(SYNCED).and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default()
+}
+
+pub fn store_synced(synced: &BTreeMap<String, Synced>) {
+    if let Ok(json) = serde_json::to_string(synced) {
+        set(SYNCED, &json);
     }
 }
 

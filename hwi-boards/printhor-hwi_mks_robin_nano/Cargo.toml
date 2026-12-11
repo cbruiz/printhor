@@ -1,6 +1,6 @@
 [package]
 name = "printhor-hwi_mks_robin_nano"
-version = "0.0.5"
+version = "0.1.0"
 edition = "2024"
 authors = ["Carlos Barrales Ruiz <cbruiz@gmail.com>"]
 description = "Printhor Hardware Abstraction for MKS Robin Nano boards (v3.1 and v1.2)"
@@ -35,7 +35,8 @@ mks_robin_nano_v3_1 = ["embassy-stm32/stm32f407ve"]
 # MKS Robin Nano V1.2: STM32F103VET6 (Cortex-M3 @ 72 MHz, no FPU), target thumbv7m-none-eabi
 mks_robin_nano_v1_2 = ["embassy-stm32/stm32f103ve"]
 # Hardware device features
-with-serial-usb = ["embassy-usb", "printhor-hwa-common/with-serial-usb"]
+# The V3.1: the native USB (embassy-usb). The V1.2: its USB port, a CH340 on USART3 (embedded-io-async)
+with-serial-usb = ["embassy-usb", "embedded-io-async", "printhor-hwa-common/with-serial-usb"]
 with-serial-port-1 = ["embedded-io-async", "printhor-hwa-common/with-serial-port-1"]
 with-serial-port-2 = ["embedded-io-async", "printhor-hwa-common/with-serial-port-2"]
 with-print-job = ["printhor-hwa-common/with-print-job"]
@@ -43,7 +44,11 @@ with-spi = ["printhor-hwa-common/with-spi"]
 with-i2c = ["printhor-hwa-common/with-i2c"]
 with-hot-end = ["printhor-hwa-common/with-hot-end"]
 with-hot-bed = ["printhor-hwa-common/with-hot-bed"]
+with-chamber = ["printhor-hwa-common/with-chamber"]
 with-motion = ["printhor-hwa-common/with-motion"]
+# The curves of the motion (G2/G3, G5): the chordal tolerance of this board (ARC_CHORD_TOLERANCE_STEPS)
+with-arcs = ["printhor-hwa-common/with-arcs"]
+with-beziers = ["printhor-hwa-common/with-beziers"]
 # The motion on its own core: needs a second core (not on this MCU, see the compile_error! of the board)
 with-motion-core = ["printhor-hwa-common/with-motion-core"]
 with-motion-broadcast = ["printhor-hwa-common/with-motion-broadcast"]
@@ -59,8 +64,12 @@ with-fan-extra-1 = ["printhor-hwa-common/with-fan-extra-1"]
 # The coolant output (M7/M8/M9), see README.md
 with-coolant = ["printhor-hwa-common/with-coolant"]
 with-laser-or-spindle = ["printhor-hwa-common/with-laser-or-spindle"]
-with-defmt = ["defmt", "printhor-hwa-common/with-defmt", "printhor-hwa-utils/with-defmt", "embassy-stm32/defmt", "embassy-executor/defmt", "sdio?/defmt"]
+with-defmt = ["defmt", "printhor-hwa-common/with-defmt", "printhor-hwa-utils/with-defmt", "embassy-stm32?/defmt", "embassy-executor/defmt", "sdio?/defmt"]
 with-trinamic = ["printhor-hwa-common/with-trinamic"]
+# The step engine (isr_plan.md, Phase 3: src/board_stm32f4/step_engine.rs), MKS Robin Nano V3.1
+# only: TIM8 and DMA2 write the STEP and DIR pins (BSRR). SPI1 moves to DMA2 streams 5 and 0;
+# serial port 1 is not available with it
+step-engine-dma = ["with-motion", "printhor-hwa-common/step-engine-train"]
 with-ps-on = ["printhor-hwa-common/with-ps-on"]
 with-endstops = ["printhor-hwa-common/with-endstops"]
 with-eeprom = ["printhor-hwa-common/with-eeprom"]
@@ -91,10 +100,11 @@ with-sdio = []
 # Links at 0x08000000 (embassy's memory.x) instead of behind the MKS bootloader (mks_robin_nano_3_1/memory.x,
 # mks_robin_nano_1_2/memory.x).
 # Do not enable it directly: printhor's `without-bootloader` enables it, so linker and board code agree
-without-bootloader = ["embassy-stm32/memory-x"]
+without-bootloader = ["embassy-stm32?/memory-x"]
 
 float-point-f32-impl = ["printhor-hwa-common/float-point-f32-impl"]
 float-point-f64-impl = ["printhor-hwa-common/float-point-f64-impl"]
+fixed-point-i64-impl = ["printhor-hwa-common/fixed-point-i64-impl"]
 fixed-point-128-impl = ["printhor-hwa-common/fixed-point-128-impl", "rust_decimal", "rust_decimal_macros"]
 
 [dependencies]
@@ -105,8 +115,9 @@ cortex-m = { version = "0.7.10", default-features = false, features = ["inline-a
 cortex-m-rt = { version = "0.7.7", default-features = false, features = ["set-vtor"] }
 embedded-alloc = { version = "0.7.0", default-features = false, features = ["llff"] }
 
-# The chip comes with the board feature (`mks_robin_nano_v3_1` or `mks_robin_nano_v1_2`)
-embassy-stm32 = { version = "0.6.0", default-features = false, features = ["rt", "exti", "unstable-pac", "time-driver-tim4"] }
+# The chip comes with the board feature (`mks_robin_nano_v3_1` or `mks_robin_nano_v1_2`), which takes
+# it: without a board the crate says so (lib.rs) instead of the HAL failing with no chip
+embassy-stm32 = { version = "0.6.0", default-features = false, optional = true, features = ["rt", "exti", "unstable-pac", "time-driver-tim4"] }
 embassy-executor = { version = "0.10.0", default-features = false, features = ["executor-thread", "platform-cortex-m"] }
 embassy-time = { version = "0.5.1", default-features = false, features = ["tick-hz-1_000_000", "generic-queue-128"] }
 embassy-usb = { version = "0.6.0", default-features = false, features = [], optional = true }
@@ -117,8 +128,8 @@ aligned = { version = "0.4.3", optional = true }
 block-device-driver = { version = "0.2.0", optional = true }
 embassy-futures = { version = "0.1.2", default-features = false, optional = true }
 
-printhor-hwa-common = { version = "0.0.5", default-features = false, features = [], path = "../../printhor-hwa-common" }
-printhor-hwa-utils = { version = "0.0.5", default-features = false, features = [], path = "../../printhor-hwa-utils" }
+printhor-hwa-common = { version = "0.1.0", default-features = false, features = [], path = "../../printhor-hwa-common" }
+printhor-hwa-utils = { version = "0.1.0", default-features = false, features = [], path = "../../printhor-hwa-utils" }
 async-gcode = { package = "printhor-async-gcode", version = "0.5.0", path = "../../libs/async-gcode", default-features = false, features=["parse-checksum", "parse-trailing-comment", "optional-value", "string-value"] }
 
 embedded-io-async = { version = "0.7.0", default-features = false, optional = true, features = [] }

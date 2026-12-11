@@ -45,6 +45,15 @@ impl StepActuatorController {
         })
     }
 
+    /// The E motor of the extruder `index` gets the steps of E from now on (`T<n>`, with the
+    /// motion stopped: see [hwa::traits::StepActuatorTrait::select_extruder])
+    #[cfg(all(feature = "with-e-axis", multi_extruder))]
+    pub fn select_extruder(&self, index: u8) {
+        use hwa::traits::StepActuatorTrait;
+        hwa::debug!("select_extruder {}", index);
+        self.actuator.apply_mut(|pins| pins.select_extruder(index))
+    }
+
     #[cfg_attr(feature = "step-isr-in-ram", unsafe(link_section = ".data.ram_func"))]
     pub fn disable_steppers(&self, channels: hwa::CoordSel) {
         use hwa::traits::StepActuatorTrait;

@@ -11,7 +11,7 @@
 //! | `G19` YZ    | Y, Z               | J, K    | X              |
 //!
 //! In the three planes `first × second = normal` (right-handed), so the clockwise sense of the
-//! arc is the same in the coordinates of the plane: the geometry ([ArcGeometry]) works in them,
+//! arc is the same in the coordinates of the plane: the geometry (`ArcGeometry`) works in them,
 //! whatever the plane.
 use crate::hwa;
 use hwa::CoordSel;

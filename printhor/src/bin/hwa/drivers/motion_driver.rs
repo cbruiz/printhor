@@ -14,13 +14,9 @@ use math::ArithmeticOps;
 #[allow(unused_imports)]
 use math::{CoordSel, Real, TVector};
 
-/// Time for the probe pin to deploy or stow before moving (a BLTouch needs a few hundred ms)
-#[cfg(feature = "with-probe")]
-pub const PROBE_SETTLE_US: u64 = 500_000;
-
-/// Time for a BLTouch to decode the SW mode (latched output) command after the deploy
-#[cfg(feature = "with-probe")]
-pub const PROBE_SW_MODE_SETTLE_US: u64 = 200_000;
+// The Z probing (`sample_z`)
+#[cfg(all(feature = "with-probe", feature = "with-homing", feature = "with-z-axis"))]
+use hwa::controllers::{PROBE_SETTLE_US, PROBE_SW_MODE_SETTLE_US};
 
 // ── Homing configuration (world units, mm), as Marlin's. Overridable at build time ─────────
 
@@ -40,7 +36,7 @@ const HOMING_Z_MAX_TRAVEL_MM: f32 = 100.0;
 
 /// Back-off before the slow approach of X and Y (Marlin `HOMING_BUMP_MM`)
 #[const_env::env_item("HOMING_XY_BUMP_MM")]
-#[cfg_attr(not(feature = "with-homing"), allow(dead_code))]
+#[cfg_attr(not(all(feature = "with-homing", any(feature = "with-x-axis", feature = "with-y-axis"))), allow(dead_code))]
 const HOMING_XY_BUMP_MM: f32 = 5.0;
 
 /// Back-off before the slow (fine) Z approach (Marlin `Z_HOME_BUMP_MM`)
@@ -72,9 +68,15 @@ const HOMING_BUMP_DIVISOR_Z: f32 = 4.0;
 /// Step rates (steps/s) of the homing moves when the axes have no homing feed rate
 /// ([HwiContract::HOMING_FEED_RATE_PS]): fast approach and travel, and slow approaches (divided
 /// as the feed rates: `HOMING_BUMP_DIVISOR_XY` and `_Z`)
-#[cfg_attr(not(feature = "with-homing"), allow(dead_code))]
+#[cfg_attr(
+    not(all(
+        feature = "with-homing",
+        any(feature = "with-x-axis", feature = "with-y-axis", feature = "with-z-axis")
+    )),
+    allow(dead_code)
+)]
 const HOMING_FAST_STEP_FREQUENCY: u64 = 2000;
-#[cfg_attr(not(feature = "with-homing"), allow(dead_code))]
+#[cfg_attr(not(all(feature = "with-homing", any(feature = "with-x-axis", feature = "with-y-axis"))), allow(dead_code))]
 const HOMING_SLOW_XY_STEP_FREQUENCY: u64 = 500;
 #[cfg(feature = "with-z-axis")]
 #[cfg_attr(not(feature = "with-homing"), allow(dead_code))]
@@ -99,6 +101,19 @@ pub fn homing_z_raise() -> Real {
 /// Z raise (world units) before deploying the probe (see `PROBE_DEPLOY_CLEARANCE_MM`)
 pub fn probe_deploy_clearance() -> Real {
     Real::from_f32(PROBE_DEPLOY_CLEARANCE_MM)
+}
+
+/// Slack (world units) of the reach check of a point to probe (Marlin's `fslop`): a point
+/// computed at the edge of the reach (the bed mesh, `G29`) lands a rounding error past it
+#[cfg(all(feature = "with-probe", feature = "with-z-axis"))]
+const PROBE_REACH_SLOP_WU: Real = hwa::make_real!(0.001);
+
+/// Whether the nozzle can go to `nozzle` (logical, world units) to probe: within the travel
+/// `low`..`high` (an axis without a bound is not limited) up to [PROBE_REACH_SLOP_WU]
+#[cfg(all(feature = "with-probe", feature = "with-z-axis"))]
+pub fn probe_reaches(nozzle: Real, low: Option<Real>, high: Option<Real>) -> bool {
+    low.is_none_or(|low| nozzle >= low - PROBE_REACH_SLOP_WU)
+        && high.is_none_or(|high| nozzle <= high + PROBE_REACH_SLOP_WU)
 }
 
 /// Speed (world units/s) of the Z raises of the probing (`G30`), the one the homing raises Z at
@@ -126,6 +141,47 @@ pub enum ProbeError {
     NotTriggered,
     /// Interrupted on purpose (`M410`/`M112`)
     Aborted,
+}
+
+/// The axes homed one after the other, in this order, before Z (see
+/// [MotionDriver::homing_action])
+#[cfg(all(feature = "with-homing", any(feature = "with-x-axis", feature = "with-y-axis")))]
+const HOMING_XY_AXES: &[CoordSel] = &[
+    #[cfg(feature = "with-x-axis")]
+    CoordSel::X,
+    #[cfg(feature = "with-y-axis")]
+    CoordSel::Y,
+];
+
+/// The three moves of a double touch (see [MotionDriver::double_touch])
+#[cfg(all(feature = "with-homing", any(feature = "with-x-axis", feature = "with-y-axis", feature = "with-z-axis")))]
+struct Touch {
+    /// The direction (world) of the approaches (the back-off goes the opposite way)
+    toward: TVector<Real>,
+    /// The longest approach (world units): the end-stop is expected before
+    travel: Real,
+    /// The back-off (world units)
+    bump: Real,
+    /// The step rates of the approach, the back-off and the slow approach
+    rates: [u64; 3],
+}
+
+/// The end-stop (or the probe) a double touch finds (see [MotionDriver::double_touch]): a few
+/// bytes, so that the caller does not keep a [Touch] (along the moves, in RAM)
+#[cfg(all(feature = "with-homing", any(feature = "with-x-axis", feature = "with-y-axis", feature = "with-z-axis")))]
+#[derive(Clone, Copy)]
+enum TouchTarget {
+    /// The end-stop of an X/Y axis, towards its maximum when `to_max` (else its minimum), within
+    /// the travel of the axis (see [MotionDriver::axis_touch])
+    #[cfg(any(feature = "with-x-axis", feature = "with-y-axis"))]
+    Axis {
+        coord: CoordSel,
+        travel: Real,
+        to_max: bool,
+    },
+    /// The Z end-stop (or the probe), within `max_travel` below (see [MotionDriver::z_touch])
+    #[cfg(feature = "with-z-axis")]
+    Z { max_travel: Real },
 }
 
 pub struct MotionDriver {
@@ -183,13 +239,13 @@ impl MotionDriver {
     ///
     /// 1. Z is raised `HOMING_Z_RAISE_MM` (the position is still unknown: relative, no end-stop).
     /// 2. X, then Y: fast approach to the end-stop, back-off `HOMING_XY_BUMP_MM` and slow approach
-    ///    (both at the slow rate, see [Self::home_axis]), towards the minimum of the axis or, for
+    ///    (both at the slow rate, see [Self::axis_touch]), towards the minimum of the axis or, for
     ///    the axes of [HwiContract::HOMING_TO_MAX], towards its maximum. The end-stops are world
     ///    (head) axes, also on Core-XY: only the one of the axis homed is watched, and when it
     ///    triggers every motor stops at once.
     /// 3. X and Y move together (straight line) to the safe homing point: the bed center minus the
     ///    probe XY offset, so that the *probe* is over the center (see
-    ///    [MotionConfig::get_native_post_homing_position]).
+    ///    [hwa::controllers::MotionConfig::get_native_safe_homing_point]).
     /// 4. Z sample (see [Self::sample_z]): raise `PROBE_DEPLOY_CLEARANCE_MM`, deploy the probe,
     ///    fast descent until it triggers, back-off and slow (fine) approach, stow the probe and
     ///    raise `Z_AFTER_HOMING_MM`. There, the nozzle is `-probe_offset.z` above the bed plane,
@@ -199,6 +255,9 @@ impl MotionDriver {
     /// same steps for the given axes only: Z is raised (to `HOMING_Z_RAISE_MM` above the bed when
     /// its position is known, never lower), the given X/Y axes are homed and left at their
     /// end-stops, and only when Z is given, X and Y go to the safe homing point to sample it.
+    ///
+    /// The park of X and Y at the minimum of their travel afterwards is not done here: it is a
+    /// planned move at the travel speed, queued behind the homing ([hwa::controllers::HomingPlan::park]).
     ///
     /// Returns the native (machine) position reached (its known coordinates), or the displacement
     /// done when it failed.
@@ -268,64 +327,39 @@ impl MotionDriver {
         }
 
         // 2. X, then Y
-        #[cfg(feature = "with-x-axis")]
-        if homing_ok && plan.axes.contains(CoordSel::X) {
-            homing_ok &= self
-                .home_axis(
-                    CoordSel::X,
-                    _machine_bounds.x.unwrap_or(math::ZERO),
-                    hwa::controllers::HomingPlan::homed_to_max().contains(CoordSel::X),
-                    _steps_per_world_unit,
-                )
-                .await;
-        }
-        #[cfg(feature = "with-y-axis")]
-        if homing_ok && plan.axes.contains(CoordSel::Y) {
-            homing_ok &= self
-                .home_axis(
-                    CoordSel::Y,
-                    _machine_bounds.y.unwrap_or(math::ZERO),
-                    hwa::controllers::HomingPlan::homed_to_max().contains(CoordSel::Y),
-                    _steps_per_world_unit,
-                )
-                .await;
+        #[cfg(any(feature = "with-x-axis", feature = "with-y-axis"))]
+        for coord in HOMING_XY_AXES.iter().copied() {
+            if homing_ok && plan.axes.contains(coord) {
+                let target = TouchTarget::Axis {
+                    coord,
+                    travel: _machine_bounds.get_coord(coord).unwrap_or(math::ZERO),
+                    to_max: hwa::controllers::HomingPlan::homed_to_max().contains(coord),
+                };
+                homing_ok &= self.double_touch(target, _steps_per_world_unit, None).await;
+            }
         }
 
         #[cfg(feature = "with-z-axis")]
         if homing_ok && plan.axes.contains(CoordSel::Z) {
-            // 3. X and Y together to the safe homing point: from their end-stops when just homed,
-            // or from where they are (known: see `MotionPlanner::plan_homing`)
+            // 3. X and Y together to the safe homing point (where the plan ends them): from their
+            // end-stops when just homed, or from where they are (known: see
+            // `MotionPlanner::plan_homing`)
             #[cfg(any(feature = "with-x-axis", feature = "with-y-axis"))]
             {
-                let mut delta: TVector<Real> = TVector::new();
-                for coord in [CoordSel::X, CoordSel::Y] {
-                    let from = match plan.axes.contains(coord) {
-                        true => endstops.get_coord(coord),
-                        false => plan.start.get_coord(coord),
-                    };
-                    if let (Some(t), Some(h)) = (target.get_coord(coord), from) {
-                        delta.set_coord(coord, Some(t - h));
+                #[cfg(feature = "trace-commands")]
+                hwa::info!("[trace-commands] [Homing] To the safe homing point");
+                let mut from = plan.start;
+                for coord in CoordSel::xy().iter() {
+                    if plan.axes.contains(coord) {
+                        from.set_coord(coord, endstops.get_coord(coord));
                     }
                 }
-                if let Some(module) = delta.norm2().filter(|m| m.is_defined_positive()) {
-                    #[cfg(feature = "trace-commands")]
-                    hwa::info!("[trace-commands] [Homing] To the safe homing point: {:?}", delta);
-                    let vdir = delta / module;
-                    let mut moved = delta.map_values(|_, _| Some(math::ZERO));
-                    homing_ok &= self
-                        .shabbily_move_to(
-                            vdir,
-                            module,
-                            _steps_per_world_unit,
-                            Self::homing_rate(&vdir, &_steps_per_world_unit, 1.0, HOMING_FAST_STEP_FREQUENCY),
-                            false,
-                            Some(&mut moved),
-                        )
-                        .await;
-                    // Where the head actually is: the motors only reach whole steps (each one
-                    // rounded apart: on Core-XY, a diagonal move makes the X and Y reached differ
-                    // from the target up to half a step)
-                    target = Self::reached(&target, &delta, &moved, &_steps_per_world_unit);
+                let (ok, reached) = self.homing_xy_move(&from, &target, _steps_per_world_unit).await;
+                homing_ok &= ok;
+                for coord in CoordSel::xy().iter() {
+                    if let (Some(_), Some(v)) = (target.get_coord(coord), reached.get_coord(coord)) {
+                        target.set_coord(coord, Some(v));
+                    }
                 }
             }
             // 4. Z sample (probe or end-stop), with the fine approach, and the raise after it
@@ -357,9 +391,9 @@ impl MotionDriver {
         }
     }
 
-    /// Homes one axis towards its minimum, or its maximum when `to_max` (as Marlin with
-    /// `X_HOME_DIR`/`Y_HOME_DIR`): fast approach to the end-stop within the axis travel, back-off
-    /// `HOMING_XY_BUMP_MM` and slow approach. `false` when it did not trigger.
+    /// The double touch that homes one axis towards its minimum, or its maximum when `to_max` (as
+    /// Marlin with `X_HOME_DIR`/`Y_HOME_DIR`): fast approach to the end-stop within the axis
+    /// travel, back-off `HOMING_XY_BUMP_MM` and slow approach (see [Self::double_touch]).
     ///
     /// The directions are world (head) directions, translated to motors by
     /// [Self::shabbily_move_to]: on Core-XY, homing X moves both motors the same way (A and B)
@@ -369,13 +403,12 @@ impl MotionDriver {
     /// homing feed rate: these moves have no acceleration ramp, so at the fast rate the motor
     /// reversed at once from the stop at the trigger (0 → 51 → 0 mm/s within 0.1 s on the SKR)
     #[cfg(all(feature = "with-homing", any(feature = "with-x-axis", feature = "with-y-axis")))]
-    async fn home_axis(
-        &mut self,
+    fn axis_touch(
         coord: CoordSel,
         travel: Real,
         to_max: bool,
-        steps_per_world_unit: TVector<Real>,
-    ) -> bool {
+        steps_per_world_unit: &TVector<Real>,
+    ) -> Touch {
         let bump = Real::from_f32(HOMING_XY_BUMP_MM);
         #[cfg(feature = "trace-commands")]
         hwa::info!("[trace-commands] [Homing] {:?} (travel {:?}, to max: {})", coord, travel, to_max);
@@ -384,62 +417,89 @@ impl MotionDriver {
             false => math::ONE.neg(),
         };
         let toward = TVector::new().with_coord(coord, Some(sign));
-        let away = TVector::new().with_coord(coord, Some(sign.neg()));
-        let fast = Self::homing_rate(&toward, &steps_per_world_unit, 1.0, HOMING_FAST_STEP_FREQUENCY);
-        let slow = Self::homing_rate(&toward, &steps_per_world_unit, HOMING_BUMP_DIVISOR_XY, HOMING_SLOW_XY_STEP_FREQUENCY);
-        self.shabbily_move_to(toward, travel + bump, steps_per_world_unit, fast, true, None)
-            .await
-            && self
-                .shabbily_move_to(away, bump, steps_per_world_unit, slow, false, None)
-                .await
-            && self
-                .shabbily_move_to(
-                    toward,
-                    bump + bump,
-                    steps_per_world_unit,
-                    slow,
-                    true,
-                    None,
-                )
-                .await
+        let fast = Self::homing_rate(&toward, steps_per_world_unit, 1.0, HOMING_FAST_STEP_FREQUENCY);
+        let slow = Self::homing_rate(&toward, steps_per_world_unit, HOMING_BUMP_DIVISOR_XY, HOMING_SLOW_XY_STEP_FREQUENCY);
+        Touch {
+            toward,
+            travel: travel + bump,
+            bump,
+            rates: [fast, slow, slow],
+        }
     }
 
-    /// Z sample with the fine approach (as Marlin's double touch): fast descent of at most
+    /// The double touch of the Z sample (the fine approach, as Marlin's): fast descent of at most
     /// `max_travel` until the Z end-stop (or the probe) triggers, back-off `HOMING_Z_BUMP_MM` and
-    /// slow descent (at most twice the back-off). `displacement` accumulates the Z moved (world
-    /// units). `false` when it did not trigger.
+    /// slow descent (see [Self::double_touch])
     #[cfg(all(feature = "with-homing", feature = "with-z-axis"))]
-    async fn touch_z(
+    fn z_touch(max_travel: Real, steps_per_world_unit: &TVector<Real>) -> Touch {
+        let down = TVector::new().with_coord(CoordSel::Z, Some(math::ONE.neg()));
+        let up = TVector::new().with_coord(CoordSel::Z, Some(math::ONE));
+        let descent = Self::homing_rate(&down, steps_per_world_unit, 1.0, HOMING_FAST_Z_STEP_FREQUENCY);
+        let back_off = Self::homing_rate(&up, steps_per_world_unit, 1.0, HOMING_FAST_STEP_FREQUENCY);
+        let slow = Self::homing_rate(&down, steps_per_world_unit, HOMING_BUMP_DIVISOR_Z, HOMING_SLOW_Z_STEP_FREQUENCY);
+        Touch {
+            toward: down,
+            travel: max_travel,
+            bump: Real::from_f32(HOMING_Z_BUMP_MM),
+            rates: [descent, back_off, slow],
+        }
+    }
+
+    /// The double touch of an end-stop (or the probe) `target`, as Marlin's: approach along
+    /// [Touch::toward] of at most [Touch::travel] until it triggers, back-off [Touch::bump] the
+    /// opposite way and slow approach (at most twice the back-off), at the step rates
+    /// [Touch::rates] (in that order).
+    /// `displacement` accumulates the displacement (world units). `false` when it did not trigger
+    /// (or the motion was aborted): the moves after the failed one are not done.
+    ///
+    /// The X/Y homing and the Z sample share it: a single future (code) for the three moves of
+    /// both
+    #[cfg(all(feature = "with-homing", any(feature = "with-x-axis", feature = "with-y-axis", feature = "with-z-axis")))]
+    async fn double_touch(
         &mut self,
-        max_travel: Real,
+        target: TouchTarget,
         steps_per_world_unit: TVector<Real>,
         mut displacement: Option<&mut TVector<Real>>,
     ) -> bool {
-        let down = TVector::new().with_coord(CoordSel::Z, Some(math::ONE.neg()));
-        let up = TVector::new().with_coord(CoordSel::Z, Some(math::ONE));
-        let bump = Real::from_f32(HOMING_Z_BUMP_MM);
-        let descent = Self::homing_rate(&down, &steps_per_world_unit, 1.0, HOMING_FAST_Z_STEP_FREQUENCY);
-        let back_off = Self::homing_rate(&up, &steps_per_world_unit, 1.0, HOMING_FAST_STEP_FREQUENCY);
-        let slow = Self::homing_rate(&down, &steps_per_world_unit, HOMING_BUMP_DIVISOR_Z, HOMING_SLOW_Z_STEP_FREQUENCY);
-        self.shabbily_move_to(down, max_travel, steps_per_world_unit, descent, true, displacement.as_deref_mut())
-            .await
-            && self
-                .shabbily_move_to(up, bump, steps_per_world_unit, back_off, false, displacement.as_deref_mut())
-                .await
-            && self
+        let touch = match target {
+            #[cfg(any(feature = "with-x-axis", feature = "with-y-axis"))]
+            TouchTarget::Axis { coord, travel, to_max } => {
+                Self::axis_touch(coord, travel, to_max, &steps_per_world_unit)
+            }
+            #[cfg(feature = "with-z-axis")]
+            TouchTarget::Z { max_travel } => Self::z_touch(max_travel, &steps_per_world_unit),
+        };
+        // The arguments are given in place (no locals): a local kept across the await would take
+        // room in the future (RAM, in the stepper task)
+        for (k, &rate) in touch.rates.iter().enumerate() {
+            let back_off = k == 1;
+            if !self
                 .shabbily_move_to(
-                    down,
-                    bump + bump,
+                    match back_off {
+                        true => -touch.toward,
+                        false => touch.toward,
+                    },
+                    match k {
+                        0 => touch.travel,
+                        1 => touch.bump,
+                        _ => touch.bump + touch.bump,
+                    },
                     steps_per_world_unit,
-                    slow,
-                    true,
+                    rate,
+                    !back_off,
                     displacement.as_deref_mut(),
                 )
                 .await
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// The Z sample of the homing, also the single probe (`G30`): raises `raise` (the probe
-    /// deploy clearance, `PROBE_DEPLOY_CLEARANCE_MM` in the homing), deploys the probe, descends
+    /// deploy clearance, `PROBE_DEPLOY_CLEARANCE_MM` in the homing), waits for the head to stand
+    /// still (the motion queued before, e.g. the travel to the point) and deploys the probe, descends
     /// (fast, at most `max_travel`) until the probe (or the Z end-stop) triggers, backs off
     /// `HOMING_Z_BUMP_MM` and approaches again slowly (fine), stows the probe and raises
     /// `Z_AFTER_HOMING_MM`.
@@ -453,7 +513,9 @@ impl MotionDriver {
         max_travel: Real,
         steps_per_world_unit: TVector<Real>,
     ) -> Result<Real, ProbeError> {
-        use crate::tasks::task_stepper::motion_aborted;
+        use crate::tasks::task_stepper::aborted_since;
+        // A stop (M410, M112) anywhere along the sample, also while its future was not polled
+        let aborts = crate::tasks::task_stepper::aborts();
         let up = TVector::new().with_coord(CoordSel::Z, Some(math::ONE));
         let up_rate = Self::homing_rate(&up, &steps_per_world_unit, 1.0, HOMING_FAST_STEP_FREQUENCY);
         if raise.is_defined_positive()
@@ -463,23 +525,33 @@ impl MotionDriver {
         {
             return Err(ProbeError::Aborted);
         }
+        // The probe is deployed once the head stands still, ready to descend: the planned travel
+        // to the point (G30, G29) is still running in the step executor when the planner is idle
         #[cfg(feature = "with-probe")]
-        self.probe_controller
-            .lock()
-            .await
-            .probe_deploy_latched(PROBE_SETTLE_US, PROBE_SW_MODE_SETTLE_US)
-            .await;
+        {
+            hwa::controllers::motion_control::STEP_DRIVER.flush().await;
+            if aborted_since(aborts) {
+                return Err(ProbeError::Aborted);
+            }
+            self.probe_controller
+                .lock()
+                .await
+                .probe_deploy_latched(PROBE_SETTLE_US, PROBE_SW_MODE_SETTLE_US)
+                .await;
+        }
         let mut displacement = TVector::zero();
-        let triggered = self
-            .touch_z(max_travel, steps_per_world_unit, Some(&mut displacement))
-            .await;
+        // Stopped while deploying: no descent (each move of the touch sees the stops from its start)
+        let triggered = !aborted_since(aborts)
+            && self
+                .double_touch(TouchTarget::Z { max_travel }, steps_per_world_unit, Some(&mut displacement))
+                .await;
         #[cfg(feature = "with-probe")]
         self.probe_controller
             .lock()
             .await
             .probe_pin_up(PROBE_SETTLE_US)
             .await;
-        if motion_aborted() {
+        if aborted_since(aborts) {
             return Err(ProbeError::Aborted);
         }
         if !triggered {
@@ -577,12 +649,59 @@ impl MotionDriver {
         }
     }
 
+    /// Moves X and Y together, straight from `from` to `to` (native: the coordinates both have) at
+    /// the fast homing rate, unplanned (see [Self::shabbily_move_to]). Returns whether it ended
+    /// (not stopped) and the position reached: `to` (its X and Y) but for the rounding of the
+    /// motors (see [Self::reached]), or `from` when there is nothing to move
+    #[cfg(all(feature = "with-homing", feature = "with-z-axis", any(feature = "with-x-axis", feature = "with-y-axis")))]
+    async fn homing_xy_move(
+        &mut self,
+        from: &TVector<Real>,
+        to: &TVector<Real>,
+        steps_per_world_unit: TVector<Real>,
+    ) -> (bool, TVector<Real>) {
+        let mut delta: TVector<Real> = TVector::new();
+        for coord in CoordSel::xy().iter() {
+            if let (Some(t), Some(f)) = (to.get_coord(coord), from.get_coord(coord)) {
+                delta.set_coord(coord, Some(t - f));
+            }
+        }
+        let Some(module) = delta.norm2().filter(|m| m.is_defined_positive()) else {
+            return (true, *from);
+        };
+        #[cfg(feature = "trace-commands")]
+        hwa::info!("[trace-commands] [Homing] X/Y move: {:?}", delta);
+        let vdir = delta / module;
+        let mut moved = delta.map_values(|_, _| Some(math::ZERO));
+        let ok = self
+            .shabbily_move_to(
+                vdir,
+                module,
+                steps_per_world_unit,
+                Self::homing_rate(&vdir, &steps_per_world_unit, 1.0, HOMING_FAST_STEP_FREQUENCY),
+                false,
+                Some(&mut moved),
+            )
+            .await;
+        // Where the head actually is: the motors only reach whole steps (each one rounded apart:
+        // on Core-XY, a diagonal move makes the X and Y reached differ from the target up to half
+        // a step)
+        let mut target = *from;
+        for coord in CoordSel::xy().iter() {
+            if delta.get_coord(coord).is_some() {
+                target.set_coord(coord, to.get_coord(coord));
+            }
+        }
+        (ok, Self::reached(&target, &delta, &moved, &steps_per_world_unit))
+    }
+
     /// The position reached by a move from `target - delta` towards `target` that displaced the
     /// effector `moved` (world units, see [Self::shabbily_move_to]): `target` unless the steps
     /// done differ from the ones of `delta` by a fraction of a step (the rounding of each motor),
     /// in which case the coordinates are corrected by that difference
-    #[cfg_attr(not(feature = "with-homing"), allow(dead_code))]
-    #[cfg(all(feature = "with-z-axis", any(feature = "with-x-axis", feature = "with-y-axis")))]
+    // Used by the X/Y homing moves (with Z, `homing_xy_move`) and the tests of the Core-XY ones
+    #[cfg_attr(not(all(feature = "with-homing", feature = "with-z-axis")), allow(dead_code))]
+    #[cfg(any(feature = "with-x-axis", feature = "with-y-axis"))]
     fn reached(
         target: &TVector<Real>,
         delta: &TVector<Real>,
@@ -682,8 +801,10 @@ impl MotionDriver {
         position: Option<&mut TVector<Real>>,
     ) -> bool {
         use crate::tasks::task_stepper::{
-            STEPPER_PLANNER_CLOCK_PERIOD_US, STEPPER_PLANNER_MICROSEGMENT_PERIOD_US, motion_aborted,
+            STEPPER_PLANNER_CLOCK_PERIOD_US, STEPPER_PLANNER_MICROSEGMENT_PERIOD_US, aborted_since,
         };
+        // A stop (M410, M112) from now on, also one that ended while this future was not polled
+        let aborts = crate::tasks::task_stepper::aborts();
         use hwa::controllers::motion_control::{
             MultiTimer, STEP_DRIVER, StepPlan, pause_ticker, resume_ticker, ticker_running,
         };
@@ -714,7 +835,7 @@ impl MotionDriver {
 
         if n_major == 0 {
             let triggered = check_endstops && self.step_actuator().end_stop_triggered(endstops);
-            return !motion_aborted() && (!check_endstops || triggered);
+            return !aborted_since(aborts) && (!check_endstops || triggered);
         }
 
         // The ticker may be paused (steppers parked, e.g. a G30 after some idle time): it runs
@@ -737,7 +858,7 @@ impl MotionDriver {
         let mut t_us: u64 = 0;
         while t_us < total_us {
             // No more windows once an end-stop triggered (the ISR drops the queued ones)
-            if STEP_DRIVER.watch_triggered() || motion_aborted() {
+            if STEP_DRIVER.watch_triggered() || aborted_since(aborts) {
                 break;
             }
             let t_end = (t_us + window_us).min(total_us);
@@ -777,7 +898,7 @@ impl MotionDriver {
         if !ticker_was_running {
             pause_ticker();
         }
-        let aborted = motion_aborted();
+        let aborted = aborted_since(aborts);
         if aborted {
             hwa::warn!("[motion_driver] Move interrupted (motion aborted)");
         }

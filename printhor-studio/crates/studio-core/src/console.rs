@@ -19,6 +19,9 @@ pub enum Reply {
     Echo(String),
     /// The command failed (`error; …`, `Error:…`, `!!`)
     Error(String),
+    /// The command ran but refused a value (`echo:?…`, as Marlin: `?L value out of range (0-20).`),
+    /// without the prefix. Its `ok` follows: only this line tells
+    Rejected(String),
     /// Send line N again (checksummed protocol)
     Resend(u32),
     /// Still working on it (`echo:busy: processing`)
@@ -49,9 +52,25 @@ pub fn classify(line: &str) -> Reply {
         if rest.trim_start().starts_with("busy:") {
             return Reply::Busy;
         }
+        if let Some(refused) = rest.trim_start().strip_prefix('?') {
+            return Reply::Rejected(refused.trim().to_string());
+        }
         return Reply::Echo(rest.to_string());
     }
     Reply::Other(line.to_string())
+}
+
+/// What the reply of a command says went wrong, if anything: it failed (`error`) or refused a value
+/// (`echo:?`, its `ok` notwithstanding). Every such line, joined (a refusal and then its error)
+pub fn failure<S: AsRef<str>>(lines: &[S]) -> Option<String> {
+    let found: Vec<String> = lines
+        .iter()
+        .filter_map(|l| match classify(l.as_ref()) {
+            Reply::Error(e) | Reply::Rejected(e) => Some(e),
+            _ => None,
+        })
+        .collect();
+    (!found.is_empty()).then(|| found.join("; "))
 }
 
 /// The firmware on the other end, from its `M115` line
@@ -249,20 +268,41 @@ pub fn parse_report<S: AsRef<str>>(lines: &[S]) -> Report {
             _ => continue,
         };
         for part in text.split(';') {
-            if let Some((code, words)) = parse_command(part.trim()) {
-                report.entry(code).or_default().extend(words);
+            if let Some((code, mut words)) = parse_command(part.trim()) {
+                report.entry(report_key(part, &code, &mut words)).or_default().extend(words);
             }
         }
     }
     report
 }
 
-/// The commands `M503` reports (a setting applied with another command cannot be checked there)
-pub const REPORTED: [&str; 14] = ["M92", "M203", "M201", "M204", "M205", "M800", "M851", "M206", "M900", "M907", "M593", "M301", "M304", "M302"];
+/// Where a command (`command`, its `code` and `words`) goes in a [Report]: its code, but
+/// - `M301 E<n>` (the PID of the hot-end of another extruder, `NUM_EXTRUDERS` > 1) apart from the
+///   first one's (`M301` or `M301 E0`), its `E` word taken out;
+/// - `M593 X` and `M593 Y` (the input shaper of each axis, a line each: the axis a bare word) apart
+pub fn report_key(command: &str, code: &str, words: &mut BTreeMap<char, f64>) -> String {
+    if code == "M301"
+        && let Some(e) = words.remove(&'E')
+        && e != 0.0
+    {
+        return format!("M301 E{}", e);
+    }
+    if code == "M593"
+        && let Some(axis) = command.split_whitespace().skip(1).find(|w| w.eq_ignore_ascii_case("x") || w.eq_ignore_ascii_case("y"))
+    {
+        return format!("M593 {}", axis.to_ascii_uppercase());
+    }
+    code.to_string()
+}
+
+/// The commands `M503` reports (a setting applied with another command cannot be checked there).
+/// `M301` stands for `M301 E<n>` too (see [report_key])
+pub const REPORTED: [&str; 17] =
+    ["M92", "M203", "M201", "M204", "M205", "M800", "M851", "M218", "M206", "M900", "M907", "M593", "M301", "M304", "M309", "M302", "M200"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Check {
-    /// `M203`
+    /// `M203` (`M301 E1`: see [report_key])
     pub code: String,
     /// `X`
     pub word: char,
@@ -285,11 +325,12 @@ pub enum CheckStatus {
 pub fn verify(script: &str, report: &Report) -> Vec<Check> {
     let mut checks = Vec::new();
     for command in script_commands(script) {
-        let Some((code, words)) = parse_command(&command) else { continue };
+        let Some((code, mut words)) = parse_command(&command) else { continue };
         if matches!(code.as_str(), "M500" | "M501" | "M502" | "M503") {
             continue;
         }
-        let reported_words = report.get(&code).filter(|_| REPORTED.contains(&code.as_str()));
+        let key = report_key(&command, &code, &mut words);
+        let reported_words = report.get(&key).filter(|_| REPORTED.contains(&code.as_str()));
         for (word, expected) in words {
             let reported = reported_words.and_then(|w| w.get(&word)).copied();
             let status = match reported {
@@ -297,7 +338,7 @@ pub fn verify(script: &str, report: &Report) -> Vec<Check> {
                 Some(value) if (value - expected).abs() <= (expected.abs() * 1e-4).max(5e-4) => CheckStatus::Same,
                 Some(_) => CheckStatus::Different,
             };
-            checks.push(Check { code: code.clone(), word, expected, reported, status });
+            checks.push(Check { code: key.clone(), word, expected, reported, status });
         }
     }
     checks
@@ -344,6 +385,14 @@ ok";
         assert_eq!(classify("Error:checksum mismatch, Last Line: 1"), Reply::Error("checksum mismatch, Last Line: 1".into()));
         assert_eq!(classify("Resend: 2"), Reply::Resend(2));
         assert_eq!(classify("echo:busy: processing"), Reply::Busy);
+        assert_eq!(classify("echo:?L value out of range (0-20)."), Reply::Rejected("L value out of range (0-20).".into()));
+        assert_eq!(failure(&["echo:?L value out of range (0-20).", "ok"]), Some("L value out of range (0-20).".into()));
+        assert_eq!(failure(&["error; M42 (NotImplemented)"]), Some("M42 (NotImplemented)".into()));
+        assert_eq!(
+            failure(&["echo:?Position out of reach", "error; { gcode: G30 } (ERR)"]),
+            Some("Position out of reach; { gcode: G30 } (ERR)".into())
+        );
+        assert_eq!(failure(&["echo:Settings Stored (184 bytes; crc 16944)", "ok"]), None);
         assert_eq!(classify("M119 X 0 Y 0 Z 0"), Reply::Other("M119 X 0 Y 0 Z 0".into()));
         // A reply that only starts like "ok"
         assert_eq!(classify("okay"), Reply::Other("okay".into()));
@@ -429,5 +478,25 @@ ok";
         assert_eq!(status("M851", 'Z'), Some(CheckStatus::Same));
         assert!(!checks.iter().any(|c| c.code == "M500" || c.code == "M503"));
         assert_eq!(checks.len(), 4 + 4 + 2 + 2 + 3);
+
+        // The volumetric flow limit (printhor's `M503`, Marlin's format): `L` only, the mode and the
+        // diameter are not the script's
+        let report = parse_report(&["echo:; Filament settings:", "echo:  M200 S1 D1.75 L14.50"]);
+        let checks = verify("M200 L14.5 ; volumetric flow limit\nM500\n", &report);
+        assert_eq!(checks.len(), 1);
+        assert_eq!((checks[0].code.as_str(), checks[0].word, checks[0].status), ("M200", 'L', CheckStatus::Same));
+        assert_eq!(verify("M200 L20\n", &report)[0].status, CheckStatus::Different);
+
+        // Two extruders (printhor's `M503`): the PID of each hot-end apart, and the chamber's
+        let report = parse_report(&[
+            "echo:  M301 P30.00 I2.000 D80.00",
+            "echo:  M301 E1 P21.73 I1.540 D76.55",
+            "echo:  M309 P37.04 I1.400 D655.17",
+        ]);
+        assert_eq!((report["M301"][&'P'], report["M301 E1"][&'P']), (30.0, 21.73));
+        assert!(!report["M301 E1"].contains_key(&'E'));
+        let checks = verify("M301 P30 I2 D80\nM301 E0 D80\nM301 E1 P21.73\nM309 D655.17\n", &report);
+        assert!(checks.iter().all(|c| c.status == CheckStatus::Same), "{checks:?}");
+        assert_eq!(checks.len(), 6);
     }
 }

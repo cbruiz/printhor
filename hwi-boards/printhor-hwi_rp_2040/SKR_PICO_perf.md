@@ -6,7 +6,7 @@ FPU, soft float through the ROM routines), bare (USB only: no motors, no motor p
 
 Measured with a single core. Since 2026-11-28 the profiles run the motion on core 1
 (`with-motion-core`, see "Dual core" in the [README](README.md)): to reproduce these numbers, comment
-it out in the `skr_pico_v1` profile. The frequencies have not been re-optimized for the dual core.
+it out in the `skr_pico_v1_base` profile. The frequencies have not been re-optimized for the dual core.
 
 ## Recommendation
 

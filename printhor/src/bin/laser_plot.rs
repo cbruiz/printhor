@@ -390,15 +390,15 @@ impl Sample {
 struct Laser {
     /// The cutter state applied (`M3`, `M4`, `M5`), None before any
     cutter: Option<CutterState>,
-    /// The power emitted (per mille)
-    permille: u16,
+    /// The power emitted (thousandths of full power)
+    thousandths: u16,
 }
 
 impl Laser {
     /// A tool action: as `ToolOutputs::apply`, off in dynamic mode until a window sets it
     fn apply(&mut self, cutter: CutterState) {
         self.cutter = Some(cutter);
-        self.permille = match cutter {
+        self.thousandths = match cutter {
             CutterState::Clockwise(power) => u16::from(power) * 10,
             _ => 0,
         };
@@ -406,10 +406,10 @@ impl Laser {
 
     /// A window starts (`speed_ratio`, see the stepper task) or the motion stops (`stopped`)
     fn window(&mut self, speed_ratio: Option<u16>, stopped: bool) {
-        self.permille = match (self.cutter, stopped) {
+        self.thousandths = match (self.cutter, stopped) {
             (Some(CutterState::CounterClockwise(_)), true) => 0,
             (Some(CutterState::CounterClockwise(power)), false) => {
-                controllers::dynamic_power_permille(power, speed_ratio)
+                controllers::dynamic_power_thousandths(power, speed_ratio)
             }
             (Some(CutterState::Clockwise(power)), false) => match speed_ratio {
                 Some(_) => u16::from(power) * 10,
@@ -428,7 +428,7 @@ impl Laser {
     }
 
     fn power(&self) -> f64 {
-        self.permille as f64 / 10.0
+        self.thousandths as f64 / 10.0
     }
 }
 
@@ -537,7 +537,7 @@ async fn run_job(c: &instrumentation::machinery::SplotContext, gcode: &str, spot
     let period: Real = Real::from_lit(STEPPER_PLANNER_MICROSEGMENT_PERIOD_US as i64, 6).rdp(6);
     let mut samples: Vec<Sample> = Vec::new();
     let consumer = async {
-        let mut laser = Laser { cutter: None, permille: 0 };
+        let mut laser = Laser { cutter: None, thousandths: 0 };
         let mut t = 0.0f64;
         loop {
             // As a machine whose planner runs ahead of the motion (see `s_plot`)
@@ -575,22 +575,16 @@ async fn run_job(c: &instrumentation::machinery::SplotContext, gcode: &str, spot
                             let dir = [CoordSel::X, CoordSel::Y]
                                 .map(|c| segment.unit_vector_dir.get_coord(c).map_or(0.0, |v| v.to_f64()));
                             // As the stepper task: the mean speed of each window relative to the
-                            // programmed one, per mille. None without a programmed speed (G0)
+                            // programmed one, in thousandths. None without a programmed speed (G0)
                             let feed = segment.speed_programmed_su_s;
-                            let ratio_scale = match feed.is_defined_positive() {
-                                true => Some(Real::from_lit(500, 0) / feed),
-                                false => None,
-                            };
+                            let ratio_scale = controllers::speed_ratio_scale(feed);
                             let mut sampler = SegmentSampler::new(&trajectory, period);
                             let mut v_window_start = trajectory.eval_velocity(hwa::math::ZERO);
                             let mut s_prev = 0.0f64;
                             while sampler.next().is_some() {
                                 let v_window_end = sampler.current_speed();
-                                let speed_ratio = ratio_scale.map(|scale| {
-                                    ((v_window_start + v_window_end) * scale)
-                                        .int()
-                                        .clamp(0, u16::MAX as i64) as u16
-                                });
+                                let speed_ratio = ratio_scale
+                                    .map(|scale| controllers::window_speed_ratio(scale, v_window_start, v_window_end));
                                 laser.window(speed_ratio, false);
                                 let (t_end, dt) = (sampler.current_time().to_f64(), sampler.dt().to_f64());
                                 let s_end = sampler.current_position().to_f64();
@@ -639,7 +633,7 @@ async fn run_job(c: &instrumentation::machinery::SplotContext, gcode: &str, spot
                     if dt > 0.0 {
                         t += dt;
                         let (x, y) = samples.last().map_or((0.0, 0.0), |p| (p.x, p.y));
-                        let emitting = laser.permille > 0;
+                        let emitting = laser.thousandths > 0;
                         samples.push(Sample {
                             t,
                             dt,
@@ -1197,32 +1191,32 @@ mod tests {
     /// The laser power as the step executor sets it
     #[test]
     fn the_laser_follows_the_step_executor() {
-        let mut laser = Laser { cutter: None, permille: 0 };
+        let mut laser = Laser { cutter: None, thousandths: 0 };
         laser.window(Some(500), false);
-        assert_eq!(laser.permille, 0, "no cutter state: nothing");
+        assert_eq!(laser.thousandths, 0, "no cutter state: nothing");
         // M4: off until a window sets it, then the power times the speed ratio, off when stopped
         laser.apply(CutterState::CounterClockwise(80));
-        assert_eq!(laser.permille, 0);
+        assert_eq!(laser.thousandths, 0);
         laser.window(Some(500), false);
-        assert_eq!(laser.permille, controllers::dynamic_power_permille(80, Some(500)));
-        assert_eq!(laser.permille, 400);
+        assert_eq!(laser.thousandths, controllers::dynamic_power_thousandths(80, Some(500)));
+        assert_eq!(laser.thousandths, 400);
         laser.window(None, false);
-        assert_eq!(laser.permille, 0, "M4: off over a rapid");
+        assert_eq!(laser.thousandths, 0, "M4: off over a rapid");
         laser.window(Some(1000), false);
         laser.window(None, true);
-        assert_eq!(laser.permille, 0, "M4: off when the motion stops");
+        assert_eq!(laser.thousandths, 0, "M4: off when the motion stops");
         // M3: the power over the cutting moves, off over the rapids, kept while stopped
         laser.apply(CutterState::Clockwise(60));
-        assert_eq!(laser.permille, 600);
+        assert_eq!(laser.thousandths, 600);
         laser.window(Some(100), false);
-        assert_eq!(laser.permille, 600, "M3: whatever the speed");
+        assert_eq!(laser.thousandths, 600, "M3: whatever the speed");
         laser.window(None, true);
-        assert_eq!(laser.permille, 600, "M3: on while stopped (a dwell burns)");
+        assert_eq!(laser.thousandths, 600, "M3: on while stopped (a dwell burns)");
         laser.window(None, false);
-        assert_eq!(laser.permille, 0, "M3: off over a rapid");
+        assert_eq!(laser.thousandths, 0, "M3: off over a rapid");
         laser.apply(CutterState::Off);
         laser.window(Some(1000), false);
-        assert_eq!(laser.permille, 0, "M5");
+        assert_eq!(laser.thousandths, 0, "M5");
     }
 
     fn sample(t: f64, x: f64, v: f64, power: f64, programmed: Option<f64>) -> Sample {

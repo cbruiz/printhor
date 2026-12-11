@@ -174,6 +174,11 @@ pub async fn task_trinamic(processor: processing::GCodeProcessor) {
         if hwa::controllers::TrinamicController::can_read() { "on" } else { "off" }
     );
 
+    // The power supply was switched on at boot (with-ps-on-default-on): the drivers reset while their
+    // supply ramps up, so they are configured once it is stable, as after an M80
+    #[cfg(all(feature = "with-ps-on", feature = "with-ps-on-default-on"))]
+    Timer::after(Duration::from_millis(processing::PSU_POWERUP_DELAY_MS)).await;
+
     loop {
         let status = event_bus.get_status().await;
         #[cfg(feature = "with-ps-on")]

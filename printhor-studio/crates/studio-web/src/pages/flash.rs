@@ -8,6 +8,7 @@ use leptos::task::spawn_local;
 use std::sync::Arc;
 use studio_core::catalog::FlashMethod;
 use studio_core::flash::{BrowserAction, method_label, plan, write_notes};
+use studio_core::helper::ProbeStep;
 use studio_core::image::{FileKind, Firmware, detect};
 use studio_core::validate::{Severity, check_image_size, flash_bank_issue};
 use wasm_bindgen::JsCast;
@@ -16,7 +17,7 @@ use crate::app::{LoadedFile, use_studio};
 use crate::console::{ConsolePanel, reboot_to_bootsel};
 use crate::glue;
 use crate::helper::{run_picotool, run_probe_rs};
-use crate::pages::{IndexEntry, Issues, PageHead, RouteLink, SectionIndex};
+use crate::pages::{IndexEntry, Issues, PageHead, RouteLink, SectionIndex, SyncStatus};
 use crate::route::{Route, Step};
 
 #[component]
@@ -26,7 +27,7 @@ pub fn FlashPage() -> impl IntoView {
         let Some(input) = ev.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) else { return };
         spawn_local(async move {
             match glue::read_file(&input).await {
-                Ok(Some((name, bytes))) => studio.firmware.set(Some(LoadedFile { name, bytes: Arc::new(bytes) })),
+                Ok(Some((name, bytes))) => studio.firmware.set(Some(LoadedFile { name, bytes: Arc::new(bytes), fingerprint: None })),
                 Ok(None) => {}
                 Err(error) => studio.notify(t!("Could not read the file: {error}", error = error)),
             }
@@ -40,57 +41,75 @@ pub fn FlashPage() -> impl IntoView {
     let analysis = move || {
         let board = board()?;
         let file = studio.firmware.get()?;
-        Some(match detect(&file.bytes) {
-            FileKind::Elf => match Firmware::from_elf(&file.bytes) {
-                Ok(fw) => {
-                    let report = fw.size_report(&board.memory);
-                    let size = check_image_size(&board, report.flash_bytes as usize);
-                    let ok = size.severity != Severity::Error;
-                    // STM32G0B1: past the first flash bank the prefetch fails across banks
-                    let bank = flash_bank_issue(&board, u64::from(report.flash_bytes)).map(|issue| view! { <Issues issues=vec![issue] /> });
-                    let methods = board
-                        .flash
-                        .iter()
-                        .enumerate()
-                        .map(|(n, method)| view! { <MethodCard index=n method=method.clone() firmware=fw.clone() /> })
-                        .collect_view();
-                    view! {
-                        <section class="panel" id="section-firmware" data-spy>
-                            <header class="panel-head"><h2>{file.name.clone()}</h2></header>
-                            <div class="panel-body">
-                            <dl class="facts">
-                                <dt>{t!("Flash")}</dt>
-                                <dd>{t!("{used} of {capacity} bytes", used = report.flash_bytes, capacity = report.flash_capacity)}</dd>
-                                <dt>{t!("Static RAM")}</dt>
-                                <dd>{t!("{used} of {capacity} bytes", used = report.ram_bytes, capacity = report.ram_capacity)}</dd>
-                                <dt>{t!("Entry point")}</dt>
-                                <dd><code>{format!("{:#010x}", fw.entry)}</code></dd>
-                            </dl>
-                            <p class=if ok { "ok small" } else { "field-error small" }>{size.message}</p>
-                            {bank}
-                            </div>
-                        </section>
-                        {methods}
-                    }
-                    .into_any()
-                }
-                Err(error) => view! { <p class="field-error">{t!("Not a firmware for this board: {error}", error = error)}</p> }.into_any(),
-            },
-            FileKind::Uf2 | FileKind::Bin => view! {
-                <p class="muted">
-                    {t!("This is a ready image (BIN or UF2): load the ELF produced by the build instead, so the app can \
-                     check it against the board and produce the right image for each method.")}
-                </p>
+        let firmware = match detect(&file.bytes) {
+            FileKind::Elf => Firmware::from_elf(&file.bytes),
+            // A BIN image (a prebuilt firmware): at the application base of the board, its static
+            // RAM and the end of its code as its build description tells them
+            FileKind::Bin => {
+                let told = studio.prebuilt.with(|p| p.as_ref().filter(|p| p.file_name == file.name).map(|p| (p.static_ram, p.code)));
+                let (static_ram, code) = told.unwrap_or_default();
+                Firmware::from_bin(&file.bytes, &board.memory, static_ram).map(|fw| fw.with_code_size(&board.memory, code))
             }
-            .into_any(),
+            FileKind::Uf2 => {
+                return Some(view! {
+                    <p class="muted">
+                        {t!("This is a UF2 image: load the ELF produced by the build (or the BIN image of a prebuilt \
+                         firmware) instead, so the app can check it against the board and produce the right image for each \
+                         method.")}
+                    </p>
+                }
+                .into_any());
+            }
+        };
+        Some(match firmware {
+            Ok(fw) => {
+                let report = fw.size_report(&board.memory);
+                let size = check_image_size(&board, report.flash_bytes as usize);
+                let ok = size.severity != Severity::Error;
+                // STM32G0B1: code past the first flash bank, where the prefetch fails across banks
+                let bank = flash_bank_issue(&board, u64::from(report.flash_bytes), report.code_bytes.map(u64::from))
+                    .map(|issue| view! { <Issues issues=vec![issue] /> });
+                let methods = board
+                    .flash
+                    .iter()
+                    .enumerate()
+                    .map(|(n, method)| view! { <MethodCard index=n method=method.clone() firmware=fw.clone() /> })
+                    .collect_view();
+                view! {
+                    <section class="panel" id="section-firmware" data-spy>
+                        <header class="panel-head"><h2>{file.name.clone()}</h2></header>
+                        <div class="panel-body">
+                        <dl class="facts">
+                            <dt>{t!("Flash")}</dt>
+                            <dd>{t!("{used} of {capacity} bytes", used = report.flash_bytes, capacity = report.flash_capacity)}</dd>
+                            <dt>{t!("Static RAM")}</dt>
+                            <dd>
+                                {if fw.static_ram_known() {
+                                    t!("{used} of {capacity} bytes", used = report.ram_bytes, capacity = report.ram_capacity)
+                                } else {
+                                    t!("unknown (a BIN image without its build description) of {capacity} bytes", capacity = report.ram_capacity)
+                                }}
+                            </dd>
+                            <dt>{t!("Entry point")}</dt>
+                            <dd><code>{format!("{:#010x}", fw.entry)}</code></dd>
+                        </dl>
+                        <p class=if ok { "ok small" } else { "field-error small" }>{size.message}</p>
+                        {bank}
+                        </div>
+                    </section>
+                    {methods}
+                }
+                .into_any()
+            }
+            Err(error) => view! { <p class="field-error">{t!("Not a firmware for this board: {error}", error = error)}</p> }.into_any(),
         })
     };
     let entries = Signal::derive(move || {
-        let mut entries = vec![IndexEntry { id: "load".into(), label: t!("Firmware"), badge: None }];
+        let mut entries = vec![IndexEntry::new("load", t!("Firmware"), None)];
         if studio.firmware.with(|f| f.is_some()) {
-            entries.push(IndexEntry { id: "method-0".into(), label: t!("Flash it"), badge: None });
+            entries.push(IndexEntry::new("method-0", t!("Flash it"), None));
         }
-        entries.push(IndexEntry { id: "console".into(), label: t!("Board console"), badge: None });
+        entries.push(IndexEntry::new("console", t!("Board console"), None));
         entries
     });
     view! {
@@ -101,6 +120,7 @@ pub fn FlashPage() -> impl IntoView {
         <section class="panel" id="section-load" data-spy>
             <header class="panel-head"><h2>{t!("Firmware")}</h2></header>
             <div class="panel-body">
+            <SyncStatus step=Step::Flash />
             {move || match studio.firmware.get() {
                 Some(f) => view! {
                     <p class="small firmware-loaded">{t!("Firmware:")} " " <code>{f.name}</code></p>
@@ -127,8 +147,8 @@ pub fn FlashPage() -> impl IntoView {
                 <div class="load-by-hand" id="load-by-hand">
                     <p class="muted small">
                         {t!(
-                            "Advanced: load a firmware ELF built by hand (target/<triple>/<profile>/printhor). It stays \
-                             in this browser; nothing is uploaded."
+                            "Advanced: load a firmware ELF built by hand (target/<triple>/<profile>/printhor), or the BIN \
+                             image of a published build. It stays in this browser; nothing is uploaded."
                         )}
                     </p>
                     <label class="btn">
@@ -179,6 +199,11 @@ fn MethodCard(index: usize, method: FlashMethod, firmware: Firmware) -> impl Int
                                     Ok(Some(done)) => {
                                         let notes = write_notes(&method, &file_name, done.replaced, &done.others);
                                         studio.notify(t!("Wrote {file} to {folder}", file = file_name, folder = done.folder));
+                                        // A UF2 image on the BOOTSEL drive: the board writes it and starts it
+                                        // at once (an SD card waits for the next start: "Mark done")
+                                        if uf2 {
+                                            studio.record_flash();
+                                        }
                                         written.set(Some((t!("Wrote {file} to {folder}.", file = file_name, folder = done.folder), notes)));
                                     }
                                     Ok(None) => {}
@@ -204,6 +229,18 @@ fn MethodCard(index: usize, method: FlashMethod, firmware: Firmware) -> impl Int
                         .into_any()
                     }
                     BrowserAction::Esptool => view! { <p class="muted small">{t!("Flashing over Web Serial comes with phase 6.")}</p> }.into_any(),
+                    // An image to take to another tool (probe-rs with a BIN image)
+                    BrowserAction::None if !bytes.is_empty() => {
+                        let (bytes, file_name) = (bytes.clone(), file_name.clone());
+                        view! {
+                            <div class="row-actions">
+                                <button class="btn" on:click=move |_| glue::download(&file_name, &bytes, "application/octet-stream")>
+                                    {download_label}
+                                </button>
+                            </div>
+                        }
+                        .into_any()
+                    }
                     BrowserAction::None => view! { <span></span> }.into_any(),
                 };
                 // A running printhor with the USB reset interface reboots into the UF2 boot loader
@@ -306,6 +343,38 @@ fn MethodCard(index: usize, method: FlashMethod, firmware: Firmware) -> impl Int
                     let health = helper.health().filter(|_| is_probe)?;
                     let board = probe_board.clone();
                     let busy = move || helper.probe_busy.get();
+                    // While it flashes: the steps (done, the current one with its share done) and the time
+                    let progress = move || {
+                        let progress = helper.probe_progress.get().filter(|_| busy())?;
+                        let current = progress.step?;
+                        let mut steps = vec![ProbeStep::Connecting, ProbeStep::Erasing, ProbeStep::Programming, ProbeStep::Verifying, ProbeStep::Restarting];
+                        if current == ProbeStep::Reading {
+                            steps.insert(1, ProbeStep::Reading);
+                        }
+                        let items = steps
+                            .into_iter()
+                            .map(|step| {
+                                let (class, mark) = match step.cmp(&current) {
+                                    std::cmp::Ordering::Less => ("done", "\u{2714} "),
+                                    std::cmp::Ordering::Equal => ("current", "\u{25b6} "),
+                                    std::cmp::Ordering::Greater => ("pending", ""),
+                                };
+                                let percent = (step == current).then_some(progress.percent).flatten().map(|p| format!(" {p} %"));
+                                view! { <li class=class>{mark}{probe_step_label(step)}{percent}</li> }
+                            })
+                            .collect_view();
+                        let seconds = progress.elapsed_ms / 1000;
+                        Some(view! {
+                            <div class="probe-progress" id="probe-rs-progress">
+                                <ol class="probe-steps small">{items}</ol>
+                                {match progress.percent {
+                                    Some(p) => view! { <progress max="100" value=p.to_string()></progress> }.into_any(),
+                                    None => view! { <progress></progress> }.into_any(),
+                                }}
+                                <p class="small muted">{t!("{step} \u{b7} {seconds} s", step = probe_step_label(current), seconds = seconds)}</p>
+                            </div>
+                        })
+                    };
                     let log = move || {
                         helper.probe_run.get().map(|run| {
                             let lines = run.log.iter().map(|l| view! { <div>{l.clone()}</div> }).collect_view();
@@ -341,7 +410,7 @@ fn MethodCard(index: usize, method: FlashMethod, firmware: Firmware) -> impl Int
                                 <button
                                     class="btn btn-primary"
                                     id="probe-rs-download"
-                                    disabled=move || busy()
+                                    disabled=busy
                                     on:click=move |_| {
                                         if let Some(file) = studio.firmware.get_untracked() {
                                             run_probe_rs(studio, board.clone(), file.bytes.clone());
@@ -351,6 +420,7 @@ fn MethodCard(index: usize, method: FlashMethod, firmware: Firmware) -> impl Int
                                     {move || if busy() { t!("Flashing\u{2026}") } else { t!("Flash with the debug probe (helper)") }}
                                 </button>
                             </div>
+                            {progress}
                             {log}
                         </div>
                     })
@@ -425,5 +495,17 @@ pub fn SdImagePicker() -> impl IntoView {
                 </div>
             }
         })
+    }
+}
+
+/// What a step of the flashing through a debug probe does
+fn probe_step_label(step: ProbeStep) -> String {
+    match step {
+        ProbeStep::Connecting => t!("Connecting to the probe and the chip"),
+        ProbeStep::Reading => t!("Reading the flash to keep"),
+        ProbeStep::Erasing => t!("Erasing"),
+        ProbeStep::Programming => t!("Programming"),
+        ProbeStep::Verifying => t!("Verifying"),
+        ProbeStep::Restarting => t!("Restarting the board"),
     }
 }

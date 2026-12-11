@@ -64,6 +64,7 @@ where
     /// # Parameters
     /// - `profile`: Reference to the motion profile.
     /// - `sampling_period_s`: The sampling period in seconds (rounded to whole microseconds).
+        #[cfg_attr(feature = "motion-in-ram", inline(never))]
     pub fn new(profile: &'a P, sampling_period_s: Real) -> Self {
         Self::new_us(profile, secs_to_us(sampling_period_s))
     }
@@ -143,6 +144,7 @@ where
     /// An `Option` containing:
     /// - The position as real
     /// - `None` if exhausted.
+    #[cfg_attr(feature = "motion-in-ram", inline(never))]
     pub fn next(&mut self) -> Option<Real> {
         if self.exhausted {
             return None;

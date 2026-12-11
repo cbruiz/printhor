@@ -14,21 +14,35 @@ cfg_if::cfg_if! {
         pub use real_f64::*;
         pub use constants_f64::*;
     }
-    else if #[cfg(feature="float-point-f32-impl")] {
+    else if #[cfg(feature="fixed-point-i64-impl")] {
+        mod real_i64;
+        mod constants_i64;
+        pub use real_i64::*;
+        pub use constants_i64::*;
+    }
+    else if #[cfg(feature="float-point-f32-qfplib-impl")] {
+        // The f32 backend with the routines of Qfplib-M0 on the MCU (Cortex-M0/M0+), the
+        // compiler's float operations elsewhere (the host)
+        #[cfg_attr(target_arch = "arm", path = "f32_ops_qfplib.rs")]
+        mod f32_ops;
         mod real_f32;
         mod constants_f32;
         pub use real_f32::*;
         pub use constants_f32::*;
     }
     else {
-        compile_error!(
-            "printhor-hwa-common needs a math backend: enable one of the features \
-            `float-point-f32-impl`, `float-point-f64-impl` or `fixed-point-128-impl`"
-        );
+        // `float-point-f32-impl`, also the default: f32 when no backend is selected
+        mod f32_ops;
+        mod real_f32;
+        mod constants_f32;
+        pub use real_f32::*;
+        pub use constants_f32::*;
     }
 }
+mod f32_sqrt;
 mod geometry;
 
+pub use f32_sqrt::{sqrt_bitwise, sqrt_f32};
 pub use geometry::*;
 
 /// Returns the smallest strictly positive real root of `a·x² + b·x + c = 0`, if any.
@@ -80,10 +94,17 @@ fn smallest_positive(roots: &[Option<Real>]) -> Option<Real> {
 
 /// Returns the smallest strictly positive real root of `a·x³ + b·x² + c·x + d = 0`, if any.
 ///
+/// Solved in `y = x/λ`, with `λ` of the order of the roots (when below one): the monic cubic in
+/// `y` has coefficients of order one whatever the scale of the problem. In `x` they may be tiny (a jerk ramp: `a = j/6`
+/// up to 10⁵, roots of 10⁻³ s: `d/a` ≈ 10⁻⁸, the depressed cubic's `q²` ≈ 10⁻¹⁶), below the
+/// resolution of the fixed point backends (2.3·10⁻¹⁰ in Q31.32), which then lose the root.
+///
 /// Closed form (Cardano / trigonometric) gives the initial estimates, which are then polished
-/// with two Newton iterations on the *original* polynomial. The polishing step recovers the
-/// accuracy lost by cancellation in Cardano's formula and by the reduced-precision
-/// transcendental functions (`cbrt`, `acos`, `cos`) of some numeric backends.
+/// with Newton iterations on the *original* polynomial in `x` (Horner: its terms have the scale of
+/// the problem, also for a root much smaller than the others, which `λ` can not bring to order
+/// one). The polishing step recovers the accuracy lost by cancellation in Cardano's formula, by
+/// the reduced-precision transcendental functions (`cbrt`, `acos`, `cos`) of some numeric backends
+/// and by the resolution of the fixed point backends in `y`.
 ///
 /// Never panics.
 ///
@@ -93,9 +114,36 @@ pub fn solve_cubic(a: Real, b: Real, c: Real, d: Real) -> Option<Real> {
         return solve_quatratic(b, c, d);
     }
 
-    let a1 = b / a;
-    let a2 = c / a;
-    let a3 = d / a;
+    // λ: of the order of the largest of |b/a|, √|c/a| and ∜|d/a| (a fourth root, two square roots:
+    // cheaper than a cube root on every backend, and only the order of magnitude matters), as a
+    // power of two up to one: an exact scaling in the binary floating point backends (their closed
+    // form is the unscaled one), and none for the roots of order one or above, which need none.
+    // The coefficients in `y` come from b, c and d through a·λ, a·λ² and a·λ³, products of the
+    // scale of the problem: the rounding of the small quotients that estimate λ does not reach them
+    let estimate = (b / a)
+        .abs()
+        .max((c / a).abs().sqrt().unwrap_or(ZERO))
+        .max((d / a).abs().sqrt().and_then(|r| r.sqrt()).unwrap_or(ZERO));
+    let mut lambda = ONE;
+    if estimate > ZERO {
+        for _ in 0..64 {
+            if !(lambda > estimate) {
+                break;
+            }
+            lambda = lambda * HALF;
+        }
+    }
+    let a_l = a * lambda;
+    let a_l2 = a_l * lambda;
+    let a_l3 = a_l2 * lambda;
+    // Unscaled where a·λ³ rounds to zero (b, c and d negligible next to a)
+    let (lambda, a_l, a_l2, a_l3) = match a_l3.is_zero() {
+        true => (ONE, a, a, a),
+        false => (lambda, a_l, a_l2, a_l3),
+    };
+    let a1 = b / a_l;
+    let a2 = c / a_l2;
+    let a3 = d / a_l3;
     let shift = a1 * THIRD;
 
     // Depressed cubic t³ + p·t + q = 0 with x = t - a1/3
@@ -133,21 +181,21 @@ pub fn solve_cubic(a: Real, b: Real, c: Real, d: Real) -> Option<Real> {
         }
     }
 
-    // Newton polishing on the original monic polynomial, until convergence (at most 4 steps).
+    // Newton polishing on the original polynomial in `x`, until convergence (at most 4 steps).
     // The closed-form estimate can be off by ~1e-2 when `cbrt`/`acos`/`cos` are low-precision
     // approximations (micromath, also used by the f64 backend); quadratic convergence then needs
     // up to 3-4 steps to reach full precision (1e-2 → 1e-4 → 1e-8 → 1e-16).
     for slot in roots.iter_mut() {
-        if let Some(x0) = *slot {
-            let mut x = x0;
+        if let Some(y) = *slot {
+            let mut x = y * lambda;
             for _ in 0..4 {
-                let f = ((x + a1) * x + a2) * x + a3;
-                let df = (THREE * x + TWO * a1) * x + a2;
+                let f = ((a * x + b) * x + c) * x + d;
+                let df = (THREE * a * x + TWO * b) * x + c;
                 if df.is_zero() {
                     break;
                 }
                 let dx = f / df;
-                x = x - dx;
+                x -= dx;
                 if !(dx.abs() > x.abs() * EPSILON * FOUR) {
                     break;
                 }
@@ -169,10 +217,7 @@ mod solver_test {
 
     /// The power-of-ten fast path of `from_lit` is bit-identical to the former `powi` division.
     #[test]
-    #[cfg(all(
-        any(feature = "float-point-f32-impl", feature = "float-point-f64-impl"),
-        not(feature = "fixed-point-128-impl")
-    ))]
+    #[cfg(real_float)]
     fn from_lit_matches_powi() {
         use num_traits::float::FloatCore;
         type F = RealImpl;
@@ -193,11 +238,14 @@ mod solver_test {
     #[test]
     fn sqrt_is_accurate() {
         // Backend-dependent precision target
-        #[cfg(feature = "float-point-f64-impl")]
+        #[cfg(real_backend = "f64")]
         let tol = 4.0e-16;
-        #[cfg(feature = "fixed-point-128-impl")]
+        #[cfg(real_backend = "fp128")]
         let tol = 1.0e-12;
-        #[cfg(not(any(feature = "float-point-f64-impl", feature = "fixed-point-128-impl")))]
+        // Correctly rounded: half a unit of 2^-32
+        #[cfg(real_backend = "i64")]
+        let tol = 1.2e-10;
+        #[cfg(real_backend = "f32")]
         let tol = 2.4e-7;
         for &v in &[1.0e-6f64, 2.0e-3, 0.5, 1.0, 2.0, 3.0, 10.0, 123.456, 9.0e3, 1.0e6, 7.3e8] {
             let r = Real::from_f32(v as f32).sqrt().unwrap();
@@ -292,7 +340,7 @@ mod test {
         hwa::info!("Epsilon is {:?}", epsilon);
 
         assert_eq!(minus_one.sqrt(), None);
-        assert_eq!(one.sqrt().and_then(|v| Some(v.rdp(6))), Some(one));
+        assert_eq!(one.sqrt().map(|v| v.rdp(6)), Some(one));
         assert_eq!(zero.sqrt(), Some(zero));
 
         let x = hwa::make_real!(0.0);

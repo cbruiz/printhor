@@ -42,7 +42,7 @@ cfg_if::cfg_if! {
 }
 
 cfg_if::cfg_if! {
-    if #[cfg(any(feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed"))] {
+    if #[cfg(any(feature = "with-motion", feature = "with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
         pub type DeferChannelMutexType = hwa::AsyncNoopMutexType;
     }
 }
@@ -133,7 +133,7 @@ cfg_if::cfg_if! {
 }
 
 cfg_if::cfg_if! {
-    if #[cfg(any(feature="with-hot-end", feature = "with-hot-bed"))] {
+    if #[cfg(any(feature="with-hot-end", feature = "with-hot-bed", feature = "with-chamber"))] {
         pub type HotEndHotBedAdcMutexType = hwa::AsyncCsMutexType;
         pub type HotEndHotBedAdcMutexStrategy = hwa::AsyncStandardStrategy<HotEndHotBedAdcMutexType, super::device::HotEndHotBedAdc>;
     }
@@ -154,9 +154,9 @@ cfg_if::cfg_if! {
 }
 
 cfg_if::cfg_if! {
-    if #[cfg(any(feature = "with-fan-layer", feature = "with-coolant"))] {
-        /// TIM3 is shared by the layer fan and the coolant, both switched by the step executor
-        /// (ISR): a critical section mutex
+    if #[cfg(any(feature = "with-fan-layer", feature = "with-coolant", feature = "with-chamber", all(feature = "with-hot-end", multi_extruder)))] {
+        /// TIM3 is shared by the layer fan and the coolant (or the chamber heater, or the hot-end
+        /// of the second extruder), switched by the step executor (ISR): a critical section mutex
         pub type Tim3PwmMutexStrategy = hwa::SyncStandardStrategy<hwa::SyncCsMutexType, super::device::PwmTim3>;
     }
 }
@@ -170,6 +170,21 @@ cfg_if::cfg_if! {
 cfg_if::cfg_if! {
     if #[cfg(feature="with-coolant")] {
         pub type CoolantPwmMutexStrategy = Tim3PwmMutexStrategy;
+    }
+}
+
+cfg_if::cfg_if! {
+    if #[cfg(feature="with-chamber")] {
+        pub type ChamberAdcMutexStrategy = HotEndHotBedAdcMutexStrategy;
+        pub type ChamberPwmMutexStrategy = Tim3PwmMutexStrategy;
+    }
+}
+
+cfg_if::cfg_if! {
+    if #[cfg(all(feature="with-hot-end", multi_extruder))] {
+        /// The hot-end of the second extruder: TH2 (ADC1) and HE1 (TIM3)
+        pub type ExtraHotEndAdcMutexStrategy = HotEndHotBedAdcMutexStrategy;
+        pub type ExtraHotEndPwmMutexStrategy = Tim3PwmMutexStrategy;
     }
 }
 

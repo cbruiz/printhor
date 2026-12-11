@@ -108,9 +108,10 @@ impl Picotool {
         Err(bootsel_by_hand())
     }
 
-    /// Writes an ELF into the board, verifies it and starts it (after rebooting a running printhor
-    /// into BOOTSEL mode). Its progress bars are logged once done
-    pub fn load(&self, elf: &Path, usb: Option<UsbDevice>, log: &Log) -> Result<(), String> {
+    /// Writes, verifies and starts a firmware (after rebooting a running printhor into BOOTSEL
+    /// mode): its ELF, or a raw binary at `bin_base` (a published build). Its progress bars are
+    /// logged once done
+    pub fn load(&self, image: &Path, bin_base: Option<u32>, usb: Option<UsbDevice>, log: &Log) -> Result<(), String> {
         let log: Log = {
             let log = log.clone();
             std::sync::Arc::new(move |line: &str| {
@@ -125,9 +126,14 @@ impl Picotool {
             None if self.in_bootsel() => {}
             None => return Err(bootsel_by_hand()),
         }
-        let path = elf.to_string_lossy();
-        log(&format!("$ picotool load -v -x -t elf {path}"));
-        run_logged_for(self.command(&["load", "-v", "-x", "-t", "elf", &path]), log, Some(LOAD_TIMEOUT))
+        let path = image.to_string_lossy();
+        let base = bin_base.map(|base| format!("{base:#010x}"));
+        let mut args = vec!["load", "-v", "-x", "-t", if base.is_some() { "bin" } else { "elf" }, &path];
+        if let Some(base) = &base {
+            args.extend(["-o", base]);
+        }
+        log(&format!("$ picotool {}", args.join(" ")));
+        run_logged_for(self.command(&args), log, Some(LOAD_TIMEOUT))
     }
 }
 

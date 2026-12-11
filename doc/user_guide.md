@@ -9,23 +9,32 @@ are listed in the [root README](../README.md#gcode-compliance).
 
 Install the toolchain first (Rust >= 1.99, the embedded targets, `cargo-binutils` and, for the
 boards flashed with a probe, `probe-rs`): see [Compiling](../README.md#compiling) in the root README.
-Every board build uses `--no-default-features` and a board profile; the `*_fdm` profiles add the
-heaters and fans of a printer.
+Every board build uses `--no-default-features` and a board, usually through a board profile:
+`<board>_base` is the board with its usual options, and the `*_fdm` profiles add the heaters and
+fans of a printer. [Printhor Studio](../printhor-studio/README.md) builds any other configuration,
+or flashes a published one ("Use a prebuilt firmware").
 
 | Board | Profile | Flashing | Instructions |
 |---|---|---|---|
-| BTT SKR Mini E3 V3.0 | `skr_mini_e3_v3_fdm` | `firmware.bin` on the SD card (behind the BTT bootloader), or `probe-rs` | [README](../hwi-boards/printhor-hwi_skr_mini_e3/README.md) |
+| BTT SKR Mini E3 V3.0 | `skr_mini_e3_v3_base` + `cartessian-fdm` and options (or the published `firmwares/P3Steel-skr_mini_e3_v3.conf`) | `firmware.bin` on the SD card (behind the BTT bootloader), or `probe-rs` | [README](../hwi-boards/printhor-hwi_skr_mini_e3/README.md) |
 | MKS Robin Nano V3.1 | `mks_robin_nano_fdm` | `firmware.bin` on the SD card (behind the MKS bootloader, at `0x0800C000`), or `probe-rs` | [README](../hwi-boards/printhor-hwi_mks_robin_nano/README.md) |
+| MKS Robin Nano V1.2 | `mks_robin_nano_v1_2_fdm` | `Robin_nano35.bin` / `Robin_nano43.bin` on the SD card (behind the MKS bootloader, at `0x08007000`, encrypted as Marlin's), or `probe-rs` | [README](../hwi-boards/printhor-hwi_mks_robin_nano/README.md#mks-robin-nano-v12) |
 | BTT SKR Pico V1.0 | `skr_pico_v1_fdm` | USB, no probe: `flash-picotool.sh` (BOOTSEL by hand only the first time) | [README](../hwi-boards/printhor-hwi_rp_2040/README.md#btt-skr-pico-v10) |
-| Nucleo-64 F410RB / L476RG + CNC Shield | `nucleo_64_arduino_cnc_hat` + `nucleo64-f410rb` / `nucleo64-l476rg` | `cargo run` through the on-board ST-LINK (`probe-rs`) | [README](../hwi-boards/printhor-hwi_nucleo_64_arduino_cnc_hat/README.md) |
-| Raspberry Pi Pico | `rp-2040` | As the SKR Pico | [README](../hwi-boards/printhor-hwi_rp_2040/README.md) |
+| Nucleo-64 F410RB / L476RG + CNC Shield | `nucleo64-f410rb_base` / `nucleo64-l476rg_base` + a machine profile (e.g. `cartessian-cnc`) | `cargo run` through the on-board ST-LINK (`probe-rs`) | [README](../hwi-boards/printhor-hwi_nucleo_64_arduino_cnc_hat/README.md) |
+| Raspberry Pi Pico | `rp-2040_base` | As the SKR Pico | [README](../hwi-boards/printhor-hwi_rp_2040/README.md) |
 
-For instance, the SD card image of an SKR Mini E3 V3.0 in a stock Ender-3:
+For instance, the SD card image of an SKR Mini E3 V3.0 as an FDM printer, with the look-ahead
+chaining, the TMC2209 drivers and the settings in its EEPROM (`release-opt`, the profile of the
+published firmwares):
 
 ```shell
-cargo objcopy --release --no-default-features --features skr_mini_e3_v3_fdm \
+cargo objcopy --profile release-opt --no-default-features \
+  --features skr_mini_e3_v3_base,cartessian-fdm,with-motion-chaining,with-trinamic,with-eeprom \
   --target thumbv6m-none-eabi --bin printhor -- -O binary firmware.bin
 ```
+
+A published configuration (`firmwares/*.conf`: the features and the build-time parameters of a
+machine) is built into `dist/` with `tools/cicd_build_firmware.sh firmwares/<name>.conf`.
 
 Copy `firmware.bin` to the SD card, insert it and power the board on: the bootloader flashes it.
 
@@ -42,10 +51,25 @@ Cargo does not rebuild when one of them changes: touch the board `mod.rs` (or bu
 Everything else (steps per mm, speeds, accelerations, offsets, PID constants...) can be changed at
 run time and stored, see below.
 
+### Several extruders (Incubation)
+
+`NUM_EXTRUDERS` (1 by default) is the number of extruders: an E motor and a hot-end each. It needs
+a board with the drivers and heaters for them: the MKS Robin Nano V3.1 drives 2 (E1, with its
+hot-end on HE1 and TH2, so neither the chamber nor the coolant), the native simulator 4; the other
+boards stop the build with a message. Unlike the other parameters, cargo rebuilds when it changes.
+
+- `T0`, `T1`...: the extruder that extrudes from now on (after the queued moves).
+- `M104`/`M109` `T<n>`: the temperature of a hot-end (the active one without `T`); `M301 E<n>` its
+  PID, `M303 E<n>` its autotune; `M105` reports every hot-end (`T0:`, `T1:`..., as Marlin).
+- Shared by every extruder: the position, the flow (`M221`), the pressure advance (`M900`) and the
+  firmware retraction (`M207`). The nozzle offsets are left to the slicer, as are the purge and the
+  wipe of a tool change (its tool change G-code).
+
 # Settings
 
-With `with-eeprom` (enabled in the board profiles that have one: an I2C EEPROM, or the flash on the
-SKR Pico) the settings survive a reset:
+With `with-eeprom` the settings survive a reset: in the I2C EEPROM of the SKR Mini E3 V3 and the
+MKS Robin Nano V3.1, or in the flash of the SKR Pico (on in its profiles). Not implemented yet on
+the MKS Robin Nano V1.2 and the Nucleo-64 boards (the build stops with a message):
 
 | Command | Effect |
 |---|---|
@@ -57,9 +81,15 @@ SKR Pico) the settings survive a reset:
 What is stored: steps per unit (`M92`), max feed rates (`M203`), max accelerations (`M201`), the
 starting accelerations (`M204`), the corner speed change (`M205 X Y`, Marlin's classic jerk), the
 S-curve jerk (`M800`), home offsets (`M206`), firmware retraction (`M207`/`M208`), PID constants
-(`M301`/`M304`), cold extrusion (`M302`), and, when built in, the probe offset (`M851`), the motor
+(`M301`/`M304`; `M301 E<n>` of every hot-end, `M309` of the chamber), cold extrusion (`M302`), and,
+when built in, the probe offset (`M851`), the motor
 currents (`M907`), pressure advance (`M900`), input shaping (`M593`) and volumetric extrusion
 (`M200`).
+
+The steps per unit are stored as the **full steps** of the motors (`M92` divided by the
+micro-steps), unlike Marlin, which stores the micro-steps: a firmware built with other micro-steps
+(`DEFAULT_MICRO_STEPS_PER_AXIS`) keeps the distances, and `M503` reports `M92` with the new
+micro-steps.
 
 The stored image carries a format version: settings stored by a firmware with another format (or
 other features) are not restored, the defaults are kept. After such an upgrade, set them again and
@@ -72,9 +102,16 @@ To go back to the defaults: `M502` then `M500`.
 A typical order for a printer:
 
 1. **Directions and end-stops**. Move each axis a little (`G91`, `G1 X5`, `G90`) after `G92 X0 Y0 Z0`
-   and check its direction (`INVERT_*_DIR` at build time otherwise). Check the end-stops with `M119`.
-   Then home with `G28`. X and Y are homed towards their minimum unless built with
-   `X_HOME_TO_MAX=true` / `Y_HOME_TO_MAX=true` (end-stops at the maximum, e.g. a Voron). On Core-XY
+   and check its direction (`INVERT_*_DIR` at build time otherwise): `X+` moves the head to the
+   right, `Z+` the nozzle away from the bed and `Y+` the nozzle towards the back of the bed, so on a
+   moving bed printer (bed slinger) `Y+` brings the **bed towards you**. Check the end-stops with
+   `M119`. Then home with `G28`. X and Y are homed towards their minimum unless built with
+   `X_HOME_TO_MAX=true` / `Y_HOME_TO_MAX=true` (end-stops at the maximum, e.g. a Voron). The side of
+   an end-stop is where the tool is when it triggers: the usual Y end-stop of a bed slinger triggers
+   with the bed at the back, the nozzle over the front edge of the bed, which is the minimum. A
+   `G28` that runs away from an end-stop is an inverted motor (`INVERT_*_DIR`), never a reason to
+   switch the end-stop to the other side, which would mirror the axis (see
+   [the coordinate system](COORDINATE_SYSTEM.md#motor-direction-or-end-stop-side)). On Core-XY
    the end-stops are head axes and `INVERT_X_DIR`/`INVERT_Y_DIR` invert the motors A (`X + Y`) and B
    (`X − Y`): the table of `printhor-hwa-common/src/kinematics/core_xy.rs` tells which one to
    invert (or to swap them) from where `G1 X10` takes the head.
@@ -85,7 +122,11 @@ A typical order for a printer:
    resistance.
 4. **PID**. `M303 E0 S210 C8 U1` (hot-end) or `M303 E-1 S60 C8 U1` (bed), then `M500`. See
    [PID_AUTOTUNE.md](PID_AUTOTUNE.md).
-5. **Probe** (`with-probe`). Set its offset with `M851` and test it with `G30`.
+5. **Probe** (`with-probe`). Set its offset with `M851` and test it with `G30` (it raises Z only up
+   to `PROBE_DEPLOY_CLEARANCE_MM` above the bed, never from there: a series of `G30` goes from one
+   point to the next at that height). With
+   `with-mesh-leveling`, `G28` + `G29` probes the bed mesh and `M500` keeps it; start the prints
+   with `G28` + `M420 S1` (or a new `G29`). See [MESH_LEVELING.md](MESH_LEVELING.md).
 6. **Input shaping** (`with-input-shaping`). `M593 F<Hz> D<damping>` with the resonance of the frame.
    See [INPUT_SHAPING.md](INPUT_SHAPING.md).
 7. **Pressure advance** (`with-pressure-advance`). Print a test pattern and set `M900 K<seconds>`.
@@ -94,7 +135,16 @@ A typical order for a printer:
    so every millimeter receives the same energy through the corners); `M3` keeps the power constant
    and burns the slow parts darker. Check a job before engraving it with `laser_plot` (see the
    [developers guide](developers_guide.md#tools)): it simulates it and plots the energy per mm along
-   the path.
+   the path. On an FDM printer the laser (or the spindle) is one more tool, `T1` with one extruder:
+   selected, the G-code positions are those of its tip, offset from the probe by `M218 T1 X Y Z`
+   (from the nozzle without a probe; stored with `M500`; `T0` switches it off and selects the
+   nozzle again). See
+   [COORDINATE_SYSTEM.md](COORDINATE_SYSTEM.md#4b-the-laserspindle-tool-of-an-fdm-machine).
+   The focus height: the **Laser focus height** test of Printhor Studio (Calibration tests) burns a
+   row of short cuts at the origin or at the center of the bed, each with the focus at a Z offset
+   from the surface of the material (its thickness). The thinnest, sharpest cut corrects the height
+   of the tool, so that the G-code Z is the height of the focus: `M218 Z` of the laser of an FDM
+   printer, `M851 Z` of a laser engraver with a probe, `M206 Z` without one (then `M500`).
 9. **CNC: planes and coolant**. The arcs (`G2`/`G3`) follow the plane selected with `G17` (XY, the
    default), `G18` (ZX: center offsets `K`/`I`) or `G19` (YZ: `J`/`K`), as LinuxCNC and GRBL. With
    `with-coolant` (off by default), `M7` (mist) and `M8` (flood) switch on a power output, `M9` off,
@@ -113,6 +163,12 @@ The machine is in alarm mode: a heater fault (the `Error:` line before names it:
 triggered`, `Thermal Runaway`, `Heating failed`...), an `M112`, a failed homing, or the drivers never
 became ready. Fix the cause, then `M999`, then home again (`G28`). See
 [thermal_sensors.md](thermal_sensors.md#protections) for the heater protections.
+
+**Stopping the machine.** `M410` (quick stop: the motion stops where it is, the queued moves and the
+laser or spindle off) and `M112` (emergency stop: alarm mode, heaters and drivers off) act at once,
+also while the firmware waits to answer a command: a move waiting for room in a full motion queue
+(a host that does not wait for the `ok`, the segments of an arc), a probing. As in Marlin, the moves
+of that command not queued yet are discarded; the lines sent after the stop run normally.
 
 **Moves fail with `HomingRequired`** (or `echo: Resumed. Homing (G28) is required`). The position is
 unknown: after boot, `M112`, `M999` or a lost power. Home with `G28` (or set the position with `G92`
