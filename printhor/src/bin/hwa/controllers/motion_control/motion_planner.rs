@@ -2368,7 +2368,7 @@ impl MotionQueue {
             .selecting(known);
         #[allow(unused)]
         let homing_point = Contract::DEFAULT_WORLD_ORIGIN_WU;
-        let xy = homing_axes.intersection(CoordSel::X.union(CoordSel::Y));
+        let xy = homing_axes.intersection(CoordSel::xy());
         #[allow(unused_mut)]
         let mut end = start;
         // Z first: raised to the homing height above the bed (never lowered, nor beyond its
@@ -2388,7 +2388,7 @@ impl MotionQueue {
         // The homed X/Y axes end at their end-stops (the homing point, or the end of their travel
         // when homed towards their maximum)
         let endstops = self.motion_config.get_native_endstop_position();
-        for coord in [CoordSel::X, CoordSel::Y] {
+        for coord in CoordSel::xy().iter() {
             if requested.contains(coord) {
                 end.set_coord(coord, endstops.get_coord(coord));
             }
@@ -2399,7 +2399,7 @@ impl MotionQueue {
             if !homed.union(requested).contains(xy) {
                 return None;
             }
-            for coord in [CoordSel::X, CoordSel::Y, CoordSel::Z] {
+            for coord in CoordSel::xy().union(CoordSel::Z).iter() {
                 if homing_axes.contains(coord) {
                     end.set_coord(coord, native_end.get_coord(coord));
                 }
@@ -2441,7 +2441,7 @@ impl MotionQueue {
             any(feature = "with-x-axis", feature = "with-y-axis"),
             not(feature = "with-motion-anthropomorphic-kinematics")
         ))]
-        for coord in [hwa::CoordSel::X, hwa::CoordSel::Y] {
+        for coord in hwa::CoordSel::xy().iter() {
             if axes.contains(coord) && end.get_coord(coord).is_some() {
                 park.set_coord(coord, Contract::DEFAULT_WORLD_ORIGIN_WU.get_coord(coord));
             }
@@ -2464,7 +2464,7 @@ impl MotionQueue {
         let planned = self.motion_status.get_last_planned_position().world_pos;
         let absolute = self.motion_status.is_absolute_positioning();
         let mut target: TVector<Real> = TVector::new();
-        for coord in [hwa::CoordSel::X, hwa::CoordSel::Y] {
+        for coord in hwa::CoordSel::xy().iter() {
             if let Some(v) = xy.get_coord(coord) {
                 let current = planned.get_coord(coord).unwrap_or(math::ZERO);
                 target.set_coord(coord, Some(if absolute { v } else { v - current }));

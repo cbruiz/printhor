@@ -1,4 +1,10 @@
 #![allow(stable_features)]
+// `async-gcode` serves the input streams of the serial ports, `thread-priority` the threads of the
+// motion: without them they are not used, which cargo would report as unused dependencies
+#[cfg(not(any(feature = "with-serial-usb", feature = "with-serial-port-1", feature = "with-serial-port-2")))]
+use async_gcode as _;
+#[cfg(not(any(feature = "with-motion", feature = "with-motion-broadcast")))]
+use thread_priority as _;
 mod board;
 pub use board::Contract;
 

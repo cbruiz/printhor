@@ -324,7 +324,7 @@ impl MotionConfig {
             any(feature = "with-x-axis", feature = "with-y-axis"),
             not(feature = "with-motion-anthropomorphic-kinematics")
         ))]
-        for coord in [CoordSel::X, CoordSel::Y] {
+        for coord in CoordSel::xy().iter() {
             if let (Some(home), Some(size)) = (point.get_coord(coord), bounds.get_coord(coord)) {
                 // Where the probe goes, from the start of the travel: the Z probe point, or the
                 // center of the travel

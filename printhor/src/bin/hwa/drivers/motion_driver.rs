@@ -14,7 +14,8 @@ use math::ArithmeticOps;
 #[allow(unused_imports)]
 use math::{CoordSel, Real, TVector};
 
-#[cfg(feature = "with-probe")]
+// The Z probing (`sample_z`)
+#[cfg(all(feature = "with-probe", feature = "with-homing", feature = "with-z-axis"))]
 use hwa::controllers::{PROBE_SETTLE_US, PROBE_SW_MODE_SETTLE_US};
 
 // ── Homing configuration (world units, mm), as Marlin's. Overridable at build time ─────────
@@ -35,7 +36,7 @@ const HOMING_Z_MAX_TRAVEL_MM: f32 = 100.0;
 
 /// Back-off before the slow approach of X and Y (Marlin `HOMING_BUMP_MM`)
 #[const_env::env_item("HOMING_XY_BUMP_MM")]
-#[cfg_attr(not(feature = "with-homing"), allow(dead_code))]
+#[cfg_attr(not(all(feature = "with-homing", any(feature = "with-x-axis", feature = "with-y-axis"))), allow(dead_code))]
 const HOMING_XY_BUMP_MM: f32 = 5.0;
 
 /// Back-off before the slow (fine) Z approach (Marlin `Z_HOME_BUMP_MM`)
@@ -67,9 +68,15 @@ const HOMING_BUMP_DIVISOR_Z: f32 = 4.0;
 /// Step rates (steps/s) of the homing moves when the axes have no homing feed rate
 /// ([HwiContract::HOMING_FEED_RATE_PS]): fast approach and travel, and slow approaches (divided
 /// as the feed rates: `HOMING_BUMP_DIVISOR_XY` and `_Z`)
-#[cfg_attr(not(feature = "with-homing"), allow(dead_code))]
+#[cfg_attr(
+    not(all(
+        feature = "with-homing",
+        any(feature = "with-x-axis", feature = "with-y-axis", feature = "with-z-axis")
+    )),
+    allow(dead_code)
+)]
 const HOMING_FAST_STEP_FREQUENCY: u64 = 2000;
-#[cfg_attr(not(feature = "with-homing"), allow(dead_code))]
+#[cfg_attr(not(all(feature = "with-homing", any(feature = "with-x-axis", feature = "with-y-axis"))), allow(dead_code))]
 const HOMING_SLOW_XY_STEP_FREQUENCY: u64 = 500;
 #[cfg(feature = "with-z-axis")]
 #[cfg_attr(not(feature = "with-homing"), allow(dead_code))]
@@ -342,14 +349,14 @@ impl MotionDriver {
                 #[cfg(feature = "trace-commands")]
                 hwa::info!("[trace-commands] [Homing] To the safe homing point");
                 let mut from = plan.start;
-                for coord in [CoordSel::X, CoordSel::Y] {
+                for coord in CoordSel::xy().iter() {
                     if plan.axes.contains(coord) {
                         from.set_coord(coord, endstops.get_coord(coord));
                     }
                 }
                 let (ok, reached) = self.homing_xy_move(&from, &target, _steps_per_world_unit).await;
                 homing_ok &= ok;
-                for coord in [CoordSel::X, CoordSel::Y] {
+                for coord in CoordSel::xy().iter() {
                     if let (Some(_), Some(v)) = (target.get_coord(coord), reached.get_coord(coord)) {
                         target.set_coord(coord, Some(v));
                     }
@@ -654,7 +661,7 @@ impl MotionDriver {
         steps_per_world_unit: TVector<Real>,
     ) -> (bool, TVector<Real>) {
         let mut delta: TVector<Real> = TVector::new();
-        for coord in [CoordSel::X, CoordSel::Y] {
+        for coord in CoordSel::xy().iter() {
             if let (Some(t), Some(f)) = (to.get_coord(coord), from.get_coord(coord)) {
                 delta.set_coord(coord, Some(t - f));
             }
@@ -680,7 +687,7 @@ impl MotionDriver {
         // on Core-XY, a diagonal move makes the X and Y reached differ from the target up to half
         // a step)
         let mut target = *from;
-        for coord in [CoordSel::X, CoordSel::Y] {
+        for coord in CoordSel::xy().iter() {
             if delta.get_coord(coord).is_some() {
                 target.set_coord(coord, to.get_coord(coord));
             }
@@ -692,7 +699,8 @@ impl MotionDriver {
     /// effector `moved` (world units, see [Self::shabbily_move_to]): `target` unless the steps
     /// done differ from the ones of `delta` by a fraction of a step (the rounding of each motor),
     /// in which case the coordinates are corrected by that difference
-    #[cfg_attr(not(feature = "with-homing"), allow(dead_code))]
+    // Used by the X/Y homing moves (with Z, `homing_xy_move`) and the tests of the Core-XY ones
+    #[cfg_attr(not(all(feature = "with-homing", feature = "with-z-axis")), allow(dead_code))]
     #[cfg(any(feature = "with-x-axis", feature = "with-y-axis"))]
     fn reached(
         target: &TVector<Real>,

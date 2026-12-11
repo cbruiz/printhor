@@ -2,8 +2,8 @@
   "schema": 2,
   "source": {
     "version": "0.1.0",
-    "git_rev": "9c887e80ff90fdeb7763ea995eba77872e9bf15d",
-    "dirty": false
+    "git_rev": "f8840b3c2b3e80ac0b4bd3d83a6de4742b307dfe",
+    "dirty": true
   },
   "boards": [
     {
@@ -2387,16 +2387,13 @@
           "dep:fixed"
         ],
         "float-point-f32-impl": [
-          "printhor-hwa-common-macros/float-point-f32-impl",
-          "dep:micromath"
+          "printhor-hwa-common-macros/float-point-f32-impl"
         ],
         "float-point-f32-qfplib-impl": [
-          "dep:printhor-qfplib",
-          "dep:micromath"
+          "dep:printhor-qfplib"
         ],
         "float-point-f64-impl": [
           "printhor-hwa-common-macros/float-point-f64-impl",
-          "dep:micromath",
           "dep:ryu"
         ],
         "nightly": [],
@@ -2532,7 +2529,6 @@
         "fixed",
         "heapless",
         "log",
-        "micromath",
         "printhor-qfplib",
         "rust_decimal",
         "rust_decimal_macros",
@@ -2625,7 +2621,7 @@
           "defmt",
           "printhor-hwa-common/with-defmt",
           "printhor-hwa-utils/with-defmt",
-          "embassy-stm32/defmt",
+          "embassy-stm32?/defmt",
           "embassy-executor/defmt",
           "sdio?/defmt"
         ],
@@ -2738,7 +2734,7 @@
           "printhor-hwa-common/with-z-axis"
         ],
         "without-bootloader": [
-          "embassy-stm32/memory-x"
+          "embassy-stm32?/memory-x"
         ],
         "without-ringbuffer": []
       },
@@ -2747,6 +2743,7 @@
         "block-device-driver",
         "defmt",
         "embassy-futures",
+        "embassy-stm32",
         "embassy-usb",
         "embedded-io-async",
         "rust_decimal",
@@ -3029,7 +3026,7 @@
           "defmt",
           "printhor-hwa-common/with-defmt",
           "printhor-hwa-utils/with-defmt",
-          "embassy-stm32/defmt",
+          "embassy-stm32?/defmt",
           "embassy-executor/defmt"
         ],
         "with-e-axis": [
@@ -3140,6 +3137,7 @@
       },
       "optional_deps": [
         "defmt",
+        "embassy-stm32",
         "embedded-io-async",
         "pwm-pca9685",
         "rust_decimal",
@@ -3418,7 +3416,7 @@
           "defmt",
           "printhor-hwa-common/with-defmt",
           "printhor-hwa-utils/with-defmt",
-          "embassy-stm32/defmt",
+          "embassy-stm32?/defmt",
           "embassy-executor/defmt",
           "embassy-usb?/defmt"
         ],
@@ -3531,12 +3529,13 @@
           "printhor-hwa-common/with-z-axis"
         ],
         "without-bootloader": [
-          "embassy-stm32/memory-x"
+          "embassy-stm32?/memory-x"
         ],
         "without-ringbuffer": []
       },
       "optional_deps": [
         "defmt",
+        "embassy-stm32",
         "embassy-usb",
         "embedded-io-async",
         "rust_decimal",
@@ -3620,7 +3619,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 316,
+          "line": 320,
           "cfg": "feature = \"with-chamber\"",
           "default": "3300",
           "docs": ""
@@ -3653,7 +3652,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 319,
+          "line": 323,
           "cfg": "feature = \"with-chamber\"",
           "default": "4095",
           "docs": ""
@@ -3786,7 +3785,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 322,
+          "line": 326,
           "cfg": "feature = \"with-chamber\"",
           "default": "3950.0",
           "docs": ""
@@ -3819,7 +3818,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 325,
+          "line": 329,
           "cfg": "feature = \"with-chamber\"",
           "default": "100000.0",
           "docs": ""
@@ -3852,7 +3851,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 328,
+          "line": 332,
           "cfg": "feature = \"with-chamber\"",
           "default": "4700.0",
           "docs": ""
@@ -3885,7 +3884,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 142,
+          "line": 146,
           "cfg": "all(feature = \"with-motion\", feature = \"with-motion-anthropomorphic-kinematics\")",
           "default": "false",
           "docs": "Apply calculated max feed rate boundaries"
@@ -4202,7 +4201,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 150,
+          "line": 154,
           "cfg": "all(feature = \"with-motion\", feature = \"with-motion-anthropomorphic-kinematics\")",
           "default": {
             "all": "1200.0"
@@ -4212,7 +4211,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 221,
+          "line": 225,
           "cfg": "all(feature = \"with-motion\", not(feature = \"with-motion-anthropomorphic-kinematics\"), not(feature = \"with-motion-delta-kinematics\"))",
           "default": {
             "e": "3600.0",
@@ -4264,7 +4263,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 122,
+          "line": 121,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": {
             "e": "9800.0",
@@ -4385,7 +4384,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 154,
+          "line": 158,
           "cfg": "all(feature = \"with-motion\", feature = \"with-motion-anthropomorphic-kinematics\")",
           "default": {
             "all": "2400.0"
@@ -4395,7 +4394,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 225,
+          "line": 229,
           "cfg": "all(feature = \"with-motion\", not(feature = \"with-motion-anthropomorphic-kinematics\"), not(feature = \"with-motion-delta-kinematics\"))",
           "default": {
             "e": "7200.0",
@@ -4447,7 +4446,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 126,
+          "line": 125,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": {
             "e": "19600.0",
@@ -4568,7 +4567,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 146,
+          "line": 150,
           "cfg": "all(feature = \"with-motion\", feature = \"with-motion-anthropomorphic-kinematics\")",
           "default": {
             "all": "500.0"
@@ -4578,7 +4577,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 217,
+          "line": 221,
           "cfg": "all(feature = \"with-motion\", not(feature = \"with-motion-anthropomorphic-kinematics\"), not(feature = \"with-motion-delta-kinematics\"))",
           "default": {
             "e": "300.0",
@@ -4630,7 +4629,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 118,
+          "line": 117,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": {
             "e": "300.0",
@@ -4764,7 +4763,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 173,
+          "line": 177,
           "cfg": "all(feature = \"with-motion\", feature = \"with-motion-anthropomorphic-kinematics\")",
           "default": {
             "all": "10"
@@ -4774,7 +4773,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 238,
+          "line": 242,
           "cfg": "all(feature = \"with-motion\", not(feature = \"with-motion-anthropomorphic-kinematics\"), not(feature = \"with-motion-delta-kinematics\"))",
           "default": {
             "all": "8"
@@ -4823,7 +4822,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 139,
+          "line": 138,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": {
             "e": "4",
@@ -5142,7 +5141,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 158,
+          "line": 162,
           "cfg": "all(feature = \"with-motion\", feature = \"with-motion-anthropomorphic-kinematics\")",
           "default": "300.0",
           "docs": "Default max speed in physical units by second"
@@ -5150,7 +5149,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 229,
+          "line": 233,
           "cfg": "all(feature = \"with-motion\", not(feature = \"with-motion-anthropomorphic-kinematics\"), not(feature = \"with-motion-delta-kinematics\"))",
           "default": "300.0",
           "docs": "Default max speed in physical units by second"
@@ -5182,7 +5181,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 130,
+          "line": 129,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": "600.0",
           "docs": ""
@@ -5278,7 +5277,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 163,
+          "line": 167,
           "cfg": "all(feature = \"with-motion\", feature = \"with-motion-anthropomorphic-kinematics\")",
           "default": {
             "all": "1.0"
@@ -5288,7 +5287,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 233,
+          "line": 237,
           "cfg": "all(feature = \"with-motion\", not(feature = \"with-motion-anthropomorphic-kinematics\"), not(feature = \"with-motion-delta-kinematics\"))",
           "default": {
             "e": "50.0",
@@ -5340,7 +5339,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 134,
+          "line": 133,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": {
             "e": "50.0",
@@ -5483,7 +5482,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 211,
+          "line": 215,
           "cfg": "all(feature = \"with-motion\", not(feature = \"with-motion-anthropomorphic-kinematics\"), not(feature = \"with-motion-delta-kinematics\"))",
           "default": {
             "x": "110.0",
@@ -5495,7 +5494,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 1098,
+          "line": 1102,
           "cfg": "feature = \"with-motion-anthropomorphic-kinematics\"",
           "default": {
             "a": "55.8614311",
@@ -5564,7 +5563,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 107,
+          "line": 106,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": {
             "x": "110.0",
@@ -5651,7 +5650,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 111,
+          "line": 115,
           "cfg": "all(feature = \"with-motion\", feature = \"with-motion-anthropomorphic-kinematics\")",
           "default": {
             "all": "0.0"
@@ -5736,7 +5735,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 207,
+          "line": 211,
           "cfg": "all(feature = \"with-motion\", not(feature = \"with-motion-anthropomorphic-kinematics\"), not(feature = \"with-motion-delta-kinematics\"))",
           "default": {
             "x": "220.0",
@@ -5748,7 +5747,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 1106,
+          "line": 1110,
           "cfg": "feature = \"with-motion-anthropomorphic-kinematics\"",
           "default": {
             "a": "250.0",
@@ -5817,7 +5816,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 103,
+          "line": 102,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": {
             "x": "220.0",
@@ -6018,7 +6017,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 36,
+          "line": 35,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\")",
           "default": "internal",
           "docs": "The channel of the M117 messages (the display): `serial-usb`, `serial-port-1`, `serial-port-2` or\n`internal` (no port). Overridable at build time with the `DISPLAY_CHANNEL` environment variable"
@@ -6186,7 +6185,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 114,
+          "line": 113,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": {
             "x": "20.0",
@@ -6263,7 +6262,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 92,
+          "line": 96,
           "cfg": "feature = \"with-motion\"",
           "default": "20",
           "docs": "The homing moves of the simulator run 20 times faster than on a real machine: tests\ndo not wait for them (see [crate::simulation] for the simulated end-stops)"
@@ -6288,7 +6287,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/drivers/motion_driver.rs",
-          "line": 39,
+          "line": 40,
           "cfg": "feature = \"with-motion\"",
           "default": "5.0",
           "docs": "Back-off before the slow approach of X and Y (Marlin `HOMING_BUMP_MM`)"
@@ -6313,7 +6312,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/drivers/motion_driver.rs",
-          "line": 45,
+          "line": 46,
           "cfg": "all(feature = \"with-motion\", feature = \"with-z-axis\")",
           "default": "2.0",
           "docs": "Back-off before the slow (fine) Z approach (Marlin `Z_HOME_BUMP_MM`)"
@@ -6338,7 +6337,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/drivers/motion_driver.rs",
-          "line": 34,
+          "line": 35,
           "cfg": "all(feature = \"with-motion\", feature = \"with-z-axis\")",
           "default": "100.0",
           "docs": "Minimum Z travel searching the bed during the homing (the machine Z size if larger)"
@@ -6363,7 +6362,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/drivers/motion_driver.rs",
-          "line": 24,
+          "line": 25,
           "cfg": "feature = \"with-motion\"",
           "default": "10.0",
           "docs": "Z raise before homing X and Y (Marlin `Z_HOMING_HEIGHT`)"
@@ -6468,7 +6467,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 41,
+          "line": 40,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\")",
           "default": "internal",
           "docs": "The channel of the M118 messages (the host): `serial-usb`, `serial-port-1`, `serial-port-2` or\n`internal` (no port). Overridable at build time with the `HOST_CHANNEL` environment variable"
@@ -6557,7 +6556,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 290,
+          "line": 294,
           "cfg": "feature = \"with-hot-bed\"",
           "default": "3300",
           "docs": ""
@@ -6581,7 +6580,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 183,
+          "line": 182,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-hot-bed\")",
           "default": "todo ! (\"fill me\")",
           "docs": ""
@@ -6638,7 +6637,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 293,
+          "line": 297,
           "cfg": "feature = \"with-hot-bed\"",
           "default": "4095",
           "docs": ""
@@ -6662,7 +6661,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 186,
+          "line": 185,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-hot-bed\")",
           "default": "todo ! (\"fill me\")",
           "docs": ""
@@ -6851,7 +6850,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 296,
+          "line": 300,
           "cfg": "feature = \"with-hot-bed\"",
           "default": "3950.0",
           "docs": ""
@@ -6875,7 +6874,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 189,
+          "line": 188,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-hot-bed\")",
           "default": "todo ! (\"fill me\")",
           "docs": ""
@@ -6932,7 +6931,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 299,
+          "line": 303,
           "cfg": "feature = \"with-hot-bed\"",
           "default": "100000.0",
           "docs": ""
@@ -6956,7 +6955,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 192,
+          "line": 191,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-hot-bed\")",
           "default": "todo ! (\"fill me\")",
           "docs": ""
@@ -7013,7 +7012,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 304,
+          "line": 308,
           "cfg": "feature = \"with-hot-bed\"",
           "default": "4685.0",
           "docs": "4685 Ω: what the builds of the repository took from its `.cargo/config.toml` until it\nleft the value to each board (a slight correction of the nominal 4.7 kΩ, 2024)"
@@ -7037,7 +7036,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 195,
+          "line": 194,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-hot-bed\")",
           "default": "todo ! (\"fill me\")",
           "docs": ""
@@ -7562,7 +7561,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 264,
+          "line": 268,
           "cfg": "feature = \"with-hot-end\"",
           "default": "3300",
           "docs": ""
@@ -7586,7 +7585,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 164,
+          "line": 163,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-hot-end\")",
           "default": "todo ! (\"fill me\")",
           "docs": ""
@@ -7643,7 +7642,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 267,
+          "line": 271,
           "cfg": "feature = \"with-hot-end\"",
           "default": "4095",
           "docs": ""
@@ -7667,7 +7666,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 167,
+          "line": 166,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-hot-end\")",
           "default": "todo ! (\"fill me\")",
           "docs": ""
@@ -7898,7 +7897,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 270,
+          "line": 274,
           "cfg": "feature = \"with-hot-end\"",
           "default": "3950.0",
           "docs": ""
@@ -7922,7 +7921,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 170,
+          "line": 169,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-hot-end\")",
           "default": "todo ! (\"fill me\")",
           "docs": ""
@@ -7979,7 +7978,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 273,
+          "line": 277,
           "cfg": "feature = \"with-hot-end\"",
           "default": "100000.0",
           "docs": ""
@@ -8003,7 +8002,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 173,
+          "line": 172,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-hot-end\")",
           "default": "todo ! (\"fill me\")",
           "docs": ""
@@ -8060,7 +8059,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 278,
+          "line": 282,
           "cfg": "feature = \"with-hot-end\"",
           "default": "4685.0",
           "docs": "4685 Ω: what the builds of the repository took from its `.cargo/config.toml` until it\nleft the value to each board (a slight correction of the nominal 4.7 kΩ, 2024)"
@@ -8084,7 +8083,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 176,
+          "line": 175,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-hot-end\")",
           "default": "todo ! (\"fill me\")",
           "docs": ""
@@ -8133,7 +8132,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 415,
+          "line": 419,
           "cfg": "feature = \"with-i2c\"",
           "default": "1000000",
           "docs": ""
@@ -8157,7 +8156,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 274,
+          "line": 273,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-i2c\")",
           "default": "100000",
           "docs": ""
@@ -8394,7 +8393,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 55,
+          "line": 54,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\")",
           "default": "RP2040",
           "docs": "Machine name reported to hosts and displays (M115 `MACHINE_TYPE`). Overridable at build\ntime with the `MACHINE_TYPE` environment variable (see `.cargo/config.toml`)"
@@ -8451,7 +8450,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 72,
+          "line": 76,
           "cfg": null,
           "default": "32768",
           "docs": ""
@@ -8475,7 +8474,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 79,
+          "line": 78,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\")",
           "default": "16384",
           "docs": ""
@@ -8533,7 +8532,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 69,
+          "line": 73,
           "cfg": null,
           "default": "0",
           "docs": ""
@@ -8557,7 +8556,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 76,
+          "line": 75,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\")",
           "default": "512",
           "docs": ""
@@ -8647,7 +8646,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/controllers/motion_control/bed_mesh.rs",
-          "line": 52,
+          "line": 55,
           "cfg": "all(feature = \"with-motion\", feature = \"with-mesh-leveling\")",
           "default": "10.0",
           "docs": "The default fade height (mm, `M420 Z`), as Marlin's `DEFAULT_LEVELING_FADE_HEIGHT`: the\ncorrection fades out linearly up to it. `0`: it never fades"
@@ -8672,7 +8671,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/controllers/motion_control/bed_mesh.rs",
-          "line": 47,
+          "line": 50,
           "cfg": "all(feature = \"with-motion\", feature = \"with-mesh-leveling\")",
           "default": "10.0",
           "docs": "The margin (mm) of the probed area to the edges of the world size box around the world center\n(the bed), as Marlin's `PROBING_MARGIN`: the probe also stays within what the nozzle can reach\n(its offset, `M851`), the area centered on the world center (see [probed_area])"
@@ -8697,7 +8696,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/controllers/motion_control/bed_mesh.rs",
-          "line": 37,
+          "line": 40,
           "cfg": "all(feature = \"with-motion\", feature = \"with-mesh-leveling\")",
           "default": "3",
           "docs": "The points of the grid along X (Marlin's `GRID_MAX_POINTS_X`, Klipper's `probe_count`): 2 to\n15. Each one takes a number of RAM (and of EEPROM with `M500`) per point of the other axis"
@@ -8722,7 +8721,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/controllers/motion_control/bed_mesh.rs",
-          "line": 41,
+          "line": 44,
           "cfg": "all(feature = \"with-motion\", feature = \"with-mesh-leveling\")",
           "default": "3",
           "docs": "The points of the grid along Y: 2 to 15"
@@ -8797,7 +8796,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 178,
+          "line": 182,
           "cfg": "all(feature = \"with-motion\", feature = \"with-motion-anthropomorphic-kinematics\")",
           "default": "50",
           "docs": ""
@@ -8805,7 +8804,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 243,
+          "line": 247,
           "cfg": "all(feature = \"with-motion\", not(feature = \"with-motion-anthropomorphic-kinematics\"), not(feature = \"with-motion-delta-kinematics\"))",
           "default": "400",
           "docs": ""
@@ -8837,7 +8836,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 144,
+          "line": 143,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": "100",
           "docs": ""
@@ -8911,7 +8910,7 @@
         {
           "crate": "printhor-hwa-common",
           "file": "printhor-hwa-common/src/lib.rs",
-          "line": 121,
+          "line": 113,
           "cfg": "feature = \"with-e-axis\"",
           "default": "1",
           "docs": "The extruders of the machine (Incubation beyond one): an E motor each, and a hot-end each with\n`with-hot-end`, `T<n>` selecting the one that extrudes. A build-time parameter rather than a\nfeature: more than one sets `cfg(multi_extruder)` (see `build.rs`), so that their code is not\neven compiled with one, the default. At most the drivers and heaters of the board\n([HwiContract::MAX_EXTRUDERS]). Only with an E axis."
@@ -8944,7 +8943,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 101,
+          "line": 105,
           "cfg": "all(feature = \"with-motion\", feature = \"with-motion-anthropomorphic-kinematics\")",
           "default": "º",
           "docs": ""
@@ -8977,7 +8976,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/drivers/motion_driver.rs",
-          "line": 28,
+          "line": 29,
           "cfg": "feature = \"with-motion\"",
           "default": "10.0",
           "docs": "Z raise before deploying the probe to take the Z sample (Marlin `Z_CLEARANCE_DEPLOY_PROBE`)"
@@ -9027,7 +9026,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/processing/gcode_processor.rs",
-          "line": 4072,
+          "line": 4077,
           "cfg": "all(feature = \"with-ps-on\", not(test))",
           "default": "500",
           "docs": "Wait after turning the power supply on (M80, or at boot with `with-ps-on-default-on`) before\nconfiguring the drivers (Marlin's `PSU_POWERUP_DELAY`). Overridable at build time"
@@ -9094,7 +9093,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 509,
+          "line": 513,
           "cfg": "feature = \"with-sd-card\"",
           "default": "8",
           "docs": ""
@@ -9118,7 +9117,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 351,
+          "line": 350,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-sd-card\")",
           "default": "4",
           "docs": ""
@@ -9168,7 +9167,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 507,
+          "line": 511,
           "cfg": "feature = \"with-sd-card\"",
           "default": "8",
           "docs": ""
@@ -9192,7 +9191,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 349,
+          "line": 348,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-sd-card\")",
           "default": "4",
           "docs": ""
@@ -9250,7 +9249,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 186,
+          "line": 190,
           "cfg": "all(feature = \"with-motion\", feature = \"with-motion-anthropomorphic-kinematics\")",
           "default": "20",
           "docs": ""
@@ -9258,7 +9257,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 249,
+          "line": 253,
           "cfg": "all(feature = \"with-motion\", not(feature = \"with-motion-anthropomorphic-kinematics\"), not(feature = \"with-motion-delta-kinematics\"))",
           "default": "20",
           "docs": ""
@@ -9290,7 +9289,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 150,
+          "line": 149,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": "10",
           "docs": ""
@@ -9355,7 +9354,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 383,
+          "line": 387,
           "cfg": "feature = \"with-serial-port-1\"",
           "default": "115200",
           "docs": ""
@@ -9379,7 +9378,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 242,
+          "line": 241,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-serial-port-1\")",
           "default": "115200",
           "docs": ""
@@ -9437,7 +9436,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 385,
+          "line": 389,
           "cfg": "feature = \"with-serial-port-1\"",
           "default": "128",
           "docs": ""
@@ -9461,7 +9460,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 244,
+          "line": 243,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-serial-port-1\")",
           "default": "128",
           "docs": ""
@@ -9518,7 +9517,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 395,
+          "line": 399,
           "cfg": "feature = \"with-serial-port-2\"",
           "default": "115200",
           "docs": ""
@@ -9542,7 +9541,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 254,
+          "line": 253,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-serial-port-2\")",
           "default": "115200",
           "docs": ""
@@ -9592,7 +9591,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 397,
+          "line": 401,
           "cfg": "feature = \"with-serial-port-2\"",
           "default": "128",
           "docs": ""
@@ -9616,7 +9615,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 256,
+          "line": 255,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-serial-port-2\")",
           "default": "128",
           "docs": ""
@@ -9683,7 +9682,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 374,
+          "line": 378,
           "cfg": "feature = \"with-serial-usb\"",
           "default": "64",
           "docs": ""
@@ -9691,7 +9690,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 231,
+          "line": 230,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-serial-usb\")",
           "default": "64",
           "docs": ""
@@ -9758,7 +9757,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 192,
+          "line": 196,
           "cfg": "all(feature = \"with-motion\", feature = \"with-motion-anthropomorphic-kinematics\")",
           "default": {
             "a": "1.0",
@@ -9825,7 +9824,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 98,
+          "line": 102,
           "cfg": "all(feature = \"with-motion\", feature = \"with-motion-anthropomorphic-kinematics\")",
           "default": "º",
           "docs": ""
@@ -9866,7 +9865,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 407,
+          "line": 411,
           "cfg": "feature = \"with-spi\"",
           "default": "20000000",
           "docs": ""
@@ -9890,7 +9889,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 266,
+          "line": 265,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-spi\")",
           "default": "20000000",
           "docs": ""
@@ -10005,7 +10004,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 183,
+          "line": 187,
           "cfg": "all(feature = \"with-motion\", feature = \"with-motion-anthropomorphic-kinematics\")",
           "default": "6000",
           "docs": "At most one step per tick and axis: the clock must allow the max speed\n(600 º/s · 10 steps/º). With 100 Hz every servo was limited to 10 º/s"
@@ -10013,7 +10012,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 246,
+          "line": 250,
           "cfg": "all(feature = \"with-motion\", not(feature = \"with-motion-anthropomorphic-kinematics\"), not(feature = \"with-motion-delta-kinematics\"))",
           "default": "100000",
           "docs": ""
@@ -10045,7 +10044,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 147,
+          "line": 146,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-motion\", not(feature = \"with-motion-core-xy-kinematics\"), not(feature = \"with-motion-delta-kinematics\"), not(feature = \"with-motion-anthropomorphic-kinematics\"))",
           "default": "100000",
           "docs": ""
@@ -10480,7 +10479,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 529,
+          "line": 533,
           "cfg": "feature = \"with-trinamic\"",
           "default": "128",
           "docs": ""
@@ -10504,7 +10503,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 365,
+          "line": 364,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\", feature = \"with-trinamic\")",
           "default": "4096",
           "docs": ""
@@ -10546,7 +10545,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 199,
+          "line": 203,
           "cfg": "all(feature = \"with-motion\", feature = \"with-motion-anthropomorphic-kinematics\")",
           "default": "10",
           "docs": ""
@@ -10636,7 +10635,7 @@
         {
           "crate": "printhor-hwi_native",
           "file": "hwi-boards/printhor-hwi_native/src/board/mod.rs",
-          "line": 58,
+          "line": 62,
           "cfg": null,
           "default": "10000000",
           "docs": ""
@@ -10660,7 +10659,7 @@
         {
           "crate": "printhor-hwi_rp_2040",
           "file": "hwi-boards/printhor-hwi_rp_2040/src/board_rp_2040/mod.rs",
-          "line": 69,
+          "line": 68,
           "cfg": "all(not(feature = \"skr_pico_v1\"), feature = \"rp-2040\")",
           "default": "5000000",
           "docs": ""
@@ -10858,7 +10857,7 @@
         {
           "crate": "printhor",
           "file": "printhor/src/bin/hwa/drivers/motion_driver.rs",
-          "line": 50,
+          "line": 51,
           "cfg": "feature = \"with-motion\"",
           "default": "10.0",
           "docs": "Height the homing leaves Z above the plane where the Z end-stop (or the probe) triggered\n(Marlin `Z_AFTER_HOMING`)"

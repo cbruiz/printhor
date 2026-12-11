@@ -47,8 +47,12 @@ impl hwa::HwiContract for Contract {
     /// The target [hwa::CommChannel] for M117 (display)
     const DISPLAY_CHANNEL: hwa::CommChannel = hwa::CommChannel::Internal;
 
-    /// The target [hwa::CommChannel] for M118 (host)
+    /// The target [hwa::CommChannel] for M118 (host): the simulated serial port 1, the internal
+    /// channel without it
+    #[cfg(feature = "with-serial-port-1")]
     const HOST_CHANNEL: hwa::CommChannel = hwa::CommChannel::SerialPort1;
+    #[cfg(not(feature = "with-serial-port-1"))]
+    const HOST_CHANNEL: hwa::CommChannel = hwa::CommChannel::Internal;
 
     //#endregion
 

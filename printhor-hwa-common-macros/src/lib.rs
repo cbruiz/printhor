@@ -632,7 +632,17 @@ impl Parse for RealArgs {
 /// The bits of a decimal literal (`[-]digits[.digits][e[±]digits]`) as a Q31.32 fixed point value
 /// (the `fixed-point-i64-impl` backend): value·2^32, rounded to the nearest (ties away from zero).
 /// An error out of its range (±2^31)
-#[cfg_attr(not(any(feature = "fixed-point-i64-impl", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        all(
+            feature = "fixed-point-i64-impl",
+            not(feature = "float-point-f64-impl"),
+            not(feature = "fixed-point-128-impl")
+        ),
+        test
+    )),
+    allow(dead_code)
+)]
 fn q32_bits(literal: &str) -> Result<i64, String> {
     let malformed = || format!("malformed real literal `{literal}`");
     let (negative, text) = match literal.strip_prefix('-') {

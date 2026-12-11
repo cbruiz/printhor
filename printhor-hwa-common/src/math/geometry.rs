@@ -338,6 +338,21 @@ impl CoordSel {
         ))
     }
 
+    /// The axes of the horizontal plane the machine has: X and Y, only one of them, or none
+    pub const fn xy() -> CoordSel {
+        #[allow(unused_mut)]
+        let mut axes = CoordSel::empty();
+        #[cfg(feature = "with-x-axis")]
+        {
+            axes = axes.union(CoordSel::X);
+        }
+        #[cfg(feature = "with-y-axis")]
+        {
+            axes = axes.union(CoordSel::Y);
+        }
+        axes
+    }
+
     /// All motion relevant axis EXCLUDING Extruder (E), if exists.
     pub const fn motion_relevant_axis() -> CoordSel {
         cfg_if::cfg_if! {

@@ -24,6 +24,9 @@
 
 #[cfg(any(feature = "with-motion-anthropomorphic-kinematics", feature = "with-motion-delta-kinematics"))]
 compile_error!("with-mesh-leveling needs a Cartesian or Core-XY machine (its Z is the height of the tool)");
+// The grid is over the bed: X and Y
+#[cfg(not(all(feature = "with-x-axis", feature = "with-y-axis")))]
+compile_error!("feature `with-mesh-leveling` requires `with-x-axis` and `with-y-axis`");
 
 use crate::hwa;
 use core::cell::RefCell;
