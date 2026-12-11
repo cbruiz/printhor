@@ -3257,6 +3257,17 @@ button.info-btn::before {
 .app.phone[data-tab="1"] {
   --tab: 1;
 }
+/* Sideways is the tabs' gesture: the browser pans the page only up and down (and zooms). A sideways
+   swipe the app does not take (one started while the page still glides after a flick: its moves are
+   the browser's, they cannot be cancelled) would scroll nothing, and Chrome on Android, Linux and
+   Windows turns a scroll nothing takes into going back in the history, whatever the
+   overscroll-behavior (it reads the root's only when the root itself scrolls, and the page scrolls
+   in #scroller). The page is a scroll container, which pans every way again: it needs its own. So
+   does a row that scrolls sideways in it, and it pans sideways */
+.app.phone,
+.app.phone main#scroller {
+  touch-action: pan-y pinch-zoom;
+}
 .phone-tabs {
   position: relative;
   z-index: 31;

@@ -1204,8 +1204,10 @@ try {
   const paneLeft = (id) => evaluate(`Math.round(document.getElementById(${JSON.stringify(id)}).getBoundingClientRect().left)`);
   expect("phone: starts on the page", `${await phoneTab()} @${await paneLeft("pane-config")}`, (await phoneTab()) === "0" && (await paneLeft("pane-config")) === 0);
   expect("phone: no horizontal overflow", await evaluate("document.documentElement.scrollWidth"), (await evaluate("document.documentElement.scrollWidth")) <= 390);
-  const swipeBack = "getComputedStyle(document.documentElement).overscrollBehaviorX + '/' + getComputedStyle(document.body).overscrollBehaviorX";
-  expect("phone: no swipe back in the history (sideways is the tabs' gesture)", await evaluate(swipeBack), (await evaluate(swipeBack)) === "none/none");
+  // The browser pans the app and its page only up and down: sideways is the tabs' gesture, never
+  // the browser's (a swipe back in the history)
+  const panning = "[document.querySelector('.app'), document.getElementById('scroller')].map(e => e && getComputedStyle(e).touchAction).join('/')";
+  expect("phone: the browser pans only up and down (sideways is the tabs' gesture)", await evaluate(panning), (await evaluate(panning)) === "pan-y pinch-zoom/pan-y pinch-zoom");
   await shot("13-phone-tab-page");
   // A swipe made of touch events, then the slide of the panes
   const swipe = async (x0, y0, x1, y1, steps = 8) => {
@@ -1222,7 +1224,8 @@ try {
   expect("phone: a vertical swipe scrolls the page (the tab stays)", await phoneTab(), (await phoneTab()) === "0");
   // Right after a flick the page still glides: a touch then is the browser's (its moves cannot be
   // cancelled) and the app does not take it. Sideways, it never goes back in the history (Chrome's
-  // overscroll navigation, on Linux and Android: it left the app for the blank page)
+  // overscroll navigation, on Linux, Windows and Android, takes a scroll nothing takes: it left the
+  // app for the blank page). Only the touch-action stops it, not the overscroll-behavior
   await swipe(60, 560, 330, 565);
   expect("phone: a sideways swipe while the page glides stays in the app", `${await phoneTab()} ${await evaluate("location.href")}`,
     (await phoneTab()) === "0" && (await evaluate("location.href")) === appUrl);
@@ -1258,7 +1261,7 @@ try {
   await send("Emulation.setUserAgentOverride", { userAgent: desktopUa });
   await send("Page.reload", {});
   await waitFor("!!document.querySelector('.app') && !document.querySelector('.app.phone') && !!document.querySelector('.topbar-schematic')", 10000);
-  expect("a computer keeps its swipe back in the history", await evaluate(swipeBack), (await evaluate(swipeBack)) === "auto/auto");
+  expect("a computer pans every way (and keeps its swipe back in the history)", await evaluate(panning), (await evaluate(panning)) === "auto/auto");
 
   // Fine-grained features: the build names the board alone and the explicit kinematics
   await evaluate("location.hash = '#/review/build'");
