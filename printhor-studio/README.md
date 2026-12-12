@@ -109,7 +109,10 @@ Tests:
 - `crates/studio-web/tests/pwa-check.mjs`: the whole app in headless Chrome (wizard, routes,
   schematic links, sticky headers, dark theme, service worker, offline, phone width, writing to a
   (fake) SD card; with `HELPER_URL`/`HELPER_TOKEN`, a real build through the helper; with
-  `PRINTHOR_SIM`, the board console against the native simulator). Usage in the file header.
+  `PRINTHOR_SIM`, the board console against the native simulator). Usage in the file header;
+- `crates/studio-web/tests/a11y-check.mjs`: every step against WCAG AAA (axe-core and a contrast
+  check that covers the schematic), HTML5 validity (the W3C Nu checker) and the issues of Chrome's
+  DevTools (a form field without id or name...). Usage in the file header.
 
 ## Layout
 

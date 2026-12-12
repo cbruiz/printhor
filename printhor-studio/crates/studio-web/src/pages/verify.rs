@@ -33,7 +33,7 @@ use studio_core::verify::{
 use crate::app::{Studio, use_studio};
 use crate::console::{self, LineKind, request as send, send_all};
 use crate::glue;
-use crate::pages::{IndexEntry, PageHead, SectionIndex};
+use crate::pages::{tip, IndexEntry, PageHead, SectionIndex};
 use crate::route::{Route, Step};
 use crate::storage;
 
@@ -45,6 +45,26 @@ const JOG_PAPER_STEPS: [f64; 2] = [-0.02, 0.02];
 /// Long commands (a homing, a 100 mm extrusion): every line of the board restarts the wait
 const LONG_MS: u32 = 180_000;
 const SHORT_MS: u32 = 10_000;
+
+/// Why what needs the position cannot run: it is not known
+fn not_homed() -> String {
+    t!("The position is not known: home first (Home, G28).")
+}
+
+/// Why an extrusion waits: the hot-end is not at its temperature
+fn cold() -> String {
+    t!("Heat the hot-end first and wait until it reaches the temperature (Heat, M104).")
+}
+
+/// Why the laser (or the spindle) cannot be used yet: it is not the tool selected over the mark
+fn tool_not_selected() -> String {
+    t!("Bring the laser/spindle to the mark first (Laser/spindle to the mark).")
+}
+
+/// Why a move needs the tool at a corner first
+fn not_at_corner() -> String {
+    t!("Go to a corner first (the buttons of the corners).")
+}
 
 /// The state of the session, shared by the sections
 #[derive(Clone, Copy)]
@@ -78,7 +98,31 @@ struct Ctx {
 
 impl Ctx {
     fn idle(&self) -> bool {
-        self.busy.with(|b| b.is_none()) && !self.stopped.get() && !self.cancelling.get() && self.studio.console.is_open()
+        self.blocked().is_none()
+    }
+
+    /// Why nothing can be sent now, if it cannot (the tooltip of the controls that wait)
+    fn blocked(&self) -> Option<String> {
+        if self.stopped.get() {
+            return Some(t!("Stopped (STOP): press Resume (M999) first."));
+        }
+        if self.cancelling.get() {
+            return Some(t!("Wait: what was running is being cancelled."));
+        }
+        if let Some(what) = self.busy.get() {
+            return Some(t!("Busy: {what}. Wait until it ends, or cancel it.", what = what));
+        }
+        self.studio.console.closed_reason()
+    }
+
+    /// Why the axes cannot move now, if they cannot: waiting, or the position not known
+    fn move_blocked(&self) -> Option<String> {
+        self.blocked().or_else(|| (!self.homed.get() && !self.middle.get()).then(not_homed))
+    }
+
+    /// Why what needs a homing cannot run now, if it cannot: waiting, or not homed
+    fn home_blocked(&self) -> Option<String> {
+        self.blocked().or_else(|| (!self.homed.get()).then(not_homed))
     }
 
     /// Cancels what runs: a quick stop (`M410`) past the queue of commands, whatever it waits for
@@ -98,7 +142,7 @@ impl Ctx {
     }
 
     fn can_move(&self) -> bool {
-        self.idle() && (self.homed.get() || self.middle.get())
+        self.move_blocked().is_none()
     }
 
     /// The position is no longer known (motors released, stopped)
@@ -551,7 +595,7 @@ pub fn VerifyPage() -> impl IntoView {
                 class="btn btn-stop"
                 id="verify-stop"
                 prop:disabled=move || !studio.console.is_open()
-                title=t!("Emergency stop (Esc): motion, heaters, fans and tool off, motors released")
+                title=move || tip(&t!("Emergency stop (Esc): motion, heaters, fans and tool off, motors released"), studio.console.closed_reason())
                 on:click=move |_| stop()
             >
                 {t!("STOP")}
@@ -563,11 +607,11 @@ pub fn VerifyPage() -> impl IntoView {
                 class:btn-connect=move || !studio.console.is_open()
                 prop:disabled=move || studio.console.link.with(|l| matches!(l, console::Link::Opening))
                 title=move || {
-                    if studio.console.is_open() {
-                        t!("Close the connection to the board (the machine keeps its state)")
-                    } else {
-                        t!("Connect to the board (USB)")
-                    }
+                    let what = match studio.console.is_open() {
+                        true => t!("Close the connection to the board (the machine keeps its state)"),
+                        false => t!("Connect to the board (USB)"),
+                    };
+                    tip(&what, studio.console.opening_reason())
                 }
                 on:click=move |_| {
                     if studio.console.is_open() {
@@ -694,7 +738,7 @@ fn StartSection(ctx: Ctx) -> impl IntoView {
         </ul>
         {step("1", t!("Connect to the board (USB). Everything sent and received shows in the console at the end of this page."), view! {
             <div class="row-actions">
-                <button class="btn btn-primary" id="verify-connect" prop:disabled=move || studio.console.is_open() on:click=move |_| console::connect(studio, false)>
+                <button class="btn btn-primary" id="verify-connect" prop:disabled=move || studio.console.is_open() title=move || studio.console.is_open().then(|| t!("Already connected.")) on:click=move |_| console::connect(studio, false)>
                     {move || if studio.console.is_open() { t!("Connected") } else { t!("Connect") }}
                 </button>
                 // The last port is taken without asking; another one from the picker
@@ -713,10 +757,10 @@ fn StartSection(ctx: Ctx) -> impl IntoView {
         })}
         {ps_on.then(|| step("2", t!("Power the motors and heaters (the power supply of the machine)."), view! {
             <div class="row-actions">
-                <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| act(ctx, t!("Power on"), note, move || async move {
+                <button class="btn" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=move |_| act(ctx, t!("Power on"), note, move || async move {
                     send_all(studio, &["M80".into()], SHORT_MS).await.map(|_| t!("Powered."))
                 })>{t!("Power on (M80)")}</button>
-                <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| act(ctx, t!("Power off"), note, move || async move {
+                <button class="btn" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=move |_| act(ctx, t!("Power off"), note, move || async move {
                     ctx.forget_position();
                     send_all(studio, &["M81".into()], SHORT_MS).await.map(|_| t!("Powered off."))
                 })>{t!("Power off (M81)")}</button>
@@ -732,7 +776,7 @@ fn StartSection(ctx: Ctx) -> impl IntoView {
 fn release_button(ctx: Ctx, note: Note) -> impl IntoView {
     let studio = ctx.studio;
     view! {
-        <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| act(ctx, t!("Releasing the motors"), note, move || async move {
+        <button class="btn" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=move |_| act(ctx, t!("Releasing the motors"), note, move || async move {
             ctx.forget_position();
             send_all(studio, &["M84".into()], SHORT_MS).await.map(|_| t!("Motors released: move the axes by hand."))
         })>{t!("Release the motors (M84)")}</button>
@@ -864,17 +908,17 @@ fn EndstopsSection(ctx: Ctx) -> impl IntoView {
     let body = view! {
         {probe.then(|| step(n(0), t!("The probe is the Z end-stop: deploy it (the pin comes out) to test it while watching, and stow it when done. Did the pin come out and go back?"), view! {
             <div class="row-actions">
-                <button class="btn" id="verify-probe-deploy" prop:disabled=move || !ctx.idle() on:click=move |_| act(ctx, t!("Deploying the probe"), probe_note, move || async move {
+                <button class="btn" id="verify-probe-deploy" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=move |_| act(ctx, t!("Deploying the probe"), probe_note, move || async move {
                     send_all(studio, &["M401".into()], SHORT_MS).await.map(|_| t!("Deployed: did the pin come out?"))
                 })>{t!("Deploy (M401)")}</button>
-                <button class="btn" id="verify-probe-stow" prop:disabled=move || !ctx.idle() on:click=move |_| stow()>{t!("Stow (M402)")}</button>
+                <button class="btn" id="verify-probe-stow" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=move |_| stow()>{t!("Stow (M402)")}</button>
             </div>
             {note_view(probe_note)}
         }))}
         {step(n(1), t!("Release the motors and watch the end-stops: the state of each one shows here, live."), view! {
             <div class="row-actions">
                 {release_button(ctx, note)}
-                <button class="btn btn-primary" id="verify-watch" prop:disabled=move || !studio.console.is_open() || ctx.stopped.get() on:click=watch>
+                <button class="btn btn-primary" id="verify-watch" prop:disabled=move || !studio.console.is_open() || ctx.stopped.get() title=move || studio.console.closed_reason().or_else(|| ctx.stopped.get().then(|| t!("Stopped (STOP): press Resume (M999) first."))) on:click=watch>
                     {move || if watching.get() { t!("Stop watching") } else { t!("Watch the end-stops (M119)") }}
                 </button>
             </div>
@@ -882,7 +926,7 @@ fn EndstopsSection(ctx: Ctx) -> impl IntoView {
         })}
         {step(n(2), t!("Move every head away from its end-stop, then check: every end-stop must read open."), view! {
             <div class="row-actions">
-                <button class="btn" id="verify-rest" prop:disabled=move || !ctx.idle() on:click=check_rest>{t!("Check at rest")}</button>
+                <button class="btn" id="verify-rest" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=check_rest>{t!("Check at rest")}</button>
             </div>
             {rest_result}
         })}
@@ -938,7 +982,7 @@ fn DirectionSection(ctx: Ctx) -> impl IntoView {
         let feed = if i == 2 { JOG_FEED_Z } else { JOG_FEED };
         view! {
             <div class="verify-axis">
-                <button class="btn" id=format!("verify-move-{axis}") prop:disabled=move || !ctx.can_move() on:click=move |_| {
+                <button class="btn" id=format!("verify-move-{axis}") prop:disabled=move || !ctx.can_move() title=move || ctx.move_blocked() on:click=move |_| {
                     answers.update(|a| a[i] = None);
                     act(ctx, t!("Moving {axis} +{mm} mm", axis = axis.to_string(), mm = mm), note, move || async move {
                         let mut commands = jog(axis, mm, feed);
@@ -975,7 +1019,7 @@ fn DirectionSection(ctx: Ctx) -> impl IntoView {
                 {t!("Every axis is about the middle, nothing is in the way")}
             </label>
             <div class="row-actions">
-                <button class="btn btn-primary" id="verify-set-middle" prop:disabled=move || !ctx.idle() || !ready.get() on:click=set_middle>{t!("Set the middle (G92)")}</button>
+                <button class="btn btn-primary" id="verify-set-middle" prop:disabled=move || !ctx.idle() || !ready.get() title=move || ctx.blocked().or_else(|| (!ready.get()).then(|| t!("Tick the box above first: every axis is about the middle."))) on:click=set_middle>{t!("Set the middle (G92)")}</button>
             </div>
         })}
         {step("3", t!("Move each axis and tell which way it went. Seen from the front (ENU), the tool over the work: X+ to the right, Y+ the nozzle towards the back of the bed (a moving bed comes towards you), Z+ up, away from the bed."), view! {
@@ -1049,7 +1093,7 @@ fn ExtrusionSection(ctx: Ctx) -> impl IntoView {
             {(extruders > 1).then(|| view! {
                 <div class="row-actions">
                     <label for="verify-extruder">{t!("Extruder")}</label>
-                    <select id="verify-extruder" prop:disabled=move || !ctx.idle() on:change=move |ev| {
+                    <select id="verify-extruder" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:change=move |ev| {
                         if let Ok(n) = event_target_value(&ev).parse::<usize>() {
                             extruder.set(n);
                             // Its hot-end in `T:` from now on
@@ -1062,10 +1106,10 @@ fn ExtrusionSection(ctx: Ctx) -> impl IntoView {
                 <p class="small muted">{t!("Every extruder shares the direction and the steps per mm (M92 E) of the firmware: check each one, the others follow what you set.")}</p>
             })}
             <div class="row-actions">
-                <input class="verify-number" type="number" min="0" max=move || limits(studio).hot_end.to_string() prop:value=move || target.get().to_string() on:change=move |ev| target.set(event_target_value(&ev).parse().unwrap_or(200.0)) />
+                <input class="verify-number" type="number" name="verify-extrude-temperature" aria-label=t!("Hot-end temperature (\u{b0}C)") min="0" max=move || limits(studio).hot_end.to_string() prop:value=move || target.get().to_string() on:change=move |ev| target.set(event_target_value(&ev).parse().unwrap_or(200.0)) />
                 <span class="small">"\u{b0}C"</span>
-                <button class="btn btn-primary" prop:disabled=move || !ctx.idle() on:click=heat>{t!("Heat (M104)")}</button>
-                <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| act(ctx, t!("Turning the hot-end off"), note, move || async move {
+                <button class="btn btn-primary" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=heat>{t!("Heat (M104)")}</button>
+                <button class="btn" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=move |_| act(ctx, t!("Turning the hot-end off"), note, move || async move {
                     send_all(studio, &["M104 S0".into()], SHORT_MS).await.map(|_| t!("Hot-end off."))
                 })>{t!("Off")}</button>
             </div>
@@ -1076,7 +1120,7 @@ fn ExtrusionSection(ctx: Ctx) -> impl IntoView {
         })}
         {step("2", t!("Direction: extrude 10 mm. The filament must go into the hot-end."), view! {
             <div class="row-actions">
-                <button class="btn" prop:disabled=move || !ctx.idle() || !warm() on:click=move |_| extrude(10.0, 120.0)>{t!("Extrude 10 mm")}</button>
+                <button class="btn" prop:disabled=move || !ctx.idle() || !warm() title=move || ctx.blocked().or_else(|| (!warm()).then(cold)) on:click=move |_| extrude(10.0, 120.0)>{t!("Extrude 10 mm")}</button>
                 <button class="btn btn-small" class:selected=move || direction.get() == Some(true) on:click=move |_| direction.set(Some(true))>{t!("It went in")}</button>
                 <button class="btn btn-small" class:selected=move || direction.get() == Some(false) on:click=move |_| direction.set(Some(false))>{t!("It came out")}</button>
                 {move || (direction.get() == Some(false)).then(|| {
@@ -1087,19 +1131,19 @@ fn ExtrusionSection(ctx: Ctx) -> impl IntoView {
         })}
         {step("3", t!("Steps per mm: mark the filament 120 mm above where it enters the extruder, extrude 100 mm (slowly, about a minute) and measure what is left from the mark to the entrance."), view! {
             <div class="row-actions">
-                <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| read_steps()>{t!("Read the current steps (M503)")}</button>
+                <button class="btn" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=move |_| read_steps()>{t!("Read the current steps (M503)")}</button>
                 <span class="small">{move || steps_now.get().map(|s| t!("Now: {steps} steps/mm", steps = fmt(s))).unwrap_or_default()}</span>
             </div>
             <div class="row-actions">
-                <button class="btn btn-primary" prop:disabled=move || !ctx.idle() || !warm() on:click=move |_| extrude(100.0, 100.0)>{t!("Extrude 100 mm")}</button>
-                <span class="small">{t!("Left from the mark:")}</span>
-                <input class="verify-number" type="number" step="0.1" prop:value=move || remaining.get().to_string() on:change=move |ev| remaining.set(event_target_value(&ev).parse().unwrap_or(20.0)) />
+                <button class="btn btn-primary" prop:disabled=move || !ctx.idle() || !warm() title=move || ctx.blocked().or_else(|| (!warm()).then(cold)) on:click=move |_| extrude(100.0, 100.0)>{t!("Extrude 100 mm")}</button>
+                <label class="small" for="verify-remaining">{t!("Left from the mark:")}</label>
+                <input class="verify-number" type="number" id="verify-remaining" name="verify-remaining" step="0.1" prop:value=move || remaining.get().to_string() on:change=move |ev| remaining.set(event_target_value(&ev).parse().unwrap_or(20.0)) />
                 <span class="small">"mm"</span>
             </div>
             {move || new_steps().map(|s| view! {
                 <p class="small">{t!("Extruded {mm} mm: the new value is {steps} steps/mm.", mm = fmt(120.0 - remaining.get()), steps = fmt(s))}</p>
                 <div class="row-actions">
-                    <button class="btn btn-primary" prop:disabled=move || !ctx.idle() on:click=move |_| act(ctx, t!("Applying"), note, move || async move {
+                    <button class="btn btn-primary" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=move |_| act(ctx, t!("Applying"), note, move || async move {
                         send_all(studio, &[format!("M92 E{}", gcode_number(s)), "M500".into()], SHORT_MS).await?;
                         steps_now.set(Some(s));
                         Ok(t!("Applied and saved on the board (M92, M500)."))
@@ -1165,7 +1209,7 @@ fn jog_button(ctx: Ctx, note: Note, pos: Position, axis: char, mm: f64, label: S
     let studio = ctx.studio;
     let feed = if axis == 'Z' { JOG_FEED_Z } else { JOG_FEED * 3.0 };
     view! {
-        <button class="btn btn-small" prop:disabled=move || !ctx.can_move() on:click=move |_| act(ctx, t!("Moving"), note, move || async move {
+        <button class="btn btn-small" prop:disabled=move || !ctx.can_move() title=move || ctx.move_blocked() on:click=move |_| act(ctx, t!("Moving"), note, move || async move {
             let mut commands = jog(axis, mm, feed);
             commands.push("M400".into());
             send_all(studio, &unleveled(studio, commands), LONG_MS).await?;
@@ -1232,24 +1276,24 @@ fn PositioningSection(ctx: Ctx) -> impl IntoView {
     let body = view! {
         {step("1", t!("Home every axis. Only after the end-stops and the directions are right: each axis must head towards its end-stop. One that heads away has its motor inverted (Directions), not its end-stop on the other side."), view! {
             <div class="row-actions">
-                <button class="btn btn-primary" id="verify-home" prop:disabled=move || !ctx.idle() on:click=home>{t!("Home (G28)")}</button>
+                <button class="btn btn-primary" id="verify-home" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=home>{t!("Home (G28)")}</button>
                 <span class="small mono">{move || position_text(pos)}</span>
             </div>
         })}
         {probe.then(|| step("2", t!("The probe repeats itself: three probes at the same point must agree within 0.02 mm."), view! {
             <div class="row-actions">
-                <button class="btn" prop:disabled=move || !ctx.idle() || !homed() on:click=repeat>{t!("Probe 3 times (G30)")}</button>
+                <button class="btn" prop:disabled=move || !ctx.idle() || !homed() title=move || ctx.home_blocked() on:click=repeat>{t!("Probe 3 times (G30)")}</button>
             </div>
             {note_view(probe_note)}
         }))}
         {step(if probe { "3" } else { "2" }, t!("The origin: the nozzle at X0 Y0 must be right over the G-code origin (the front left corner of the bed, as the slicers expect). Move it there with the buttons; the offset to origin follows."), view! {
             <div class="row-actions">
-                <button class="btn" prop:disabled=move || !ctx.idle() || !homed() on:click=to_corner>{t!("Go to X0 Y0")}</button>
+                <button class="btn" prop:disabled=move || !ctx.idle() || !homed() title=move || ctx.home_blocked() on:click=to_corner>{t!("Go to X0 Y0")}</button>
                 <span class="small mono">{move || position_text(pos)}</span>
             </div>
             {move || jog_rows(axes(), &[], jog_btn)}
             <div class="row-actions">
-                <button class="btn btn-primary" prop:disabled=move || !ctx.idle() || !homed() on:click=corner_here>{t!("It is over the corner")}</button>
+                <button class="btn btn-primary" prop:disabled=move || !ctx.idle() || !homed() title=move || ctx.home_blocked() on:click=corner_here>{t!("It is over the corner")}</button>
             </div>
             {note_view(corner_note)}
         })}
@@ -1390,7 +1434,7 @@ fn LevelingSection(ctx: Ctx) -> impl IntoView {
     };
     let corner_go = move |n: usize| {
         view! {
-            <button class="btn btn-small" prop:disabled=move || !ctx.can_move() || !ctx.homed.get() on:click=move |_| act(ctx, t!("Going to a corner"), tram_note, move || async move {
+            <button class="btn btn-small" prop:disabled=move || !ctx.can_move() || !ctx.homed.get() title=move || ctx.home_blocked() on:click=move |_| act(ctx, t!("Going to a corner"), tram_note, move || async move {
                 let layout = layout(studio).ok_or_else(|| t!("No geometry"))?;
                 let c = tramming_corners(&layout, TRAMMING_INSET)[n];
                 // The soft end-stops back on (the paper test turns them off)
@@ -1418,7 +1462,7 @@ fn LevelingSection(ctx: Ctx) -> impl IntoView {
     // Z jogs at the corner, the mesh kept as it is (applied or not)
     let tram_jog = move |axis: char, mm: f64, label: String| {
         view! {
-            <button class="btn btn-small" prop:disabled=move || !ctx.can_move() || at_corner.get().is_none() on:click=move |_| act(ctx, t!("Moving"), tram_note, move || async move {
+            <button class="btn btn-small" prop:disabled=move || !ctx.can_move() || at_corner.get().is_none() title=move || ctx.move_blocked().or_else(|| at_corner.get().is_none().then(not_at_corner)) on:click=move |_| act(ctx, t!("Moving"), tram_note, move || async move {
                 let mut commands = jog(axis, mm, JOG_FEED_Z);
                 commands.push("M400".into());
                 send_all(studio, &powered(studio, commands), LONG_MS).await?;
@@ -1543,7 +1587,7 @@ fn LevelingSection(ctx: Ctx) -> impl IntoView {
     let body = view! {
         {step("1", t!("Home every axis first: these steps need the position known."), view! {
             <div class="row-actions">
-                <button class="btn btn-primary" id="verify-level-home" prop:disabled=move || !ctx.idle() on:click=home>{t!("Home (G28)")}</button>
+                <button class="btn btn-primary" id="verify-level-home" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=home>{t!("Home (G28)")}</button>
                 <span class="small mono">{move || position_text(pos)}</span>
             </div>
             {note_view(home_note)}
@@ -1554,11 +1598,11 @@ fn LevelingSection(ctx: Ctx) -> impl IntoView {
             t!("Z zero (paper test): lower the nozzle until a sheet of paper drags a little under it. The Z homing point follows.")
         }, view! {
             <div class="row-actions">
-                <button class="btn" id="verify-paper-go" prop:disabled=move || !ctx.idle() || !homed() on:click=to_probe_point>{t!("Go there (Z 1)")}</button>
+                <button class="btn" id="verify-paper-go" prop:disabled=move || !ctx.idle() || !homed() title=move || ctx.home_blocked() on:click=to_probe_point>{t!("Go there (Z 1)")}</button>
             </div>
             {jog_rows([false, false, true], &JOG_PAPER_STEPS, jog_btn)}
             <div class="row-actions">
-                <button class="btn btn-primary" id="verify-paper-drags" prop:disabled=move || !ctx.idle() || !homed() on:click=touched>{t!("The paper drags now")}</button>
+                <button class="btn btn-primary" id="verify-paper-drags" prop:disabled=move || !ctx.idle() || !homed() title=move || ctx.home_blocked() on:click=touched>{t!("The paper drags now")}</button>
             </div>
             {paper_live}
             {note_view(paper_note)}
@@ -1580,9 +1624,9 @@ fn LevelingSection(ctx: Ctx) -> impl IntoView {
                 <span class="small">{t!("Corner")}</span>
                 {corner_go(0)}{corner_go(1)}{corner_go(2)}{corner_go(3)}
                 {probe.then(|| view! {
-                    <button class="btn btn-small" id="verify-tram-probe" title=t!("The probe measures the bed at the four corners: its real height there and, with a bed mesh, what the mesh compensates and what it leaves") prop:disabled=move || !ctx.idle() || !ctx.homed.get() on:click=probe_corners_run>{t!("Probe the corners (G30)")}</button>
+                    <button class="btn btn-small" id="verify-tram-probe" title=move || tip(&t!("The probe measures the bed at the four corners: its real height there and, with a bed mesh, what the mesh compensates and what it leaves"), ctx.home_blocked()) prop:disabled=move || !ctx.idle() || !ctx.homed.get() on:click=probe_corners_run>{t!("Probe the corners (G30)")}</button>
                 })}
-                <button class="btn btn-small" id="verify-tram-lift" title=t!("The tool presses the bed too hard: move it 10 mm up before turning the knob") prop:disabled=move || !ctx.can_move() on:click=move |_| act(ctx, t!("Raising Z"), tram_note, move || async move {
+                <button class="btn btn-small" id="verify-tram-lift" title=move || tip(&t!("The tool presses the bed too hard: move it 10 mm up before turning the knob"), ctx.move_blocked()) prop:disabled=move || !ctx.can_move() on:click=move |_| act(ctx, t!("Raising Z"), tram_note, move || async move {
                     let mut commands = jog('Z', 10.0, JOG_FEED_Z);
                     commands.push("M400".into());
                     send_all(studio, &powered(studio, commands), LONG_MS).await?;
@@ -1592,7 +1636,7 @@ fn LevelingSection(ctx: Ctx) -> impl IntoView {
             </div>
             {jog_rows([false, false, true], &JOG_PAPER_STEPS, tram_jog)}
             <div class="row-actions">
-                <button class="btn btn-primary" id="verify-tram-drags" prop:disabled=move || !ctx.idle() || at_corner.get().is_none() on:click=paper_drags>{t!("The paper drags here")}</button>
+                <button class="btn btn-primary" id="verify-tram-drags" prop:disabled=move || !ctx.idle() || at_corner.get().is_none() title=move || ctx.blocked().or_else(|| at_corner.get().is_none().then(not_at_corner)) on:click=paper_drags>{t!("The paper drags here")}</button>
                 <span class="small mono">{move || position_text(tram_pos)}</span>
             </div>
             {tram_table}
@@ -1692,7 +1736,7 @@ fn screw_settings(ctx: Ctx, screws: RwSignal<BedScrews>, probe: bool) -> impl In
         view! {
             <div class="row-actions">
                 <label for="verify-screw-thread" class="small">{t!("Screws")}</label>
-                <select id="verify-screw-thread" prop:disabled=move || !ctx.idle() on:change=move |ev| {
+                <select id="verify-screw-thread" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:change=move |ev| {
                     if let Ok(p) = event_target_value(&ev).parse::<f64>() {
                         screws.update(|s| s.pitch = p);
                     }
@@ -1701,7 +1745,7 @@ fn screw_settings(ctx: Ctx, screws: RwSignal<BedScrews>, probe: bool) -> impl In
                         <option value=p.to_string() prop:selected=move || (pitch() - p).abs() < 1e-9>{t!("{thread} ({pitch} mm per turn)", thread = *thread, pitch = fmt(*p))}</option>
                     }).collect_view()}
                 </select>
-                <select id="verify-screw-way" prop:disabled=move || !ctx.idle() on:change=move |ev| {
+                <select id="verify-screw-way" aria-label=t!("Which way the screws turn") prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:change=move |ev| {
                     let raises = event_target_value(&ev) == "raises";
                     screws.update(|s| s.clockwise_raises = raises);
                 }>
@@ -1726,11 +1770,11 @@ fn screw_settings(ctx: Ctx, screws: RwSignal<BedScrews>, probe: bool) -> impl In
                         let coord = move |k: usize| positions().get(i).map(|p| fmt(p[k])).unwrap_or_default();
                         view! {
                             <span class="small">{move || positions().get(i).map(|p| format!("{} {}", i + 1, bed_side(studio, *p))).unwrap_or_default()}</span>
-                            <input class="verify-number" type="number" step="0.1" prop:value=move || coord(0) on:change=move |ev| if let Ok(v) = event_target_value(&ev).parse() { set(0, v) } />
-                            <input class="verify-number" type="number" step="0.1" prop:value=move || coord(1) on:change=move |ev| if let Ok(v) = event_target_value(&ev).parse() { set(1, v) } />
+                            <input class="verify-number" type="number" name=format!("verify-screw-{i}-x") aria-label=t!("Screw {n}, {axis} (mm)", n = i + 1, axis = "X") step="0.1" prop:value=move || coord(0) on:change=move |ev| if let Ok(v) = event_target_value(&ev).parse() { set(0, v) } />
+                            <input class="verify-number" type="number" name=format!("verify-screw-{i}-y") aria-label=t!("Screw {n}, {axis} (mm)", n = i + 1, axis = "Y") step="0.1" prop:value=move || coord(1) on:change=move |ev| if let Ok(v) = event_target_value(&ev).parse() { set(1, v) } />
                         }
                     }).collect_view()}
-                    <button class="btn btn-small" prop:disabled=move || screws.with(|s| s.at.is_none()) on:click=move |_| screws.update(|s| s.at = None)>{t!("At the tramming corners")}</button>
+                    <button class="btn btn-small" prop:disabled=move || screws.with(|s| s.at.is_none()) title=move || screws.with(|s| s.at.is_none()).then(|| t!("The screws are at the tramming corners already.")) on:click=move |_| screws.update(|s| s.at = None)>{t!("At the tramming corners")}</button>
                 </div>
                 <p class="small muted">{match probe {
                     true => t!("The probe measures as near each screw as it reaches, and the height of the bed at the screw follows from the four points. The tramming corners by default."),
@@ -1929,7 +1973,7 @@ fn CornerProbeStep(ctx: Ctx, n: &'static str, screws: RwSignal<BedScrews>) -> im
     step(n, text, view! {
         {screw_settings(ctx, screws, true)}
         <div class="row-actions">
-            <button class="btn btn-primary" id="verify-corners-probe" prop:disabled=move || !ctx.idle() || !ctx.homed.get() on:click=run>{t!("Probe by the screws (G30)")}</button>
+            <button class="btn btn-primary" id="verify-corners-probe" prop:disabled=move || !ctx.idle() || !ctx.homed.get() title=move || ctx.home_blocked() on:click=run>{t!("Probe by the screws (G30)")}</button>
         </div>
         {table}
         {note_view(note)}
@@ -2017,8 +2061,8 @@ fn MeshSteps(ctx: Ctx, note: Note) -> impl IntoView {
     view! {
         {step("3", t!("Probe the bed on the grid: the probe goes to every point (a minute or two), then the head parks at the start of the X and Y travel."), view! {
             <div class="row-actions">
-                <button class="btn btn-primary" id="verify-mesh-probe" prop:disabled=move || !ctx.idle() || !ctx.homed.get() on:click=probe>{t!("Probe the mesh (G29)")}</button>
-                <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| {
+                <button class="btn btn-primary" id="verify-mesh-probe" prop:disabled=move || !ctx.idle() || !ctx.homed.get() title=move || ctx.home_blocked() on:click=probe>{t!("Probe the mesh (G29)")}</button>
+                <button class="btn" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=move |_| {
                     act(ctx, t!("Reading the mesh"), note, move || leveling(vec!["M420 V".into()], SHORT_MS, String::new()))
                 }>{t!("Show the stored mesh (M420 V)")}</button>
             </div>
@@ -2026,15 +2070,15 @@ fn MeshSteps(ctx: Ctx, note: Note) -> impl IntoView {
         })}
         {step("4", t!("Apply it or not: the motors do not move, the logical Z changes. The correction fades out up to the fade height (0: it never fades)."), view! {
             <div class="row-actions">
-                <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| {
+                <button class="btn" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=move |_| {
                     act(ctx, t!("Applying the mesh"), note, move || leveling(vec![verify::MESH_ON.into()], SHORT_MS, String::new()))
                 }>{t!("Apply (M420 S1)")}</button>
-                <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| {
+                <button class="btn" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=move |_| {
                     act(ctx, t!("Turning the mesh off"), note, move || leveling(vec![verify::MESH_OFF.into()], SHORT_MS, String::new()))
                 }>{t!("Off (M420 S0)")}</button>
-                <input class="verify-number" type="number" min="0" step="1" prop:value=move || fade.get().to_string() on:change=move |ev| fade.set(event_target_value(&ev).parse().unwrap_or(10.0)) />
+                <input class="verify-number" type="number" name="verify-fade-height" aria-label=t!("Fade height (mm)") min="0" step="1" prop:value=move || fade.get().to_string() on:change=move |ev| fade.set(event_target_value(&ev).parse().unwrap_or(10.0)) />
                 <span class="small">"mm"</span>
-                <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| {
+                <button class="btn" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=move |_| {
                     let z = gcode_number(fade.get_untracked().max(0.0));
                     act(ctx, t!("Setting the fade height"), note, move || leveling(vec![format!("M420 Z{z}")], SHORT_MS, String::new()))
                 }>{t!("Fade height (M420 Z)")}</button>
@@ -2043,7 +2087,7 @@ fn MeshSteps(ctx: Ctx, note: Note) -> impl IntoView {
         })}
         {step("5", t!("Save it on the board: the mesh, whether it is applied and the fade height survive the reboot. In the start G-code of the slicer, after G28: M420 S1 (the stored mesh) or G29 (a new one every print)."), view! {
             <div class="row-actions">
-                <button class="btn btn-primary" prop:disabled=move || !ctx.idle() on:click=move |_| act(ctx, t!("Saving"), note, move || async move {
+                <button class="btn btn-primary" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=move |_| act(ctx, t!("Saving"), note, move || async move {
                     send_all(studio, &["M500".into()], SHORT_MS).await.map(|_| t!("Saved on the board (M500)."))
                 })>{t!("Save (M500)")}</button>
             </div>
@@ -2057,7 +2101,7 @@ fn tool_jog_button(ctx: Ctx, note: Note, pos: Position, axis: char, mm: f64, lab
     let studio = ctx.studio;
     let feed = if axis == 'Z' { JOG_FEED_Z } else { JOG_FEED * 3.0 };
     view! {
-        <button class="btn btn-small" prop:disabled=move || !ctx.idle() || !ctx.homed.get() on:click=move |_| act(ctx, t!("Moving"), note, move || async move {
+        <button class="btn btn-small" prop:disabled=move || !ctx.idle() || !ctx.homed.get() title=move || ctx.home_blocked() on:click=move |_| act(ctx, t!("Moving"), note, move || async move {
             let mut commands = jog(axis, mm, feed);
             commands.push("M400".into());
             send_all(studio, &powered(studio, commands), LONG_MS).await?;
@@ -2262,26 +2306,26 @@ fn LaserSpindleSection(ctx: Ctx) -> impl IntoView {
         </p>
         {step("1", t!("Home every axis (the bed leveled: the mesh as it is)."), view! {
             <div class="row-actions">
-                <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| home_all(ctx, note, pos, false)>{t!("Home (G28)")}</button>
+                <button class="btn" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=move |_| home_all(ctx, note, pos, false)>{t!("Home (G28)")}</button>
                 <span class="small mono">{move || position_text(pos)}</span>
             </div>
         })}
         {step("2", t!("Lay a sheet of paper on the middle of the bed (taped). The nozzle goes {z} mm above its middle: mark the paper right under the nozzle tip with a fine pen.", z = fmt(verify::MARK_Z)), view! {
             <div class="row-actions">
-                <button class="btn" prop:disabled=move || !ctx.idle() || !homed() on:click=to_mark>{t!("Nozzle to the mark (T0)")}</button>
+                <button class="btn" prop:disabled=move || !ctx.idle() || !homed() title=move || ctx.home_blocked() on:click=to_mark>{t!("Nozzle to the mark (T0)")}</button>
             </div>
         })}
         {step("3", t!("The laser/spindle goes to the same point with the offset of the board (T{tool}): 5 mm up first, the head does not move at the tool change.", tool = tool), view! {
             <div class="row-actions">
-                <button class="btn" prop:disabled=move || !ctx.idle() || !homed() on:click=tool_to_mark>{move || t!("Laser/spindle to the mark (T{tool})", tool = tool)}</button>
+                <button class="btn" prop:disabled=move || !ctx.idle() || !homed() title=move || ctx.home_blocked() on:click=tool_to_mark>{move || t!("Laser/spindle to the mark (T{tool})", tool = tool)}</button>
             </div>
         })}
         {step("4", t!("Bring its tip right over the mark: X and Y, and Z to the focus (the laser) or to touch the paper (the spindle). The laser shows where it hits with a test fire at 1 %: the tip goes {mm} mm up and back down with it on.", mm = fmt(verify::LASER_TEST_FIRE_RISE)), view! {
             <div class="row-actions">
                 <Show when=move || laser.get()>
-                    <button class="btn btn-danger" id="verify-laser-fire" prop:disabled=move || !ctx.idle() || !selected.get() || firing.get() on:click=fire>{t!("Test fire 1 %")}</button>
+                    <button class="btn btn-danger" id="verify-laser-fire" prop:disabled=move || !ctx.idle() || !selected.get() || firing.get() title=move || ctx.blocked().or_else(|| (!selected.get()).then(tool_not_selected)).or_else(|| firing.get().then(|| t!("The laser is firing: wait until it is off."))) on:click=fire>{t!("Test fire 1 %")}</button>
                 </Show>
-                <button class="btn" id="verify-laser-off" prop:disabled=move || !studio.console.is_open() on:click=move |_| off_now()>{t!("Off")}</button>
+                <button class="btn" id="verify-laser-off" prop:disabled=move || !studio.console.is_open() title=move || studio.console.closed_reason() on:click=move |_| off_now()>{t!("Off")}</button>
                 {move || firing.get().then(|| view! { <span class="field-error small">{t!("Laser on (1 %)")}</span> })}
             </div>
             {move || jog_rows(axes(), &[], jog_btn)}
@@ -2295,9 +2339,9 @@ fn LaserSpindleSection(ctx: Ctx) -> impl IntoView {
                     <input type="checkbox" id="verify-laser-z" prop:checked=move || with_z.get() on:change=move |ev| with_z.set(event_target_checked(&ev)) />
                     {t!("Z too")}
                 </label>
-                <button class="btn btn-primary" prop:disabled=move || !ctx.idle() || !selected.get() on:click=over_mark>{t!("It is over the mark")}</button>
-                <button class="btn" prop:disabled=move || !ctx.idle() || !selected.get() on:click=check>{t!("Check: away and back")}</button>
-                <button class="btn" prop:disabled=move || !ctx.idle() || !homed() on:click=to_nozzle>{t!("Back to the nozzle (T0)")}</button>
+                <button class="btn btn-primary" prop:disabled=move || !ctx.idle() || !selected.get() title=move || ctx.blocked().or_else(|| (!selected.get()).then(tool_not_selected)) on:click=over_mark>{t!("It is over the mark")}</button>
+                <button class="btn" prop:disabled=move || !ctx.idle() || !selected.get() title=move || ctx.blocked().or_else(|| (!selected.get()).then(tool_not_selected)) on:click=check>{t!("Check: away and back")}</button>
+                <button class="btn" prop:disabled=move || !ctx.idle() || !homed() title=move || ctx.home_blocked() on:click=to_nozzle>{t!("Back to the nozzle (T0)")}</button>
             </div>
         })}
         {note_view(note)}
@@ -2372,7 +2416,7 @@ fn HeatersSection(ctx: Ctx) -> impl IntoView {
                 .collect_view();
             view! {
                 <table class="verify-table small">
-                    <thead><tr><th>{t!("Heater")}</th><th>{t!("Resistance")}</th><th>{t!("Temperature")}</th><th>{t!("ADC pin")}</th><th>{t!("Model")}</th><th></th></tr></thead>
+                    <thead><tr><th>{t!("Heater")}</th><th>{t!("Resistance")}</th><th>{t!("Temperature")}</th><th>{t!("ADC pin")}</th><th>{t!("Model")}</th><th><span class="visually-hidden">{t!("Check")}</span></th></tr></thead>
                     <tbody>{rows}</tbody>
                 </table>
             }
@@ -2427,7 +2471,7 @@ fn HeatersSection(ctx: Ctx) -> impl IntoView {
     let body = view! {
         {step("1", t!("With the heaters cold, read the thermistors: each must read about the room temperature. M802 also gives the resistance it measures, to tell an open or shorted thermistor from a wrong model."), view! {
             <div class="row-actions">
-                <button class="btn btn-primary" id="verify-thermistors" prop:disabled=move || !ctx.idle() on:click=move |_| read()>{t!("Read the thermistors (M802)")}</button>
+                <button class="btn btn-primary" id="verify-thermistors" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=move |_| read()>{t!("Read the thermistors (M802)")}</button>
                 <button
                     class="btn"
                     id="verify-thermistor-help"
@@ -2445,43 +2489,43 @@ fn HeatersSection(ctx: Ctx) -> impl IntoView {
         })}
         {hot_end.then(|| step("2", t!("Hot-end PID autotune: it heats and cools around the target a few times (several minutes) and sets the PID constants. Stay by the machine."), view! {
             <div class="row-actions">
-                <input class="verify-number" type="number" min="30" max=move || limits(studio).hot_end.to_string() prop:value=move || he_target.get().to_string() on:change=move |ev| he_target.set(event_target_value(&ev).parse().unwrap_or(200.0)) />
+                <input class="verify-number" type="number" name="verify-pid-hot-end" aria-label=t!("Hot-end temperature (\u{b0}C)") min="30" max=move || limits(studio).hot_end.to_string() prop:value=move || he_target.get().to_string() on:change=move |ev| he_target.set(event_target_value(&ev).parse().unwrap_or(200.0)) />
                 <span class="small">"\u{b0}C"</span>
                 {(extruders > 1).then(|| view! {
                     <select id="verify-autotune-extruder" aria-label=t!("Extruder") on:change=move |ev| hot_end_index.set(event_target_value(&ev).parse().unwrap_or(0))>
                         {(0..extruders).map(|n| view! { <option value=n.to_string() prop:selected=move || hot_end_index.get() == n>{format!("T{n}")}</option> }).collect_view()}
                     </select>
                 })}
-                <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| autotune(hot_end_index.get_untracked() as i32)>{t!("Autotune the hot-end (M303)")}</button>
+                <button class="btn" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=move |_| autotune(hot_end_index.get_untracked() as i32)>{t!("Autotune the hot-end (M303)")}</button>
             </div>
         }))}
         {bed.then(|| step("3", t!("Bed PID autotune, the same at the bed temperature (slower: the bed is big)."), view! {
             <div class="row-actions">
-                <input class="verify-number" type="number" min="30" max=move || limits(studio).bed.to_string() prop:value=move || bed_target.get().to_string() on:change=move |ev| bed_target.set(event_target_value(&ev).parse().unwrap_or(60.0)) />
+                <input class="verify-number" type="number" name="verify-pid-bed" aria-label=t!("Bed temperature (\u{b0}C)") min="30" max=move || limits(studio).bed.to_string() prop:value=move || bed_target.get().to_string() on:change=move |ev| bed_target.set(event_target_value(&ev).parse().unwrap_or(60.0)) />
                 <span class="small">"\u{b0}C"</span>
-                <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| autotune(-1)>{t!("Autotune the bed (M303)")}</button>
+                <button class="btn" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=move |_| autotune(-1)>{t!("Autotune the bed (M303)")}</button>
             </div>
         }))}
         {chamber.then(|| step("4", t!("Chamber PID autotune, at the temperature of the enclosure for the material (ABS about 40 \u{b0}C). The air warms slowly: it can take an hour. Close the enclosure."), view! {
             <div class="row-actions">
-                <input class="verify-number" type="number" min="30" max=move || limits(studio).chamber.to_string() prop:value=move || chamber_target.get().to_string() on:change=move |ev| chamber_target.set(event_target_value(&ev).parse().unwrap_or(40.0)) />
+                <input class="verify-number" type="number" name="verify-pid-chamber" aria-label=t!("Chamber temperature (\u{b0}C)") min="30" max=move || limits(studio).chamber.to_string() prop:value=move || chamber_target.get().to_string() on:change=move |ev| chamber_target.set(event_target_value(&ev).parse().unwrap_or(40.0)) />
                 <span class="small">"\u{b0}C"</span>
-                <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| autotune(-2)>{t!("Autotune the chamber (M303 E-2)")}</button>
+                <button class="btn" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=move |_| autotune(-2)>{t!("Autotune the chamber (M303 E-2)")}</button>
             </div>
         }))}
         {fan.then(|| step("5", t!("The layer fan must spin and stop."), view! {
             <div class="row-actions">
-                <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| act(ctx, t!("Fan on"), fan_note, move || async move {
+                <button class="btn" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=move |_| act(ctx, t!("Fan on"), fan_note, move || async move {
                     send_all(studio, &powered(studio, vec!["M106 S128".into()]), SHORT_MS).await.map(|_| t!("Fan at half speed: does it spin?"))
                 })>{t!("Fan 50% (M106)")}</button>
-                <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| act(ctx, t!("Fan off"), fan_note, move || async move {
+                <button class="btn" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=move |_| act(ctx, t!("Fan off"), fan_note, move || async move {
                     send_all(studio, &["M107".into()], SHORT_MS).await.map(|_| t!("Fan off."))
                 })>{t!("Off (M107)")}</button>
             </div>
             {note_view(fan_note)}
         }))}
         <div class="row-actions">
-            <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| act(ctx, t!("Heaters off"), note, move || async move {
+            <button class="btn" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=move |_| act(ctx, t!("Heaters off"), note, move || async move {
                 send_all(studio, &heaters_off(studio), SHORT_MS).await.map(|_| t!("Heaters off."))
             })>{t!("All heaters off")}</button>
         </div>
@@ -2722,7 +2766,7 @@ fn thermistor_assistant(ctx: Ctx, thermistors: RwSignal<Vec<verify::Thermistor>>
                         true => view! {
                             <div class="row-actions">
                                 <span class="small">{t!("Read the thermistors first, with the heaters cold.")}</span>
-                                <button class="btn btn-primary" prop:disabled=move || !ctx.idle() on:click=move |_| read()>{t!("Read the thermistors (M802)")}</button>
+                                <button class="btn btn-primary" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=move |_| read()>{t!("Read the thermistors (M802)")}</button>
                             </div>
                         }
                         .into_any(),
@@ -3076,7 +3120,7 @@ fn SpeedSection(ctx: Ctx) -> impl IntoView {
             <table class="verify-table verify-dyn-table">
                 <thead>
                     <tr>
-                        <th></th>
+                        <th scope="col">{t!("Axis")}</th>
                         {(0..3)
                             .map(|col| {
                                 let (label, unit) = dynamics_label(col);
@@ -3151,7 +3195,7 @@ fn SpeedSection(ctx: Ctx) -> impl IntoView {
     let body = view! {
         {step("1", t!("Home (the nozzle then goes over the center), then put a small mark (a piece of tape) on the bed right under it."), view! {
             <div class="row-actions">
-                <button class="btn btn-primary" id="verify-speed-home" prop:disabled=move || !ctx.idle() on:click=home>{t!("Home (G28)")}</button>
+                <button class="btn btn-primary" id="verify-speed-home" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=home>{t!("Home (G28)")}</button>
                 {move || ctx.homed.get().then(|| view! { <span class="ok small">{t!("Homed \u{2713}")}</span> })}
             </div>
         })}
@@ -3161,8 +3205,8 @@ fn SpeedSection(ctx: Ctx) -> impl IntoView {
         }, view! {
             {table_view}
             <div class="row-actions">
-                <button class="btn" id="verify-speed-50" prop:disabled=move || !ctx.can_move() || !ctx.homed.get() on:click=move |_| run(0.5)>{t!("Run at 50%")}</button>
-                <button class="btn btn-primary" id="verify-speed-100" prop:disabled=move || !ctx.can_move() || !ctx.homed.get() on:click=move |_| run(1.0)>{t!("Run at 100%")}</button>
+                <button class="btn" id="verify-speed-50" prop:disabled=move || !ctx.can_move() || !ctx.homed.get() title=move || ctx.home_blocked() on:click=move |_| run(0.5)>{t!("Run at 50%")}</button>
+                <button class="btn btn-primary" id="verify-speed-100" prop:disabled=move || !ctx.can_move() || !ctx.homed.get() title=move || ctx.home_blocked() on:click=move |_| run(1.0)>{t!("Run at 100%")}</button>
             </div>
         })}
         {step("3", t!("How did it go?"), view! {
@@ -3175,7 +3219,7 @@ fn SpeedSection(ctx: Ctx) -> impl IntoView {
                 Some(0) => view! {
                     <p class="ok small">{t!("The motion is fine \u{2713}")}</p>
                     <div class="row-actions">
-                        <button class="btn btn-small btn-primary" id="verify-speed-keep" prop:disabled=move || !ctx.idle() on:click=keep>{t!("Keep these limits")}</button>
+                        <button class="btn btn-small btn-primary" id="verify-speed-keep" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=keep>{t!("Keep these limits")}</button>
                         <label class="verify-check small">
                             <input type="checkbox" id="verify-speed-keep-speeds" prop:checked=move || keep_speeds.get() on:change=move |ev| keep_speeds.set(event_target_checked(&ev)) />
                             {t!("The speeds too, as the maximum (M203)")}
@@ -3390,13 +3434,13 @@ fn McuSection(ctx: Ctx) -> impl IntoView {
     let body = view! {
         {step("1", t!("Home every axis: the bench moves the head over the bed (without extruding)."), view! {
             <div class="row-actions">
-                <button class="btn" id="verify-mcu-home" prop:disabled=move || !ctx.idle() on:click=home>{t!("Home (G28)")}</button>
+                <button class="btn" id="verify-mcu-home" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=home>{t!("Home (G28)")}</button>
                 <span class="small mono">{move || position_text(pos)}</span>
             </div>
         })}
         {step("2", t!("Run the bench at the limits of the board (M203, M201, M800: the configuration, or what the speed test kept): squares and diagonals at the top speeds (the step rate), a curve of short segments (the planner) and Z strokes, then the micro-benchmarks (M801) with the machine still. A minute or less."), view! {
             <div class="row-actions">
-                <button class="btn btn-primary" id="verify-mcu-run" prop:disabled=move || !ctx.can_move() || !ctx.homed.get() on:click=run>{t!("Run the MCU bench")}</button>
+                <button class="btn btn-primary" id="verify-mcu-run" prop:disabled=move || !ctx.can_move() || !ctx.homed.get() title=move || ctx.home_blocked() on:click=run>{t!("Run the MCU bench")}</button>
             </div>
             {report}
         })}
@@ -3436,10 +3480,10 @@ fn FinishSection(ctx: Ctx) -> impl IntoView {
     };
     let body = view! {
         <div class="row-actions">
-            <button class="btn btn-primary" prop:disabled=move || !ctx.idle() on:click=move |_| act(ctx, t!("Saving"), note, move || async move {
+            <button class="btn btn-primary" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=move |_| act(ctx, t!("Saving"), note, move || async move {
                 send_all(studio, &["M500".into()], SHORT_MS).await.map(|_| t!("Saved on the board (M500)."))
             })>{t!("Save on the board (M500)")}</button>
-            <button class="btn" prop:disabled=move || !ctx.idle() on:click=move |_| act(ctx, t!("Releasing the motors"), note, move || async move {
+            <button class="btn" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=move |_| act(ctx, t!("Releasing the motors"), note, move || async move {
                 ctx.forget_position();
                 let mut commands = heaters_off(studio);
                 commands.push("M84".into());
@@ -3455,8 +3499,8 @@ fn FinishSection(ctx: Ctx) -> impl IntoView {
             <button class="btn btn-small" on:click=move |_| copy_text(studio, settings())>{t!("Copy")}</button>
             <button class="btn btn-small" on:click=move |_| glue::download_text(&format!("{}.settings.gcode", stem()), &settings())>{t!("Download")}</button>
             <span class="small">{t!("Settings of the board now (M503, with the PID found)")}</span>
-            <button class="btn btn-small" prop:disabled=move || !ctx.idle() on:click=move |_| board_settings(false)>{t!("Copy")}</button>
-            <button class="btn btn-small" prop:disabled=move || !ctx.idle() on:click=move |_| board_settings(true)>{t!("Download")}</button>
+            <button class="btn btn-small" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=move |_| board_settings(false)>{t!("Copy")}</button>
+            <button class="btn btn-small" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=move |_| board_settings(true)>{t!("Download")}</button>
         </div>
         {move || ctx.changed.get().then(|| view! {
             <p class="warn-text small">

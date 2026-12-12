@@ -139,7 +139,28 @@ impl Console {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.task.with(|t| t.is_some()) || self.printing.with(|p| p.is_some())
+        self.busy_reason().is_some()
+    }
+
+    /// Why the board cannot take another command now, if it cannot: what runs (the tooltip of a
+    /// control that waits for it)
+    pub fn busy_reason(&self) -> Option<String> {
+        self.printing_reason().or_else(|| self.task.get().map(|task| t!("Busy: {task}. Wait until it ends.", task = task)))
+    }
+
+    /// Why a print, or another command, cannot start now, if it cannot: a print runs
+    pub fn printing_reason(&self) -> Option<String> {
+        self.printing.with(|p| p.as_ref().map(|p| t!("Printing {name}: wait until it ends, or cancel it.", name = p.name.clone())))
+    }
+
+    /// Why the connection cannot be opened or closed now, if it cannot: it is opening
+    pub fn opening_reason(&self) -> Option<String> {
+        self.link.with(|l| matches!(l, Link::Opening)).then(|| t!("Wait: the connection is opening."))
+    }
+
+    /// Why nothing can be sent to the board, if it cannot: it is not connected
+    pub fn closed_reason(&self) -> Option<String> {
+        (!self.is_open()).then(|| t!("Not connected: connect to the board first."))
     }
 
     fn push(&self, kind: LineKind, text: impl Into<String>) {
@@ -618,7 +639,7 @@ fn ChecksTable(checks: Vec<Check>) -> impl IntoView {
             <p class=summary_class>{summary}</p>
             <table class="breakdown">
                 <thead>
-                    <tr><th>{t!("Setting")}</th><th class="num">{t!("Configured")}</th><th class="num">{t!("On the board")}</th><th></th></tr>
+                    <tr><th>{t!("Setting")}</th><th class="num">{t!("Configured")}</th><th class="num">{t!("On the board")}</th><th><span class="visually-hidden">{t!("Check")}</span></th></tr>
                 </thead>
                 <tbody>{rows}</tbody>
             </table>
@@ -794,11 +815,12 @@ pub fn ConsolePanel() -> impl IntoView {
                     class="btn btn-primary"
                     id="console-apply"
                     disabled=move || console.is_busy()
+                    title=move || console.busy_reason()
                     on:click=move |_| apply_settings(studio)
                 >
                     {move || if eeprom() { t!("Apply and save settings") } else { t!("Apply settings") }}
                 </button>
-                <button class="btn" id="console-verify" disabled=move || console.is_busy() on:click=move |_| verify_settings(studio)>
+                <button class="btn" id="console-verify" disabled=move || console.is_busy() title=move || console.busy_reason() on:click=move |_| verify_settings(studio)>
                     {t!("Check (M503)")}
                 </button>
                 <button class="btn" id="console-disconnect" on:click=move |_| disconnect(studio)>
@@ -809,6 +831,7 @@ pub fn ConsolePanel() -> impl IntoView {
                 <input
                     type="checkbox"
                     class="switch"
+                    name="console-only-changed"
                     prop:checked=move || console.only_changed.get()
                     on:change=move |ev| console.only_changed.set(event_target_checked(&ev))
                 />
@@ -880,11 +903,12 @@ pub fn ConsolePanel() -> impl IntoView {
                                 spellcheck="false"
                                 autocomplete="off"
                                 disabled=move || !console.is_open()
+                                title=move || console.closed_reason()
                                 prop:value=move || input.get()
                                 on:input=move |ev| input.set(event_target_value(&ev))
                                 on:keydown=on_key
                             />
-                            <button class="btn" type="submit" id="console-send" disabled=move || !console.is_open()>
+                            <button class="btn" type="submit" id="console-send" disabled=move || !console.is_open() title=move || console.closed_reason()>
                                 {t!("Send")}
                             </button>
                         </form>

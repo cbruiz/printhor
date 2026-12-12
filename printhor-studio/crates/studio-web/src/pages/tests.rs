@@ -19,15 +19,22 @@
 //! With a laser (`with-laser-or-spindle`), the laser focus test (`studio_core::laser_tests`): a row
 //! of cuts at Z offsets from the surface of the material, at the origin or at the center of the
 //! bed; the best one corrects the height of the tool (`M218 Z` of the laser of an FDM printer,
-//! `M851 Z` or `M206 Z` of a laser engraver).
+//! `M851 Z` or `M206 Z` of a laser engraver). The laser power test: a row of squares, each at a
+//! power. On a 3D printer with a laser, the laser cut test on a print (`studio_core::print_cut`):
+//! rectangles printed a few layers high, a circle and two diameters cut on each at a power, to find
+//! the power that cuts only the layers wanted.
+//!
+//! Beside the title of each test, its eyes draw what it makes in the 3D schematic: one eye its
+//! single result (the validation), two its row of results (toggles).
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use studio_core::catalog::ParamValue;
 use studio_core::console::{Report, parse_report};
-use studio_core::laser_tests::{self, LASER_FOCUS_ID, LaserMachine, LaserOffsets, LaserPlan, LaserSetup, LaserZone};
+use studio_core::laser_tests::{self, LASER_FOCUS_ID, LASER_POWER_ID, LaserMachine, LaserOffsets, LaserPlan, LaserPowerSetup, LaserSetup, LaserZone};
+use studio_core::print_cut::{self, CutSetup, PRINT_CUT_ID};
 use studio_core::print_tests::{
-    self, BoardCheck, Common, ConfigChange, Current, Feature, Machine, Material, MeshStart, Outcome, Plan, Profile, Restore,
+    self, BoardCheck, Common, ConfigChange, Current, Feature, Machine, Material, MeshStart, Outcome, Part, Plan, Profile, Restore,
     Source, TestKind, TestSetup, Variable,
 };
 use studio_core::settings::gcode_number;
@@ -37,8 +44,9 @@ use super::verify::machine_key;
 use crate::app::{Studio, use_studio};
 use crate::console::{self, request, send_all};
 use crate::glue;
-use crate::pages::{IndexEntry, PageHead, SectionIndex};
+use crate::pages::{tip, IndexEntry, PageHead, SectionIndex};
 use crate::route::Step;
+use crate::schematic::TestPreview;
 use crate::storage::{self, PrintTests};
 
 const SHORT_MS: u32 = 10_000;
@@ -109,7 +117,17 @@ impl Ctx {
     }
 
     fn idle(&self) -> bool {
-        !self.busy.get() && !self.printing() && self.studio.console.is_open()
+        self.blocked().is_none()
+    }
+
+    /// Why a print, or anything sent to the board, cannot start now, if it cannot (the tooltip of
+    /// the controls that wait)
+    fn blocked(&self) -> Option<String> {
+        let console = self.studio.console;
+        console
+            .printing_reason()
+            .or_else(|| self.busy.get().then(|| t!("Wait: the board's settings are being read, or a result applied.")))
+            .or_else(|| console.closed_reason())
     }
 
     /// The test is being printed (or prepared): it goes on while other pages are shown
@@ -130,11 +148,7 @@ impl Ctx {
         self.saved.with(|s| s.done.contains(id))
     }
 
-    /// Marks a test done (or not), kept in the browser
-    fn set_done(&self, kind: TestKind, on: bool) {
-        self.set_done_id(kind.id(), on);
-    }
-
+    /// Marks a test done (or not, by its id), kept in the browser
     fn set_done_id(&self, id: &str, on: bool) {
         self.saved.update(|s| {
             match on {
@@ -186,6 +200,30 @@ impl Ctx {
 
     fn reset_laser(&self) {
         self.saved.update(|s| s.laser = None);
+        self.store();
+    }
+
+    /// The settings of the laser power test: changed by the user, else its defaults
+    fn laser_power_setup(&self) -> LaserPowerSetup {
+        self.saved.with(|s| s.laser_power.clone().unwrap_or_default())
+    }
+
+    fn update_laser_power(&self, f: impl FnOnce(&mut LaserPowerSetup)) {
+        let mut setup = self.laser_power_setup();
+        f(&mut setup);
+        self.saved.update(|s| s.laser_power = Some(setup));
+        self.store();
+    }
+
+    /// The settings of the laser cut test on a print: changed by the user, else its defaults
+    fn cut_setup(&self) -> CutSetup {
+        self.saved.with(|s| s.print_cut.clone().unwrap_or_default())
+    }
+
+    fn update_cut(&self, f: impl FnOnce(&mut CutSetup)) {
+        let mut setup = self.cut_setup();
+        f(&mut setup);
+        self.saved.update(|s| s.print_cut = Some(setup));
         self.store();
     }
 
@@ -351,6 +389,180 @@ fn minutes(s: f64) -> String {
     format!("{}", (s / 60.0).round().max(1.0))
 }
 
+/// Why a print cannot be generated, if it cannot (the tooltip of its buttons)
+fn plan_error<T: Send + Sync + 'static>(plan: Memo<Result<T, String>>) -> Option<String> {
+    plan.with(|p| p.as_ref().err().cloned())
+}
+
+/// Why the settings of a test cannot change now: it prints
+fn this_test_printing() -> String {
+    t!("This test is printing: wait until it ends, or cancel it.")
+}
+
+/// The key of a print of a test (its eye): the id of the test, and `single` for its single result
+fn preview_key(id: &str, single: bool) -> String {
+    match single {
+        true => format!("{id}:single"),
+        false => id.to_string(),
+    }
+}
+
+/// Keeps what a print of a test makes drawn in the 3D schematic while its eye is pressed (and this
+/// page is open): `drawing` gives its parts and the value of each result, `None` while it cannot
+/// be generated
+fn publish(
+    ctx: Ctx,
+    key: String,
+    section: &'static str,
+    title: impl Fn() -> String + 'static,
+    drawing: impl Fn() -> Option<(Vec<Part>, Vec<String>)> + 'static,
+) {
+    let studio = ctx.studio;
+    let shown = key.clone();
+    Effect::new(move |_| {
+        let preview = match studio.shown_tests.with(|s| s.contains(&shown)) {
+            true => drawing().map(|(parts, results)| TestPreview { key: shown.clone(), section, title: title(), results, parts }),
+            false => None,
+        };
+        set_preview(studio, &shown, preview);
+    });
+    on_cleanup(move || set_preview(studio, &key, None));
+}
+
+/// Draws (or stops drawing) a print in the schematic, only when it changes
+fn set_preview(studio: Studio, key: &str, preview: Option<TestPreview>) {
+    let now = studio.previews.try_with_untracked(|v| v.iter().find(|p| p.key == key).cloned()).flatten();
+    if now == preview {
+        return;
+    }
+    studio.previews.try_update(|v| match preview {
+        Some(p) => match v.iter_mut().find(|q| q.key == key) {
+            Some(q) => *q = p,
+            None => v.push(p),
+        },
+        None => v.retain(|q| q.key != key),
+    });
+}
+
+/// The value of each result of a print, with its unit (the tooltips of the schematic)
+fn result_values(results: &[print_tests::TestResult], unit: &str) -> Vec<String> {
+    results.iter().map(|r| format!("{} {unit}", gcode_number(r.value))).collect()
+}
+
+/// What a print of a test makes, to draw it in the schematic (its parts, and the value of each
+/// result), or why it cannot be drawn. A test is drawn even when it cannot be printed (out of the
+/// reach of the laser, a feature the build lacks...): only settings that make no sense, or results
+/// that do not fit on the bed, leave it undrawn
+type Drawing = Result<(Vec<Part>, Vec<String>), String>;
+
+/// Whether an eye can draw (see [eye]): `Err` says why it cannot
+fn eye_state(drawing: Memo<Drawing>) -> Signal<Option<Result<(), String>>> {
+    Signal::derive(move || Some(drawing.with(|d| d.as_ref().map(|_| ()).map_err(Clone::clone))))
+}
+
+/// An eye: one, or two side by side
+fn eye_icon(two: bool) -> impl IntoView {
+    let one = |x: f64| {
+        view! {
+            <path
+                d=format!("M{} 8C{} 2.6 {} 2.6 {} 8C{} 13.4 {} 13.4 {} 8Z", x + 1.0, x + 4.5, x + 11.5, x + 15.0, x + 11.5, x + 4.5, x + 1.0)
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.6"
+                stroke-linejoin="round"
+            />
+            <circle cx=format!("{}", x + 8.0) cy="8" r="2.4" fill="currentColor" />
+        }
+    };
+    let width = if two { 33 } else { 16 };
+    view! {
+        <svg class="tests-eye-icon" viewBox=format!("0 0 {width} 16") width=width height="16" aria-hidden="true" focusable="false">
+            {one(0.0)}
+            {two.then(|| one(17.0))}
+        </svg>
+    }
+}
+
+/// An eye beside the title of a test: pressed, what a print of the test makes is drawn in the 3D
+/// schematic (one eye: its single result; two: its row of results), and the schematic is shown.
+/// `state`: `None` when the test has no such print, else whether it can be drawn now (`Err`: why
+/// not, its tooltip while it is disabled)
+fn eye(ctx: Ctx, key: String, two: bool, state: Signal<Option<Result<(), String>>>) -> impl IntoView {
+    let studio = ctx.studio;
+    let label = match two {
+        true => t!("Draw the row of results in the 3D schematic"),
+        false => t!("Draw the single result in the 3D schematic"),
+    };
+    let pressed = Signal::derive({
+        let key = key.clone();
+        move || studio.shown_tests.with(|s| s.contains(&key))
+    });
+    let key = StoredValue::new(key);
+    view! {
+        <Show when=move || state.get().is_some()>
+            <button
+                type="button"
+                class="tests-eye"
+                aria-pressed=move || if pressed.get() { "true" } else { "false" }
+                aria-label=label.clone()
+                title={
+                    let label = label.clone();
+                    move || tip(&label, state.get().and_then(Result::err))
+                }
+                prop:disabled=move || !matches!(state.get(), Some(Ok(())))
+                on:click=move |_| {
+                    let key = key.get_value();
+                    let on = studio.shown_tests.with_untracked(|s| !s.contains(&key));
+                    studio.shown_tests.update(|s| {
+                        match on {
+                            true => s.insert(key),
+                            false => s.remove(&key),
+                        };
+                    });
+                    if on {
+                        studio.schematic_shown.set(true);
+                    }
+                }
+            >
+                {eye_icon(two)}
+            </button>
+        </Show>
+    }
+}
+
+/// The title of a test with its eyes (`single` and `row`: see [eye]), and its check of done
+fn test_head(
+    ctx: Ctx,
+    id: &'static str,
+    title: Signal<String>,
+    single: Signal<Option<Result<(), String>>>,
+    row: Signal<Option<Result<(), String>>>,
+) -> impl IntoView {
+    view! {
+        <header class="panel-head">
+            <div class="tests-title">
+                <h2>
+                    {move || title.get()}
+                    {move || ctx.running_id(id).then(|| view! { <span class="spinner" role="status" aria-label=t!("Running")></span> })}
+                </h2>
+                <div class="tests-eyes" role="group" aria-label=t!("Draw in the 3D schematic")>
+                    {eye(ctx, preview_key(id, true), false, single)}
+                    {eye(ctx, preview_key(id, false), true, row)}
+                </div>
+            </div>
+            <label class="verify-done-check" title=t!("Mark it done when you finish it: it shows what is left")>
+                <input
+                    type="checkbox"
+                    id=format!("tests-done-{id}")
+                    prop:checked=move || ctx.is_done_id(id)
+                    on:change=move |ev| ctx.set_done_id(id, event_target_checked(&ev))
+                />
+                {t!("Done")}
+            </label>
+        </header>
+    }
+}
+
 #[component]
 pub fn TestsPage() -> impl IntoView {
     let studio = use_studio();
@@ -381,6 +593,8 @@ pub fn TestsPage() -> impl IntoView {
     on_cleanup(move || keys.remove());
     let fdm = move || has(studio, "with-e-axis") && has(studio, "with-hot-end");
     let laser = move || has(studio, "with-laser-or-spindle");
+    // A 3D printer with a laser: the laser cut test on a print
+    let cut = move || fdm() && ctx.laser_machine().is_some_and(|m| m.tool.is_some());
     let entries = Signal::derive(move || {
         let mut out = Vec::new();
         if fdm() {
@@ -404,6 +618,18 @@ pub fn TestsPage() -> impl IntoView {
                 false => laser_plan(ctx).is_err().then(|| "\u{2013}".to_string()),
             };
             out.push(IndexEntry { busy: ctx.running_id(LASER_FOCUS_ID), ..IndexEntry::new(LASER_FOCUS_ID, t!("Laser focus height"), badge) });
+            let badge = match ctx.is_done_id(LASER_POWER_ID) {
+                true => Some("\u{2713}".to_string()),
+                false => laser_power_plan(ctx).is_err().then(|| "\u{2013}".to_string()),
+            };
+            out.push(IndexEntry { busy: ctx.running_id(LASER_POWER_ID), ..IndexEntry::new(LASER_POWER_ID, t!("Laser power"), badge) });
+        }
+        if cut() {
+            let badge = match ctx.is_done_id(PRINT_CUT_ID) {
+                true => Some("\u{2713}".to_string()),
+                false => cut_plan(ctx, false).is_err().then(|| "\u{2013}".to_string()),
+            };
+            out.push(IndexEntry { busy: ctx.running_id(PRINT_CUT_ID), ..IndexEntry::new(PRINT_CUT_ID, t!("Laser cut on a print"), badge) });
         }
         out.push(IndexEntry::new("console", t!("Console"), None));
         out
@@ -432,7 +658,7 @@ pub fn TestsPage() -> impl IntoView {
                 class="btn btn-stop"
                 id="tests-stop"
                 prop:disabled=move || !studio.console.is_open()
-                title=t!("Emergency stop (Esc): motion, heaters, fans and tool off, motors released")
+                title=move || tip(&t!("Emergency stop (Esc): motion, heaters, fans and tool off, motors released"), studio.console.closed_reason())
                 on:click=move |_| stop()
             >
                 {t!("STOP")}
@@ -442,6 +668,13 @@ pub fn TestsPage() -> impl IntoView {
                 id="tests-disconnect"
                 class:btn-connect=move || !studio.console.is_open()
                 prop:disabled=move || studio.console.link.with(|l| matches!(l, console::Link::Opening)) || ctx.printing()
+                title=move || {
+                    let what = match studio.console.is_open() {
+                        true => t!("Close the connection to the board (the machine keeps its state)"),
+                        false => t!("Connect to the board (USB)"),
+                    };
+                    tip(&what, studio.console.opening_reason().or_else(|| studio.console.printing_reason()))
+                }
                 on:click=move |_| {
                     if studio.console.is_open() {
                         console::disconnect(studio);
@@ -468,6 +701,10 @@ pub fn TestsPage() -> impl IntoView {
                 </Show>
                 <Show when=laser>
                     <LaserSection ctx=ctx number=Signal::derive(move || if fdm() { TestKind::ALL.len() + 1 } else { 1 }) />
+                    <LaserPowerSection ctx=ctx number=Signal::derive(move || if fdm() { TestKind::ALL.len() + 2 } else { 2 }) />
+                </Show>
+                <Show when=cut>
+                    <PrintCutSection ctx=ctx number=TestKind::ALL.len() + 3 />
                 </Show>
                 <Show when=move || !fdm() && !laser()>
                     <p class="muted">
@@ -551,7 +788,13 @@ fn ProfileSection(ctx: Ctx) -> impl IntoView {
         view! {
             <tr>
                 <td>
-                    <label class="tests-check">
+                    <label
+                        class="tests-check"
+                        title=move || match has() {
+                            false => Some(t!("Not in this build ({feature})", feature = f.cargo())),
+                            true => studio.console.printing_reason(),
+                        }
+                    >
                         <input
                             type="checkbox"
                             id=format!("tests-profile-{}", f.id())
@@ -576,7 +819,13 @@ fn ProfileSection(ctx: Ctx) -> impl IntoView {
     let fan_row = view! {
         <tr>
             <td>
-                <label class="tests-check">
+                <label
+                    class="tests-check"
+                    title=move || match has_fan() {
+                        false => Some(t!("Not in this build ({feature})", feature = "with-fan-layer")),
+                        true => studio.console.printing_reason(),
+                    }
+                >
                     <input
                         type="checkbox"
                         id="tests-profile-layer-fan"
@@ -622,13 +871,23 @@ fn ProfileSection(ctx: Ctx) -> impl IntoView {
                     <tbody>{Feature::ALL.into_iter().map(row).collect_view()}{fan_row}</tbody>
                 </table>
                 <div class="row-actions">
-                    <button class="btn btn-small" id="tests-read-board" prop:disabled=move || !ctx.idle() on:click=read>
+                    <button class="btn btn-small" id="tests-read-board" prop:disabled=move || !ctx.idle() title=move || ctx.blocked() on:click=read>
                         {t!("Read the board's settings (M503)")}
                     </button>
-                    <button class="btn btn-small" prop:disabled=move || ctx.printing() on:click=move |_| ctx.update_profile(|p| *p = Profile::default())>
+                    <button
+                        class="btn btn-small"
+                        prop:disabled=move || ctx.printing()
+                        title=move || studio.console.printing_reason()
+                        on:click=move |_| ctx.update_profile(|p| *p = Profile::default())
+                    >
                         {t!("Take everything")}
                     </button>
-                    <button class="btn btn-small" prop:disabled=move || ctx.printing() on:click=move |_| ctx.update_profile(|p| *p = Profile::NONE)>
+                    <button
+                        class="btn btn-small"
+                        prop:disabled=move || ctx.printing()
+                        title=move || studio.console.printing_reason()
+                        on:click=move |_| ctx.update_profile(|p| *p = Profile::NONE)
+                    >
                         {t!("Leave everything out")}
                     </button>
                 </div>
@@ -683,7 +942,7 @@ fn CommonSection(ctx: Ctx) -> impl IntoView {
                             .collect_view()}
                     </select>
                     <label class="tests-check">
-                        <input type="checkbox" prop:checked=move || common().bowden on:change=move |ev| {
+                        <input type="checkbox" name="tests-bowden" prop:checked=move || common().bowden on:change=move |ev| {
                             let on = event_target_checked(&ev);
                             ctx.update_common(|c| c.bowden = on);
                         } />
@@ -799,7 +1058,12 @@ fn outcome_view(ctx: Ctx, i: usize, value: f64, unit: &'static str, o: Outcome, 
         </p>
         <div class="row-actions">
             {(!commands.is_empty()).then(|| view! {
-                <button class="btn btn-primary" prop:disabled=move || !ctx.idle() on:click=move |_| apply_on_board(ctx, commands.clone(), note)>
+                <button
+                    class="btn btn-primary"
+                    prop:disabled=move || !ctx.idle()
+                    title=move || ctx.blocked()
+                    on:click=move |_| apply_on_board(ctx, commands.clone(), note)
+                >
                     {t!("Apply on the board ({commands})", commands = shown)}
                 </button>
             })}
@@ -846,6 +1110,34 @@ fn TestSection(ctx: Ctx, kind: TestKind, number: usize) -> impl IntoView {
         let m = ctx.machine().ok_or_else(|| t!("The configuration is not complete."))?;
         print_tests::plan(&m, &ctx.common(), &ctx.setup(kind), &ctx.restore())
     });
+    // The validation: where its value comes from, and what it prints (to draw it: with the
+    // configuration's value, or the first of the test, while the board's is not read)
+    let source = RwSignal::new(Source::Board);
+    let unit_of = move || ctx.setup(kind).variable.unit();
+    // What each print makes, drawn even when it cannot be printed (see [Drawing])
+    let row = Memo::new(move |_| -> Drawing {
+        if let Some(d) = plan.with(|p| p.as_ref().ok().map(|p| (p.parts.clone(), result_values(&p.results, unit_of())))) {
+            return Ok(d);
+        }
+        let m = ctx.machine().ok_or_else(|| t!("The configuration is not complete."))?;
+        let p = print_tests::preview(&m, &ctx.common(), &ctx.setup(kind), &ctx.restore())?;
+        Ok((p.parts, result_values(&p.results, unit_of())))
+    });
+    let single = Memo::new(move |_| -> Drawing {
+        let m = ctx.machine().ok_or_else(|| t!("The configuration is not complete."))?;
+        let (common, setup, config, board, restore) = (ctx.common(), ctx.setup(kind), ctx.config(), ctx.board(), ctx.restore());
+        let current = [source.get(), Source::Configuration]
+            .into_iter()
+            .find_map(|s| print_tests::current(&m, &common, &setup, s, &config, board.as_ref()).ok())
+            .unwrap_or(Current { value: setup.series.start, held: None, source: None });
+        let p = print_tests::validation_plan(&m, &common, &setup, &current, &restore)
+            .or_else(|_| print_tests::validation_preview(&m, &common, &setup, &current, &restore))?;
+        Ok((p.parts, result_values(&p.results, unit_of())))
+    });
+    publish(ctx, preview_key(kind.id(), false), kind.id(), move || kind.label(), move || row.get().ok());
+    publish(ctx, preview_key(kind.id(), true), kind.id(), move || print_name(kind, true), move || single.get().ok());
+    let row_state = eye_state(row);
+    let single_state = eye_state(single);
     let this_printing =
         move || studio.console.printing.with(|p| p.as_ref().is_some_and(|p| p.name == print_name(kind, false) || p.name == print_name(kind, true)));
     let unit = move || setup().variable.unit();
@@ -898,7 +1190,11 @@ fn TestSection(ctx: Ctx, kind: TestKind, number: usize) -> impl IntoView {
         view! {
             <div class="row-actions tests-material">
                 <label for=format!("tests-{}-variable", kind.id())>{t!("Vary")}</label>
-                <select id=format!("tests-{}-variable", kind.id()) prop:disabled=this_printing on:change=move |ev| {
+                <select
+                    id=format!("tests-{}-variable", kind.id())
+                    prop:disabled=this_printing
+                    title=move || this_printing().then(this_test_printing)
+                    on:change=move |ev| {
                     let id = event_target_value(&ev);
                     if let Some(v) = kind.variables().iter().find(|v| v.id() == id) {
                         let v = *v;
@@ -923,21 +1219,7 @@ fn TestSection(ctx: Ctx, kind: TestKind, number: usize) -> impl IntoView {
 
     view! {
         <section class="panel verify-section" class:verify-section-done=move || ctx.is_done(kind) id=format!("section-{}", kind.id()) data-spy>
-            <header class="panel-head">
-                <h2>
-                    {format!("{number}. {}", kind.label())}
-                    {move || ctx.running(kind).then(|| view! { <span class="spinner" role="status" aria-label=t!("Running")></span> })}
-                </h2>
-                <label class="verify-done-check" title=t!("Mark it done when you finish it: it shows what is left")>
-                    <input
-                        type="checkbox"
-                        id=format!("tests-done-{}", kind.id())
-                        prop:checked=move || ctx.is_done(kind)
-                        on:change=move |ev| ctx.set_done(kind, event_target_checked(&ev))
-                    />
-                    {t!("Done")}
-                </label>
-            </header>
+            {test_head(ctx, kind.id(), Signal::derive(move || format!("{number}. {}", kind.label())), single_state, row_state)}
             <div class="panel-body">
                 <p class="muted small intro">{kind.description()}</p>
                 {variable_picker}
@@ -954,19 +1236,20 @@ fn TestSection(ctx: Ctx, kind: TestKind, number: usize) -> impl IntoView {
                     {move || board_check(false).map(check_view)}
                     {move || {
                         let m = ctx.machine()?;
-                        plan.with(|p| p.as_ref().ok().map(|p| preview(&m, p, kind)))
+                        plan.with(|p| p.as_ref().ok().map(|p| preview(&m, p, kind.label())))
                     }}
                     <div class="row-actions">
                         <button
                             class="btn btn-primary"
                             id=format!("tests-{}-print", kind.id())
                             prop:disabled=move || !ctx.idle() || plan.with(Result::is_err)
+                            title=move || plan_error(plan).or_else(|| ctx.blocked())
                             on:click=print
                         >
                             {t!("Print the calibration")}
                         </button>
-                        <button class="btn" prop:disabled=move || plan.with(Result::is_err) on:click=download>{t!("Download the G-code")}</button>
-                        <button class="btn" prop:disabled=this_printing on:click=move |_| {
+                        <button class="btn" prop:disabled=move || plan.with(Result::is_err) title=move || plan_error(plan) on:click=download>{t!("Download the G-code")}</button>
+                        <button class="btn" prop:disabled=this_printing title=move || this_printing().then(this_test_printing) on:click=move |_| {
                             ctx.reset_setup(kind);
                             best.set(None);
                         }>{t!("Defaults")}</button>
@@ -1005,7 +1288,12 @@ fn TestSection(ctx: Ctx, kind: TestKind, number: usize) -> impl IntoView {
                         {note_view(apply_note)}
                     </div>
                 </Show>
-                <ValidationBlock ctx=ctx kind=kind hidden=Signal::derive(move || unavailable().is_some() && unavailable() == validation_unavailable()) />
+                <ValidationBlock
+                    ctx=ctx
+                    kind=kind
+                    source=source
+                    hidden=Signal::derive(move || unavailable().is_some() && unavailable() == validation_unavailable())
+                />
             </div>
         </section>
     }
@@ -1014,11 +1302,10 @@ fn TestSection(ctx: Ctx, kind: TestKind, number: usize) -> impl IntoView {
 /// The validation of a test: a single result at the current value of what it calibrates (the
 /// board's, the configuration's or the test settings'), to check it
 #[component]
-fn ValidationBlock(ctx: Ctx, kind: TestKind, #[prop(into)] hidden: Signal<bool>) -> impl IntoView {
+fn ValidationBlock(ctx: Ctx, kind: TestKind, source: RwSignal<Source>, #[prop(into)] hidden: Signal<bool>) -> impl IntoView {
     let studio = ctx.studio;
     let note: Note = RwSignal::new(None);
     clear_on_profile_change(ctx, note);
-    let source = RwSignal::new(Source::Board);
     let unavailable =
         move || ctx.machine().map_or_else(|| Some(t!("The configuration is not complete.")), |m| m.validation_unavailable(kind, &ctx.common().profile));
     let sources = move || ctx.machine().map_or(&[][..], |m| print_tests::sources(&m, &ctx.common(), &ctx.setup(kind)));
@@ -1092,7 +1379,11 @@ fn ValidationBlock(ctx: Ctx, kind: TestKind, #[prop(into)] hidden: Signal<bool>)
                         {move || (sources().len() > 1).then(|| view! {
                             <div class="row-actions tests-material">
                                 <label for=format!("tests-{}-source", kind.id())>{t!("Setting")}</label>
-                                <select id=format!("tests-{}-source", kind.id()) prop:disabled=this_printing on:change=move |ev| {
+                                <select
+                                    id=format!("tests-{}-source", kind.id())
+                                    prop:disabled=this_printing
+                                    title=move || this_printing().then(this_test_printing)
+                                    on:change=move |ev| {
                                     if let Some(s) = Source::from_id(&event_target_value(&ev)) {
                                         source.set(s);
                                     }
@@ -1115,11 +1406,12 @@ fn ValidationBlock(ctx: Ctx, kind: TestKind, #[prop(into)] hidden: Signal<bool>)
                                 class="btn btn-primary"
                                 id=format!("tests-{}-validate", kind.id())
                                 prop:disabled=move || !ctx.idle() || (plan.with(Result::is_err) && !unread())
+                                title=move || plan_error(plan).filter(|_| !unread()).or_else(|| ctx.blocked())
                                 on:click=print
                             >
                                 {t!("Print one result")}
                             </button>
-                            <button class="btn" prop:disabled=move || plan.with(Result::is_err) on:click=download>{t!("Download the G-code")}</button>
+                            <button class="btn" prop:disabled=move || plan.with(Result::is_err) title=move || plan_error(plan) on:click=download>{t!("Download the G-code")}</button>
                             {move || this_printing().then(|| view! {
                                 <button class="btn" on:click=move |_| console::cancel_print(studio)>{t!("Cancel")}</button>
                             })}
@@ -1138,7 +1430,7 @@ fn ValidationBlock(ctx: Ctx, kind: TestKind, #[prop(into)] hidden: Signal<bool>)
 
 /// The bed seen from above (the front at the bottom): the prime line and the results, each with
 /// its value, the first one marked
-fn preview(m: &Machine, plan: &Plan, kind: TestKind) -> AnyView {
+fn preview(m: &Machine, plan: &Plan, name: String) -> AnyView {
     let (x0, y1) = (m.min[0], m.max[1]);
     let (w, h) = ((m.max[0] - m.min[0]).max(1.0), (m.max[1] - m.min[1]).max(1.0));
     let font = (w.min(h) / 36.0).max(2.0);
@@ -1172,7 +1464,7 @@ fn preview(m: &Machine, plan: &Plan, kind: TestKind) -> AnyView {
         })
         .collect_view();
     view! {
-        <svg class="tests-preview" viewBox=format!("0 0 {} {}", n(w), n(h)) role="img" aria-label=t!("{test}: the bed seen from above", test = kind.label())>
+        <svg class="tests-preview" viewBox=format!("0 0 {} {}", n(w), n(h)) role="img" aria-label=t!("{test}: the bed seen from above", test = name)>
             <rect class="tests-bed" x="0" y="0" width=n(w) height=n(h)></rect>
             <rect class="tests-prime" x=n(sx(p0[0])) y=n(sy(p1[1])) width=n(p1[0] - p0[0]) height=n((p1[1] - p0[1]).max(0.8))></rect>
             {shapes}
@@ -1187,22 +1479,53 @@ fn laser_plan(ctx: Ctx) -> Result<LaserPlan, String> {
     laser_tests::plan(&m, &ctx.laser_setup(), &ctx.laser_offsets())
 }
 
-/// Burns the laser focus test after reading the board's settings (its offsets), unless its
-/// firmware lacks what the test sets. `then` runs when it starts
-fn print_laser(ctx: Ctx, note: Note, then: impl FnOnce() + 'static) {
+/// The laser power test with the settings of the page: the board's offsets when read
+fn laser_power_plan(ctx: Ctx) -> Result<LaserPlan, String> {
+    let m = ctx.laser_machine().ok_or_else(|| t!("The configuration is not complete."))?;
+    laser_tests::power_plan(&m, &ctx.laser_power_setup(), &ctx.laser_offsets())
+}
+
+/// What a laser test burns, to draw it (see [Drawing]): its plan when it can be burned, else
+/// `preview`'s (without the checks of the reach of the laser and of the nozzle)
+fn laser_drawing(
+    ctx: Ctx,
+    plan: Memo<Result<LaserPlan, String>>,
+    unit: &str,
+    preview: impl FnOnce(&LaserMachine, &LaserOffsets) -> Result<LaserPlan, String>,
+) -> Drawing {
+    if let Some(d) = plan.with(|p| p.as_ref().ok().map(|p| (p.parts.clone(), result_values(&p.results, unit)))) {
+        return Ok(d);
+    }
+    let m = ctx.laser_machine().ok_or_else(|| t!("The configuration is not complete."))?;
+    let p = preview(&m, &ctx.laser_offsets())?;
+    Ok((p.parts, result_values(&p.results, unit)))
+}
+
+/// Burns a laser test (`id`, `name` on the console) after reading the board's settings (its
+/// offsets), unless its firmware lacks what the test sets: `plan` generates it with them (the
+/// settings taken when asked). `done`: what to do then. `then` runs when it starts
+fn print_laser(
+    ctx: Ctx,
+    id: &'static str,
+    name: String,
+    done: String,
+    note: Note,
+    plan: impl FnOnce(&LaserMachine, &LaserOffsets) -> Result<LaserPlan, String> + 'static,
+    then: impl FnOnce() + 'static,
+) {
     if !untrack(|| ctx.idle()) {
         return;
     }
-    let Some((m, setup, config)) = untrack(|| Some((ctx.laser_machine()?, ctx.laser_setup(), ctx.laser_config()))) else { return };
+    let Some((m, config)) = untrack(|| Some((ctx.laser_machine()?, ctx.laser_config()))) else { return };
     ctx.busy.set(true);
-    ctx.preparing.set(Some(LASER_FOCUS_ID));
+    ctx.preparing.set(Some(id));
     note.set(None);
     then();
     spawn_local(async move {
         let plan = async {
             let report = read_board(ctx).await?;
             laser_tests::check_board(&m, &report)?;
-            laser_tests::plan(&m, &setup, &config.with_report(&report))
+            plan(&m, &config.with_report(&report))
         }
         .await;
         ctx.busy.try_set(false);
@@ -1214,9 +1537,9 @@ fn print_laser(ctx: Ctx, note: Note, then: impl FnOnce() + 'static) {
                 return;
             }
         };
-        let result = console::stream(ctx.studio, t!("Laser focus height"), LASER_FOCUS_ID, plan.commands(), plan.cancel_commands()).await;
+        let result = console::stream(ctx.studio, name, id, plan.commands(), plan.cancel_commands()).await;
         note.try_set(Some(match result {
-            Ok(()) => (true, t!("Done. Look at the cuts closely (a magnifier helps) and pick the thinnest, sharpest one below.")),
+            Ok(()) => (true, done),
             Err(e) if e == "cancelled" => (false, t!("Cancelled: the laser is off.")),
             Err(e) => (false, e),
         }));
@@ -1245,12 +1568,25 @@ fn LaserSection(ctx: Ctx, #[prop(into)] number: Signal<usize>) -> impl IntoView 
     let machine = move || ctx.laser_machine();
     let plan = Memo::new(move |_| laser_plan(ctx));
     let this_printing = move || studio.console.printing.with(|p| p.as_ref().is_some_and(|p| p.tag == id));
-    let print = move |_| print_laser(ctx, note, move || best.set(None));
+    let print = move |_| {
+        let setup = ctx.laser_setup();
+        print_laser(
+            ctx,
+            id,
+            t!("Laser focus height"),
+            t!("Done. Look at the cuts closely (a magnifier helps) and pick the thinnest, sharpest one below."),
+            note,
+            move |m, offsets| laser_tests::plan(m, &setup, offsets),
+            move || best.set(None),
+        )
+    };
     let download = move |_| {
         if let Ok(p) = plan.get_untracked() {
             glue::download_text(&laser_tests::file_name(), &p.gcode);
         }
     };
+    let drawing = Memo::new(move |_| laser_drawing(ctx, plan, "mm", |m, offsets| laser_tests::preview(m, &ctx.laser_setup(), offsets)));
+    publish(ctx, preview_key(id, false), id, move || t!("Laser focus height"), move || drawing.get().ok());
     let field = move |name: &'static str, label: String, unit: &'static str, step: &'static str, get: fn(&LaserSetup) -> f64, set: fn(&mut LaserSetup, f64)| {
         number_field(format!("tests-{id}-{name}"), label, unit.to_string(), step, move || get(&ctx.laser_setup()), move |v| {
             ctx.update_laser(|s| set(s, v));
@@ -1296,21 +1632,13 @@ fn LaserSection(ctx: Ctx, #[prop(into)] number: Signal<usize>) -> impl IntoView 
 
     view! {
         <section class="panel verify-section" class:verify-section-done=move || ctx.is_done_id(id) id=format!("section-{id}") data-spy>
-            <header class="panel-head">
-                <h2>
-                    {move || format!("{}. {}", number.get(), t!("Laser focus height"))}
-                    {move || ctx.running_id(id).then(|| view! { <span class="spinner" role="status" aria-label=t!("Running")></span> })}
-                </h2>
-                <label class="verify-done-check" title=t!("Mark it done when you finish it: it shows what is left")>
-                    <input
-                        type="checkbox"
-                        id=format!("tests-done-{id}")
-                        prop:checked=move || ctx.is_done_id(id)
-                        on:change=move |ev| ctx.set_done_id(id, event_target_checked(&ev))
-                    />
-                    {t!("Done")}
-                </label>
-            </header>
+            {test_head(
+                ctx,
+                id,
+                Signal::derive(move || format!("{}. {}", number.get(), t!("Laser focus height"))),
+                Signal::derive(|| None),
+                eye_state(drawing),
+            )}
             <div class="panel-body">
                 <p class="muted small intro">
                     {t!("Short cuts burned at the same power and speed, each with the focus at an offset from the surface of the material, counted from the front left one (a square in front of it); the one at the current height (offset 0) has a dash beyond it. The best one is the thinnest and sharpest line: its offset corrects the height of the tool, so that the G-code Z is the height of the focus. Lay a flat sheet (scrap plywood, cardboard) where the cuts go and give its thickness.")}
@@ -1325,7 +1653,11 @@ fn LaserSection(ctx: Ctx, #[prop(into)] number: Signal<usize>) -> impl IntoView 
                 })}
                 <div class="row-actions tests-material">
                     <label for=format!("tests-{id}-zone")>{t!("Where the cuts go")}</label>
-                    <select id=format!("tests-{id}-zone") prop:disabled=this_printing on:change=move |ev| {
+                    <select
+                        id=format!("tests-{id}-zone")
+                        prop:disabled=this_printing
+                        title=move || this_printing().then(this_test_printing)
+                        on:change=move |ev| {
                         if let Some(zone) = LaserZone::from_id(&event_target_value(&ev)) {
                             ctx.update_laser(|s| s.zone = zone);
                         }
@@ -1358,11 +1690,17 @@ fn LaserSection(ctx: Ctx, #[prop(into)] number: Signal<usize>) -> impl IntoView 
                     plan.with(|p| p.as_ref().ok().map(|p| laser_preview(&m, p)))
                 }}
                 <div class="row-actions">
-                    <button class="btn btn-primary" id=format!("tests-{id}-print") prop:disabled=move || !ctx.idle() || plan.with(Result::is_err) on:click=print>
+                    <button
+                        class="btn btn-primary"
+                        id=format!("tests-{id}-print")
+                        prop:disabled=move || !ctx.idle() || plan.with(Result::is_err)
+                        title=move || plan_error(plan).or_else(|| ctx.blocked())
+                        on:click=print
+                    >
                         {t!("Burn the cuts")}
                     </button>
-                    <button class="btn" prop:disabled=move || plan.with(Result::is_err) on:click=download>{t!("Download the G-code")}</button>
-                    <button class="btn" prop:disabled=this_printing on:click=move |_| {
+                    <button class="btn" prop:disabled=move || plan.with(Result::is_err) title=move || plan_error(plan) on:click=download>{t!("Download the G-code")}</button>
+                    <button class="btn" prop:disabled=this_printing title=move || this_printing().then(this_test_printing) on:click=move |_| {
                         ctx.reset_laser();
                         best.set(None);
                     }>{t!("Defaults")}</button>
@@ -1456,6 +1794,20 @@ fn laser_preview(m: &LaserMachine, plan: &LaserPlan) -> AnyView {
     let line = move |a: [f64; 2], b: [f64; 2], first: bool| {
         view! { <line class=if first { "tests-cut tests-first" } else { "tests-cut" } x1=n(cx(a[0])) y1=n(cy(a[1])) x2=n(cx(b[0])) y2=n(cy(b[1]))></line> }
     };
+    // A cut: a line; a square (the power test): its outline
+    let mark = move |a: [f64; 2], b: [f64; 2], first: bool| match (b[0] - a[0]).abs() > 1e-6 && (b[1] - a[1]).abs() > 1e-6 {
+        true => view! {
+            <rect
+                class=if first { "tests-cut tests-first" } else { "tests-cut" }
+                x=n(cx(a[0]))
+                y=n(cy(b[1]))
+                width=n(b[0] - a[0])
+                height=n(b[1] - a[1])
+            ></rect>
+        }
+        .into_any(),
+        false => line(a, b, first).into_any(),
+    };
     let cuts = plan
         .results
         .iter()
@@ -1463,7 +1815,7 @@ fn laser_preview(m: &LaserMachine, plan: &LaserPlan) -> AnyView {
             let (x, y) = (cx(r.min[0]), cy(top) - font * 0.6);
             view! {
                 <g>
-                    {line(r.min, r.max, r.index == 0)}
+                    {mark(r.min, r.max, r.index == 0)}
                     <text class="tests-label" x=n(x) y=n(y) font-size=n(font) dominant-baseline="middle" transform=format!("rotate(-90 {} {})", n(x), n(y))>
                         {gcode_number(r.value)}
                     </text>
@@ -1481,4 +1833,398 @@ fn laser_preview(m: &LaserMachine, plan: &LaserPlan) -> AnyView {
         </svg>
     };
     view! { <div class="tests-laser-previews">{bed}{detail}</div> }.into_any()
+}
+
+/// The laser power test (`with-laser-or-spindle`): a row of squares with the focus on the surface
+/// of the material, each at a power; the best one is the power of the CAM at that speed
+#[component]
+fn LaserPowerSection(ctx: Ctx, #[prop(into)] number: Signal<usize>) -> impl IntoView {
+    let studio = ctx.studio;
+    let id = LASER_POWER_ID;
+    let note: Note = RwSignal::new(None);
+    let apply_note: Note = RwSignal::new(None);
+    let best = RwSignal::new(None::<usize>);
+    let setup = move || ctx.laser_power_setup();
+    let machine = move || ctx.laser_machine();
+    let plan = Memo::new(move |_| laser_power_plan(ctx));
+    let this_printing = move || studio.console.printing.with(|p| p.as_ref().is_some_and(|p| p.tag == id));
+    let print = move |_| {
+        let setup = ctx.laser_power_setup();
+        print_laser(
+            ctx,
+            id,
+            t!("Laser power"),
+            t!("Done. Pick the best square below: the first one that fell out, to cut through; the one with the mark wanted, to engrave."),
+            note,
+            move |m, offsets| laser_tests::power_plan(m, &setup, offsets),
+            move || best.set(None),
+        )
+    };
+    let download = move |_| {
+        if let Ok(p) = plan.get_untracked() {
+            glue::download_text(&laser_tests::power_file_name(), &p.gcode);
+        }
+    };
+    let drawing = Memo::new(move |_| laser_drawing(ctx, plan, "%", |m, offsets| laser_tests::power_preview(m, &ctx.laser_power_setup(), offsets)));
+    publish(ctx, preview_key(id, false), id, move || t!("Laser power"), move || drawing.get().ok());
+    let field = move |name: &'static str, label: String, unit: &'static str, step: &'static str, get: fn(&LaserPowerSetup) -> f64, set: fn(&mut LaserPowerSetup, f64)| {
+        number_field(format!("tests-{id}-{name}"), label, unit.to_string(), step, move || get(&ctx.laser_power_setup()), move |v| {
+            ctx.update_laser_power(|s| set(s, v));
+            best.set(None);
+        })
+    };
+    let summary = move || {
+        plan.with(|p| match p {
+            Ok(p) => view! {
+                <p class="small">
+                    {t!(
+                        "About {time} of burning, the homing apart: {count} squares with the focus on the surface of the material, at Z{surface}.",
+                        time = duration(p.time_s),
+                        count = p.results.len(),
+                        surface = gcode_number(ctx.laser_power_setup().thickness)
+                    )}
+                </p>
+            }
+            .into_any(),
+            Err(e) => view! { <p class="field-error small">{e.clone()}</p> }.into_any(),
+        })
+    };
+    let outcome = move || {
+        let i = best.get()?;
+        let s = setup();
+        let value = s.series.values().get(i).copied()?;
+        Some((i, value, laser_tests::power_outcome(&s, value)))
+    };
+    let values = move || setup().series.values().into_iter().map(|v| format!("{} %", gcode_number(v))).collect::<Vec<_>>().join(", ");
+
+    view! {
+        <section class="panel verify-section" class:verify-section-done=move || ctx.is_done_id(id) id=format!("section-{id}") data-spy>
+            {test_head(
+                ctx,
+                id,
+                Signal::derive(move || format!("{}. {}", number.get(), t!("Laser power"))),
+                Signal::derive(|| None),
+                eye_state(drawing),
+            )}
+            <div class="panel-body">
+                <p class="muted small intro">
+                    {t!("Small squares burned at the same speed with the focus on the surface of the material, each at a power, counted from the front left one (a square in front of it). To cut, the first square that falls out of the sheet; to engrave, the one with the mark wanted: its power, at this speed, is the one of the CAM. Run the laser focus height test first, lay a flat sheet where the squares go and give its thickness.")}
+                </p>
+                <p class="small field-error">
+                    {t!("A laser burns and blinds: everyone in the room wears the goggles for its wavelength, nothing flammable on the bed but the sheet, and stay by the machine. STOP (or Esc) and Cancel turn it off at once.")}
+                </p>
+                <div class="row-actions tests-material">
+                    <label for=format!("tests-{id}-zone")>{t!("Where the cuts go")}</label>
+                    <select
+                        id=format!("tests-{id}-zone")
+                        prop:disabled=this_printing
+                        title=move || this_printing().then(this_test_printing)
+                        on:change=move |ev| {
+                        if let Some(zone) = LaserZone::from_id(&event_target_value(&ev)) {
+                            ctx.update_laser_power(|s| s.zone = zone);
+                        }
+                    }>
+                        {LaserZone::ALL
+                            .into_iter()
+                            .map(|zone| view! { <option value=zone.id() prop:selected=move || setup().zone == zone>{zone.label()}</option> })
+                            .collect_view()}
+                    </select>
+                </div>
+                <div class="tests-fields">
+                    {field("start", t!("From"), "%", "5", |s| s.series.start, |s, v| s.series.start = v)}
+                    {field("step", t!("Step"), "%", "5", |s| s.series.step, |s, v| s.series.step = v)}
+                    {field("count", t!("Results"), "", "1", |s| s.series.count as f64, |s, v| s.series.count = v.round().clamp(0.0, 99.0) as usize)}
+                    {field("thickness", t!("Thickness of the material"), "mm", "0.1", |s| s.thickness, |s, v| s.thickness = v)}
+                    {field("speed", t!("Cutting speed"), "mm/s", "5", |s| s.speed, |s, v| s.speed = v)}
+                    {field("size", t!("Side of the squares"), "mm", "1", |s| s.size, |s, v| s.size = v)}
+                    {field("spacing", t!("Distance between the squares"), "mm", "0.5", |s| s.spacing, |s, v| s.spacing = v)}
+                    {field("travel", t!("Travel speed"), "mm/s", "10", |s| s.travel, |s, v| s.travel = v)}
+                </div>
+                <p class="small">
+                    <span class="muted">{t!("Power")}": "</span>
+                    {values}
+                </p>
+                {summary}
+                {move || {
+                    let m = machine()?;
+                    plan.with(|p| p.as_ref().ok().map(|p| laser_preview(&m, p)))
+                }}
+                <div class="row-actions">
+                    <button
+                        class="btn btn-primary"
+                        id=format!("tests-{id}-print")
+                        prop:disabled=move || !ctx.idle() || plan.with(Result::is_err)
+                        title=move || plan_error(plan).or_else(|| ctx.blocked())
+                        on:click=print
+                    >
+                        {t!("Burn the squares")}
+                    </button>
+                    <button class="btn" prop:disabled=move || plan.with(Result::is_err) title=move || plan_error(plan) on:click=download>{t!("Download the G-code")}</button>
+                    <button class="btn" prop:disabled=this_printing title=move || this_printing().then(this_test_printing) on:click=move |_| {
+                        ctx.saved.update(|s| s.laser_power = None);
+                        ctx.store();
+                        best.set(None);
+                    }>{t!("Defaults")}</button>
+                    {move || this_printing().then(|| view! {
+                        <button class="btn" on:click=move |_| console::cancel_print(studio)>{t!("Cancel")}</button>
+                    })}
+                </div>
+                {move || studio.console.printing.get().filter(|p| p.tag == id).map(|p| view! {
+                    <progress class="tests-progress" max=p.total.to_string() value=p.sent.to_string()></progress>
+                })}
+                {note_view(note)}
+                <div class="tests-outcome">
+                    <div class="row-actions tests-material">
+                        <label for=format!("tests-{id}-best")>{t!("The best result")}</label>
+                        <select id=format!("tests-{id}-best") on:change=move |ev| {
+                            best.set(event_target_value(&ev).parse::<usize>().ok());
+                            apply_note.set(None);
+                        }>
+                            <option value="" prop:selected=move || best.get().is_none()>{"\u{2014}"}</option>
+                            {move || {
+                                setup()
+                                    .series
+                                    .values()
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, v)| view! {
+                                        <option value=i.to_string() prop:selected=move || best.get() == Some(i)>{format!("{}: {} %", i + 1, gcode_number(v))}</option>
+                                    })
+                                    .collect_view()
+                            }}
+                        </select>
+                    </div>
+                    {move || outcome().map(|(i, value, o)| outcome_view(ctx, i, value, "%", o, apply_note))}
+                    {note_view(apply_note)}
+                </div>
+                {move || (!studio.console.is_open()).then(|| view! {
+                    <p class="small muted">{t!("Connect to the board (the button above) to burn the cuts. Without it, download the G-code and run it from the SD card.")}</p>
+                })}
+            </div>
+        </section>
+    }
+}
+
+/// The laser cut test on a print with the settings of the page (`single`: its single result): the
+/// board's settings and offsets when read
+fn cut_plan(ctx: Ctx, single: bool) -> Result<Plan, String> {
+    let m = ctx.machine().ok_or_else(|| t!("The configuration is not complete."))?;
+    let lm = ctx.laser_machine().ok_or_else(|| t!("The configuration is not complete."))?;
+    print_cut::plan(&m, &ctx.common(), &lm, &ctx.laser_offsets(), &ctx.cut_setup(), &ctx.restore(), single)
+}
+
+/// What the laser cut test on a print makes, to draw it (see [Drawing]): its plan when it can be
+/// printed, else its preview
+fn cut_drawing(ctx: Ctx, plan: Memo<Result<Plan, String>>, single: bool) -> Drawing {
+    if let Some(d) = plan.with(|p| p.as_ref().ok().map(|p| (p.parts.clone(), result_values(&p.results, "%")))) {
+        return Ok(d);
+    }
+    let m = ctx.machine().ok_or_else(|| t!("The configuration is not complete."))?;
+    let lm = ctx.laser_machine().ok_or_else(|| t!("The configuration is not complete."))?;
+    let p = print_cut::preview(&m, &ctx.common(), &lm, &ctx.laser_offsets(), &ctx.cut_setup(), &ctx.restore(), single)?;
+    Ok((p.parts, result_values(&p.results, "%")))
+}
+
+/// Prints the laser cut test on a print (`single`: its single result) after reading the board's
+/// settings, unless its firmware lacks what the print takes (the features of the test profile, the
+/// laser tool). `then` runs when it starts
+fn print_cut_test(ctx: Ctx, single: bool, note: Note, then: impl FnOnce() + 'static) {
+    if !untrack(|| ctx.idle()) {
+        return;
+    }
+    let job = untrack(|| Some((ctx.machine()?, ctx.laser_machine()?, ctx.common(), ctx.cut_setup(), ctx.config(), ctx.laser_config())));
+    let Some((m, lm, common, setup, config, offsets)) = job else { return };
+    ctx.busy.set(true);
+    ctx.preparing.set(Some(PRINT_CUT_ID));
+    note.set(None);
+    then();
+    spawn_local(async move {
+        let plan = async {
+            let report = read_board(ctx).await?;
+            let board = Restore::board(&report);
+            let check = print_tests::check_board(&m, &common, TestKind::Flow, false, &board);
+            if !check.errors.is_empty() {
+                return Err(check.errors.join(" "));
+            }
+            laser_tests::check_board(&lm, &report)?;
+            let (m, common) = print_tests::on_board(&m, &common, &board);
+            print_cut::plan(&m, &common, &lm, &offsets.with_report(&report), &setup, &config.with_report(&report), single)
+        }
+        .await;
+        ctx.busy.try_set(false);
+        ctx.preparing.try_set(None);
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(e) => {
+                note.try_set(Some((false, e)));
+                return;
+            }
+        };
+        let name = match single {
+            true => t!("{test}: validation", test = t!("Laser cut on a print")),
+            false => t!("Laser cut on a print"),
+        };
+        let result = console::stream(ctx.studio, name, PRINT_CUT_ID, plan.commands(), plan.cancel_commands()).await;
+        note.try_set(Some(match result {
+            Ok(()) => (true, t!("Done. Let it cool down and look how deep each cut went (how many layers it cut through): pick the result that cut the layers wanted below.")),
+            Err(e) if e == "cancelled" => (false, t!("Cancelled: the heaters and the laser are off and the settings restored.")),
+            Err(e) => (false, e),
+        }));
+    });
+}
+
+/// The laser cut test on a print (a 3D printer with a laser): rectangles printed a few layers high,
+/// a circle and two diameters cut on each at a power; the best one cuts only the layers wanted
+#[component]
+fn PrintCutSection(ctx: Ctx, number: usize) -> impl IntoView {
+    let studio = ctx.studio;
+    let id = PRINT_CUT_ID;
+    let note: Note = RwSignal::new(None);
+    let single_note: Note = RwSignal::new(None);
+    let apply_note: Note = RwSignal::new(None);
+    clear_on_profile_change(ctx, note);
+    clear_on_profile_change(ctx, single_note);
+    let best = RwSignal::new(None::<usize>);
+    let setup = move || ctx.cut_setup();
+    let plan = Memo::new(move |_| cut_plan(ctx, false));
+    let single_plan = Memo::new(move |_| cut_plan(ctx, true));
+    let this_printing = move || studio.console.printing.with(|p| p.as_ref().is_some_and(|p| p.tag == id));
+    let download = move |single: bool| {
+        let plan = if single { single_plan } else { plan };
+        if let Ok(p) = plan.get_untracked() {
+            glue::download_text(&print_cut::file_name(single), &p.gcode);
+        }
+    };
+    let row = Memo::new(move |_| cut_drawing(ctx, plan, false));
+    let single = Memo::new(move |_| cut_drawing(ctx, single_plan, true));
+    publish(ctx, preview_key(id, false), id, move || t!("Laser cut on a print"), move || row.get().ok());
+    publish(ctx, preview_key(id, true), id, move || t!("{test}: validation", test = t!("Laser cut on a print")), move || single.get().ok());
+    let field = move |name: &'static str, label: String, unit: &'static str, step: &'static str, get: fn(&CutSetup) -> f64, set: fn(&mut CutSetup, f64)| {
+        number_field(format!("tests-{id}-{name}"), label, unit.to_string(), step, move || get(&ctx.cut_setup()), move |v| {
+            ctx.update_cut(|s| set(s, v));
+            best.set(None);
+        })
+    };
+    let outcome = move || {
+        let i = best.get()?;
+        let s = setup();
+        let value = s.series.values().get(i).copied()?;
+        Some((i, value, print_cut::outcome(&ctx.common(), &s, value)))
+    };
+    let values = move || setup().series.values().into_iter().map(|v| format!("{} %", gcode_number(v))).collect::<Vec<_>>().join(", ");
+
+    view! {
+        <section class="panel verify-section" class:verify-section-done=move || ctx.is_done_id(id) id=format!("section-{id}") data-spy>
+            {test_head(
+                ctx,
+                id,
+                Signal::derive(move || format!("{number}. {}", t!("Laser cut on a print"))),
+                eye_state(single),
+                eye_state(row),
+            )}
+            <div class="panel-body">
+                <p class="muted small intro">
+                    {t!("Rectangles printed a few layers high (solid: zig-zag lines, not concentric), then the laser cuts on each a circle with two orthogonal diameters, its focus on the top of the print, each rectangle at a power, counted from the front left one (a tab in front of it). How deep each cut goes, how many layers it cuts through, shows the power that cuts only the layers wanted: one, or several. The hot-end and the fan are turned off before the laser cuts. Run the laser focus height test first: the G-code Z must be the height of the focus.")}
+                </p>
+                <p class="small field-error">
+                    {t!("A laser burns and blinds: everyone in the room wears the goggles for its wavelength, nothing flammable on the bed but the print, and stay by the machine. STOP (or Esc) and Cancel turn it off at once.")}
+                </p>
+                {move || ctx.laser_machine().and_then(|m| m.tool).map(|tool| view! {
+                    <p class="small muted">
+                        {t!("On this printer the laser is T{tool}: the test selects it after the print (the G-code positions are those of its focus, shifted by its offset M218) and the nozzle again at the end. Its X and Y offset must be right first.", tool = tool)}
+                    </p>
+                })}
+                <div class="tests-fields">
+                    {field("start", t!("From"), "%", "5", |s| s.series.start, |s, v| s.series.start = v)}
+                    {field("step", t!("Step"), "%", "5", |s| s.series.step, |s, v| s.series.step = v)}
+                    {field("count", t!("Results"), "", "1", |s| s.series.count as f64, |s, v| s.series.count = v.round().clamp(0.0, 99.0) as usize)}
+                    {field("layers", t!("Layers of the rectangles"), "", "1", |s| s.layers as f64, |s, v| s.layers = v.round().clamp(0.0, 999.0) as usize)}
+                    {field("speed", t!("Cutting speed"), "mm/s", "1", |s| s.speed, |s, v| s.speed = v)}
+                </div>
+                <p class="small">
+                    <span class="muted">{t!("Power")}": "</span>
+                    {values}
+                </p>
+                {move || plan.with(summary_view)}
+                {move || {
+                    let m = ctx.machine()?;
+                    plan.with(|p| p.as_ref().ok().map(|p| preview(&m, p, t!("Laser cut on a print"))))
+                }}
+                <div class="row-actions">
+                    <button
+                        class="btn btn-primary"
+                        id=format!("tests-{id}-print")
+                        prop:disabled=move || !ctx.idle() || plan.with(Result::is_err)
+                        title=move || plan_error(plan).or_else(|| ctx.blocked())
+                        on:click=move |_| print_cut_test(ctx, false, note, move || best.set(None))
+                    >
+                        {t!("Print and cut")}
+                    </button>
+                    <button class="btn" prop:disabled=move || plan.with(Result::is_err) title=move || plan_error(plan) on:click=move |_| download(false)>{t!("Download the G-code")}</button>
+                    <button class="btn" prop:disabled=this_printing title=move || this_printing().then(this_test_printing) on:click=move |_| {
+                        ctx.saved.update(|s| s.print_cut = None);
+                        ctx.store();
+                        best.set(None);
+                    }>{t!("Defaults")}</button>
+                    {move || this_printing().then(|| view! {
+                        <button class="btn" on:click=move |_| console::cancel_print(studio)>{t!("Cancel")}</button>
+                    })}
+                </div>
+                {move || studio.console.printing.get().filter(|p| p.tag == id).map(|p| view! {
+                    <progress class="tests-progress" max=p.total.to_string() value=p.sent.to_string()></progress>
+                })}
+                {note_view(note)}
+                <div class="tests-outcome">
+                    <div class="row-actions tests-material">
+                        <label for=format!("tests-{id}-best")>{t!("The best result")}</label>
+                        <select id=format!("tests-{id}-best") on:change=move |ev| {
+                            best.set(event_target_value(&ev).parse::<usize>().ok());
+                            apply_note.set(None);
+                        }>
+                            <option value="" prop:selected=move || best.get().is_none()>{"\u{2014}"}</option>
+                            {move || {
+                                setup()
+                                    .series
+                                    .values()
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, v)| view! {
+                                        <option value=i.to_string() prop:selected=move || best.get() == Some(i)>{format!("{}: {} %", i + 1, gcode_number(v))}</option>
+                                    })
+                                    .collect_view()
+                            }}
+                        </select>
+                    </div>
+                    {move || outcome().map(|(i, value, o)| outcome_view(ctx, i, value, "%", o, apply_note))}
+                    {note_view(apply_note)}
+                </div>
+                <div class="tests-validation" id=format!("tests-{id}-validation")>
+                    <h3>{t!("Validation: a single result")}</h3>
+                    <p class="small muted">
+                        {t!("Prints one rectangle and cuts it at the power picked, to check that it cuts only the layers wanted.")}
+                    </p>
+                    <div class="tests-fields">
+                        {field("power", t!("Power"), "%", "1", |s| s.power, |s, v| s.power = v)}
+                    </div>
+                    {move || single_plan.with(summary_view)}
+                    <div class="row-actions">
+                        <button
+                            class="btn btn-primary"
+                            id=format!("tests-{id}-validate")
+                            prop:disabled=move || !ctx.idle() || single_plan.with(Result::is_err)
+                            title=move || plan_error(single_plan).or_else(|| ctx.blocked())
+                            on:click=move |_| print_cut_test(ctx, true, single_note, || ())
+                        >
+                            {t!("Print one result")}
+                        </button>
+                        <button class="btn" prop:disabled=move || single_plan.with(Result::is_err) title=move || plan_error(single_plan) on:click=move |_| download(true)>{t!("Download the G-code")}</button>
+                    </div>
+                    {note_view(single_note)}
+                </div>
+                {move || (!studio.console.is_open()).then(|| view! {
+                    <p class="small muted">{t!("Connect to the board (the button above) to print. Without it, download the G-code and print it from the SD card.")}</p>
+                })}
+            </div>
+        </section>
+    }
 }

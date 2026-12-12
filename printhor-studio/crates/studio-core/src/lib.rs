@@ -39,6 +39,7 @@ pub mod layout;
 pub mod machine;
 pub mod mcu;
 pub mod prebuilt;
+pub mod print_cut;
 pub mod print_tests;
 pub mod settings;
 pub mod spec;

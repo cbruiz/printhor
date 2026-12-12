@@ -66,6 +66,8 @@ fn level(ratio: f64, warn_at: f64) -> &'static str {
 #[allow(clippy::too_many_arguments)]
 fn indicator(label: String, used: u64, code: Option<u64>, capacity: u64, warn_at: f64, about: &str, class: &'static str, title: String) -> impl IntoView + use<> {
     let ratio = used as f64 / capacity.max(1) as f64;
+    // The name of the meter for screen readers: its label
+    let meter_name = label.clone();
     let percent = |bytes: u64| bytes as f64 / capacity.max(1) as f64 * 100.0;
     let code = code.map(|code| code.min(used));
     // The code as the fill, the data after it as its own segment (up to the end of the bar)
@@ -97,7 +99,7 @@ fn indicator(label: String, used: u64, code: Option<u64>, capacity: u64, warn_at
                     <strong>{format!(" {:.0} %", ratio * 100.0)}</strong>
                 </span>
             </div>
-            <div class="meter-bar" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow=format!("{:.0}", ratio * 100.0)>
+            <div class="meter-bar" role="meter" aria-label=meter_name aria-valuemin="0" aria-valuemax="100" aria-valuenow=format!("{:.0}", ratio * 100.0)>
                 <div class="meter-fill" class:split=code.is_some() style=format!("width: {fill:.1}%")></div>
                 {data}
                 <div class="meter-mark" style=format!("left: {:.1}%", warn_at * 100.0)></div>
@@ -299,7 +301,7 @@ pub fn FootprintBreakdown() -> impl IntoView {
             <table class="breakdown">
                 <thead>
                     <tr>
-                        <th></th>
+                        <th><span class="visually-hidden">{t!("Kind")}</span></th>
                         <th>{t!("Part")}</th>
                         <th class="num">{t!("Flash")}</th>
                         <th class="num">{t!("Static RAM")}</th>

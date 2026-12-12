@@ -179,7 +179,7 @@ fn build_panels(studio: Studio) -> Vec<PanelView> {
                                 }
                                 Row::Derived(d) => {
                                     let needs: &[&str] = match d {
-                                        Derived::StepsPerMm => &["DEFAULT_UNITS_PER_WU", "DEFAULT_MICRO_STEPS_PER_AXIS"],
+                                        Derived::StepsPerMm | Derived::MmPerStep => &["DEFAULT_UNITS_PER_WU", "DEFAULT_MICRO_STEPS_PER_AXIS"],
                                         Derived::StepRateSpeed => &[
                                             "DEFAULT_UNITS_PER_WU",
                                             "DEFAULT_MICRO_STEPS_PER_AXIS",
@@ -284,6 +284,7 @@ pub fn ParamsPage() -> impl IntoView {
             <button
                 class="btn"
                 prop:disabled=move || changed() == 0
+                title=move || (changed() == 0).then(|| t!("Nothing to reset: every parameter has its default."))
                 on:click=move |_| {
                     studio
                         .update_spec(|s| {
@@ -634,7 +635,9 @@ fn scalar_setter(studio: Studio, name: String, default: String) -> impl Fn(Strin
 }
 
 /// The input of a scalar: a text field, a switch (booleans) or a two-way choice
-fn scalar_input(studio: Studio, info: &Info, id: String, choices: Option<(&'static str, &'static str)>) -> AnyView {
+/// The input of a parameter; `label`: its accessible name, the visible label of its row (and the
+/// axis of a cell)
+fn scalar_input(studio: Studio, info: &Info, id: String, label: String, choices: Option<(&'static str, &'static str)>) -> AnyView {
     let default = info.default_scalar();
     let current = scalar_current(studio, info.name.clone());
     let set = scalar_setter(studio, info.name.clone(), default.clone());
@@ -660,7 +663,7 @@ fn scalar_input(studio: Studio, info: &Info, id: String, choices: Option<(&'stat
                 .collect_view()
         };
         return view! {
-            <select id=id class="value value-choice" title=info.name.clone() on:change=move |ev| set(event_target_value(&ev))>
+            <select id=id class="value value-choice" aria-label=label title=info.name.clone() on:change=move |ev| set(event_target_value(&ev))>
                 {options}
             </select>
         }
@@ -677,7 +680,7 @@ fn scalar_input(studio: Studio, info: &Info, id: String, choices: Option<(&'stat
                 let (set_off, set_on) = (set.clone(), set);
                 let (v1, v1b, v2, v2b) = (value.clone(), value.clone(), value.clone(), value);
                 view! {
-                    <div class="segmented" role="group" id=id title=info.name.clone()>
+                    <div class="segmented" role="group" id=id aria-label=label title=info.name.clone()>
                         <button class:active=move || !v1() aria-pressed=move || (!v1b()).to_string() on:click=move |_| set_off("false".into())>
                             {studio_core::i18n::tr(off)}
                         </button>
@@ -694,6 +697,7 @@ fn scalar_input(studio: Studio, info: &Info, id: String, choices: Option<(&'stat
                         id=id
                         type="checkbox"
                         class="switch"
+                        aria-label=label
                         prop:checked=value
                         on:change=move |ev| set(event_target_checked(&ev).to_string())
                     />
@@ -713,6 +717,7 @@ fn scalar_input(studio: Studio, info: &Info, id: String, choices: Option<(&'stat
         <input
             id=id
             class="value"
+            aria-label=label
             class:invalid=invalid
             type="text"
             inputmode=if numeric { "decimal" } else { "text" }
@@ -759,7 +764,7 @@ fn CellsRow(
             if let Some((_, info)) = cells.iter().find(|(c, _)| c == col) {
                 let (enter, leave) = hot_handlers(studio, info.name.clone());
                 let changed = overridden(studio, info.name.clone());
-                let input = scalar_input(studio, info, format!("param-{}", info.name), choices);
+                let input = scalar_input(studio, info, format!("param-{}", info.name), format!("{} {}", studio_core::i18n::tr(label), col.to_uppercase()), choices);
                 view! {
                     <div
                         class=format!("mx-cell col-{col}")
@@ -848,6 +853,11 @@ fn DerivedRow(derived: Derived, columns: Vec<(String, String)>) -> impl IntoView
                         Derived::StepsPerMm => {
                             out.insert(axis.clone(), (steps, false));
                         }
+                        Derived::MmPerStep => {
+                            if steps > 0.0 {
+                                out.insert(axis.clone(), (1.0 / steps, false));
+                            }
+                        }
                         Derived::StepRateSpeed => {
                             if let (Some(clock), true) = (clock, steps > 0.0) {
                                 let top = clock / steps;
@@ -867,7 +877,7 @@ fn DerivedRow(derived: Derived, columns: Vec<(String, String)>) -> impl IntoView
             let axis = axis.clone();
             move || match values().get(&axis) {
                 Some((v, over)) => {
-                    let text = if (v.fract()).abs() < 1e-9 { format!("{v:.0}") } else { format!("{v:.1}") };
+                    let text = derived.format(*v);
                     view! {
                         <div class="mx-cell mx-derived" class:over=*over title=if *over { t!("The max speed above exceeds this") } else { String::new() }>
                             {text}
@@ -910,7 +920,7 @@ fn ScalarRow(info: Info) -> impl IntoView {
             })
         }
     };
-    let input = scalar_input(studio, &info, format!("param-{}-input", info.name), None);
+    let input = scalar_input(studio, &info, format!("param-{}-input", info.name), info.label.clone(), None);
     let short_help = info.help_text().map(|h| {
         let h = if h.len() > 160 { format!("{}\u{2026}", h.chars().take(157).collect::<String>()) } else { h };
         view! { <p class="muted small p-short">{h}</p> }

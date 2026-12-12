@@ -29,7 +29,9 @@ pub fn ImportButton() -> impl IntoView {
             title=t!("Import the settings of a machine from its Klipper (printer.cfg) or Marlin (Configuration.h) configuration")
             on:click=move |_| open.set(true)
         >
-            {t!("\u{2b06} Import Klipper / Marlin")}
+            // A narrow header shows the short label, to keep the three buttons on one line
+            <span class="label-long">{t!("\u{2b06} Import Klipper / Marlin")}</span>
+            <span class="label-short">{t!("\u{2b06} Import")}</span>
         </button>
         // In the body, not in the header: its stacking context (and, on a phone, the transform of the
         // pager it is in) would put the dialog under the footer bar
@@ -367,7 +369,7 @@ fn ImportDialog(open: RwSignal<bool>) -> impl IntoView {
                         <table class="import-table import-pins">
                             <thead>
                                 <tr>
-                                    <th></th>
+                                    <th><span class="visually-hidden">{t!("Status")}</span></th>
                                     <th>{t!("Function")}</th>
                                     <th>{t!("In the files")}</th>
                                     <th>{t!("printhor")}</th>
@@ -466,7 +468,17 @@ fn ImportDialog(open: RwSignal<bool>) -> impl IntoView {
                 </div>
                 <footer class="modal-foot">
                     <div class="row-actions modal-actions">
-                        <button class="btn btn-primary" id="import-apply" disabled=move || !can_import() on:click=do_import>
+                        <button
+                            class="btn btn-primary"
+                            id="import-apply"
+                            disabled=move || !can_import()
+                            title=move || match applied.get() {
+                                Some(Ok(_)) => None,
+                                Some(Err(e)) => Some(e),
+                                None => Some(t!("Choose the files of the configuration first.")),
+                            }
+                            on:click=do_import
+                        >
                             {t!("Import")}
                         </button>
                         <button class="btn" on:click=move |_| close()>{t!("Cancel")}</button>

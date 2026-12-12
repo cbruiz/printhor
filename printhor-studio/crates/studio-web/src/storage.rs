@@ -142,6 +142,13 @@ pub struct PrintTests {
     /// The settings of the laser focus test, changed from its defaults (`with-laser-or-spindle`)
     #[serde(default)]
     pub laser: Option<studio_core::laser_tests::LaserSetup>,
+    /// The settings of the laser power test, changed from its defaults
+    #[serde(default)]
+    pub laser_power: Option<studio_core::laser_tests::LaserPowerSetup>,
+    /// The settings of the laser cut test on a print, changed from its defaults (a 3D printer with
+    /// a laser)
+    #[serde(default)]
+    pub print_cut: Option<studio_core::print_cut::CutSetup>,
 }
 
 /// The settings of the calibration tests, by machine (the name of its configuration)

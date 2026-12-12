@@ -66,10 +66,10 @@ const FLOW_LIMIT_MAX: f64 = 20.0;
 pub const FLOW_LIMIT_DEFAULT: &str = "DEFAULT_VOLUMETRIC_EXTRUDER_LIMIT";
 /// The heating rates assumed for the time estimate (°C/s): the bed, the hot-end, and the hot-end
 /// between the segments of the temperature tower (cooling, with the fan)
-const BED_RATE: f64 = 0.4;
-const HOT_END_RATE: f64 = 2.0;
+pub(crate) const BED_RATE: f64 = 0.4;
+pub(crate) const HOT_END_RATE: f64 = 2.0;
 /// The air of an enclosure (°C/s): slow
-const CHAMBER_RATE: f64 = 0.05;
+pub(crate) const CHAMBER_RATE: f64 = 0.05;
 const SEGMENT_RATE: f64 = 0.5;
 
 /// A calibration test
@@ -596,12 +596,7 @@ impl Common {
     /// What does not make sense, if anything: the temperatures up to what printhor accepts
     pub fn check(&self, limits: &Limits) -> Result<(), String> {
         let ok = |v: f64, lo: f64, hi: f64| v.is_finite() && v >= lo && v <= hi;
-        if !ok(self.nozzle, 0.1, 2.0) || !ok(self.filament, 1.0, 3.5) {
-            return Err(crate::t!("The nozzle (0.1-2 mm) or the filament (1-3.5 mm) is out of range."));
-        }
-        if !ok(self.layer, 0.04, self.nozzle * 0.8) || !ok(self.width, self.nozzle * 0.8, self.nozzle * 2.0) {
-            return Err(crate::t!("The layer height (up to 80% of the nozzle) or the line width (80-200% of the nozzle) is out of range."));
-        }
+        self.check_lines()?;
         if !ok(self.hot_end, 150.0, limits.hot_end) || !ok(self.bed, 0.0, limits.bed) {
             return Err(crate::t!(
                 "The temperatures are out of range (hot-end 150-{hot_end} °C, bed up to {bed} °C): printhor refuses targets above the max temperature of each heater (Heaters and thermistors) less 15 °C.",
@@ -620,6 +615,20 @@ impl Common {
         }
         if !ok(self.fan, 0.0, 100.0) || !ok(self.retract, 0.0, 10.0) || !ok(self.retract_speed, 5.0, 150.0) {
             return Err(crate::t!("The fan (0-100%) or the retraction (0-10 mm, 5-150 mm/s) is out of range."));
+        }
+        Ok(())
+    }
+}
+
+impl Common {
+    /// What does not make sense in the lines (the shape of what is printed), if anything
+    pub(crate) fn check_lines(&self) -> Result<(), String> {
+        let ok = |v: f64, lo: f64, hi: f64| v.is_finite() && v >= lo && v <= hi;
+        if !ok(self.nozzle, 0.1, 2.0) || !ok(self.filament, 1.0, 3.5) {
+            return Err(crate::t!("The nozzle (0.1-2 mm) or the filament (1-3.5 mm) is out of range."));
+        }
+        if !ok(self.layer, 0.04, self.nozzle * 0.8) || !ok(self.width, self.nozzle * 0.8, self.nozzle * 2.0) {
+            return Err(crate::t!("The layer height (up to 80% of the nozzle) or the line width (80-200% of the nozzle) is out of range."));
         }
         Ok(())
     }
@@ -970,6 +979,36 @@ pub struct TestResult {
     pub z: Option<[f64; 2]>,
 }
 
+/// An object a test makes, to draw it (the 3D schematic): what it prints and what the laser burns,
+/// in G-code coordinates (mm). `result`: the result it belongs to (from the front left one), `None`
+/// for the purge, the marks and the sheet under the cuts
+#[derive(Clone, Debug, PartialEq)]
+pub enum Part {
+    /// A printed block: from, to (X, Y, Z)
+    Block { min: [f64; 3], max: [f64; 3], result: Option<usize> },
+    /// A printed wall along the points (X, Y), from Z to Z
+    Wall { points: Vec<[f64; 2]>, z: [f64; 2], result: Option<usize> },
+    /// A line the laser burns through the points (X, Y, Z: on the surface it burns)
+    Cut { points: Vec<[f64; 3]>, result: Option<usize> },
+    /// The sheet of material the laser burns on, laid on the bed: from, to (X, Y, Z)
+    Sheet { min: [f64; 3], max: [f64; 3] },
+}
+
+impl Part {
+    /// The result it belongs to
+    pub fn result(&self) -> Option<usize> {
+        match self {
+            Part::Block { result, .. } | Part::Wall { result, .. } | Part::Cut { result, .. } => *result,
+            Part::Sheet { .. } => None,
+        }
+    }
+}
+
+/// A printed block of a result, from the bed up to `top`
+fn block(lo: [f64; 2], hi: [f64; 2], z: [f64; 2], result: Option<usize>) -> Part {
+    Part::Block { min: [lo[0], lo[1], z[0]], max: [hi[0], hi[1], z[1]], result }
+}
+
 /// A generated calibration test
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plan {
@@ -992,6 +1031,8 @@ pub struct Plan {
     /// What a cancel does after the quick stop, before turning everything off: the probe stowed,
     /// Z raised and the bed presented (`park_commands`)
     pub park: Vec<String>,
+    /// What it makes, to draw it
+    pub parts: Vec<Part>,
 }
 
 impl Plan {
@@ -1015,7 +1056,7 @@ impl Plan {
 /// deployed), Z raised 10 mm (relative: where the cancel caught it; less near the top of the
 /// travel, above the highest point of the print) and the head at X min, Y max, as at the end: the
 /// bed presented
-fn park_commands(m: &Machine, c: &Common, top: f64) -> Vec<String> {
+pub(crate) fn park_commands(m: &Machine, c: &Common, top: f64) -> Vec<String> {
     let mut park = Vec::new();
     if m.probe {
         park.push("M402".to_string());
@@ -1036,7 +1077,7 @@ fn park_commands(m: &Machine, c: &Common, top: f64) -> Vec<String> {
 /// What turns the heaters and the fan of the test off, only what the build has (a command it
 /// does not know would stop the stream): the hot-end that printed, the bed, the chamber when the
 /// test heated it, the layer fan
-fn off_commands(m: &Machine, c: &Common) -> Vec<String> {
+pub(crate) fn off_commands(m: &Machine, c: &Common) -> Vec<String> {
     let mut off = vec![match m.extruders > 1 {
         true => format!("M104 T{} S0", c.extruder),
         false => "M104 S0".to_string(),
@@ -1078,28 +1119,30 @@ fn line_area(width: f64, height: f64) -> f64 {
     if width > height { (width - height) * height + PI * height * height / 4.0 } else { PI * width * width / 4.0 }
 }
 
-/// Writes the G-code, keeping the position, the time and the filament
-struct Writer<'a> {
-    m: &'a Machine,
-    c: &'a Common,
-    gcode: String,
-    commands: usize,
-    pos: [f64; 3],
-    feed: f64,
+/// Writes the G-code, keeping the position, the time and the filament, and what it makes
+pub(crate) struct Writer<'a> {
+    pub(crate) m: &'a Machine,
+    pub(crate) c: &'a Common,
+    pub(crate) gcode: String,
+    pub(crate) commands: usize,
+    pub(crate) pos: [f64; 3],
+    pub(crate) feed: f64,
     retracted: bool,
     /// The retraction (mm of filament, mm/s): of the E moves without the firmware's, of the time
     /// estimate with it
     retraction: [f64; 2],
     /// The E word a recover gives back (the E moves)
     retracted_e: f64,
-    time_s: f64,
-    heat_s: f64,
-    filament: f64,
-    top: f64,
+    pub(crate) time_s: f64,
+    pub(crate) heat_s: f64,
+    pub(crate) filament: f64,
+    pub(crate) top: f64,
+    /// What it makes, to draw it
+    pub(crate) parts: Vec<Part>,
 }
 
 impl<'a> Writer<'a> {
-    fn new(m: &'a Machine, c: &'a Common, retraction: [f64; 2]) -> Self {
+    pub(crate) fn new(m: &'a Machine, c: &'a Common, retraction: [f64; 2]) -> Self {
         Writer {
             m,
             c,
@@ -1114,41 +1157,42 @@ impl<'a> Writer<'a> {
             heat_s: 0.0,
             filament: 0.0,
             top: 0.0,
+            parts: Vec::new(),
         }
     }
 
     /// Whether the print uses a feature ([Profile])
-    fn uses(&self, f: Feature) -> bool {
+    pub(crate) fn uses(&self, f: Feature) -> bool {
         self.m.uses(f, &self.c.profile)
     }
 
     /// The E word of `filament` mm of filament: a volume (mm³) with the volumetric extrusion
-    fn e_word(&self, filament: f64) -> f64 {
+    pub(crate) fn e_word(&self, filament: f64) -> f64 {
         match self.uses(Feature::Volumetric) {
             true => filament * PI * self.c.filament * self.c.filament / 4.0,
             false => filament,
         }
     }
 
-    fn cmd(&mut self, text: impl AsRef<str>) {
+    pub(crate) fn cmd(&mut self, text: impl AsRef<str>) {
         self.gcode.push_str(text.as_ref());
         self.gcode.push('\n');
         self.commands += 1;
     }
 
-    fn comment(&mut self, text: impl AsRef<str>) {
+    pub(crate) fn comment(&mut self, text: impl AsRef<str>) {
         self.gcode.push_str("; ");
         self.gcode.push_str(text.as_ref());
         self.gcode.push('\n');
     }
 
     /// The time of a move of `d` mm at `v` mm/s, from and to a stop (a trapezoid)
-    fn move_time(&self, d: f64, v: f64) -> f64 {
+    pub(crate) fn move_time(&self, d: f64, v: f64) -> f64 {
         let a = self.m.accel;
         if d * a >= v * v { d / v + v / a } else { 2.0 * (d / a).sqrt() }
     }
 
-    fn f(&mut self, speed: f64) -> String {
+    pub(crate) fn f(&mut self, speed: f64) -> String {
         if (speed - self.feed).abs() < 1e-9 {
             return String::new();
         }
@@ -1156,7 +1200,7 @@ impl<'a> Writer<'a> {
         format!(" F{}", gcode_number(speed * 60.0))
     }
 
-    fn retract(&mut self) {
+    pub(crate) fn retract(&mut self) {
         if self.retracted {
             return;
         }
@@ -1178,7 +1222,7 @@ impl<'a> Writer<'a> {
         self.retracted = true;
     }
 
-    fn unretract(&mut self) {
+    pub(crate) fn unretract(&mut self) {
         if !self.retracted {
             return;
         }
@@ -1198,7 +1242,7 @@ impl<'a> Writer<'a> {
     }
 
     /// To Z (mm), at the travel speed of Z
-    fn z(&mut self, z: f64) {
+    pub(crate) fn z(&mut self, z: f64) {
         let z = z.clamp(0.0, self.m.max[2] - self.m.min[2]);
         if (z - self.pos[2]).abs() < 1e-9 {
             return;
@@ -1211,7 +1255,7 @@ impl<'a> Writer<'a> {
     }
 
     /// A travel to X, Y: retracted when it is long
-    fn travel(&mut self, x: f64, y: f64) {
+    pub(crate) fn travel(&mut self, x: f64, y: f64) {
         let d = (x - self.pos[0]).hypot(y - self.pos[1]);
         if d < 1e-6 {
             return;
@@ -1228,7 +1272,7 @@ impl<'a> Writer<'a> {
 
     /// An extruded line to X, Y: `width` × `height` mm, at `speed` mm/s, `flow` times the
     /// nominal filament
-    fn line(&mut self, x: f64, y: f64, width: f64, height: f64, speed: f64, flow: f64) {
+    pub(crate) fn line(&mut self, x: f64, y: f64, width: f64, height: f64, speed: f64, flow: f64) {
         let d = (x - self.pos[0]).hypot(y - self.pos[1]);
         if d < 1e-6 {
             return;
@@ -1248,7 +1292,7 @@ impl<'a> Writer<'a> {
 
     /// The layer fan (%), when the machine has it. Left out of the test profile, it is only turned
     /// off (`M107`)
-    fn fan(&mut self, percent: f64) {
+    pub(crate) fn fan(&mut self, percent: f64) {
         if !self.m.fan || (percent > 0.0 && !self.m.uses_fan(&self.c.profile)) {
             return;
         }
@@ -1259,7 +1303,7 @@ impl<'a> Writer<'a> {
     }
 
     /// A closed rectangle, from its first corner
-    fn rect(&mut self, lo: [f64; 2], hi: [f64; 2], width: f64, height: f64, speed: f64, flow: f64) {
+    pub(crate) fn rect(&mut self, lo: [f64; 2], hi: [f64; 2], width: f64, height: f64, speed: f64, flow: f64) {
         self.travel(lo[0], lo[1]);
         for [x, y] in [[hi[0], lo[1]], [hi[0], hi[1]], [lo[0], hi[1]], [lo[0], lo[1]]] {
             self.line(x, y, width, height, speed, flow);
@@ -1268,7 +1312,7 @@ impl<'a> Writer<'a> {
 
     /// Concentric rectangles (the outline of the area: the line centers half a width inside),
     /// inwards until the area is full
-    fn concentric(&mut self, lo: [f64; 2], hi: [f64; 2], width: f64, height: f64, speed: f64, flow: f64) {
+    pub(crate) fn concentric(&mut self, lo: [f64; 2], hi: [f64; 2], width: f64, height: f64, speed: f64, flow: f64) {
         let mut k = 0.5;
         loop {
             let (a, b) = ([lo[0] + k * width, lo[1] + k * width], [hi[0] - k * width, hi[1] - k * width]);
@@ -1295,7 +1339,7 @@ impl<'a> Writer<'a> {
     }
 
     /// A solid area: its outline, then zig-zag lines (along X, or Y) inside it
-    fn solid(&mut self, lo: [f64; 2], hi: [f64; 2], along_x: bool, width: f64, height: f64, speed: f64) {
+    pub(crate) fn solid(&mut self, lo: [f64; 2], hi: [f64; 2], along_x: bool, width: f64, height: f64, speed: f64) {
         let flow = 1.0;
         self.rect([lo[0] + width / 2.0, lo[1] + width / 2.0], [hi[0] - width / 2.0, hi[1] - width / 2.0], width, height, speed, flow);
         let (a, b) = ([lo[0] + width * 1.5, lo[1] + width * 1.5], [hi[0] - width * 1.5, hi[1] - width * 1.5]);
@@ -1322,7 +1366,7 @@ impl<'a> Writer<'a> {
     }
 
     /// Up to the layer `i` (0: the first one) at Z `z`: the fan from the second one
-    fn layer(&mut self, i: usize, z: f64) {
+    pub(crate) fn layer(&mut self, i: usize, z: f64) {
         self.comment(format!("layer {} Z{}", i + 1, gcode_number(z)));
         self.retract();
         self.z(z);
@@ -1334,7 +1378,7 @@ impl<'a> Writer<'a> {
 
 /// Where the results go (their front left corners), centered on the printable area, in rows from the
 /// front, left to right
-fn grid(m: &Machine, n: usize, size: [f64; 2], gap: [f64; 2]) -> Result<Vec<[f64; 2]>, String> {
+pub(crate) fn grid(m: &Machine, n: usize, size: [f64; 2], gap: [f64; 2]) -> Result<Vec<[f64; 2]>, String> {
     let lo = [m.min[0] + MARGIN, m.min[1] + RESULTS_Y];
     let hi = [m.max[0] - MARGIN, m.max[1] - MARGIN];
     let (w, h) = (hi[0] - lo[0], hi[1] - lo[1]);
@@ -1364,7 +1408,15 @@ pub fn plan(m: &Machine, c: &Common, setup: &TestSetup, restore: &Restore) -> Re
     if let Some(why) = m.unavailable(setup.kind, &c.profile) {
         return Err(why);
     }
-    generate(m, c, setup, restore, false)
+    generate(m, c, setup, restore, false, true)
+}
+
+/// What a calibration test makes, to draw it, even when it cannot be printed (the build lacks a
+/// feature, a temperature out of range...): an error only when it cannot be laid out (settings
+/// that make no sense, results that do not fit on the bed)
+pub fn preview(m: &Machine, c: &Common, setup: &TestSetup, restore: &Restore) -> Result<Plan, String> {
+    setup.check(&m.limits)?;
+    generate(m, c, setup, restore, false, false)
 }
 
 /// Generates the validation of a test: a single result at the current value of what it
@@ -1375,7 +1427,14 @@ pub fn validation_plan(m: &Machine, c: &Common, setup: &TestSetup, current: &Cur
     }
     let setup = validation_setup(setup, current);
     setup.check_values(&m.limits)?;
-    generate(m, c, &setup, restore, true)
+    generate(m, c, &setup, restore, true, true)
+}
+
+/// What the validation of a test makes, to draw it, even when it cannot be printed (see [preview])
+pub fn validation_preview(m: &Machine, c: &Common, setup: &TestSetup, current: &Current, restore: &Restore) -> Result<Plan, String> {
+    let setup = validation_setup(setup, current);
+    setup.check_values(&m.limits)?;
+    generate(m, c, &setup, restore, true, false)
 }
 
 /// The setup of a validation: the test with a single result, the current value
@@ -1383,13 +1442,18 @@ pub fn validation_setup(setup: &TestSetup, current: &Current) -> TestSetup {
     TestSetup { series: Series { start: current.value, step: 0.0, count: 1 }, held: current.held, ..setup.clone() }
 }
 
-fn generate(m: &Machine, c: &Common, setup: &TestSetup, restore: &Restore, validation: bool) -> Result<Plan, String> {
-    c.check(&m.limits)?;
-    if c.extruder >= m.extruders.max(1) {
+/// Generates a test (`checked`: to print it; else only to draw it, whatever the machine and the
+/// temperatures say)
+fn generate(m: &Machine, c: &Common, setup: &TestSetup, restore: &Restore, validation: bool, checked: bool) -> Result<Plan, String> {
+    match checked {
+        true => c.check(&m.limits)?,
+        false => c.check_lines()?,
+    }
+    if checked && c.extruder >= m.extruders.max(1) {
         return Err(crate::t!("This build has no extruder T{n}.", n = c.extruder));
     }
     // The bridges at different fan speeds: all alike without the fan
-    if setup.variable == Variable::BridgeFan {
+    if checked && setup.variable == Variable::BridgeFan {
         match (m.fan, c.profile.layer_fan) {
             (false, _) => return Err(crate::t!("This build has no layer fan (with-fan-layer): vary the bridge flow or speed instead.")),
             (true, false) => return Err(crate::t!("The test profile leaves the layer fan out: take it in (Test profile) to vary the bridge fan.")),
@@ -1401,6 +1465,8 @@ fn generate(m: &Machine, c: &Common, setup: &TestSetup, restore: &Restore, valid
         true => restore.retract.map_or([c.retract, c.retract_speed], |[s, f, _]| [s, f]),
         false => [c.retract, c.retract_speed],
     };
+    // Drawn only: a retraction of 0 mm/s would take forever in the time estimate
+    let retracts = [retracts[0], retracts[1].max(1.0)];
     let mut w = Writer::new(m, c, retracts);
     let values = setup.series.values();
     let kind = setup.kind;
@@ -1458,16 +1524,16 @@ fn generate(m: &Machine, c: &Common, setup: &TestSetup, restore: &Restore, valid
     let height = w.top;
     let off = off_commands(m, c);
     let park = park_commands(m, c, height);
-    end(&mut w, setup, restore, &off);
+    end(&mut w, Some(kind), restore, &off);
     // The bed and the chamber heat together
     let bed = if m.hot_bed { (c.bed - 25.0).max(0.0) / BED_RATE } else { 0.0 };
     let chamber = if m.chamber { (c.chamber - 25.0).max(0.0) / CHAMBER_RATE } else { 0.0 };
     let heat_s = w.heat_s + bed.max(chamber) + (first_temp - 150.0).max(0.0) / HOT_END_RATE;
-    Ok(Plan { gcode: w.gcode, commands: w.commands, print_s: w.time_s, heat_s, filament_mm: w.filament, height, results, prime, off, park })
+    Ok(Plan { gcode: w.gcode, commands: w.commands, print_s: w.time_s, heat_s, filament_mm: w.filament, height, results, prime, off, park, parts: w.parts })
 }
 
 /// Heats, homes (and levels), and purges the nozzle along the front edge (PrusaSlicer's intro line)
-fn start(w: &mut Writer, hot_end: f64, max_flow: bool) -> [[f64; 2]; 2] {
+pub(crate) fn start(w: &mut Writer, hot_end: f64, max_flow: bool) -> [[f64; 2]; 2] {
     let (m, c) = (w.m, w.c);
     let heat_bed = m.hot_bed && c.bed > 0.0;
     let heat_chamber = m.chamber && c.chamber > 0.0;
@@ -1547,7 +1613,9 @@ fn start(w: &mut Writer, hot_end: f64, max_flow: bool) -> [[f64; 2]; 2] {
         w.line(x, y, width, PRIME_HEIGHT, PRIME_SPEED, 1.0);
     }
     w.top = 0.0;
-    [[x0, y - widest / 2.0], [x, y + widest / 2.0]]
+    let prime = [[x0, y - widest / 2.0], [x, y + widest / 2.0]];
+    w.parts.push(block(prime[0], prime[1], [0.0, PRIME_HEIGHT], None));
+    prime
 }
 
 /// The width of a line of `height` whose cross-section is `area` (the inverse of [line_area])
@@ -1559,8 +1627,9 @@ fn line_width(area: f64, height: f64) -> f64 {
     }
 }
 
-/// Lifts, presents the bed, turns everything off (`off`) and restores what the test changed
-fn end(w: &mut Writer, setup: &TestSetup, restore: &Restore, off: &[String]) {
+/// Lifts, presents the bed, turns everything off (`off`) and restores what the test (`kind`: one
+/// of the calibration tests, `None` for another print) changed
+pub(crate) fn end(w: &mut Writer, kind: Option<TestKind>, restore: &Restore, off: &[String]) {
     let (m, c) = (w.m, w.c);
     w.comment("end");
     w.retract();
@@ -1573,7 +1642,7 @@ fn end(w: &mut Writer, setup: &TestSetup, restore: &Restore, off: &[String]) {
     w.cmd("M84");
     w.comment("restore");
     if m.pressure_advance
-        && (setup.kind == TestKind::PressureAdvance || !w.uses(Feature::PressureAdvance))
+        && (kind == Some(TestKind::PressureAdvance) || !w.uses(Feature::PressureAdvance))
         && let Some(k) = restore.pa_k
     {
         w.cmd(format!("M900 K{}", gcode_number(k)));
@@ -1586,7 +1655,7 @@ fn end(w: &mut Writer, setup: &TestSetup, restore: &Restore, off: &[String]) {
             w.cmd(format!("M593 {axis} F{} D{} T{}", gcode_number(s.frequency), gcode_number(s.damping), s.kind));
         }
     }
-    if setup.kind == TestKind::Retraction
+    if kind == Some(TestKind::Retraction)
         && w.uses(Feature::FirmwareRetraction)
         && let Some([s, f, z]) = restore.retract
     {
@@ -1600,7 +1669,7 @@ fn end(w: &mut Writer, setup: &TestSetup, restore: &Restore, off: &[String]) {
         {
             command.push_str(&format!(" D{}", gcode_number(d)));
         }
-        if setup.kind == TestKind::MaxFlow {
+        if kind == Some(TestKind::MaxFlow) {
             command.push_str(&format!(" L{}", gcode_number(restore.flow_limit.unwrap_or(0.0))));
         }
         w.cmd(command);
@@ -1608,13 +1677,15 @@ fn end(w: &mut Writer, setup: &TestSetup, restore: &Restore, off: &[String]) {
 }
 
 /// The tab that marks the first result: a small square in front of it, on the first layer
-fn tab(w: &mut Writer, result: [f64; 2]) {
+pub(crate) fn tab(w: &mut Writer, result: [f64; 2]) {
     let c = w.c;
     let lo = [result[0], result[1] - TAB - 2.0];
-    w.concentric(lo, [lo[0] + TAB, lo[1] + TAB], c.width, c.layer, c.first_layer_speed, 1.0);
+    let hi = [lo[0] + TAB, lo[1] + TAB];
+    w.concentric(lo, hi, c.width, c.layer, c.first_layer_speed, 1.0);
+    w.parts.push(block(lo, hi, [0.0, c.layer], None));
 }
 
-fn results(values: &[f64], corners: &[[f64; 2]], size: [f64; 2]) -> Vec<TestResult> {
+pub(crate) fn results(values: &[f64], corners: &[[f64; 2]], size: [f64; 2]) -> Vec<TestResult> {
     values
         .iter()
         .zip(corners)
@@ -1636,7 +1707,9 @@ fn first_layer(w: &mut Writer, values: &[f64]) -> Result<Vec<TestResult>, String
         w.z(c.layer.max(z) + 0.4);
         w.travel(lo[0] + c.width / 2.0, lo[1] + c.width / 2.0);
         w.z(z);
-        w.concentric(*lo, [lo[0] + size[0], lo[1] + size[1]], c.width, z, c.first_layer_speed, 1.0);
+        let hi = [lo[0] + size[0], lo[1] + size[1]];
+        w.concentric(*lo, hi, c.width, z, c.first_layer_speed, 1.0);
+        w.parts.push(block(*lo, hi, [0.0, z], Some(i)));
     }
     Ok(results(values, &corners, size))
 }
@@ -1691,6 +1764,9 @@ fn temperature(w: &mut Writer, setup: &TestSetup, values: &[f64]) -> Result<Vec<
     }
     // A result per segment, from the bottom
     let height = c.layer * segment as f64;
+    for i in 0..values.len() {
+        w.parts.push(block(lo, hi, [height * i as f64, height * (i + 1) as f64], Some(i)));
+    }
     Ok(values
         .iter()
         .enumerate()
@@ -1714,6 +1790,10 @@ fn flow(w: &mut Writer, setup: &TestSetup, values: &[f64]) -> Result<Vec<TestRes
             w.cmd(format!("M221 S{}", gcode_number(percent.round())));
             w.solid(*lo, [lo[0] + size[0], lo[1] + size[1]], layer % 2 == 0, c.width, c.layer, speed);
         }
+    }
+    let top = c.layer * setup.layers as f64;
+    for (i, lo) in corners.iter().enumerate() {
+        w.parts.push(block(*lo, [lo[0] + size[0], lo[1] + size[1]], [0.0, top], Some(i)));
     }
     Ok(results(values, &corners, size))
 }
@@ -1750,6 +1830,11 @@ fn pressure_advance(w: &mut Writer, setup: &TestSetup, values: &[f64]) -> Result
                 w.line(x, lo[1] + 2.0 * a, c.width, c.layer, speed, 1.0);
             }
         }
+    }
+    let top = c.layer * setup.layers as f64;
+    for (i, lo) in corners.iter().enumerate() {
+        let x = lo[0] + c.width * (0.5 + (lines / 2) as f64);
+        w.parts.push(Part::Wall { points: vec![[x, lo[1]], [x + a, lo[1] + a], [x, lo[1] + 2.0 * a]], z: [0.0, top], result: Some(i) });
     }
     Ok(results(values, &corners, size))
 }
@@ -1794,6 +1879,12 @@ fn retraction(w: &mut Writer, setup: &TestSetup, values: &[f64], restore: &Resto
             }
         }
     }
+    let top = c.layer * setup.layers as f64;
+    for (i, lo) in corners.iter().enumerate() {
+        for x in [lo[0], lo[0] + pillar + span] {
+            w.parts.push(block([x, lo[1]], [x + pillar, lo[1] + pillar], [0.0, top], Some(i)));
+        }
+    }
     Ok(results(values, &corners, size))
 }
 
@@ -1829,6 +1920,10 @@ fn max_flow(w: &mut Writer, setup: &TestSetup, values: &[f64]) -> Result<Vec<Tes
                 w.line(x, y, width, h, speed, 1.0);
             }
         }
+    }
+    let top = c.layer + height * setup.layers as f64;
+    for (i, lo) in corners.iter().enumerate() {
+        w.parts.push(block(*lo, [lo[0] + size[0], lo[1] + size[1]], [0.0, top], Some(i)));
     }
     Ok(results(values, &corners, size))
 }
@@ -1875,6 +1970,13 @@ fn bridging(w: &mut Writer, setup: &TestSetup, values: &[f64]) -> Result<Vec<Tes
         }
     }
     w.fan(c.fan);
+    let top = c.layer * setup.layers as f64;
+    for (i, lo) in corners.iter().enumerate() {
+        for x in [lo[0], lo[0] + support[0] + span] {
+            w.parts.push(block([x, lo[1]], [x + support[0], lo[1] + support[1]], [0.0, top], Some(i)));
+        }
+        w.parts.push(block([lo[0] + 1.0, lo[1]], [lo[0] + size[0] - 1.0, lo[1] + support[1]], [top, z], Some(i)));
+    }
     Ok(results(values, &corners, size))
 }
 
@@ -2356,6 +2458,41 @@ mod tests {
         }
     }
 
+    /// What a test makes, to draw it: the parts of each result where it is printed
+    #[test]
+    fn every_result_is_drawn() {
+        let (m, c) = (machine(), Common::default());
+        for kind in TestKind::ALL {
+            let setup = kind.default_setup(&c);
+            let Ok(p) = plan(&m, &c, &setup, &restore()) else { continue };
+            // Each result has its parts, within its place on the bed and under the top of the print
+            for r in &p.results {
+                let parts: Vec<&Part> = p.parts.iter().filter(|q| q.result() == Some(r.index)).collect();
+                assert!(!parts.is_empty(), "{kind:?}: result {}", r.index);
+                for part in parts {
+                    let (lo, hi) = match part {
+                        Part::Block { min, max, .. } => ([min[0], min[1], min[2]], [max[0], max[1], max[2]]),
+                        Part::Wall { points, z, .. } => (
+                            [points.iter().map(|q| q[0]).fold(f64::INFINITY, f64::min), points.iter().map(|q| q[1]).fold(f64::INFINITY, f64::min), z[0]],
+                            [points.iter().map(|q| q[0]).fold(f64::NEG_INFINITY, f64::max), points.iter().map(|q| q[1]).fold(f64::NEG_INFINITY, f64::max), z[1]],
+                        ),
+                        other => panic!("{kind:?}: {other:?}"),
+                    };
+                    assert!(lo[0] >= r.min[0] - 1e-9 && lo[1] >= r.min[1] - 1e-9 && hi[0] <= r.max[0] + 1e-9 && hi[1] <= r.max[1] + 1e-9, "{kind:?}: {part:?} {r:?}");
+                    assert!(lo[2] >= -1e-9 && hi[2] <= p.height + 1e-9 && hi[2] > lo[2], "{kind:?}: {part:?} up to {}", p.height);
+                }
+            }
+            // The purge and the tab of the first result
+            assert_eq!(p.parts.iter().filter(|q| q.result().is_none()).count(), 2, "{kind:?}");
+        }
+        // The validation: its single result
+        let setup = TestKind::Flow.default_setup(&c);
+        let current = Current { value: 100.0, held: None, source: None };
+        let p = validation_plan(&m, &c, &setup, &current, &restore()).unwrap();
+        assert_eq!(p.parts.iter().filter(|q| q.result() == Some(0)).count(), 1);
+        assert!(p.parts.iter().all(|q| q.result() != Some(1)));
+    }
+
     #[test]
     fn each_result_gets_its_value() {
         let (m, c) = (machine(), Common::default());
@@ -2778,6 +2915,31 @@ mod tests {
 
     /// A validation prints a single result at the current value: the board's, the configuration's
     /// or the test settings'; it restores the board's after it
+    /// What a test prints is drawn even when it cannot be printed: a feature the build lacks, a
+    /// temperature of the material out of what the build accepts
+    #[test]
+    fn the_preview_draws_what_cannot_be_printed() {
+        let lacking = Machine { pressure_advance: false, volumetric: false, ..machine() };
+        let c = Common::default();
+        let current = Current { value: 0.05, held: None, source: None };
+        for kind in TestKind::ALL {
+            let setup = kind.default_setup(&c);
+            let p = preview(&lacking, &c, &setup, &restore()).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+            assert_eq!(p.results.len(), setup.series.count, "{kind:?}");
+            let current = Current { value: setup.series.start, ..current };
+            assert_eq!(validation_preview(&lacking, &c, &setup, &current, &restore()).unwrap().results.len(), 1, "{kind:?}");
+        }
+        let pa = TestKind::PressureAdvance.default_setup(&c);
+        assert!(plan(&lacking, &c, &pa, &restore()).is_err());
+        // Where it can be printed, the preview is the plan
+        let flow = TestKind::Flow.default_setup(&c);
+        assert_eq!(preview(&machine(), &c, &flow, &restore()).unwrap().parts, plan(&machine(), &c, &flow, &restore()).unwrap().parts);
+        // A hot-end hotter than the build accepts: not printed, drawn
+        let hot = Common { hot_end: 400.0, ..Common::default() };
+        assert!(plan(&machine(), &hot, &flow, &restore()).is_err());
+        assert!(preview(&machine(), &hot, &flow, &restore()).is_ok());
+    }
+
     #[test]
     fn validations_print_one_result_at_the_current_value() {
         let m = machine();

@@ -123,7 +123,7 @@ pub fn ReviewPage() -> impl IntoView {
             <div class="build-options">
                 <label>
                     {t!("Cargo profile ")}
-                    <select on:change=move |ev| {
+                    <select name="cargo-profile" on:change=move |ev| {
                         let value = event_target_value(&ev);
                         if let Some(p) = studio_core::spec::CargoProfile::ALL.into_iter().find(|p| p.name() == value) {
                             studio.update_spec(|s| s.cargo_profile = p);
@@ -167,6 +167,7 @@ pub fn ReviewPage() -> impl IntoView {
                 <input
                     type="checkbox"
                     class="switch"
+                    name="build-bin"
                     prop:checked=move || with_bin.get()
                     on:change=move |ev| {
                         let on = event_target_checked(&ev);
@@ -195,6 +196,7 @@ pub fn ReviewPage() -> impl IntoView {
                 <input
                     type="checkbox"
                     class="switch"
+                    name="review-only-changed"
                     prop:checked=move || only_changed.get()
                     on:change=move |ev| only_changed.set(event_target_checked(&ev))
                 />

@@ -153,7 +153,7 @@ pub fn FlashPage() -> impl IntoView {
                     </p>
                     <label class="btn">
                         {t!("Load firmware\u{2026}")}
-                        <input type="file" class="hidden" on:change=load />
+                        <input type="file" name="firmware-file" class="hidden" on:change=load />
                     </label>
                 </div>
             </Show>
@@ -312,6 +312,7 @@ fn MethodCard(index: usize, method: FlashMethod, firmware: Firmware) -> impl Int
                                     class="btn btn-primary"
                                     id="picotool-load"
                                     disabled=move || busy().is_some()
+                                    title=move || busy().is_some().then(|| t!("Wait: the helper is flashing or rebooting the board."))
                                     on:click=move |_| {
                                         if let Some(file) = studio.firmware.get_untracked() {
                                             run_picotool(studio, load_board.clone(), Some(file.bytes.clone()));
@@ -325,6 +326,7 @@ fn MethodCard(index: usize, method: FlashMethod, firmware: Firmware) -> impl Int
                                         class="btn"
                                         id="picotool-reboot"
                                         disabled=move || busy().is_some()
+                                        title=move || busy().is_some().then(|| t!("Wait: the helper is flashing or rebooting the board."))
                                         on:click=move |_| run_picotool(studio, reboot_board.clone(), None)
                                     >
                                         {move || if busy() == Some("reboot") { t!("Rebooting\u{2026}") } else { t!("Reboot into BOOTSEL (helper)") }}
@@ -411,6 +413,7 @@ fn MethodCard(index: usize, method: FlashMethod, firmware: Firmware) -> impl Int
                                     class="btn btn-primary"
                                     id="probe-rs-download"
                                     disabled=busy
+                                    title=move || busy().then(|| t!("Wait: the helper is flashing the board."))
                                     on:click=move |_| {
                                         if let Some(file) = studio.firmware.get_untracked() {
                                             run_probe_rs(studio, board.clone(), file.bytes.clone());

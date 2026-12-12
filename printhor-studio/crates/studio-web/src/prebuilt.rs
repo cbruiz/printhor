@@ -61,7 +61,9 @@ pub fn PrebuiltButton() -> impl IntoView {
             title=t!("Pick a firmware already built by the project: its settings fill every step")
             on:click=move |_| open.set(true)
         >
-            {t!("\u{2b07} Use a prebuilt firmware")}
+            // A narrow header shows the short label, to keep the three buttons on one line
+            <span class="label-long">{t!("\u{2b07} Use a prebuilt firmware")}</span>
+            <span class="label-short">{t!("\u{2b07} Prebuilt")}</span>
         </button>
         // In the body, not in the header: its stacking context (and, on a phone, the transform of the
         // pager it is in) would put the dialog under the footer bar
@@ -372,7 +374,18 @@ fn PrebuiltDialog(open: RwSignal<bool>) -> impl IntoView {
                     }}
                     {move || error.get().map(|e| view! { <p class="field-error small">{e}</p> })}
                     <div class="row-actions modal-actions">
-                        <button class="btn btn-primary" id="prebuilt-load" disabled=move || !can_load() on:click=load>
+                        <button
+                            class="btn btn-primary"
+                            id="prebuilt-load"
+                            disabled=move || !can_load()
+                            title=move || match () {
+                                _ if busy.get() => Some(t!("Wait: the firmware is loading.")),
+                                _ if can_load() => None,
+                                _ if selected().is_none() => Some(t!("Pick a published build first: no build matches the choices above.")),
+                                _ => Some(t!("This version of the studio does not know the board of that build.")),
+                            }
+                            on:click=load
+                        >
                             {move || if busy.get() { t!("Loading\u{2026}") } else { t!("Load this firmware") }}
                         </button>
                         <button class="btn" on:click=move |_| close()>{t!("Cancel")}</button>

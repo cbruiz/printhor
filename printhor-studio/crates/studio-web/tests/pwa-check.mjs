@@ -364,16 +364,22 @@ try {
   console.log("     panels:", await evaluate("[...document.querySelectorAll('.sections .panel-head h2')].map(h => h.textContent).join(' | ')"));
   const columns = await evaluate("[...document.querySelectorAll('#section-geometry .mx-header .mx-col')].map(c => c.textContent).join(' ')");
   expect("geometry columns in order", columns, columns.startsWith("X Y Z"));
-  const dimBefore = await evaluate("[...document.querySelectorAll('.sx-dimension text')].map(t => t.textContent).join(' / ')");
+  // The operating area box of the schematic (its size in its tooltip) and the world box around it
+  const areaTitle = () => evaluate("[...document.querySelectorAll('.sx-printable title')].map(t => t.textContent).join(' / ')");
+  const worldX = async () => parseFloat((await evaluate("document.querySelector('.sx-world title')?.textContent || ''")).replace(/^[^0-9-]*/, ""));
+  const dimBefore = await areaTitle();
   // The geometry editor: the world size (printable area), the offset to origin and the world center
   // are the parameters themselves; the margin after the area (soft bounds) is of the studio only
   expect("ENU convention explained", await evaluate("document.querySelector('#section-geometry .geometry-enu')?.textContent || ''"), (await evaluate("document.querySelector('#section-geometry .geometry-enu')?.textContent || ''")).includes("ENU"));
   expect("WU/FU convention explained", await evaluate("[...document.querySelectorAll('#section-geometry .geometry-enu')].map(e => e.textContent).join(' ')"), (await evaluate("[...document.querySelectorAll('#section-geometry .geometry-enu')].map(e => e.textContent).join(' ')")).includes("_FU"));
   expect("parameters editable", await evaluate("document.getElementById('param-DEFAULT_WORLD_SIZE_FU-x')?.tagName"), (await evaluate("document.getElementById('param-DEFAULT_WORLD_SIZE_FU-x')?.tagName")) === "INPUT" && (await evaluate("document.getElementById('param-DEFAULT_HOME_OFFSET_FU-x')?.tagName")) === "INPUT");
   await setValue("document.getElementById('param-DEFAULT_WORLD_SIZE_FU-x')", "280");
+  await sleep(300);
+  const worldBefore = await worldX();
   await setValue("document.getElementById('param-GEOMETRY_MARGIN_MAX-x')", "20");
   await sleep(300);
-  expect("margin arrow drawn", await evaluate("[...document.querySelectorAll('.sx-margin text')].map(t => t.textContent).join(' / ')"), (await evaluate("[...document.querySelectorAll('.sx-margin text')].map(t => t.textContent).join(' / ')")).includes("20"));
+  const worldAfter = await worldX();
+  expect("the world box takes the margin after the area", `X ${worldBefore} → ${worldAfter}`, Math.abs(worldAfter - worldBefore - 20) < 0.01);
   await setValue("document.getElementById('param-GEOMETRY_MARGIN_MAX-y')", "-5");
   await sleep(200);
   expect("negative margin rejected", await evaluate("document.querySelector('#section-geometry .p-error')?.textContent || ''"), (await evaluate("document.querySelector('#section-geometry .p-error')?.textContent || ''")).length > 0);
@@ -392,8 +398,8 @@ try {
   await sleep(400);
   expect("RAM per unit shown", await evaluate("document.querySelector('#param-U_SEGMENT_QUEUE_SIZE .cost')?.textContent"), (await evaluate("document.querySelector('#param-U_SEGMENT_QUEUE_SIZE .cost')?.textContent || ''")).includes("B RAM per unit"));
   expect("queue RAM note in its panel", await evaluate("[...document.querySelectorAll('#section-timing .issue')].map(i => i.textContent).join(' / ')"), (await evaluate("[...document.querySelectorAll('#section-timing .issue')].map(i => i.textContent).join(' / ')")).includes("U_SEGMENT_QUEUE_SIZE") || (await evaluate("[...document.querySelectorAll('#section-timing .issue')].map(i => i.textContent).join(' / ')")).includes("RAM"));
-  const dimAfter = await evaluate("[...document.querySelectorAll('.sx-dimension text')].map(t => t.textContent).join(' / ')");
-  expect("schematic follows the printable area", `${dimBefore} → ${dimAfter}`, dimAfter.includes("X 300 mm"));
+  const dimAfter = await areaTitle();
+  expect("schematic follows the printable area", `${dimBefore} → ${dimAfter}`, dimAfter.includes("300 ×"));
   expect("schematic follows the end-stop", await evaluate("[...document.querySelectorAll('.sx-endstop text')].map(t => t.textContent).join(' / ')"), (await evaluate("[...document.querySelectorAll('.sx-endstop text')].map(t => t.textContent).join(' / ')")).includes("X max"));
   expect("changed rows", await evaluate("document.querySelectorAll('.mx-row.changed, .srow.changed').length"), (await evaluate("document.querySelectorAll('.mx-row.changed, .srow.changed').length")) >= 4);
   console.log("     issues:", await evaluate("[...document.querySelectorAll('.issue')].map(i => i.textContent).slice(0, 4).join('\\n       ')"));
@@ -415,7 +421,7 @@ try {
 
   // The schematic links. The probe: to the input of its build-time offset when the build compiles
   // one (every board has the default of the contract, overridable by the board), else to the
-  // offsets panel. Then the X end-stop and the X dimension, to their inputs
+  // offsets panel. Then the X end-stop and the printable area, to their inputs
   if (hasProbe) {
     const probeParam = await evaluate("!!document.getElementById('param-DEFAULT_PROBE_OFFSET_FU')");
     const probeHash = probeParam ? "#/parameters/offsets/DEFAULT_PROBE_OFFSET_FU" : "#/parameters/offsets";
@@ -439,10 +445,11 @@ try {
   const stopTop = await topInScroller("param-X_HOME_TO_MAX");
   expect("end-stop row under the heads", stopTop, stopTop !== null && stopTop > 90 && stopTop < 220);
   expect("end-stop switch focused", await evaluate("document.activeElement?.closest('[id]')?.id"), (await evaluate("document.activeElement?.closest('[id]')?.id")) === "param-X_HOME_TO_MAX");
-  await mouseClick("[...document.querySelectorAll('.schematic-svg .sx-dimension text')].find(t => t.textContent.startsWith('X '))");
-  await waitFor("location.hash.endsWith('DEFAULT_WORLD_SIZE_FU/x')");
+  await mouseClick("document.querySelector('.schematic-svg .sx-printable text')");
+  await waitFor("location.hash.endsWith('DEFAULT_WORLD_SIZE_FU')");
   await sleep(700);
-  expect("X dimension → the X input", await evaluate("document.activeElement?.id"), (await evaluate("document.activeElement?.id")) === "param-DEFAULT_WORLD_SIZE_FU-x");
+  // A link to the whole parameter: the first control of its row
+  expect("printable area → the world size row", await evaluate("document.activeElement?.closest('[id]')?.id"), (await evaluate("document.activeElement?.closest('[id]')?.id")) === "param-DEFAULT_WORLD_SIZE_FU");
   await shot("07-schematic-link");
 
   // The back button returns to the end-stop route
@@ -1249,11 +1256,11 @@ try {
   await click("document.getElementById('tab-3d')");
   await sleep(500);
   expect("phone: the 3D tab", `${await phoneTab()} @${await paneLeft("pane-3d")}`, (await phoneTab()) === "1" && (await paneLeft("pane-3d")) === 0);
-  await mouseClick("[...document.querySelectorAll('#pane-3d .schematic-svg .sx-dimension text')].find(t => t.textContent.startsWith('X '))");
-  await waitFor("location.hash.endsWith('DEFAULT_WORLD_SIZE_FU/x')");
+  await mouseClick("document.querySelector('#pane-3d .schematic-svg .sx-printable text')");
+  await waitFor("location.hash.endsWith('DEFAULT_WORLD_SIZE_FU')");
   await sleep(800);
-  expect("phone: a part of the schematic → its input, on the page", `${await phoneTab()} ${await evaluate("document.activeElement?.id")}`,
-    (await phoneTab()) === "0" && (await paneLeft("pane-config")) === 0 && (await evaluate("document.activeElement?.id")) === "param-DEFAULT_WORLD_SIZE_FU-x");
+  expect("phone: a part of the schematic → its input, on the page", `${await phoneTab()} ${await evaluate("document.activeElement?.closest('[id]')?.id")}`,
+    (await phoneTab()) === "0" && (await paneLeft("pane-config")) === 0 && (await evaluate("document.activeElement?.closest('[id]')?.id")) === "param-DEFAULT_WORLD_SIZE_FU");
   expect("phone: the tabs never scroll", await evaluate("document.querySelector('.pager').scrollLeft"), (await evaluate("document.querySelector('.pager').scrollLeft")) === 0);
   await shot("15-phone-schematic-link");
   // Back to the browser of a computer (still 390 px wide)

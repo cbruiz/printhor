@@ -833,10 +833,12 @@ impl MachineGeometry {
         self.params.iter().any(|p| p == name)
     }
 
-    /// Where the end-stop of an axis is, in world coordinates (its coordinate on that axis): the
-    /// homing point, or the end of the world size box for an axis homed towards its maximum
+    /// Where the end-stop of an axis is, in world coordinates (its coordinate on that axis), as the
+    /// firmware takes it (`get_native_endstop_position`): the offset to origin, the start of the
+    /// travel, or for an axis homed towards its maximum the end of the travel, the offset to origin
+    /// plus the world size
     pub fn endstop(&self, axis: usize) -> f64 {
-        if self.endstop_max[axis] { self.max()[axis] } else { self.min[axis] }
+        if self.endstop_max[axis] { self.min[axis] + self.size[axis] } else { self.min[axis] }
     }
 
     pub fn from_resolved(r: &ResolvedSpec) -> MachineGeometry {
@@ -1120,7 +1122,9 @@ mod tests {
         let g = MachineGeometry::from_resolved(&spec.resolve(&catalog).unwrap());
         assert_eq!(g.size[0], 300.0);
         assert_eq!(g.endstop_max, [true, false, false]);
-        assert_eq!(g.endstop(0), 300.0);
+        // The end of the travel, as the firmware: the offset to origin plus the world size
+        assert_eq!(g.endstop(0), g.min[0] + 300.0);
+        assert_eq!(g.endstop(1), g.min[1]);
     }
 }
 

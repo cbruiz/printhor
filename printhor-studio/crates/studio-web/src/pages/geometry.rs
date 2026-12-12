@@ -55,14 +55,14 @@ impl Field {
     fn help(&self) -> Vec<String> {
         match self {
             Field::HomeOffset => vec![
-                t!("Where the logical origin of the machine is, the point X0 Y0 Z0 of the G-code: its x, y, z from the world origin (the point the offset to origin starts from). Every Frame Units (FU) value is relative to it: the world center, the Z probe point. Drawn as a second x, y, z locator (x' y' z'), on the world origin when it is 0."),
+                t!("Where the logical origin of the machine is, the point X0 Y0 Z0 of the G-code: its x, y, z from the world origin (the point the offset to origin starts from). Every Frame Units (FU) value is relative to it: the world center, the Z probe point, and the coordinates under the pointer in the schematic, where it is drawn as X0 Y0 Z0."),
                 t!("0: the logical origin is the world origin, the corner of the world size box. Applied at boot and by M502, settable at runtime with M206 and stored with M500."),
             ],
             Field::WorldSize => vec![
-                t!("The size of each axis in Frame Units (FU): the operating area, what the tool can work on (the bed of a printer, typically 220 × 220 × 220 mm, the table of a CNC, the area of a laser). Drawn as the solid frame of the schematic, from the world origin; the dashed box is the whole navigable world, from the homing point to the margin after the area."),
+                t!("The size of each axis in Frame Units (FU): the operating area, what the tool can work on (the bed of a printer, typically 220 × 220 × 220 mm, the table of a CNC, the area of a laser). Drawn as the inner box of the schematic, inside the world box, at the offset to origin from its corner."),
             ],
             Field::OffsetToOrigin => vec![
-                t!("The physical distance from the point of minimum travel of each axis (left, front, bottom), the homing point, where an end-stop at the minimum is, to the world origin (0, 0, 0 in world units, the corner of the world size box), in World Units. Drawn as a vector from the homing point to the x, y, z locator of the world origin."),
+                t!("The physical distance from the point of minimum travel of each axis, the homing point, where an end-stop at the minimum is, to the world origin (0, 0, 0 in world units, the corner of the world size box), in World Units. Drawn as a vector from the corner of the operating area to the corner 0, 0, 0 of the world box (left, front, bottom)."),
                 t!("0: the homing point is the world origin. Negative: the end-stop is before the world size box (an end-stop 17.3 mm to the left of the bed: -17.3)."),
             ],
             Field::WorldCenter => vec![
@@ -70,7 +70,7 @@ impl Field {
                 t!("Used by the robot kinematics (anthropomorphic arm, the legs of a quadruped): the G-code coordinates are relative to it, so X0 Y0 Z0 is the tool at the center (the rest pose). Cartesian and Core-XY machines do not compute any position from it: the firmware only reports it at boot."),
             ],
             Field::MarginMax => vec![
-                t!("How far each axis may travel towards a coordinate beyond the world size: to the right (X), to the back (Y), above (Z). It will define the soft bounds; the firmware does not use it yet (the studio keeps it in the configuration). Drawn as an arrow from the area to the end of the travel."),
+                t!("How far each axis may travel towards a coordinate beyond the world size: to the right (X), to the back (Y), above (Z). It will define the soft bounds; the firmware does not use it yet (the studio keeps it in the configuration). Drawn as part of the world box, after the operating area."),
             ],
         }
     }

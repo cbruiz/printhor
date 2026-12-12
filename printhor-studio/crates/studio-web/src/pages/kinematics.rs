@@ -62,6 +62,7 @@ pub fn KinematicsPage() -> impl IntoView {
                             class="card choice-card"
                             selected=Signal::derive(move || selected)
                             disabled=Signal::derive(move || !enabled && !selected)
+                            title=reason.clone().filter(|_| !selected).unwrap_or_default()
                             on_pick=move || studio.update_spec(|s| s.set_kinematics(&catalog, kinematics))
                         >
                             <span class="choice-icon" aria-hidden="true">{kinematics_icon(kinematics)}</span>

@@ -46,6 +46,17 @@ enum Lock {
     Automatic,
 }
 
+/// Why a feature cannot be switched (the tooltip of its switch), if it cannot
+fn lock_reason(lock: &Lock) -> Option<String> {
+    match lock {
+        Lock::Profile => Some(t!("Mandatory in the profile of the board (read-only)")),
+        Lock::Purpose => Some(t!("Required by the purpose or the kinematics: change them in their step")),
+        Lock::Implied => Some(t!("Another feature enabled requires it (read-only)")),
+        Lock::Automatic => Some(t!("Set by the studio: on with the SD card, off without it (read-only)")),
+        Lock::None => None,
+    }
+}
+
 /// The state of a feature in the configuration
 #[derive(Clone, Debug, PartialEq)]
 struct RowState {
@@ -272,6 +283,7 @@ fn ExtrudersPicker() -> impl IntoView {
                         <select
                             id="features-extruders"
                             prop:disabled=max <= 1 && n <= 1
+                            title=(max <= 1 && n <= 1).then(|| t!("This board drives one extruder."))
                             on:change=move |ev| {
                                 if let Ok(k) = event_target_value(&ev).parse::<usize>() {
                                     studio.update_spec(|s| match k == default {
@@ -446,12 +458,13 @@ fn FeatureRow(
     };
     let badge = move || {
         let s = state.get()?;
-        let (text, route, title) = match s.lock {
-            Lock::Profile => (t!("profile"), Some(Route::step(Step::Purpose)), t!("Mandatory in the profile of the board (read-only)")),
-            Lock::Purpose => (t!("purpose"), Some(Route::step(Step::Purpose)), t!("Required by the purpose or the kinematics: change them in their step")),
-            Lock::Implied => (t!("required"), None, t!("Another feature enabled requires it (read-only)")),
-            Lock::Automatic => (t!("automatic"), None, t!("Set by the studio: on with the SD card, off without it (read-only)")),
-            Lock::None if s.default => (t!("profile"), None, t!("On by default in the profile; it can be switched off")),
+        let title = lock_reason(&s.lock).unwrap_or_else(|| t!("On by default in the profile; it can be switched off"));
+        let (text, route) = match s.lock {
+            Lock::Profile => (t!("profile"), Some(Route::step(Step::Purpose))),
+            Lock::Purpose => (t!("purpose"), Some(Route::step(Step::Purpose))),
+            Lock::Implied => (t!("required"), None),
+            Lock::Automatic => (t!("automatic"), None),
+            Lock::None if s.default => (t!("profile"), None),
             Lock::None => return None,
         };
         Some(match route {
@@ -515,10 +528,11 @@ fn FeatureRow(
     };
     view! {
         <li class="feature" class:on=enabled id=format!("feature-{name}")>
-            <label>
+            <label title=move || lock_reason(&lock())>
                 <input
                     type="checkbox"
                     class="switch"
+                    name=format!("feature-{name}")
                     prop:checked=enabled
                     prop:disabled=move || lock() != Lock::None
                     on:change=move |ev| toggle(event_target_checked(&ev))

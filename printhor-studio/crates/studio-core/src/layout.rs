@@ -39,6 +39,8 @@ pub enum Row {
 pub enum Derived {
     /// Steps per mm = full steps per mm × micro-steps
     StepsPerMm,
+    /// The resolution: how far one step moves the axis, 1 / steps per mm
+    MmPerStep,
     /// Top speed the step clock allows = step clock / steps per mm
     StepRateSpeed,
 }
@@ -47,6 +49,7 @@ impl Derived {
     pub fn label(&self) -> String {
         match self {
             Derived::StepsPerMm => crate::t!("Steps per mm"),
+            Derived::MmPerStep => crate::t!("Resolution (mm per step)"),
             Derived::StepRateSpeed => crate::t!("Top speed of the step clock"),
         }
     }
@@ -54,7 +57,22 @@ impl Derived {
     pub fn unit(&self) -> &'static str {
         match self {
             Derived::StepsPerMm => "steps/mm",
+            Derived::MmPerStep => "mm/step",
             Derived::StepRateSpeed => "mm/s",
+        }
+    }
+
+    /// The text of a value: a whole number without decimals, else one; the resolution with at
+    /// least 6 decimals, more to keep 4 significant digits of a fine one (up to 10)
+    pub fn format(&self, value: f64) -> String {
+        match self {
+            Derived::MmPerStep => {
+                let magnitude = if value > 0.0 { value.log10().floor() } else { 0.0 };
+                let decimals = (3.0 - magnitude).clamp(6.0, 10.0) as usize;
+                format!("{value:.decimals$}")
+            }
+            _ if value.fract().abs() < 1e-9 => format!("{value:.0}"),
+            _ => format!("{value:.1}"),
         }
     }
 }
@@ -182,6 +200,7 @@ pub const PANELS: &[Panel] = &[
             Row::Vector("DEFAULT_UNITS_PER_WU"),
             Row::Vector("DEFAULT_MICRO_STEPS_PER_AXIS"),
             Row::Derived(Derived::StepsPerMm),
+            Row::Derived(Derived::MmPerStep),
         ],
         scalars: &[],
     },
@@ -496,6 +515,16 @@ mod tests {
     use crate::Catalog;
     use crate::catalog::ParamKind;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn resolution_has_at_least_six_decimals() {
+        assert_eq!(Derived::MmPerStep.format(1.0 / 80.0), "0.012500");
+        assert_eq!(Derived::MmPerStep.format(1.0 / 400.0), "0.002500");
+        assert_eq!(Derived::MmPerStep.format(1.0 / 3200.0), "0.0003125");
+        assert_eq!(Derived::MmPerStep.format(1.0 / 93.0), "0.010753");
+        assert_eq!(Derived::StepsPerMm.format(80.0), "80");
+        assert_eq!(Derived::StepsPerMm.format(93.5), "93.5");
+    }
 
     fn real_catalog() -> Catalog {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../catalog/catalog.json");

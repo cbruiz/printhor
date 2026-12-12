@@ -67,6 +67,7 @@ pub fn PurposePage() -> impl IntoView {
                             class="card choice-card"
                             selected=Signal::derive(move || selected)
                             disabled=Signal::derive(move || !supported)
+                            title=note.clone().filter(|_| !supported).unwrap_or_default()
                             on_pick=move || studio.update_spec(|s| s.set_purpose(&catalog, purpose))
                         >
                             <span class="choice-icon" aria-hidden="true">{purpose_icon(purpose)}</span>

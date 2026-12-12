@@ -12,9 +12,15 @@
 //!   box, from the logical origin (`size / 2 - home offset`). The robot kinematics take the G-code
 //!   coordinates relative to it; Cartesian and Core-XY only report it
 //!
-//! So, in world coordinates: the homing point is at the offset to origin, the world size box goes
-//! from the world origin to the world size, the navigable world from the homing point to the world
-//! size plus the margin after the area, and the logical origin is at the home offset.
+//! So, in world coordinates: the travel starts at the offset to origin, the world size box goes
+//! from the world origin to the world size, the navigable world from the offset to origin to the
+//! end of the travel (the world size, or the offset to origin plus the world size on an axis homed
+//! towards its maximum) plus the margin after the area, and the logical origin is at the home
+//! offset. The schematic of the studio draws the navigable world as a box from its corner
+//! (0, 0, 0), its minimum (left, front, bottom), and the operating area inside it at the offset to
+//! origin. The end-stops are on the faces of the world box (Y min at the back: the side of the
+//! switch of a moving bed), lined up with the Z probe point (X and Y at Z 0 of the world, Z at X 0
+//! of the world), and the homing point at the corner where their faces meet.
 //!
 //! Plus one value of the studio only, kept in the configuration ([crate::BuildSpec::geometry]): the
 //! **margin after the area**, how far an axis may travel towards a coordinate beyond the world size

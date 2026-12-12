@@ -544,6 +544,12 @@ fn SandboxPanel() -> impl IntoView {
     let helper = studio.helper;
     let confirm = RwSignal::new(None::<String>);
     let busy = move || helper.sandbox_busy.get().is_some() || helper.is_building();
+    // Why the sandbox cannot be measured or emptied now, if it cannot
+    let busy_reason = move || match () {
+        _ if helper.is_building() => Some(t!("Cleaning waits until the build ends.")),
+        _ if helper.sandbox_busy.get().is_some() => Some(t!("Wait: the sandbox is being measured or emptied.")),
+        _ => None,
+    };
     let parts = move || {
         let usage = helper.usage.get()?;
         let total = usage.total.max(1);
@@ -572,6 +578,7 @@ fn SandboxPanel() -> impl IntoView {
                             class:btn-danger=asking
                             id=format!("sandbox-clean-{id}")
                             disabled=move || busy() || empty
+                            title=move || if empty { Some(t!("Nothing to empty: it takes no space.")) } else { busy_reason() }
                             on:click=move |_| {
                                 if confirm.get_untracked().as_deref() == Some(id_click.as_str()) {
                                     confirm.set(None);
@@ -615,7 +622,7 @@ fn SandboxPanel() -> impl IntoView {
             </summary>
             {parts}
             <div class="row-actions">
-                <button class="btn btn-small" id="sandbox-measure" disabled=busy on:click=move |_| {
+                <button class="btn btn-small" id="sandbox-measure" disabled=busy title=busy_reason on:click=move |_| {
                     confirm.set(None);
                     load_usage(studio);
                 }>
@@ -898,6 +905,7 @@ pub fn HelperCard() -> impl IntoView {
                     class="btn btn-primary"
                     id="helper-build"
                     disabled=move || blocker().is_some()
+                    title=blocker
                     on:click=move |_| start_build(studio)
                 >
                     {move || if helper.is_building() { t!("Building\u{2026}") } else { t!("Build firmware") }}
@@ -1033,6 +1041,7 @@ pub fn BuildRun() -> impl IntoView {
                     <button
                         class="btn"
                         disabled=!loaded
+                        title=(!loaded).then(|| t!("Wait: the firmware is being fetched from the helper."))
                         on:click=move |_| {
                             if let Some(file) = studio.firmware.get_untracked() {
                                 glue::download(&download_name, &file.bytes, "application/octet-stream");

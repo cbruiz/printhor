@@ -121,23 +121,53 @@ All of them are per axis (`<NAME>_X`, `<NAME>_Y`, `<NAME>_Z` at build time, see 
 | `Z_AFTER_HOMING_MM` | Height above the bed plane where `G28` leaves the tool (default 10) | – |
 | `DEFAULT_WORLD_CENTER_FU` (**C**), *world center* | The reference point of the kinematics, from the logical origin: `S/2 − O`, the center of the world size box (computed by printhor-studio, read-only). Only the robot kinematics compute positions from it (section 8); on Cartesian and Core-XY machines it places the bed for the bed mesh (`G29`) | – |
 
-printhor-studio draws them in world coordinates (its 3D schematic):
+printhor-studio draws them as two boxes (its 3D schematic), from the corner of the first one:
 
-* the **world origin**, `(0, 0, 0)` in world units, with its x, y, z locator: the corner of the world
-  size box, the printable area, drawn from it to S;
-* the **homing point** at H, and the offset to origin as a vector from the world origin to it (towards
-  the end-stops);
-* the **logical origin** (X0 Y0 Z0) at O, with a second locator (x′ y′ z′), on the world origin when
-  O = 0. Every Frame Units value (the world center, the Z probe point) is drawn from it, and so is
-  the grid of the bed;
-* the **navigable world**, dashed: from the homing point to the world size plus the **margin after
-  the area**, a value of the studio only (not a firmware parameter yet), how far an axis may travel
-  towards a coordinate beyond the world size, which will define the soft bounds.
+* the **world**, a box from its corner `(0, 0, 0)`, the origin of the axes drawn, that always
+  contains the operating area and the travel: from the offset to origin (or the corner of the
+  operating area, if it is further) to the end of the travel (the world size, or `H + S` on an axis
+  homed towards its maximum) or of the operating area, whichever is further, plus the **margin
+  after the area**, a value of the studio only (not a firmware parameter yet), how far an axis may
+  travel towards a coordinate beyond the world size, which will define the soft bounds: the world
+  grows with it. Its corner is its minimum, at the left (X), the front (Y) and
+  the bottom (Z), in the ENU axes of section 1 (Y+ the nozzle towards the back of the bed);
+* the **operating area** (the printable area of a printer: the world size S) inside it, at the
+  **offset to origin** from that corner, drawn as a vector from the corner of the operating area
+  (the world origin of the firmware, its front left corner) to the corner of the world. On the
+  bed slinger of the SKR Mini E3 (H = −17.3, −21) it starts 17.3 mm to the right of and 21 mm
+  behind the corner of the world;
+* the **floor grid**, a plane through the offset to origin (not the operating area): its lines at
+  whole steps from that point, over the floor of the world;
+* the **end-stops** on the faces of the world box, lined up with the Z probe point (without one,
+  the center of the operating area): X min on its left face and X max on its right face, at the Y
+  of the probe point and Z 0 of the world; Y min on its back face and Y max on its front face, the
+  side where the switch of a moving bed is (the bed goes backwards towards the lowest Y), at the X
+  of the probe point and Z 0 of the world; Z min on its floor, at X 0 of the world and the Y of the
+  probe point. The **homing point** is the corner where their faces meet (on a bed slinger
+  with the usual end-stops: left, back, bottom).
+
+* the **logical origin** (X0 Y0 Z0 of the G-code): the corner of the operating area moved by the
+  home offset O (a dashed line when O is not 0). The Frame Units values (the Z probe point) are
+  placed from it, and so are the coordinates under the pointer (those of the G-code).
+
+The world center is a value of the geometry editor, not drawn.
+
+The free view (3D) is a perspective; the front, side and top views are orthographic. A drag rotates
+the view (the arrow keys too), a drag with Shift moves the camera (Shift and the arrow keys: the
+camera goes that way, as on a map). The pad at the bottom right does both without dragging: its
+mode (rotate or move), four arrows and the reset to the 3D view of the whole machine. A panel under
+the views shows the coordinates under the pointer, those of the G-code: from the logical origin,
+the corner of the operating area moved by the home offset (its center with a home offset of half
+the world size). X, Y and Z in the 3D view (on the part under the pointer, else on the floor of the
+world), without the axis an orthographic view looks along. Near a marked point (the logical origin,
+the corners of the two boxes, the homing point, the Z probe point) the pointer snaps to it, as in a
+CAD: the panel shows that point exactly (0, 0, 0 on the logical origin).
 
 > **Pending alignment** with the firmware:
 > * the firmware takes the travel as `H .. H + S` (sections 3 to 6: the soft end-stops, the
 >   end-stop at the maximum, the center of the travel), while the studio draws the world size from
->   the world origin, `0 .. S`. They agree when H = 0;
+>   the world origin, `0 .. S` (the travel of an axis homed towards its maximum, `H .. H + S`, as
+>   the firmware). They agree when H = 0;
 > * the firmware applies `M206` as Marlin does, logical = native + O, so the logical origin is at
 >   −O from the world origin, while the studio draws it at +O. They agree when O = 0.
 
@@ -248,8 +278,7 @@ The world size is the printable area, so this is also the center of the printabl
 bed does not fill the whole travel (an end-stop 17 mm to the left of the bed, for instance), the
 travel, and so its center, still includes that part. printhor-studio edits the values directly (home
 offset, world size, offset to origin, world center, margin after the area:
-`studio-core/src/geometry.rs`), and its 3D schematic draws the world center at its frame
-coordinate.
+`studio-core/src/geometry.rs`).
 
 ## 6. Soft end-stops
 

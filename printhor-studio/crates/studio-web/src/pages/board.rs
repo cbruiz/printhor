@@ -206,6 +206,7 @@ fn Workspace() -> impl IntoView {
             <div class="inline-form">
                 <input
                     type="text"
+                    name="config-name"
                     placeholder=t!("Name of the current configuration")
                     aria-label=t!("Name of the current configuration")
                     prop:value=move || name.get()
@@ -216,12 +217,17 @@ fn Workspace() -> impl IntoView {
                         }
                     }
                 />
-                <button class="btn" prop:disabled=move || studio.spec.with(|s| s.is_none()) on:click=move |_| save()>
+                <button
+                    class="btn"
+                    prop:disabled=move || studio.spec.with(|s| s.is_none())
+                    title=move || studio.spec.with(|s| s.is_none()).then(|| t!("Pick a board first: there is nothing to save yet."))
+                    on:click=move |_| save()
+                >
                     {t!("Save")}
                 </button>
                 <label class="btn">
                     {t!("Import\u{2026}")}
-                    <input type="file" accept=".json,application/json" class="hidden" on:change=import />
+                    <input type="file" name="import-config" accept=".json,application/json" class="hidden" on:change=import />
                 </label>
             </div>
             <Show
